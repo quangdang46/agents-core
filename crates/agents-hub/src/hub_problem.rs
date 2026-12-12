@@ -130,10 +130,9 @@ pub fn hub_problem_title(
 ) -> String {
     let fallback = format!("{failure_message} with HTTP {status}");
     let resolved_title = title.unwrap_or(&fallback);
-    if has_details || detail.is_none() {
-        resolved_title.to_string()
-    } else {
-        format!("{}: {}", resolved_title, detail.unwrap())
+    match detail {
+        Some(detail) if !has_details => format!("{resolved_title}: {detail}"),
+        _ => resolved_title.to_string(),
     }
 }
 

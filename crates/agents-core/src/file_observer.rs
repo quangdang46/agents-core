@@ -630,7 +630,7 @@ mod linux {
                         return true;
                     };
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    pruned_rel_paths(scope).iter().any(|p| *p == rel)
+                    pruned_rel_paths(scope).contains(&rel)
                 }
             }
         }

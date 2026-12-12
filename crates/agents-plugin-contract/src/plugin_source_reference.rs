@@ -18,7 +18,7 @@ pub fn is_portable_relative_plugin_path(plugin_path: &str) -> bool {
         return false;
     }
     plugin_path
-        .split(|c| c == '/' || c == '\\')
+        .split(['/', '\\'])
         .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
@@ -105,10 +105,7 @@ fn is_directory_source(source: &str) -> bool {
             return true;
         }
     }
-    if source.starts_with("\\\\") {
-        return true;
-    }
-    false
+    source.starts_with("\\\\")
 }
 
 fn ref_obj_omit(kind: &str, source: String, plugin_path: Option<String>) -> Value {

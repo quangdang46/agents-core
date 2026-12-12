@@ -64,7 +64,6 @@ fn forge_cloud_hosts(forge: &str) -> &'static [&'static str] {
 }
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-
 fn transport_for_protocol(protocol: &str) -> Option<&'static str> {
     match protocol {
         "https:" => Some("https"),
@@ -158,14 +157,12 @@ fn parse_url_location(trimmed: &str) -> Option<GitRemoteLocation> {
         rest
     };
 
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     // Pathname is empty unless the authority is followed by `/...`.
     let raw_path = if rest[authority_end..].starts_with('/') {
         let after = &rest[authority_end..];
-        let path_end = after.find(|c| c == '?' || c == '#').unwrap_or(after.len());
+        let path_end = after.find(['?', '#']).unwrap_or(after.len());
         &after[..path_end]
     } else {
         ""

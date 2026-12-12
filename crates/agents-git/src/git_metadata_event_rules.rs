@@ -28,6 +28,9 @@ pub enum GitMetadataEffect {
     },
 }
 
+// `id` names each ported rule for parity with the TS table; routing
+// does not read it yet.
+#[allow(dead_code)]
 struct Rule {
     id: &'static str,
     scope: &'static str,      // worktree/common/both

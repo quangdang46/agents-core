@@ -847,9 +847,7 @@ impl McpServer {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         // Notifications (no id) never get a response.
-        if id.is_none() {
-            return None;
-        }
+        id.as_ref()?;
         let params = req.get("params").cloned().unwrap_or(Value::Null);
         let result: Result<Value, String> = match method {
             "initialize" => {

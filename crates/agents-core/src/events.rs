@@ -14,6 +14,9 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Events the core emits. `agent_stream` carries one provider stream event;
 /// the other variants are lifecycle notifications.
+// Boxing the stream variant would churn every match site for a
+// channel-cloned event; size is acceptable at this capacity.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     /// An agent's state changed (status, title, labels, attention…).

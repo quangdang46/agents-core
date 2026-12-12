@@ -7,10 +7,6 @@
 
 use serde_json::{Map, Value};
 
-fn is_record(v: &Value) -> bool {
-    v.as_object().is_some()
-}
-
 fn clone_default_value(value: &Value) -> Value {
     match value {
         Value::Array(arr) => Value::Array(arr.iter().map(clone_default_value).collect()),
@@ -129,11 +125,7 @@ fn apply_object_defaults(
         let current_present = value.contains_key(key);
         if ck == "f" {
             let current = value.get(key);
-            let is_missing = match current {
-                None => true,
-                Some(Value::Null) => true,
-                _ => false,
-            };
+            let is_missing = matches!(current, None | Some(Value::Null));
             if is_missing {
                 if let Some(from) = child_obj.get("from").and_then(|v| v.as_str()) {
                     if let Some(fallback) = value.get(from).cloned() {

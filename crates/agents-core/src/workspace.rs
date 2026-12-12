@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Project kind: git observation about `rootPath`, never a membership key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,7 +311,7 @@ impl WorkspaceRegistry {
     }
 }
 
-fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<T> {
+fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     match crate::read_to_string_capped(path, crate::MAX_STATE_FILE_BYTES) {
         Ok(text) => Ok(serde_json::from_str(&text)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),

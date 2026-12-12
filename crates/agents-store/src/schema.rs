@@ -166,7 +166,7 @@ mod tests {
             .to_string()
     }
 
-    fn table_sql<'a>(conn: &'a rusqlite::Connection, table: &str) -> String {
+    fn table_sql(conn: &rusqlite::Connection, table: &str) -> String {
         conn.query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
             rusqlite::params![table],

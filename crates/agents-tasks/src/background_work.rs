@@ -204,6 +204,8 @@ pub fn apply(
     json!({"state": next_state, "result": Value::Array(list(&next_state, agent_id))})
 }
 
+// Ported TS signature; grouping params would break the port map.
+#[allow(clippy::too_many_arguments)]
 pub fn set_daemon(
     state: &Value,
     agent_id: &str,
@@ -326,7 +328,7 @@ pub fn summary(state: &Value, agent_id: &str) -> Value {
     let daemon = daemon_map(state, agent_id);
     let count = provider_len + daemon.len();
     let mut running = provider_len;
-    for (_, v) in &daemon {
+    for v in daemon.values() {
         if v.get("countsAsRunning").and_then(Value::as_bool) == Some(true) {
             running += 1;
         }

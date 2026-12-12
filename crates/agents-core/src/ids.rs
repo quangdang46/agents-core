@@ -15,18 +15,12 @@ pub fn new_agent_id() -> String {
 
 /// New random project id: `prj_<16 lowercase hex>`.
 pub fn new_project_id() -> String {
-    format!(
-        "prj_{}",
-        Uuid::new_v4().simple().to_string()[..16].to_string()
-    )
+    format!("prj_{}", &Uuid::new_v4().simple().to_string()[..16])
 }
 
 /// New random workspace id: `wks_<16 lowercase hex>`.
 pub fn new_workspace_id() -> String {
-    format!(
-        "wks_{}",
-        Uuid::new_v4().simple().to_string()[..16].to_string()
-    )
+    format!("wks_{}", &Uuid::new_v4().simple().to_string()[..16])
 }
 
 /// New random schedule id: 8 hex characters.

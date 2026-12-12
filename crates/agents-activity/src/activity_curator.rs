@@ -48,7 +48,6 @@ fn js_slice(s: &str, start: usize, max_units: usize) -> String {
 }
 
 /// Chars in JS `\s` / trim's WhiteSpace + LineTerminator set.
-
 /// JS `s.replace(/\s+/g, " ")`.
 fn collapse_js_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -388,8 +387,7 @@ fn is_present(value: &Value) -> bool {
 fn base_name(value: Option<&Value>) -> Option<String> {
     let s = value.and_then(Value::as_str)?;
     s.split(['/', '\\'])
-        .filter(|seg| !seg.is_empty())
-        .last()
+        .rfind(|seg| !seg.is_empty())
         .map(str::to_string)
 }
 
@@ -936,12 +934,10 @@ fn format_tool_input_json(input: Option<&Value>) -> Option<String> {
 
 fn format_tool_summary(summary: Option<&str>) -> Option<String> {
     let normalized_owned;
-    let normalized = match summary {
-        None => return None,
-        Some(s) => {
-            normalized_owned = collapse_js_whitespace(s);
-            js_trim(&normalized_owned)
-        }
+    let normalized = {
+        let s = summary?;
+        normalized_owned = collapse_js_whitespace(s);
+        js_trim(&normalized_owned)
     };
     if normalized.is_empty() {
         return None;
@@ -956,7 +952,7 @@ fn format_tool_summary(summary: Option<&str>) -> Option<String> {
     }
 }
 
-fn input_from_unknown_detail<'a>(detail: Option<&'a Value>) -> Option<&'a Value> {
+fn input_from_unknown_detail(detail: Option<&Value>) -> Option<&Value> {
     let detail = detail?;
     if detail.get("type").and_then(Value::as_str) == Some("unknown") {
         detail.get("input")

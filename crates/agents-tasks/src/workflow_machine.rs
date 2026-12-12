@@ -157,9 +157,7 @@ fn find_cycle(
             continue;
         }
         if *color.get(state_id.as_str()).unwrap_or(&0) == 0 {
-            if let Some(found) = dfs(
-                state_id, states, &state_ids, guarded, &mut color, &mut stack,
-            ) {
+            if let Some(found) = dfs(state_id, states, state_ids, guarded, &mut color, &mut stack) {
                 return Some(found);
             }
         }

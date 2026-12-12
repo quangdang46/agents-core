@@ -145,7 +145,7 @@ fn url_pathname(url: &str) -> Option<String> {
     let rest = &url[i + 3..];
     let path_start = rest.find('/').unwrap_or(rest.len());
     let after = &rest[path_start..];
-    let end = after.find(|c| c == '?' || c == '#').unwrap_or(after.len());
+    let end = after.find(['?', '#']).unwrap_or(after.len());
     Some(after[..end].to_string())
 }
 
@@ -370,7 +370,7 @@ fn parse_simple_https_url(value: &str) -> Option<SimpleHttpsUrl> {
     let mut hash = String::new();
     let mut cur = suffix;
     let path = if cur.starts_with('/') {
-        let endp = cur.find(|c| c == '?' || c == '#').unwrap_or(cur.len());
+        let endp = cur.find(['?', '#']).unwrap_or(cur.len());
         let p = cur[..endp].to_string();
         cur = &cur[endp..];
         p

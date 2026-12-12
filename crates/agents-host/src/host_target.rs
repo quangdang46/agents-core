@@ -615,9 +615,9 @@ fn ssh_target(input: &str) -> Result<Value, String> {
                 if i > 0 {
                     s.push('&');
                 }
-                s.push_str(&encode_query_value(&k));
+                s.push_str(&encode_query_value(k));
                 s.push('=');
-                s.push_str(&encode_query_value(&v));
+                s.push_str(&encode_query_value(v));
             }
             s
         }

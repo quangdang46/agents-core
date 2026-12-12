@@ -84,9 +84,7 @@ const TIER_SUBSEQUENCE: i64 = 5;
 const TIER_FUZZY: i64 = 6;
 
 /// Chars in the JS `\s` set (White_Space + line terminators + U+FEFF).
-
 /// JS `String.prototype.trim()` (the `\s` set above).
-
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -160,11 +158,10 @@ fn score_subsequence_match(query: &[u16], text: &[u16]) -> Option<MatchScore> {
     let mut query_index = 0usize;
     let mut first_index: Option<usize> = None;
     let mut last_index = 0usize;
-    for text_index in 0..text.len() {
+    for (text_index, &unit) in text.iter().enumerate() {
         if query_index >= query.len() {
             break;
         }
-        let unit = text[text_index];
         // `text[textIndex]` is one UTF-16 code unit in JS; `/\s/u` tests that
         // lone surrogate against the whitespace set (same as the char test:
         // every \s char is BMP and non-surrogate units never match).

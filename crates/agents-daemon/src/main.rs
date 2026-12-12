@@ -48,7 +48,7 @@ async fn main() -> std::io::Result<()> {
     }
     core.start()
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let password = match &cli.password_env {
         Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {

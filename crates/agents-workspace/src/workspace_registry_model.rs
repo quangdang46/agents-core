@@ -61,8 +61,7 @@ pub fn derive_workspace_display_name(cwd: &str, checkout: &Value) -> String {
     let normalized = cwd.replace('\\', "/");
     normalized
         .split('/')
-        .filter(|s| !s.is_empty())
-        .last()
+        .rfind(|s| !s.is_empty())
         .unwrap_or(cwd)
         .to_string()
 }

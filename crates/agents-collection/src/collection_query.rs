@@ -58,7 +58,7 @@ pub fn compare_values(left: &Value, right: &Value, direction: i64) -> i64 {
     sign * direction
 }
 
-pub fn sort_by_field(items: &mut Vec<Value>, field: &str, direction: i64) {
+pub fn sort_by_field(items: &mut [Value], field: &str, direction: i64) {
     items.sort_by(|a, b| {
         let av = a.get(field).cloned().unwrap_or(Value::Null);
         let bv = b.get(field).cloned().unwrap_or(Value::Null);

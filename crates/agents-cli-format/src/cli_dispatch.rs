@@ -48,7 +48,7 @@ pub fn decide_render(result_schema_has_render_human: bool, opts: &OutputOpts) ->
     match opts.format.as_str() {
         "json" => RenderDecision::Json,
         "yaml" => RenderDecision::Yaml,
-        "table" | _ => {
+        _ => {
             if result_schema_has_render_human {
                 RenderDecision::Custom
             } else {

@@ -40,7 +40,6 @@ pub enum ParsedLocalImagePath {
 }
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -117,14 +116,12 @@ fn build_unc(host: &str, share: &str, rest: &str) -> Option<ParsedLocalImagePath
         return None;
     }
     let mut segments: Vec<String> = Vec::new();
-    for segment in rest.split(|c: char| c == '/' || c == '\\') {
+    for segment in rest.split(['/', '\\']) {
         if segment.is_empty() || segment == "." {
             continue;
         }
         if segment == ".." {
-            if segments.pop().is_none() {
-                return None;
-            }
+            segments.pop()?;
             continue;
         }
         segments.push(segment.to_string());

@@ -10,16 +10,15 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 /// base64-js `fromByteArray`.
 pub fn from_byte_array(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
         let tmp = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
         out.push(ALPHABET[(tmp >> 18 & 0x3F) as usize] as char);
         out.push(ALPHABET[(tmp >> 12 & 0x3F) as usize] as char);
         out.push(ALPHABET[(tmp >> 6 & 0x3F) as usize] as char);
         out.push(ALPHABET[(tmp & 0x3F) as usize] as char);
     }
-    let rem = chunks.remainder();
     if rem.len() == 1 {
         let tmp = rem[0] as u32;
         out.push(ALPHABET[(tmp >> 2) as usize] as char);
@@ -83,7 +82,7 @@ fn lookup_at(units: &[u16], index: usize) -> i64 {
 pub fn to_byte_array(b64: &str) -> Result<Vec<u8>, String> {
     let units: Vec<u16> = b64.encode_utf16().collect();
     let len = units.len();
-    if len % 4 > 0 {
+    if !len.is_multiple_of(4) {
         return Err("Invalid string. Length must be a multiple of 4".to_string());
     }
     let valid_len = units.iter().position(|&u| u == b'=' as u16).unwrap_or(len);
@@ -174,8 +173,8 @@ pub fn base64url_decode_strict(input: &str, accept_standard: bool) -> Option<Vec
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let n = (val(chunk[0], accept_standard)? << 18)
             | (val(chunk[1], accept_standard)? << 12)
             | (val(chunk[2], accept_standard)? << 6)
@@ -184,7 +183,6 @@ pub fn base64url_decode_strict(input: &str, accept_standard: bool) -> Option<Vec
         out.push((n >> 8) as u8);
         out.push(n as u8);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         0 => {}
         1 => return None,

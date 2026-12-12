@@ -21,6 +21,7 @@ const BRACKETED_PASTE_MODE: i64 = 2004;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct TerminalInputModeStateInternal {
     pub kitty_keyboard_flags: i64,
     pub win32_input_mode: bool,
@@ -28,19 +29,6 @@ pub struct TerminalInputModeStateInternal {
     pub bracketed_paste: bool,
     pub kitty_keyboard_stack: Vec<i64>,
     pub pending: String,
-}
-
-impl Default for TerminalInputModeStateInternal {
-    fn default() -> Self {
-        Self {
-            kitty_keyboard_flags: 0,
-            win32_input_mode: false,
-            application_cursor_keys: false,
-            bracketed_paste: false,
-            kitty_keyboard_stack: Vec::new(),
-            pending: String::new(),
-        }
-    }
 }
 
 /// External state shape exactly as TS `TerminalInputModeState`.

@@ -282,9 +282,6 @@ done
 
     #[tokio::test]
     async fn request_response_and_notification_round_trip() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("agents-jsonrpc-mock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

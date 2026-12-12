@@ -163,6 +163,8 @@ fn review_line_marker(line_type: &str) -> &'static str {
     }
 }
 
+// Ported TS signature.
+#[allow(clippy::too_many_arguments)]
 fn render_change_request_attachment(
     forge: &str,
     number: i64,

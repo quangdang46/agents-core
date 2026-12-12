@@ -166,6 +166,7 @@ pub enum EnqueueStoreResult {
 
 /// TS `PromoteStoreResult`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum PromoteStoreResult {
     Promoted {
         promoted: Vec<PersistedQueuedMessage>,
@@ -176,6 +177,8 @@ pub enum PromoteStoreResult {
 }
 
 /// TS `WithdrawStoreResult`.
+// Mirrors the TS result shape; boxing would churn callers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WithdrawStoreResult {
     Withdrawn(PersistedQueuedMessage),
@@ -281,7 +284,7 @@ fn query_items(
         "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items {where_clause} ORDER BY seq ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params, |row| read_row(row))?;
+    let rows = stmt.query_map(params, read_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row_to_message(&row?));
@@ -289,7 +292,7 @@ fn query_items(
     Ok(out)
 }
 
-fn sort_by_seq(items: &mut Vec<PersistedQueuedMessage>) {
+fn sort_by_seq(items: &mut [PersistedQueuedMessage]) {
     items.sort_by_key(|item| item.seq);
 }
 
@@ -367,7 +370,7 @@ impl SqliteAgentMessageQueueStore {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items ORDER BY recipient_id ASC, seq ASC"
         ))?;
-        let rows = stmt.query_map([], |row| read_row(row))?;
+        let rows = stmt.query_map([], read_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row_to_message(&row?));
@@ -418,7 +421,7 @@ impl SqliteAgentMessageQueueStore {
                     "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items WHERE recipient_id = ?1 AND id_json = ?2"
                 ),
                 params![input.recipient_id, encode_text(&input.id)],
-                |row| read_row(row),
+                read_row,
             )
             .ok();
         if let Some(existing) = existing {
@@ -512,7 +515,7 @@ impl SqliteAgentMessageQueueStore {
                          WHERE recipient_id = ?2 AND id_json = ?3 AND state = 'queued' RETURNING {ITEM_COLUMNS}"
                     ),
                     params![attempted_at, recipient_id, encode_text(id)],
-                    |row| read_row(row),
+                    read_row,
                 )
                 .ok();
             if let Some(updated) = updated {
@@ -648,7 +651,7 @@ impl SqliteAgentMessageQueueStore {
                     "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items WHERE recipient_id = ?1 AND id_json = ?2"
                 ),
                 params![recipient_id, encode_text(id)],
-                |row| read_row(row),
+                read_row,
             )
             .ok();
         let Some(candidate) = candidate else {
@@ -716,7 +719,7 @@ fn query_items_tx(
     let mut stmt = tx.prepare(&format!(
         "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items WHERE recipient_id = ?1 ORDER BY seq ASC"
     ))?;
-    let rows = stmt.query_map(params![recipient_id], |row| read_row(row))?;
+    let rows = stmt.query_map(params![recipient_id], read_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row_to_message(&row?));

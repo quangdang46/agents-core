@@ -52,7 +52,7 @@ pub fn finish_send(state: &Value, sequence: i64, bytes: i64) -> Value {
 
 pub fn acknowledge(state: &Value, sequence: i64) -> Value {
     // pure state keeps pending list; TS resolves promise. We report whether it existed.
-    let exists = pending(state).iter().any(|n| *n == sequence);
+    let exists = pending(state).contains(&sequence);
     json!({"state": state.clone(), "found": exists})
 }
 

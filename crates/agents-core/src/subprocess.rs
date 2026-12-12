@@ -417,35 +417,26 @@ pub fn run_cli_text(
             io.kind(),
             format!("spawn {program}: {io}"),
         )),
-        other => crate::AgentsError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!(
-                "{program} {} failed: {other}",
-                args.first().map(String::as_str).unwrap_or("")
-            ),
-        )),
+        other => crate::AgentsError::Io(std::io::Error::other(format!(
+            "{program} {} failed: {other}",
+            args.first().map(String::as_str).unwrap_or("")
+        ))),
     })?;
     if output.stdout_truncated {
-        return Err(crate::AgentsError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!(
-                "{program} {} failed: stdout exceeded {} bytes",
-                args.first().map(String::as_str).unwrap_or(""),
-                8 * 1024 * 1024
-            ),
-        )));
+        return Err(crate::AgentsError::Io(std::io::Error::other(format!(
+            "{program} {} failed: stdout exceeded {} bytes",
+            args.first().map(String::as_str).unwrap_or(""),
+            8 * 1024 * 1024
+        ))));
     }
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(crate::AgentsError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!(
-                "{program} {} failed: {}",
-                args.first().map(String::as_str).unwrap_or(""),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        )))
+        Err(crate::AgentsError::Io(std::io::Error::other(format!(
+            "{program} {} failed: {}",
+            args.first().map(String::as_str).unwrap_or(""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))))
     }
 }
 

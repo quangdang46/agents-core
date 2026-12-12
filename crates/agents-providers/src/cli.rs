@@ -654,9 +654,6 @@ mod tests {
     /// resume run passes `--resume <id>`.
     #[tokio::test]
     async fn claude_stream_json_run_and_resume() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("agents-claude-mock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

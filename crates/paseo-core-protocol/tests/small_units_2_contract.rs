@@ -907,6 +907,7 @@ fn file_transfer_frame_codec() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants)] // pins derived payload bound is positive
 fn plugin_frame_codec_and_wire_rule() {
     let event = encode_plugin_event_frame("sub-1", b"data").expect("event");
     let decoded = decode_plugin_frame(&event).expect("decode event");
@@ -2253,10 +2254,10 @@ fn create_agent_intent_contract() {
     use paseo_core_protocol::create_agent_intent::{
         apply_parent_agent_label, inherit_agent_background, inherit_workspace_background,
     };
-    assert_eq!(inherit_agent_background(Some(true), None), true);
-    assert_eq!(inherit_agent_background(Some(false), Some(true)), false);
-    assert_eq!(inherit_agent_background(None, None), false);
-    assert_eq!(inherit_agent_background(None, Some(true)), true);
+    assert!(inherit_agent_background(Some(true), None));
+    assert!(!inherit_agent_background(Some(false), Some(true)));
+    assert!(!inherit_agent_background(None, None));
+    assert!(inherit_agent_background(None, Some(true)));
     assert_eq!(
         inherit_workspace_background(Some(false), Some(true)),
         Some(false)
@@ -3353,7 +3354,7 @@ fn notification_preferences_contract() {
         &json!({"kind":"agent","reason":"permission"})
     ));
     assert!(
-        !should_deliver_notification(&prefs, &json!({"kind":"plugin","pluginId":"x"})) == false
+        should_deliver_notification(&prefs, &json!({"kind":"plugin","pluginId":"x"}))
     ); // enabled+not muted
 }
 
@@ -3470,7 +3471,7 @@ fn task_graph_contract() {
     };
     assert!(graph.done_task_ids.contains("c"));
     assert_eq!(
-        get_tasks_by_id(&graph, &vec!["a".to_string(), "missing".to_string()]).len(),
+        get_tasks_by_id(&graph, &["a".to_string(), "missing".to_string()]).len(),
         1
     );
     // a blocked (dep b not done), b ready (no deps, children none)

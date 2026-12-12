@@ -40,7 +40,6 @@ pub struct TodoItem {
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF),
 /// matching the predicate documented in `timeline_projection.rs`.
-
 /// Length of the `^/bin/(zsh|bash|sh)\s+(?:-[a-zA-Z]+\s+)?` prefix, or None.
 fn shell_wrapper_prefix_len(command: &str) -> Option<usize> {
     let rest = command.strip_prefix("/bin/")?;

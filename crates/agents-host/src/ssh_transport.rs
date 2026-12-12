@@ -65,7 +65,7 @@ fn parse_simple_uri(value: &str) -> Option<ParsedUri> {
     // pathname
     let mut cur = suffix;
     if cur.starts_with('/') {
-        let endp = cur.find(|c| c == '?' || c == '#').unwrap_or(cur.len());
+        let endp = cur.find(['?', '#']).unwrap_or(cur.len());
         pathname = cur[..endp].to_string();
         cur = &cur[endp..];
     }
@@ -95,12 +95,10 @@ fn parse_simple_uri(value: &str) -> Option<ParsedUri> {
         // JS URL.hostname keeps brackets for IPv6 ("[::1]")
         let host = hostport[..=rb].to_string();
         let restp = &hostport[rb + 1..];
-        if restp.is_empty() {
-            (host, None)
-        } else if restp.starts_with(':') {
-            (host, Some(restp[1..].to_string()))
-        } else {
-            return None;
+        match restp.strip_prefix(':') {
+            _ if restp.is_empty() => (host, None),
+            Some(port) => (host, Some(port.to_string())),
+            None => return None,
         }
     } else {
         match hostport.rfind(':') {
@@ -135,7 +133,7 @@ struct ParsedUri {
 
 pub fn parse_ssh_transport_uri(value: &str) -> Result<Value, String> {
     let parsed = parse_simple_uri(value).ok_or_else(|| "Invalid SSH host URI".to_string())?;
-    if parsed.has_password || (parsed.pathname != "" && parsed.pathname != "/") {
+    if parsed.has_password || (!parsed.pathname.is_empty() && parsed.pathname != "/") {
         return Err("Invalid SSH host URI".to_string());
     }
     if !parsed.hash.is_empty() {

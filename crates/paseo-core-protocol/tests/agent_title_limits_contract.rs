@@ -7,6 +7,7 @@ fn matches_ts_constant_exactly() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants)] // pins the TS boundary values
 fn boundary_is_inclusive_at_the_ts_limit() {
     // packages/protocol/src/messages.ts uses .max(MAX_EXPLICIT_AGENT_TITLE_CHARS)
     // and messages.create-agent-client-message-id.test.ts accepts a title of

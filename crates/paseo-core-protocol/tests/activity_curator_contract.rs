@@ -206,12 +206,11 @@ fn summarize_agent_activity_headers_and_counts() {
     ]);
     let all = summarize_agent_activity(timeline.as_array().unwrap(), None);
     assert_eq!(all["updateCount"], json!(4));
-    assert_eq!(
+    assert!(
         all["content"]
             .as_str()
             .unwrap()
-            .starts_with("Showing all 4 activities"),
-        true
+            .starts_with("Showing all 4 activities")
     );
 
     let limited = summarize_agent_activity(timeline.as_array().unwrap(), Some(2));

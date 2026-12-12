@@ -23,7 +23,7 @@ pub fn unquote_git_path(value: &str) -> String {
                 break;
             }
             Some((index, escape_len, byte)) => {
-                bytes.extend_from_slice(rest[..index].as_bytes());
+                bytes.extend_from_slice(&rest.as_bytes()[..index]);
                 bytes.push(byte);
                 rest = &rest[index + escape_len..];
             }

@@ -460,6 +460,7 @@ impl AttemptLimiter {
 
     /// Acquire a verify slot, sleeping out any failure backoff first.
     /// `Err(())` means throttled (queue full).
+    #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
             self.waiting.fetch_sub(1, Ordering::SeqCst);

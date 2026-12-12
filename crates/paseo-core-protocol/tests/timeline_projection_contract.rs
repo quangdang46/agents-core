@@ -529,7 +529,7 @@ fn fold_reports_identity_adjacent_and_new_landings() {
     // foldTimelineRow: a same-identity tool update folds as "identity" onto
     // the entry it follows; seq becomes the merged seqEnd.
     let running = tool_call(1, "call_1", "running", serde_json::Value::Null);
-    let identity_row = project_timeline_rows(&[running.clone()], "projected")
+    let identity_row = project_timeline_rows(std::slice::from_ref(&running), "projected")
         .into_iter()
         .next()
         .unwrap();

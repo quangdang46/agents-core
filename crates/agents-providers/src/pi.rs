@@ -274,6 +274,8 @@ pub struct PiClient {
 }
 
 impl PiClient {
+    // new() scans PATH/env for the provider binary; Default would hide that.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         PiClient {
             binary: find_binary("pi"),
@@ -757,9 +759,6 @@ mod tests {
     /// response.
     #[tokio::test]
     async fn pi_run_against_mock() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         const MOCK_SCRIPT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in

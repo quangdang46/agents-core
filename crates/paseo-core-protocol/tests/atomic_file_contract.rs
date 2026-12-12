@@ -72,7 +72,7 @@ impl ReplaceRuntime for FakeRuntime {
             *self.now.borrow_mut() += 1000.0;
             return Err(Self::error(self.fail_code));
         }
-        let mut remaining = self.fail_times_ref();
+        let remaining = self.fail_times_ref();
         if self.fail_always || remaining > 0 {
             if remaining > 0 {
                 self.dec_fail_times();
@@ -186,7 +186,7 @@ fn windows_transient_failures_retry_then_commit() {
             json!({"state": "completed"})
         );
         assert_eq!(dir_entries(&directory), ["receipt.json"]);
-        assert!(runtime.now.borrow().clone() > 0.0, "elapsed must advance");
+        assert!(*runtime.now.borrow() > 0.0, "elapsed must advance");
 
         let _ = fs::remove_dir_all(&directory);
     }

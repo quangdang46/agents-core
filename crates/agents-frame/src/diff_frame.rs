@@ -92,7 +92,7 @@ fn get_str<'a>(v: &'a Value, key: &str) -> &'a str {
 fn get_uint(v: &Value, key: &str) -> DResult<i64> {
     match v.get(key) {
         Some(Value::Number(n)) => match n.as_i64() {
-            Some(i) if i >= 0 && i <= 9_007_199_254_740_991 => Ok(i),
+            Some(i) if (0..=9_007_199_254_740_991).contains(&i) => Ok(i),
             _ => Err(err("Invalid unsigned integer")),
         },
         _ => Err(err("Invalid unsigned integer")),
