@@ -60,31 +60,9 @@ pub const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Minimal base64 (standard alphabet, padded) for Basic auth.
-/// No `base64` crate is available in this workspace.
+/// Delegates to the contract-tested kernel codec.
 pub fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0] as u32,
-            *chunk.get(1).unwrap_or(&0) as u32,
-            *chunk.get(2).unwrap_or(&0) as u32,
-        ];
-        let n = ((b[0] << 16) | (b[1] << 8) | b[2]) as usize;
-        out.push(ALPHABET[(n >> 18) & 63] as char);
-        out.push(ALPHABET[(n >> 12) & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    agents_kernel_text::base64_codec::from_byte_array(data)
 }
 
 /// One OpenCode bus event, as delivered over SSE.
