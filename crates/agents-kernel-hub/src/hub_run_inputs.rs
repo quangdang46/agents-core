@@ -21,7 +21,9 @@ fn is_input_name(name: &str) -> bool {
 }
 
 fn has_whitespace(value: &str) -> bool {
-    value.chars().any(crate::js_text::is_js_whitespace)
+    value
+        .chars()
+        .any(agents_kernel_js::js_text::is_js_whitespace)
 }
 
 fn invalid_input(message: String) -> Value {
@@ -111,7 +113,7 @@ fn placeholder_for(input_type: &str) -> &'static str {
 }
 
 fn js_string(value: &Value) -> String {
-    crate::js_text::js_value_to_string(value)
+    agents_kernel_js::js_text::js_value_to_string(value)
 }
 
 fn input_note(input: &Value) -> String {
@@ -165,17 +167,19 @@ pub fn describe_inputs(trigger: &Value) -> String {
     }
     let width = rows
         .iter()
-        .map(|(flag, _)| crate::js_text::js_len(flag))
+        .map(|(flag, _)| agents_kernel_js::js_text::js_len(flag))
         .max()
         .unwrap_or(0);
     let mut lines = vec![format!("Inputs of \"{name}\":")];
     for (flag, note) in &rows {
         let mut line = format!("  {}", flag);
-        line.push_str(&" ".repeat(width.saturating_sub(crate::js_text::js_len(flag)) + 2));
+        line.push_str(
+            &" ".repeat(width.saturating_sub(agents_kernel_js::js_text::js_len(flag)) + 2),
+        );
         line.push_str(note);
         // TS: `  ${flag.padEnd(width)}  ${note}`.trimEnd() — strip trailing whitespace only, keep leading.
         let trimmed_end = line
-            .trim_end_matches(|c: char| crate::js_text::is_js_whitespace(c))
+            .trim_end_matches(|c: char| agents_kernel_js::js_text::is_js_whitespace(c))
             .to_string();
         lines.push(trimmed_end);
     }

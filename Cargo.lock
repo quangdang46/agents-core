@@ -107,6 +107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-hub"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-js"
 version = "0.1.0"
 dependencies = [
@@ -828,6 +837,7 @@ dependencies = [
  "agents-kernel-forge",
  "agents-kernel-fs",
  "agents-kernel-host",
+ "agents-kernel-hub",
  "agents-kernel-js",
  "agents-kernel-plugin",
  "agents-kernel-schedule",
