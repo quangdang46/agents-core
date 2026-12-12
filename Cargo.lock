@@ -90,6 +90,7 @@ dependencies = [
  "agents-git",
  "agents-host",
  "agents-js",
+ "agents-providers",
  "agents-schedule",
  "agents-store",
  "agents-text",

@@ -14,10 +14,11 @@ and [LICENSE](LICENSE) for the Apache License 2.0 terms.
 
 ## What you get
 
-- **Multi-provider agents** — Claude Code, Codex, GitHub Copilot, OpenCode,
-  Pi, Antigravity, and Muse Code behind one agent lifecycle, plus generic
-  ACP agents (Cursor, Kimi, Kiro, Trae) and custom providers. Create, run,
-  inspect, interrupt, archive agents through a single interface.
+- **Multi-provider agents** — one agent lifecycle over the providers that
+  are wired today (see the provider status table below): mock, Claude Code /
+  Codex / OpenCode one-shot CLI sessions, and generic ACP agents (GitHub
+  Copilot, Antigravity, Cursor, Kimi, Kiro, Trae). Create, run, inspect,
+  interrupt, archive agents through a single interface.
 - **One lifecycle** — `initializing → idle ⇄ running → error → closed`,
   with archive (soft delete, cascades to managed children), close/resume
   (same agent id, provider session resumed), and idle-runtime collection.
@@ -33,65 +34,117 @@ and [LICENSE](LICENSE) for the Apache License 2.0 terms.
 - **Tools** — a transport-neutral tool catalog (MCP is one adapter) with a
   per-provider tool policy and permission requests/responses.
 - **Durable state, same shape as the TS daemon** — agent records are the
-  same JSON files (`$HOME/agents/{cwd}/{id}.json`), timelines live in
+  same JSON files (`<core-home>/agents/{sanitized-cwd}/{id}.json`), timelines live in
   SQLite (`paseo.db`, same schema the TS daemon wrote) with existing
   JSONL timelines imported once on first start, so the Rust core reads
   state the TS daemon wrote (and vice versa for records).
 
 ## Quick start
 
-```bash
-cargo build --workspace
-cargo test --workspace
-
-# Run an agent with the mock provider (no CLI needed)
-cargo run -p agents-cli -- run "Say hello" --provider mock
-
-# With a real provider CLI installed (e.g. codex, claude)
-cargo run -p agents-cli -- run "Fix the failing test" --provider codex
-```
-
-Or use the built binary:
+There is no prebuilt release yet: build from source. You need a Rust
+toolchain (`.tool-versions` pins 1.100.1; CI runs on Ubuntu — Windows is
+not verified) and git.
 
 ```bash
+git clone https://github.com/quangdang46/agents-core
+cd agents-core
+cargo build --workspace --locked
+
+# Run an agent with the mock provider (no provider CLI needed)
+./target/debug/agents run "Say hello" --provider mock
+
+# With a real provider CLI installed and authenticated (e.g. codex, claude)
 ./target/debug/agents run "Fix the failing test" --provider codex
 ./target/debug/agents ls
 ./target/debug/agents logs <agent-id>
-./target/debug/agents provider ls
+./target/debug/agents provider ls   # "available" = binary on PATH, not auth
 ./target/debug/agents status
+./target/debug/agents --help
+```
+
+Install all three binaries together (`agents`, `agents-daemon`,
+`agents-mcp`): `agents daemon start` execs the sibling `agents-daemon`
+binary, so installing `agents` alone breaks that command.
+
+```bash
+./target/debug/agents daemon start          # WebSocket daemon, 127.0.0.1:6767
+./target/debug/agents-mcp                   # MCP server on stdio
 ```
 
 State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME`
 to override).
 
+### Provider status
+
+What `builtin_registry()` (used by the CLI, daemon, and MCP server)
+actually wires today:
+
+| Provider | Path today |
+| --- | --- |
+| `mock` | In-process mock, no CLI needed |
+| `claude` | `claude --print` stream-json, prompt on stdin, `--resume` |
+| `codex` | `codex exec`, prompt on stdin |
+| `opencode` | `opencode run` (prompt positional) |
+| `copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae` | ACP sessions |
+| `pi`, `muse` | Catalog/availability only; `run` returns `ProviderUnavailable` |
+
+Interactive clients for Codex AppServer, OpenCode server, Pi RPC, and
+Muse MSP exist in `agents-providers` as library code but are not in the
+registry yet: they become defaults only after authenticated real-CLI
+proof of turn/steer/interrupt/resume. Custom-provider config
+(`ProviderOverride`) is parsed but not yet instantiated. See
+[docs/providers.md](docs/providers.md).
+
 ### Embedded (in-process)
+
+Depend on the workspace crates by path or git (nothing is published to
+crates.io yet), plus a Tokio runtime:
+
+```toml
+[dependencies]
+agents-core = { git = "https://github.com/quangdang46/agents-core" }
+agents-providers = { git = "https://github.com/quangdang46/agents-core" }
+tokio = { version = "1", features = ["full"] }
+```
 
 ```rust
 use agents_core::{AgentsCore, CoreConfig, AgentSessionConfig};
 
-let core = AgentsCore::new(CoreConfig::new(".agents-core-home"));
-core.start().await?;
-let agent = core.agents().create(AgentSessionConfig {
-    provider: "codex".into(),
-    cwd: ".".into(),
-    ..Default::default()
-}).await?;
-let result = core.run_agent(&agent.id, "Say hello").await?;
-println!("{}", result.final_text);
-core.stop().await?;
+#[tokio::main]
+async fn main() -> agents_core::Result<()> {
+    let core = AgentsCore::new(CoreConfig::new(".agents-core-home"));
+    // The core starts with an empty provider registry: register the
+    // built-in clients (or your own AgentClient) before creating agents.
+    let registry = agents_providers::builtin_registry();
+    for id in registry.providers() {
+        if let Some(client) = registry.get(&id) {
+            core.register_provider(client).await;
+        }
+    }
+    core.start().await?;
+    let agent = core.agents().create(AgentSessionConfig {
+        provider: "mock".into(),
+        cwd: ".".into(),
+        ..Default::default()
+    }).await?;
+    let result = core.run_agent(&agent.id, "Say hello").await?;
+    println!("{}", result.final_text);
+    core.stop().await?;
+    Ok(())
+}
 ```
 
 `CoreConfig` fields: `home` (required), `listen` (kept for compatibility;
-embedded mode binds no public listener), `providers`, and the feature gates
+embedded mode binds no public listener), `providers`, the feature gates
 `connected_hosts_enabled`, `hub_enabled`, `tunnels_enabled`,
-`github_enabled`, `terminals_enabled`.
+`github_enabled`, `terminals_enabled`, and `append_system_prompt`.
 
 ## Layout
 
 | Path | Role |
 | ---- | ---- |
 | `crates/agents-core` | Orchestration library: lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules, forge registry, plugin boundary types, skill selection |
-| `crates/agents-providers` | Provider adapters: mock, CLI providers, generic ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP |
+| `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Codex AppServer / OpenCode server / Pi RPC / Muse MSP clients are library-only, not registry defaults yet |
 | `crates/agents-cli` | Thin headless CLI (`agents` binary, incl. `agents daemon start`) |
 | `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon) |
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
@@ -121,15 +174,16 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
 - The Rust core ports the **core orchestration surface** (lifecycle,
   registry, events, queue, timeline projection, workspaces,
   tools, schedules, provider contract, CLI), plus the WebSocket daemon,
-  the MCP server, SQLite timeline/queue storage, and interactive
-  provider sessions (Claude resume, Codex AppServer, OpenCode server,
-  Pi RPC, Muse MSP). See [PORTING.md](PORTING.md) for the per-module
+  the MCP server, and SQLite timeline/queue storage. Interactive
+  provider clients (Codex AppServer, OpenCode server, Pi RPC, Muse MSP)
+  are ported as library code but not wired as registry defaults pending
+  authenticated proof. See [PORTING.md](PORTING.md) for the per-module
   status — a full 1:1 port of every TS file is not claimed.
 - Timeline storage is SQLite (`paseo.db`) for new and existing homes:
   JSONL timelines are imported once, and the orchestrator writes
   straight to SQLite; JSONL is only a fallback while the
   database cannot be opened.
-- The daemon requires auth by default (per-run local credential for same-user clients, paired credentials or a bcrypt password for remote clients; `agents daemon pair|principals|revoke`). It binds loopback by default; non-loopback fails closed without a password or live paired credential, and direct WebSocket is plaintext —
+- The daemon requires auth by default (per-run local credential for same-user clients, paired credentials or a password for remote clients — the password is bcrypt-hashed when persisted, env-supplied passwords are not persisted; `agents daemon pair|principals|revoke`). It binds loopback by default; non-loopback fails closed without a password or live paired credential, and direct WebSocket is plaintext —
   do not expose it beyond `127.0.0.1`.
 - Connected hosts (direct WebSocket and SSH, multiplexed virtual
   sessions), forge clients (GitHub/GitLab/Gitea), and the any-language
