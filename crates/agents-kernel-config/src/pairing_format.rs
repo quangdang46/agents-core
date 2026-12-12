@@ -9,7 +9,7 @@
 //! the `URLSearchParams` form encoder, matching `set()` semantics
 //! (first position kept, later duplicates dropped).
 
-use agents_kernel_js::js_text::js_len;
+use agents_kernel_js::js_text::{decode_form_component_lossy, js_len};
 
 /// Strip SGR sequences (`ESC [ [0-9;]* m`) — the TS `ANSI_PATTERN`.
 fn strip_sgr(s: &str) -> String {
@@ -149,33 +149,6 @@ fn resolve_dot_segments(path: &str) -> String {
     }
 }
 
-fn pct_decode_form(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len()
-                && (bytes[i + 1] as char).is_ascii_hexdigit()
-                && (bytes[i + 2] as char).is_ascii_hexdigit() =>
-            {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
-                out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// `application/x-www-form-urlencoded` serializer (URLSearchParams).
 fn form_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -204,7 +177,10 @@ fn redact_query(query: &str) -> Option<String> {
             Some(idx) => (&part[..idx], &part[idx + 1..]),
             None => (part, ""),
         };
-        pairs.push((pct_decode_form(name), pct_decode_form(value)));
+        pairs.push((
+            decode_form_component_lossy(name),
+            decode_form_component_lossy(value),
+        ));
     }
     if !pairs.iter().any(|(n, _)| n == "password") {
         return None;

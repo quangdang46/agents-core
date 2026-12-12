@@ -8,7 +8,9 @@
 //! before segment decoding. Build-side percent-encoding is JS
 //! `encodeURIComponent` (unescaped set `A-Za-z0-9-_.!~*'()`).
 
-use agents_kernel_js::js_text::{encode_uri_component, js_trim};
+use agents_kernel_js::js_text::{
+    decode_uri_component as percent_decode, encode_uri_component, js_trim,
+};
 /// `AgentDeepLinkTarget`: the routed `{ serverId, agentId }` pair.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentDeepLinkTarget {
@@ -47,35 +49,6 @@ pub fn build_agent_deep_link(server_id: &str, agent_id: &str) -> Result<String, 
         "paseo:/{}",
         build_agent_deep_link_route(server_id, agent_id)?
     ))
-}
-
-/// JS `decodeURIComponent`: `%XX` bytes decoded as UTF-8 (invalid escapes or
-/// invalid UTF-8 reject); `+` stays literal.
-fn percent_decode(segment: &str) -> Option<String> {
-    fn hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            out.push(hex(bytes[i + 1])? * 16 + hex(bytes[i + 2])?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// WHATWG path percent-encode set (non-special scheme): C0 controls, space,

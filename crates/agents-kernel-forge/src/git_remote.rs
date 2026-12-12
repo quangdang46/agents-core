@@ -26,7 +26,7 @@
 //! - `normalize_host` / `normalize_remote_path` mirror JS `trim()`
 //!   (whitespace set + U+FEFF), hence the explicit predicate below.
 
-use agents_kernel_js::js_text::js_trim;
+use agents_kernel_js::js_text::{decode_uri_component as percent_decode, js_trim};
 /// One parsed git remote (TS `GitRemoteLocation`). `port` is the explicit
 /// non-default port as a string, or `None` for default-port/scp remotes;
 /// it is omitted from JSON when `None`, matching TS `undefined`.
@@ -278,38 +278,6 @@ fn resolve_dot_segments(path: &str) -> String {
     let mut resolved = String::from("/");
     resolved.push_str(&out.join("/"));
     resolved
-}
-
-/// Strict percent-decoding like `decodeURIComponent`: malformed `%`
-/// escapes or non-UTF-8 results are errors.
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_value(bytes[i + 1])?;
-            let lo = hex_value(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub fn parse_git_hub_remote_url(remote_url: &str) -> Option<GitHubRemoteIdentity> {

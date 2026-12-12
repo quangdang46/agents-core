@@ -14,7 +14,7 @@
 //! - `stripCwdPrefix`'s napi export already lives in the `tool-call-parsers`
 //!   bindings; `strip_cwd_prefix` here is the canonical port.
 
-use agents_kernel_js::js_text::js_trim;
+use agents_kernel_js::js_text::{decode_uri_component, js_trim};
 use serde::{Deserialize, Serialize};
 
 /// TS `ParsedLocalImagePath`. `parse_unc_path` returns this type narrowed
@@ -165,40 +165,10 @@ fn strip_query_fragment(s: &str) -> &str {
     s
 }
 
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// TS `decodeFileUriComponentOnce`: `decodeURIComponent` with the original
 /// string kept on any malformed percent escape or invalid UTF-8.
 fn decode_file_uri_component_once(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return value.to_string();
-                }
-                match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
-                    (Some(hi), Some(lo)) => out.push(hi * 16 + lo),
-                    _ => return value.to_string(),
-                }
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+    decode_uri_component(value).unwrap_or_else(|| value.to_string())
 }
 
 /// TS `stripCwdPrefix(filePath, cwd?)`.
