@@ -582,6 +582,14 @@ pub fn workspace_status(cwd: &str) -> Result<Value, ToolCallError> {
 /// manifest and runs via `sh -c`, matching npm semantics. Output is
 /// capped; timeout 120s.
 pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallError> {
+    run_workspace_script_timeout(cwd, script, std::time::Duration::from_secs(120))
+}
+
+fn run_workspace_script_timeout(
+    cwd: &str,
+    script: &str,
+    timeout: std::time::Duration,
+) -> Result<Value, ToolCallError> {
     let manifest_path = std::path::Path::new(cwd).join("package.json");
     let text = std::fs::read_to_string(&manifest_path)
         .map_err(|e| ToolCallError(format!("no readable package.json in '{cwd}': {e}")))?;
@@ -591,37 +599,93 @@ pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallEr
         .as_str()
         .ok_or_else(|| ToolCallError(format!("no script '{script}' in package.json")))?
         .to_string();
-    let mut child = std::process::Command::new("sh")
+    let mut builder = std::process::Command::new("sh");
+    builder
         .arg("-c")
         .arg(&command)
         .current_dir(cwd)
+        // Never inherit the MCP server's stdin: a script reading it
+        // would consume JSON-RPC frames.
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so timeout kills the whole tree, not
+        // just `sh`.
+        builder.process_group(0);
+    }
+    let mut child = builder
         .spawn()
         .map_err(|e| ToolCallError(format!("spawn script: {e}")))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
+    // Drain both pipes concurrently with a stored-output cap: a
+    // script printing more than the pipe buffer must not deadlock
+    // against a parent that only reads after exit.
+    fn drain<R: std::io::Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut stored = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stored.len() < 65536 {
+                            let take = (65536 - stored.len()).min(n);
+                            stored.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            stored
+        })
+    }
+    let stdout_thread = child.stdout.take().map(drain);
+    let stderr_thread = child.stderr.take().map(drain);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::process::Command::new("kill")
+                            .arg("-KILL")
+                            .arg(format!("-{}", child.id()))
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(ToolCallError(format!(
-                        "script '{script}' timed out after 120s"
+                        "script '{script}' timed out after {}s",
+                        timeout.as_secs()
                     )));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => return Err(ToolCallError(format!("wait script: {e}"))),
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ToolCallError(format!("collect script output: {e}")))?;
+    };
+    let stdout = stdout_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
     let cap = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes);
-        if text.len() > 65536 {
-            format!("{}…[truncated]", &text[..65536])
+        if text.len() >= 65536 {
+            // Cut on a char boundary: byte 65536 can sit inside a
+            // multi-byte character.
+            let mut end = 65536;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…[truncated]", &text[..end])
         } else {
             text.into_owned()
         }
@@ -629,10 +693,10 @@ pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallEr
     Ok(json!({
         "script": script,
         "command": command,
-        "exitCode": output.status.code(),
-        "success": output.status.success(),
-        "stdout": cap(&output.stdout),
-        "stderr": cap(&output.stderr),
+        "exitCode": status.code(),
+        "success": status.success(),
+        "stdout": cap(&stdout),
+        "stderr": cap(&stderr),
     }))
 }
 
@@ -1105,6 +1169,28 @@ mod tests {
         assert!(run_workspace_script(&cwd, "nope; rm -rf /").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn run_script_drains_large_utf8_output_and_null_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"big":"python3 -c \"print('é'*40000)\"","read":"read x; echo read-done"}}"#,
+        )
+        .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        // 80 KiB of multi-byte output: exceeds the pipe buffer and
+        // puts byte 65536 inside a character.
+        let result = run_workspace_script(&cwd, "big").unwrap();
+        assert_eq!(result["success"], true);
+        let stdout = result["stdout"].as_str().unwrap();
+        assert!(stdout.ends_with("…[truncated]"), "capped output");
+        assert!(stdout.len() <= 65536 + "…[truncated]".len());
+        // stdin is null, so `read` returns immediately.
+        let result =
+            run_workspace_script_timeout(&cwd, "read", std::time::Duration::from_secs(10)).unwrap();
+        assert!(result["stdout"].as_str().unwrap().contains("read-done"));
+    }
+
     #[tokio::test]
     async fn durable_finish_intent_observes_remote_child_and_dispatches() {
         // Fake destination: hello -> server_info, agent.list ->
