@@ -1980,6 +1980,105 @@ async fn dispatch_admitted(
                 Some("directory") => agents_core::WorkspaceKind::Directory,
                 _ => agents_core::WorkspaceKind::LocalCheckout,
             };
+            // Opt-in plugin worktree manager: naming
+            // `worktreeManagerPluginId` routes creation through
+            // that plugin first; the workspace record is created
+            // at the path the manager settled on. Without the
+            // field, creation is the plain record path as before.
+            if let Some(plugin_id) = req_str(body, "worktreeManagerPluginId") {
+                if kind != agents_core::WorkspaceKind::Worktree {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "worktreeManagerPluginId requires kind 'worktree'",
+                    );
+                    return;
+                }
+                if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                    return;
+                }
+                let mut request = match body.get("worktreeRequest") {
+                    None | Some(Value::Null) => json!({ "cwd": cwd, "action": "create" }),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "worktreeRequest must be an object",
+                        );
+                        return;
+                    }
+                };
+                if let Some(obj) = request.as_object_mut() {
+                    obj.entry("cwd".to_string()).or_insert_with(|| json!(cwd));
+                    obj.entry("action".to_string())
+                        .or_insert_with(|| json!("create"));
+                    for field in ["worktreeSlug", "refName"] {
+                        if let Some(value) = body.get(field) {
+                            obj.entry(field.to_string())
+                                .or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                let caller: HashSet<String> = session.lock().await.permissions.clone();
+                let result = match ctx
+                    .plugins
+                    .worktree_create(&plugin_id, request, &caller)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                        err(out, request_id, "permission_denied", &message);
+                        return;
+                    }
+                    Err(e) => {
+                        err(out, request_id, "workspace_create_failed", &e.to_string());
+                        return;
+                    }
+                };
+                let path = ["worktreeRoot", "cwd", "path"].iter().find_map(|key| {
+                    result
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|v| v.to_string())
+                });
+                let Some(path) = path else {
+                    err(
+                        out,
+                        request_id,
+                        "workspace_create_failed",
+                        "worktree manager result has no worktreeRoot/cwd/path",
+                    );
+                    return;
+                };
+                let mut metadata = std::collections::HashMap::new();
+                metadata.insert("worktreeManagerPluginId".to_string(), json!(plugin_id));
+                match ctx
+                    .core
+                    .create_workspace_detailed(
+                        &project_id,
+                        path.clone(),
+                        kind,
+                        Some(path),
+                        metadata,
+                    )
+                    .await
+                {
+                    Ok(workspace) => send(
+                        out,
+                        rpc_response(
+                            "workspace.create",
+                            request_id,
+                            json!({ "workspace": workspace, "worktree": result }),
+                        ),
+                    ),
+                    Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
+                }
+                return;
+            }
             match ctx.core.create_workspace(&project_id, cwd, kind).await {
                 Ok(workspace) => send(
                     out,

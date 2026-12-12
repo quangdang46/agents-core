@@ -213,10 +213,27 @@ impl WorkspaceRegistry {
         cwd: String,
         kind: WorkspaceKind,
     ) -> Result<Workspace> {
+        self.create_workspace_detailed(project_id, cwd, kind, None, HashMap::new())
+    }
+
+    /// Create a workspace whose backing checkout root and
+    /// provenance metadata are known up front (for example a
+    /// worktree created through a plugin worktree manager).
+    /// `cwd` stays the exact execution directory.
+    pub fn create_workspace_detailed(
+        &mut self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: HashMap<String, Value>,
+    ) -> Result<Workspace> {
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
-        let ws = Workspace::new(project_id.to_string(), cwd, kind);
+        let mut ws = Workspace::new(project_id.to_string(), cwd, kind);
+        ws.worktree_root = worktree_root;
+        ws.metadata = metadata;
         self.workspaces.push(ws.clone());
         self.save()?;
         Ok(ws)

@@ -103,9 +103,13 @@ plugins declare `worktreeManager` capabilities at initialize,
 create always available and remove/restore gated on the
 advertised capability, request path validated before the
 call, caller and plugin grants both checked, daemon
-`plugin.worktree.*` RPCs are `daemon.manage`; the
-workspace-creation workflow does not route through plugin
-managers yet. Provider contributions landed later: plugins
+`plugin.worktree.*` RPCs are `daemon.manage`. Workspace
+creation later routed through managers on request:
+`workspace.create` with `kind: "worktree"` +
+`worktreeManagerPluginId` requires `daemon.manage`, calls the
+manager first, and records the workspace at the settled path
+with `worktreeRoot` and plugin provenance metadata; manager
+failure creates no record. Provider contributions landed later: plugins
 declare `providers` at initialize (`hasStatus`/`hasCatalog`
 capability gates), `plugin.provider.status/catalog` return
 settled objects with host-stamped ids, catalog `models`/`modes`

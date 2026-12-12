@@ -1295,6 +1295,136 @@ async fn workspace_list_and_create_rpc() {
 }
 
 #[tokio::test]
+async fn workspace_create_routes_through_plugin_worktree_manager() {
+    let home = tempfile::tempdir().expect("temp home");
+    let plugin_dir = home.path().join("wt-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("paseo-plugin.json"),
+        json!({
+            "id": "wt-plugin",
+            "command": ["python3", "plugin.py"],
+            "permissions": ["workspace.write"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "shutdown":
+        break
+    if msg.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[],"hooks":[],"worktreeManager":{"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}}})
+    elif msg.get("method") == "plugin.worktree.create":
+        req = msg["params"]["request"]
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"worktreeRoot":req["cwd"] + "-wt","slug":req.get("worktreeSlug")}})
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "wt-plugin": {
+                    "source": "directory",
+                    "path": plugin_dir.display().to_string(),
+                    "enabled": true,
+                    "permissions": ["workspace.write"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut owner = Client::connect(&url).await;
+    hello_local(&mut owner, &home).await;
+
+    let cwd = home.path().join("repo").to_string_lossy().into_owned();
+    // Naming a manager without kind=worktree is invalid, and an
+    // unknown manager fails without creating a workspace record.
+    owner
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wt0",
+            "cwd": cwd,
+            "worktreeManagerPluginId": "wt-plugin",
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "invalid_request");
+    owner
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wt1",
+            "cwd": cwd,
+            "kind": "worktree",
+            "worktreeManagerPluginId": "nope-plugin",
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "workspace_create_failed");
+
+    owner
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wt2",
+            "cwd": cwd,
+            "kind": "worktree",
+            "worktreeManagerPluginId": "wt-plugin",
+            "worktreeSlug": "feature-x",
+        }))
+        .await;
+    let created = owner.next_of_type("workspace.create.response").await;
+    let workspace = &created["payload"]["workspace"];
+    assert_eq!(workspace["cwd"], format!("{cwd}-wt"));
+    assert_eq!(workspace["worktreeRoot"], format!("{cwd}-wt"));
+    assert_eq!(workspace["kind"], "worktree");
+    assert_eq!(
+        workspace["metadata"]["worktreeManagerPluginId"],
+        "wt-plugin"
+    );
+    assert_eq!(created["payload"]["worktree"]["slug"], "feature-x");
+    assert_eq!(created["payload"]["worktree"]["pluginId"], "wt-plugin");
+
+    owner
+        .send(json!({ "type": "workspace.list.request", "requestId": "wt3" }))
+        .await;
+    let list = owner.next_of_type("workspace.list.response").await;
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    owner.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn agent_prompt_acknowledges_acceptance() {
     let daemon = start_daemon().await;
     let mut client = Client::connect(&daemon.url).await;
