@@ -192,6 +192,15 @@ enum DaemonCommands {
         /// Label for the principal created on redeem.
         #[arg(long)]
         label: Option<String>,
+        /// Principal kind: device (default) or service. A service
+        /// principal acts for external subjects and cannot manage
+        /// its own access (docs/hub.md).
+        #[arg(long, default_value = "device")]
+        kind: String,
+        /// Opaque external subject id (e.g. a Hub user/role id).
+        /// Stored and shown in principal views, never interpreted.
+        #[arg(long)]
+        external_subject: Option<String>,
     },
     /// List paired principals and their credentials (no secrets).
     Principals,
@@ -786,11 +795,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             permissions,
             ttl_secs,
             label,
+            kind,
+            external_subject,
         }) => {
             use agents_daemon::auth::{
-                expand_preset, owner_permissions, validate_permissions, AuthManager,
+                expand_preset, owner_permissions, validate_permissions, AuthManager, PrincipalKind,
                 MAX_INVITATION_TTL_SECS,
             };
+            let kind = PrincipalKind::parse(&kind).ok_or_else(|| {
+                agents_core::AgentsError::Other("--kind must be device or service".into())
+            })?;
             if !(1..=MAX_INVITATION_TTL_SECS).contains(&ttl_secs) {
                 return Err(agents_core::AgentsError::Other(
                     "--ttl-secs must be between 1 and 3600".into(),
@@ -816,7 +830,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             };
             let auth = AuthManager::from_env(home);
             let created = auth
-                .create_invitation(&owner_permissions(), Some(requested), ttl_secs, label)
+                .create_invitation_typed(
+                    &owner_permissions(),
+                    Some(requested),
+                    ttl_secs,
+                    label,
+                    kind,
+                    external_subject.clone(),
+                )
                 .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
             if json_mode {
                 // The code is the operator-requested output, shown once.
@@ -827,6 +848,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "invitationId": created.invitation_id,
                         "permissions": created.permissions,
                         "expiresAt": created.expires_at,
+                        "principalKind": kind.as_str(),
+                        "externalSubject": external_subject,
                     })
                 );
             } else {
@@ -856,9 +879,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         ""
                     };
+                    let subject = p
+                        .external_subject
+                        .as_deref()
+                        .map(|subject| format!(" subject:{subject}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  {}{}  permissions: {}",
+                        "{}  [{}]{}  {}{}  permissions: {}",
                         p.id,
+                        p.kind.as_str(),
+                        subject,
                         p.label.clone().unwrap_or_default(),
                         revoked,
                         p.permissions.join(", ")

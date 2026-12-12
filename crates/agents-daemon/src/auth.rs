@@ -108,6 +108,7 @@ pub enum AuthError {
     InvitationExpired,
     InvitationUsed,
     InvalidPermission,
+    InvalidExternalSubject,
     /// Requested grants exceed the issuer's own authority.
     PermissionDenied,
     ManagedByEnv,
@@ -123,6 +124,7 @@ impl AuthError {
             AuthError::InvitationExpired => "invitation_expired",
             AuthError::InvitationUsed => "invitation_used",
             AuthError::InvalidPermission => "invalid_permission",
+            AuthError::InvalidExternalSubject => "invalid_external_subject",
             AuthError::PermissionDenied => "permission_denied",
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
@@ -139,6 +141,9 @@ impl std::fmt::Display for AuthError {
             AuthError::InvitationExpired => "pairing invitation expired",
             AuthError::InvitationUsed => "pairing invitation already used",
             AuthError::InvalidPermission => "invalid daemon permission",
+            AuthError::InvalidExternalSubject => {
+                "externalSubject must be 1-256 bytes with no control characters"
+            }
             AuthError::PermissionDenied => "cannot grant permissions the issuer does not hold",
             AuthError::ManagedByEnv => "password is managed by environment",
             AuthError::InvalidPassword => "password must be non-empty and at most 72 UTF-8 bytes",
@@ -254,10 +259,60 @@ fn default_store_version() -> u32 {
     1
 }
 
+/// Whether a principal is a person's device or a service acting for
+/// external subjects (docs/permissions.md: a credential proves a
+/// device *or service* represents the principal; the Hub is the
+/// service case). Stores written before kinds existed load as
+/// `device`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PrincipalKind {
+    #[default]
+    Device,
+    Service,
+}
+
+impl PrincipalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PrincipalKind::Device => "device",
+            PrincipalKind::Service => "service",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<PrincipalKind> {
+        match value {
+            "device" => Some(PrincipalKind::Device),
+            "service" => Some(PrincipalKind::Service),
+            _ => None,
+        }
+    }
+}
+
+/// External subjects are opaque identifiers owned by the issuing
+/// service (a Hub user/role id). The daemon never interprets,
+/// deduplicates, or looks principals up by subject; it only bounds
+/// what gets persisted and echoed in principal views.
+pub const MAX_EXTERNAL_SUBJECT_BYTES: usize = 256;
+
+pub fn validate_external_subject(subject: &str) -> AuthResult<String> {
+    if subject.is_empty()
+        || subject.len() > MAX_EXTERNAL_SUBJECT_BYTES
+        || subject.chars().any(|c| c.is_control())
+    {
+        return Err(AuthError::InvalidExternalSubject);
+    }
+    Ok(subject.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Principal {
     id: String,
+    #[serde(default)]
+    kind: PrincipalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     permissions: Vec<String>,
@@ -284,6 +339,10 @@ struct Credential {
 #[serde(rename_all = "camelCase")]
 struct Invitation {
     id: String,
+    #[serde(default)]
+    kind: PrincipalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_subject: Option<String>,
     /// SHA-256 (base64url) of the secret half of the pairing code.
     code_hash: String,
     permissions: Vec<String>,
@@ -302,6 +361,8 @@ struct Invitation {
 #[serde(rename_all = "camelCase")]
 pub struct PrincipalView {
     pub id: String,
+    pub kind: PrincipalKind,
+    pub external_subject: Option<String>,
     pub label: Option<String>,
     pub permissions: Vec<String>,
     pub created_at: i64,
@@ -326,6 +387,10 @@ pub struct Authenticated {
     pub permissions: Vec<String>,
     /// `password` | `localCredential` | `credential`
     pub kind: &'static str,
+    /// Principal kind for credential admission; `None` for owner
+    /// paths (password / local credential), which are not principals.
+    pub principal_kind: Option<PrincipalKind>,
+    pub external_subject: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -666,6 +731,8 @@ impl AuthManager {
                 credential_id: Some(cred.id.clone()),
                 permissions: principal.permissions.clone(),
                 kind: "credential",
+                principal_kind: Some(principal.kind),
+                external_subject: principal.external_subject.clone(),
             })
         })?
     }
@@ -699,6 +766,35 @@ impl AuthManager {
         ttl_secs: i64,
         label: Option<String>,
     ) -> AuthResult<CreatedInvitation> {
+        self.create_invitation_typed(
+            issuer_permissions,
+            requested,
+            ttl_secs,
+            label,
+            PrincipalKind::Device,
+            None,
+        )
+    }
+
+    /// Create a pairing invitation for a typed principal. The kind and
+    /// external subject are fixed at issuance and carried onto the
+    /// principal at redeem; a service principal is how a Hub-like
+    /// service holds `hub.execute` without any Hub relationship
+    /// existing (docs/hub.md). No uniqueness is enforced on the
+    /// subject: lookup-by-subject semantics are not settled.
+    pub fn create_invitation_typed(
+        &self,
+        issuer_permissions: &[String],
+        requested: Option<Vec<String>>,
+        ttl_secs: i64,
+        label: Option<String>,
+        kind: PrincipalKind,
+        external_subject: Option<String>,
+    ) -> AuthResult<CreatedInvitation> {
+        let external_subject = external_subject
+            .as_deref()
+            .map(validate_external_subject)
+            .transpose()?;
         let permissions =
             validate_permissions(&requested.unwrap_or_else(default_pairing_permissions))?;
         let issuer: HashSet<&str> = issuer_permissions.iter().map(|s| s.as_str()).collect();
@@ -711,6 +807,8 @@ impl AuthManager {
         let now = now_secs();
         let invitation = Invitation {
             id: id.clone(),
+            kind,
+            external_subject,
             code_hash: hash_secret(&secret),
             permissions: permissions.clone(),
             label,
@@ -755,11 +853,15 @@ impl AuthManager {
             }
             let permissions = invitation.permissions.clone();
             let label = invitation.label.clone();
+            let kind = invitation.kind;
+            let external_subject = invitation.external_subject.clone();
             let principal_id = generate_id("prin")?;
             let credential_id = generate_id("cred")?;
             let token_secret = generate_token()?;
             store.principals.push(Principal {
                 id: principal_id.clone(),
+                kind,
+                external_subject,
                 label: label.clone(),
                 permissions: permissions.clone(),
                 created_at: now,
@@ -843,6 +945,8 @@ impl AuthManager {
                 .iter()
                 .map(|p| PrincipalView {
                     id: p.id.clone(),
+                    kind: p.kind,
+                    external_subject: p.external_subject.clone(),
                     label: p.label.clone(),
                     permissions: p.permissions.clone(),
                     created_at: p.created_at,
@@ -1037,6 +1141,77 @@ mod tests {
         let listed = auth.list_principals().unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|p| p.credentials.len() == 1));
+    }
+
+    #[test]
+    fn service_principal_kind_and_subject_round_trip() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        // Invalid subjects reject at issuance, never persist.
+        for bad in ["", "has\ncontrol"] {
+            assert!(matches!(
+                auth.create_invitation_typed(
+                    &owner,
+                    None,
+                    600,
+                    None,
+                    PrincipalKind::Service,
+                    Some(bad.into()),
+                ),
+                Err(AuthError::InvalidExternalSubject)
+            ));
+        }
+        assert!(matches!(
+            auth.create_invitation_typed(
+                &owner,
+                None,
+                600,
+                None,
+                PrincipalKind::Service,
+                Some("x".repeat(MAX_EXTERNAL_SUBJECT_BYTES + 1)),
+            ),
+            Err(AuthError::InvalidExternalSubject)
+        ));
+
+        let created = auth
+            .create_invitation_typed(
+                &owner,
+                Some(vec![PERM_HUB_EXECUTE.into(), PERM_ACCESS_MANAGE.into()]),
+                600,
+                Some("hub".into()),
+                PrincipalKind::Service,
+                Some("org_123".into()),
+            )
+            .unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        let who = auth.authenticate_credential(&redeemed.token).unwrap();
+        assert_eq!(who.principal_kind, Some(PrincipalKind::Service));
+        assert_eq!(who.external_subject.as_deref(), Some("org_123"));
+        let listed = auth.list_principals().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, PrincipalKind::Service);
+        assert_eq!(listed[0].external_subject.as_deref(), Some("org_123"));
+
+        // A store written before kinds existed loads as device/no subject.
+        let legacy = serde_json::json!({
+            "version": 1,
+            "principals": [{
+                "id": "prin_legacy",
+                "permissions": ["daemon.read"],
+                "createdAt": 1
+            }],
+            "credentials": [],
+            "invitations": []
+        });
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let listed = auth.list_principals().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, PrincipalKind::Device);
+        assert_eq!(listed[0].external_subject, None);
     }
 
     #[test]

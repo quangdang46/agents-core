@@ -18,7 +18,7 @@ pub mod protocol;
 pub mod rpc;
 pub mod server;
 
-pub use auth::{AuthManager, Authenticated};
+pub use auth::{AuthManager, Authenticated, PrincipalKind};
 pub use protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
 pub use rpc::{RpcContext, SessionState};
 pub use server::{Daemon, DaemonConfig};

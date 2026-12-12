@@ -603,6 +603,151 @@ async fn pairing_issues_working_credential_and_enforces_permissions() {
 }
 
 #[tokio::test]
+async fn service_principal_cannot_manage_its_own_access() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let payload = hello_local(&mut owner, &daemon.home).await;
+    assert_eq!(payload["features"]["daemonServicePrincipals"], true);
+
+    // Invalid kind rejects instead of silently defaulting to device.
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-bad-kind",
+            "principalKind": "robot",
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request");
+
+    // Owner mints a service principal holding access.manage+hub.execute.
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-svc-create",
+            "permissions": ["access.manage", "hub.execute", "daemon.read", "workspace.read"],
+            "principalKind": "service",
+            "externalSubject": "org_123",
+            "label": "hub",
+        }))
+        .await;
+    let created = owner
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    let code = created["payload"]["code"].as_str().unwrap().to_string();
+    let mut guest = Client::connect(&daemon.url).await;
+    guest
+        .send(json!({
+            "type": "daemon.auth.pairing.redeem.request",
+            "requestId": "r-svc-redeem",
+            "code": code,
+        }))
+        .await;
+    let redeemed = guest
+        .next_of_type("daemon.auth.pairing.redeem.response")
+        .await;
+    let token = redeemed["payload"]["credential"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let principal_id = redeemed["payload"]["principalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let credential_id = redeemed["payload"]["credentialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    guest.close().await;
+
+    // Principal list exposes kind + subject, no hashes.
+    owner
+        .send(json!({
+            "type": "daemon.auth.principal.list.request",
+            "requestId": "r-list",
+        }))
+        .await;
+    let list = owner
+        .next_of_type("daemon.auth.principal.list.response")
+        .await;
+    let principals = list["payload"]["principals"].as_array().unwrap();
+    assert_eq!(principals.len(), 1);
+    assert_eq!(principals[0]["kind"], "service");
+    assert_eq!(principals[0]["externalSubject"], "org_123");
+    assert!(!list.to_string().contains("tokenHash"));
+
+    let mut service = Client::connect(&daemon.url).await;
+    hello_credential(&mut service, &token).await;
+
+    // Self-management is denied despite access.manage: own principal,
+    // own credential, and minting a replacement service principal.
+    service
+        .send(json!({
+            "type": "daemon.auth.principal.revoke.request",
+            "requestId": "r-self-principal",
+            "principalId": principal_id,
+        }))
+        .await;
+    let err = service.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+    service
+        .send(json!({
+            "type": "daemon.auth.credential.revoke.request",
+            "requestId": "r-self-credential",
+            "credentialId": credential_id,
+        }))
+        .await;
+    let err = service.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+    service
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-mint-service",
+            "permissions": ["daemon.read"],
+            "principalKind": "service",
+        }))
+        .await;
+    let err = service.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+
+    // Linked device principals are the allowed path: create + revoke.
+    let (_device_token, device_principal_id, _device_credential_id) = pair_via_rpc(
+        &mut service,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+    service
+        .send(json!({
+            "type": "daemon.auth.principal.revoke.request",
+            "requestId": "r-revoke-device",
+            "principalId": device_principal_id,
+        }))
+        .await;
+    let revoked = service
+        .next_of_type("daemon.auth.principal.revoke.response")
+        .await;
+    assert_eq!(revoked["payload"]["revoked"], true);
+
+    // A normal (owner) session can still revoke the service principal.
+    owner
+        .send(json!({
+            "type": "daemon.auth.principal.revoke.request",
+            "requestId": "r-owner-revoke",
+            "principalId": principal_id,
+        }))
+        .await;
+    let revoked = owner
+        .next_of_type("daemon.auth.principal.revoke.response")
+        .await;
+    assert_eq!(revoked["payload"]["revoked"], true);
+
+    service.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn pairing_code_single_use_expiry_and_subset() {
     let daemon = start_daemon().await;
     let mut owner = Client::connect(&daemon.url).await;

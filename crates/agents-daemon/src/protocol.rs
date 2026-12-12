@@ -157,6 +157,11 @@ pub struct ServerFeatures {
     /// `workspace.title.set.request` (`workspace.manage|hub.execute`).
     #[serde(default)]
     pub workspace_title_set: bool,
+    /// Typed principals: pairing accepts `principalKind`
+    /// (`device`|`service`) + opaque `externalSubject`; service
+    /// sessions cannot manage their own access (docs/hub.md).
+    #[serde(default)]
+    pub daemon_service_principals: bool,
 }
 
 impl Default for ServerFeatures {
@@ -180,6 +185,7 @@ impl Default for ServerFeatures {
             workspace_git_status: true,
             workspace_file_observation: true,
             workspace_title_set: true,
+            daemon_service_principals: true,
         }
     }
 }

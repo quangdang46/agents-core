@@ -30,9 +30,9 @@
 
 use crate::auth::{
     expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
-    DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE, PERM_DAEMON_MANAGE,
-    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE,
-    PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
+    PrincipalKind, DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE,
+    PERM_DAEMON_MANAGE, PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE,
+    PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
     agent_json, rpc_error, rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage,
@@ -114,6 +114,10 @@ pub struct SessionState {
     pub credential_id: Option<String>,
     /// `password` | `localCredential` | `credential`
     pub auth_kind: Option<String>,
+    /// Typed principal kind (`device`/`service`) for credential
+    /// admission; `None` on owner paths. Service sessions may not
+    /// manage their own access (docs/hub.md).
+    pub principal_kind: Option<PrincipalKind>,
     /// Effective grants: principal permissions ∩ sessionPermissions.
     pub permissions: HashSet<String>,
     /// Bearer token captured at upgrade (COMPAT, see server.rs); consumed
@@ -174,6 +178,7 @@ impl SessionState {
         self.authenticated = true;
         self.principal_id = who.principal_id;
         self.credential_id = who.credential_id;
+        self.principal_kind = who.principal_kind;
         self.auth_kind = Some(who.kind.to_string());
         self.permissions = effective;
         self.pending_bearer = None;
@@ -604,6 +609,7 @@ async fn handle_channel_envelope(
                 authenticated: true,
                 principal_id: physical.principal_id.clone(),
                 credential_id: physical.credential_id.clone(),
+                principal_kind: physical.principal_kind,
                 auth_kind: physical.auth_kind.clone(),
                 permissions: effective,
                 ..Default::default()
@@ -810,6 +816,8 @@ fn owner_identity(kind: &'static str) -> Authenticated {
         credential_id: None,
         permissions: owner_permissions(),
         kind,
+        principal_kind: None,
+        external_subject: None,
     }
 }
 
@@ -1179,11 +1187,63 @@ async fn handle_pairing_create(
         );
         return;
     }
-    let issuer: Vec<String> = session.lock().await.permissions.iter().cloned().collect();
-    match ctx
-        .auth
-        .create_invitation(&issuer, requested, ttl_secs, req_str(body, "label"))
+    let principal_kind = match body.get("principalKind") {
+        None => PrincipalKind::Device,
+        Some(value) => match value.as_str().and_then(PrincipalKind::parse) {
+            Some(kind) => kind,
+            None => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "principalKind must be device or service",
+                );
+                return;
+            }
+        },
+    };
+    let external_subject = match body.get("externalSubject") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(subject) => Some(subject.to_string()),
+            None => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "externalSubject must be a string",
+                );
+                return;
+            }
+        },
+    };
+    // A service session cannot mint another service principal: that
+    // would let it replace itself and revoke the old one, bypassing
+    // the self-management guard (docs/hub.md). Minting linked device
+    // principals with access.manage stays allowed.
     {
+        let s = session.lock().await;
+        if s.principal_kind == Some(PrincipalKind::Service)
+            && principal_kind == PrincipalKind::Service
+        {
+            err(
+                out,
+                request_id,
+                "permission_denied",
+                "service principals cannot create service principals",
+            );
+            return;
+        }
+    }
+    let issuer: Vec<String> = session.lock().await.permissions.iter().cloned().collect();
+    match ctx.auth.create_invitation_typed(
+        &issuer,
+        requested,
+        ttl_secs,
+        req_str(body, "label"),
+        principal_kind,
+        external_subject,
+    ) {
         Ok(created) => send(
             out,
             rpc_response(
@@ -1218,8 +1278,25 @@ async fn handle_credential_revoke(
         );
         return;
     };
-    // Self-revoke of one's own credential needs no access.manage.
-    let is_self = session.lock().await.credential_id.as_deref() == Some(credential_id.as_str());
+    // Self-revoke of one's own credential needs no access.manage —
+    // except for service principals, which cannot manage their own
+    // access (docs/hub.md); a normal session revokes them.
+    let (is_self, is_service) = {
+        let s = session.lock().await;
+        (
+            s.credential_id.as_deref() == Some(credential_id.as_str()),
+            s.principal_kind == Some(PrincipalKind::Service),
+        )
+    };
+    if is_self && is_service {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            "service principals cannot revoke their own credential",
+        );
+        return;
+    }
     if !is_self && !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
@@ -1265,6 +1342,23 @@ async fn handle_principal_revoke(
         );
         return;
     };
+    // Service principals cannot revoke themselves even with
+    // access.manage (docs/hub.md); revoking linked device principals
+    // stays allowed.
+    {
+        let s = session.lock().await;
+        if s.principal_kind == Some(PrincipalKind::Service)
+            && s.principal_id.as_deref() == Some(principal_id.as_str())
+        {
+            err(
+                out,
+                request_id,
+                "permission_denied",
+                "service principals cannot revoke themselves",
+            );
+            return;
+        }
+    }
     match ctx.auth.revoke_principal(&principal_id) {
         Ok(revoked) => {
             send(
