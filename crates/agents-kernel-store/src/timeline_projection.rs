@@ -96,23 +96,6 @@ fn make_canonical_entry(row: &Value) -> Value {
 // Identity collapse
 // ---------------------------------------------------------------------------
 
-/// `timelineItemIdentity` (@agentcore/protocol/timeline-identity): tool calls
-/// by `callId`, plugins by `pluginId/id`, everything else has no identity.
-fn timeline_item_identity(item: &Value) -> Option<String> {
-    match item.get("type").and_then(Value::as_str) {
-        Some("tool_call") => item
-            .get("callId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        Some("plugin") => {
-            let plugin_id = item.get("pluginId").and_then(Value::as_str)?;
-            let id = item.get("id").and_then(Value::as_str)?;
-            Some(format!("{plugin_id}/{id}"))
-        }
-        _ => None,
-    }
-}
-
 /// `mergeIdentityMetadata`: coalesced coverage plus the collapse kind appended
 /// when the existing entry does not already carry it.
 fn merge_identity_metadata(
@@ -183,7 +166,8 @@ fn collapse_by_identity(entries: Vec<Value>) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::new();
     let mut index_by_identity: HashMap<String, usize> = HashMap::new();
     for entry in entries {
-        let Some(identity) = timeline_item_identity(&entry["item"]) else {
+        let Some(identity) = crate::timeline_identity::timeline_item_identity(&entry["item"])
+        else {
             output.push(entry);
             continue;
         };
@@ -921,7 +905,7 @@ impl TimelineProjection {
     /// continuation, provider-switch reset, then a fresh push that extends
     /// or opens a coverage span. Returns the row index landed on.
     fn append_projected(&mut self, row: &Value) -> usize {
-        let identity = timeline_item_identity(&row["item"]);
+        let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
         let identity_index = identity
             .as_ref()
             .and_then(|identity| self.identity_row_index(identity));
@@ -1043,7 +1027,7 @@ impl TimelineProjection {
                 return true;
             }
         }
-        let Some(identity) = timeline_item_identity(&row["item"]) else {
+        let Some(identity) = crate::timeline_identity::timeline_item_identity(&row["item"]) else {
             return false;
         };
         if self.identity_row_index(&identity).is_some() {
@@ -1091,7 +1075,9 @@ impl TimelineProjection {
             .collect();
         for row in &retired {
             if item_type(row) == Some("tool_call") {
-                if let Some(identity) = timeline_item_identity(&row["item"]) {
+                if let Some(identity) =
+                    crate::timeline_identity::timeline_item_identity(&row["item"])
+                {
                     if !self.retired_identities.contains(&identity) {
                         self.retired_identities.push(identity);
                     }
