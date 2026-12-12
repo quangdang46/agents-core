@@ -28,7 +28,13 @@
 //!      its queue first, inside a 5s budget)
 //! ```
 //!
-//! NOT ported yet: session import from `~/.pi/agent/sessions`
+//! Resume plumbing is ported (`--session <handle>` + `get_state`
+//! liveness, resumed handle echoed via `describe_persistence`), but
+//! capturing the handle of a *new* session is not: the repo does not
+//! record the `get_state.data` shape, so `supports_session_persistence`
+//! stays `false` until a real Pi sample settles it (capability
+//! honesty, `docs/providers.md`). NOT ported yet: session import
+//! from `~/.pi/agent/sessions`
 //! (`history-mapper.ts`, `transcript.ts`), extension UI answers
 //! (`extension_ui_request` / `extension_ui_response`), MCP config
 //! passthrough, usage polling (`usage-poller.ts`), and the `rpc-ui`
@@ -54,7 +60,9 @@ use tokio::time::{timeout, Duration};
 
 /// Default wall-clock timeout for control-plane RPCs (TS
 /// `JSONL_RPC_DEFAULT_TIMEOUT_MS`).
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 60s per `docs/custom-providers.md` (`options.rpcTimeoutMs`
+/// default); options plumbing is not wired yet.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tick for re-checking the cancel flag while a turn runs.
 const RECV_TICK_MS: u64 = 100;
 
@@ -263,6 +271,49 @@ impl PiClient {
             args,
         }
     }
+
+    /// Shared create/resume spawn: launch argv carries
+    /// `--session <handle>` on resume, then a `get_state` liveness
+    /// check must answer before the session is handed out.
+    async fn spawn_session(
+        &self,
+        config: &AgentSessionConfig,
+        resume: Option<PersistenceHandle>,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(
+                "provider 'pi' CLI binary 'pi' not found on PATH".to_string(),
+            )
+        })?;
+        let session_arg = resume.as_ref().map(|handle| {
+            handle
+                .native_handle
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| handle.session_id.clone())
+        });
+        let mut args = self.args.clone();
+        args.extend(pi_launch_args(
+            PiProtocolMode::Rpc,
+            config.model.as_deref(),
+            None,
+            session_arg.as_deref(),
+            false,
+        ));
+        let (transport, events) = PiTransport::spawn(&binary, &args, &config.cwd).await?;
+        transport
+            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .await?;
+        Ok(Arc::new(PiSession {
+            transport,
+            events: Mutex::new(Some(events)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(config.model.clone()),
+            persistence: resume,
+        }))
+    }
 }
 
 #[async_trait]
@@ -274,51 +325,38 @@ impl AgentClient for PiClient {
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
+            supports_session_persistence: false,
             supports_reasoning_stream: true,
             ..Default::default()
         })
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(
-                "provider 'pi' CLI binary 'pi' not found on PATH".to_string(),
-            )
-        })?;
-        let mut args = self.args.clone();
-        args.extend(pi_launch_args(
-            PiProtocolMode::Rpc,
-            config.model.as_deref(),
-            None,
-            None,
-            false,
-        ));
-        let (transport, events) = PiTransport::spawn(&binary, &args, &config.cwd).await?;
-        // Liveness check: the process must answer a control-plane call.
-        transport
-            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
-            .await?;
-        Ok(Arc::new(PiSession {
-            transport,
-            events: Mutex::new(Some(events)),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
-        }))
+        self.spawn_session(config, None).await
     }
 
     async fn resume_session(
         &self,
-        _handle: &PersistenceHandle,
-        _overrides: &AgentSessionConfig,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        // Pi resume needs `--session <name>` plus the transcript import in
-        // `history-mapper.ts`; not ported yet.
-        Err(AgentsError::ProviderUnavailable(
-            "Pi session resume is not ported yet; start a fresh Pi session".to_string(),
-        ))
+        if handle.provider != "pi" {
+            return Err(AgentsError::ProviderUnavailable(format!(
+                "Pi cannot resume a '{}' session handle",
+                handle.provider
+            )));
+        }
+        let session = handle
+            .native_handle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(handle.session_id.as_str());
+        if session.trim().is_empty() {
+            return Err(AgentsError::ProviderUnavailable(
+                "Pi resume handle is empty; start a fresh Pi session".to_string(),
+            ));
+        }
+        self.spawn_session(overrides, Some(handle.clone())).await
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -362,6 +400,9 @@ pub struct PiSession {
     closed: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Handle this session was resumed from, echoed back so the
+    /// orchestrator keeps persisting the same native session.
+    persistence: Option<PersistenceHandle>,
 }
 
 impl PiSession {
@@ -477,7 +518,7 @@ impl AgentSession for PiSession {
     }
 
     fn id(&self) -> Option<&str> {
-        None
+        self.persistence.as_ref().map(|h| h.session_id.as_str())
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -655,7 +696,7 @@ impl AgentSession for PiSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        None
+        self.persistence.clone()
     }
 }
 
@@ -762,6 +803,63 @@ done
             }
         }
         assert!(saw_text && saw_tool_call && saw_tool_result && saw_completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pi_resume_against_mock_and_handle_validation() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_file = dir.join("argv.txt");
+        let script_body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n  printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{}}}}\"\ndone\n",
+            argv_file.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_body);
+        let client = PiClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        // Wrong-provider and empty handles fail before any spawn.
+        let wrong = PersistenceHandle {
+            provider: "codex".into(),
+            session_id: "s1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        assert!(client.resume_session(&wrong, &config).await.is_err());
+        let empty = PersistenceHandle {
+            provider: "pi".into(),
+            session_id: String::new(),
+            native_handle: Some("  ".into()),
+            metadata: None,
+        };
+        assert!(client.resume_session(&empty, &config).await.is_err());
+        assert!(!argv_file.exists(), "invalid handles must not spawn");
+
+        let handle = PersistenceHandle {
+            provider: "pi".into(),
+            session_id: "sess-9".into(),
+            native_handle: Some("/tmp/pi-session.jsonl".into()),
+            metadata: None,
+        };
+        let session = client.resume_session(&handle, &config).await.unwrap();
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(argv.contains("--session\n/tmp/pi-session.jsonl"), "{argv}");
+        assert_eq!(session.id(), Some("sess-9"));
+        assert_eq!(
+            session
+                .describe_persistence()
+                .unwrap()
+                .native_handle
+                .as_deref(),
+            Some("/tmp/pi-session.jsonl")
+        );
+        // Capability honesty: new-session handle capture is unproven.
+        assert!(!client.capabilities().supports_session_persistence);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
