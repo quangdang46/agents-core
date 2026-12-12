@@ -10,8 +10,11 @@
 > object/log/hook trees pruned, git-metadata paths filtered through
 > the kernel classifier so lock files stay silent), trailing
 > debounce, publish `workspace.git.status.update` only when the
-> snapshot changed, baseline not published, unsubscribe an awaited
-> barrier on archive/stop (safe after root removal). Watch failure,
+> snapshot changed, baseline not published (setup re-reads once the
+> watcher is installed, so a change during setup still publishes),
+> unsubscribe an awaited barrier on archive/stop (safe after root
+> removal); dropping without unsubscribe signals shutdown and the
+> loop joins the native watcher itself. Watch failure,
 > the watch cap, non-git roots, and non-Linux platforms degrade to
 > bounded polling (5s doubling to 60s while unchanged). Feature
 > `workspaceFileObservation`. Fully git-ignored directory roots
@@ -33,7 +36,9 @@
 >
 > Still deferred from this contract: macOS/Windows native
 > inventory, the git-directory canary, health metrics, the
-> setup-timeout recovery ladder, and the 250k-entry inventory cap
+> setup-timeout recovery ladder, rename topology repair for a
+> moved/recreated root in native mode, polling-to-native retry
+> after a later `git init`, and the 250k-entry inventory cap
 > (the Linux slice caps watches instead). Do not claim the full
 > contract ported until those land.
 

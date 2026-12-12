@@ -71,9 +71,13 @@ impl Drop for WorkspaceObservation {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // Detach, do not abort: aborting the loop task at an await
+        // point would skip the stop-flag store and watcher join at
+        // the end of `observe_loop`, leaking the native reader
+        // thread and its inotify fd. The shutdown signal ends the
+        // loop, which joins the watcher itself; only `unsubscribe`
+        // waits for that to finish.
+        let _ = self.task.take();
     }
 }
 
@@ -116,6 +120,18 @@ async fn ignored_roots(cwd: &str) -> Vec<PathBuf> {
     tokio::task::spawn_blocking(move || workspace_ignored_roots(&cwd))
         .await
         .unwrap_or_default()
+}
+
+/// Record `status` as the last published snapshot; returns true
+/// when it changed and should publish. The baseline is seeded
+/// without publishing by assigning `last` directly, never through
+/// this helper.
+fn note_snapshot(last: &mut Option<WorkspaceGitStatus>, status: &WorkspaceGitStatus) -> bool {
+    if last.as_ref() == Some(status) {
+        return false;
+    }
+    *last = Some(status.clone());
+    true
 }
 
 /// Degraded polling after a watcher restart failure: same cadence
@@ -181,6 +197,24 @@ async fn observe_loop(
     let polling = watcher.is_none();
     let mut poll_gap = POLL_MIN;
 
+    // Setup race: the baseline was read before the watcher existed,
+    // so a change landing during watcher setup produced no event
+    // and would stay invisible until the next change. Re-read once
+    // setup completes (docs/file-observation.md: WorkspaceGit
+    // re-reads after observation setup) and publish if it moved.
+    // Polling needs no re-read: its first tick compares against the
+    // baseline the same way.
+    if !polling {
+        if let Some(status) = refresh(&workspace_id, &cwd).await {
+            if note_snapshot(&mut last, &status) {
+                bus.publish(CoreEvent::WorkspaceGitStatus {
+                    workspace_id: workspace_id.clone(),
+                    status,
+                });
+            }
+        }
+    }
+
     loop {
         let changed = if polling {
             tokio::select! {
@@ -235,14 +269,13 @@ async fn observe_loop(
             }
             continue;
         };
-        if last.as_ref() == Some(&status) {
+        if !note_snapshot(&mut last, &status) {
             if polling {
                 poll_gap = (poll_gap * 2).min(POLL_MAX);
             }
             continue;
         }
         poll_gap = POLL_MIN;
-        last = Some(status.clone());
         bus.publish(CoreEvent::WorkspaceGitStatus {
             workspace_id: workspace_id.clone(),
             status,
@@ -676,6 +709,22 @@ mod tests {
             first + Duration::from_millis(1950),
             first + Duration::from_millis(2000)
         ));
+    }
+
+    #[test]
+    fn note_snapshot_publishes_only_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let baseline =
+            crate::workspace_git::workspace_git_status_for(Some("ws".into()), &cwd).unwrap();
+        let mut last = Some(baseline.clone());
+        assert!(!note_snapshot(&mut last, &baseline));
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        let changed =
+            crate::workspace_git::workspace_git_status_for(Some("ws".into()), &cwd).unwrap();
+        assert!(note_snapshot(&mut last, &changed));
+        assert!(!note_snapshot(&mut last, &changed));
     }
 
     #[tokio::test]
