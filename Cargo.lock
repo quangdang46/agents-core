@@ -44,6 +44,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-host-link",
+ "agents-kernel-fs",
  "agents-kernel-host",
  "agents-kernel-text",
  "agents-plugins",
@@ -311,6 +312,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-host-link",
+ "agents-kernel-fs",
  "agents-providers",
  "async-trait",
  "futures-util",
@@ -325,6 +327,7 @@ name = "agents-plugins"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-kernel-fs",
  "async-trait",
  "serde",
  "serde_json",

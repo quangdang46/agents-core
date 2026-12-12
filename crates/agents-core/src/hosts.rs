@@ -35,14 +35,7 @@ pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
 }
 
 fn write_private(path: &Path, text: &str) -> crate::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path)?;
+    agents_kernel_fs::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
     Ok(())
 }
 

@@ -31,7 +31,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -222,31 +222,11 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Write `contents` to `path` atomically with mode `0600` (unix):
-/// temp file in the same directory, then rename over the target.
+/// Write `contents` to `path` atomically with mode `0600` (unix),
+/// via the kernel-fs private atomic write (temp created owner-only,
+/// synced, renamed over the target).
 fn write_file_0600_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)
+    agents_kernel_fs::atomic_file::write_file_atomic_private(path, contents)
 }
 
 // ---------------------------------------------------------------------------

@@ -367,7 +367,11 @@ converging duplicate `agents-core` logic onto the kernel leaf
 crates continues one duplicate at a time (skill-selection
 coercion now delegates to `agents-kernel-config`, JS trim
 semantics; forge `normalize_host` delegates to
-`agents-kernel-forge`). GitLab/Gitea polling has no settled batch shape
+`agents-kernel-forge`; the four hand-rolled mode-0600 atomic
+writes — host registry, daemon auth, finish subscriptions,
+plugin settings — now delegate to the kernel-fs private
+atomic write, temp created owner-only and synced before
+rename). GitLab/Gitea polling has no settled batch shape
 or budget in `docs/forge-providers.md`, so it is not implemented;
 the facts RPCs are the read path. Plugin registry install and
 relay/hub hosting wait on protocol/hosting decisions the docs do
