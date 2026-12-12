@@ -132,42 +132,81 @@ impl Daemon {
     /// local-credential file. The caller picks the port (`0` = ephemeral,
     /// used by tests); `listener.local_addr()` reports the bound port.
     pub async fn bind(&self) -> std::io::Result<TcpListener> {
+        // Pre-bind check on the configured host string: a plainly
+        // non-loopback host fails before any socket exists.
+        let mut warned_non_loopback = false;
         if !is_loopback_host(&self.config.host) {
-            if !self.config.auth_required {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing non-loopback bind {} with auth disabled: \
-                         --unsafe-disable-auth is loopback-only",
-                        self.config.host
-                    ),
-                ));
-            }
-            if !self.auth.password_configured() && !self.auth.has_live_credential() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing non-loopback bind {}: no password configured and no \
-                         live credential principal exists, so no remote client could \
-                         authenticate. Set PASEO_PASSWORD or pair a device first \
-                         (`agents daemon pair`).",
-                        self.config.host
-                    ),
-                ));
-            }
-            eprintln!(
-                "agents-daemon: WARNING binding non-loopback {} over plaintext ws:// — \
-                 credentials and agent traffic are not encrypted on this socket. \
-                 Put it behind TLS/a tunnel or use the relay for remote access.",
-                self.config.host
-            );
+            self.enforce_non_loopback_policy(&self.config.host)?;
+            warned_non_loopback = true;
         }
         let listener = TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
+        // Authoritative check on the address actually bound. A hostname
+        // that merely *looks* loopback (`*.localhost`) can resolve to a
+        // non-loopback address via /etc/hosts or DNS; the string check
+        // above must not be the only gate for `--unsafe-disable-auth`
+        // or the fail-closed non-loopback policy. Dropping the listener
+        // on error closes the socket before anything is served.
+        let bound = listener.local_addr()?;
+        if !bound.ip().is_loopback() && !warned_non_loopback {
+            self.enforce_non_loopback_policy(&format!(
+                "{} (resolved to {bound})",
+                self.config.host
+            ))?;
+        }
         // Fresh local credential every run, mode 0600 (see auth.rs).
         self.auth
             .write_local_credential()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(listener)
+    }
+
+    /// Enforce the bind policy against an actually-bound address
+    /// (post-bind in `bind`, or an embedder-supplied listener in
+    /// `serve`). IPv4-mapped IPv6 loopback counts as loopback.
+    fn enforce_bound_addr(&self, addr: SocketAddr, label: &str) -> std::io::Result<()> {
+        let ip = match addr.ip() {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        if ip.is_loopback() {
+            return Ok(());
+        }
+        self.enforce_non_loopback_policy(label)
+    }
+
+    /// Fail-closed policy for a non-loopback bind, however it was
+    /// detected (host string or bound address): auth must be enabled
+    /// and a remote client must have something to authenticate with.
+    fn enforce_non_loopback_policy(&self, label: &str) -> std::io::Result<()> {
+        if !self.config.auth_required {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-loopback bind {label} with auth disabled: \
+                     --unsafe-disable-auth is loopback-only"
+                ),
+            ));
+        }
+        if !self.auth.password_configured() && !self.auth.has_live_credential() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-loopback bind {label}: no password configured and no \
+                     live credential principal exists, so no remote client could \
+                     authenticate. Set PASEO_PASSWORD or pair a device first \
+                     (`agents daemon pair`)."
+                ),
+            ));
+        }
+        eprintln!(
+            "agents-daemon: WARNING binding non-loopback {label} over plaintext ws:// — \
+             credentials and agent traffic are not encrypted on this socket. \
+             Put it behind TLS/a tunnel or use the relay for remote access."
+        );
+        Ok(())
     }
 
     /// Serve `listener` until `shutdown` fires, then close sockets,
@@ -177,6 +216,10 @@ impl Daemon {
         listener: TcpListener,
         mut shutdown: oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
+        // An embedder-supplied listener bypasses `bind`, so enforce
+        // the same policy on its actual address before serving.
+        let bound = listener.local_addr()?;
+        self.enforce_bound_addr(bound, &bound.to_string())?;
         if self.auth.local_credential().is_none() {
             // Embedder supplied its own listener without bind().
             let _ = self.auth.write_local_credential();
@@ -378,6 +421,24 @@ async fn serve_connection(
     ctx: RpcContext,
     registry: SessionRegistry,
 ) -> std::io::Result<()> {
+    if !ctx.auth_required {
+        // Defense in depth for the unsafe no-auth mode: owner
+        // admission is loopback-only at the peer level too, whatever
+        // address the listener ended up on.
+        let ip = match addr.ip() {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        if !ip.is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing non-loopback peer {addr} with auth disabled"),
+            ));
+        }
+    }
     // COMPAT(bearerAuth): added in v0.1 (Rust daemon), remove after
     // bearer-header clients migrate to hello.auth. Older direct clients
     // present `Authorization: Bearer <token>` or a
@@ -767,4 +828,78 @@ fn skills_controller(core: &AgentsCore, config: &DaemonConfig) -> agents_core::S
         .or_else(|| std::env::var("HOME").map(std::path::PathBuf::from).ok())
         .unwrap_or_else(|| core.home().clone());
     agents_core::SkillsController::new(core.home().clone(), &user_home, &source)
+}
+
+#[cfg(test)]
+mod bind_policy_tests {
+    use super::*;
+    use agents_core::CoreConfig;
+
+    fn make_daemon(configure: impl FnOnce(&mut DaemonConfig)) -> (Daemon, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut config = DaemonConfig {
+            host: "foo.localhost".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        configure(&mut config);
+        (Daemon::new(core, config), home)
+    }
+
+    #[test]
+    fn resolved_non_loopback_label_is_refused_without_auth() {
+        // The post-bind check feeds the resolved address through the same
+        // policy: a `*.localhost` name resolving off-loopback must not
+        // admit the auth-disabled mode.
+        let (daemon, _home) = make_daemon(|c| c.auth_required = false);
+        let err = daemon
+            .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("resolved to 192.168.1.5"));
+    }
+
+    #[test]
+    fn bound_addr_policy_matrix() {
+        let (daemon, _home) = make_daemon(|c| c.auth_required = false);
+        for addr in [
+            "127.0.0.1:6767",
+            "127.0.1.5:6767",
+            "[::1]:6767",
+            "[::ffff:127.0.0.1]:6767",
+        ] {
+            assert!(
+                daemon
+                    .enforce_bound_addr(addr.parse().unwrap(), addr)
+                    .is_ok(),
+                "{addr}"
+            );
+        }
+        for addr in [
+            "0.0.0.0:6767",
+            "[::]:6767",
+            "192.168.1.5:6767",
+            "[::ffff:192.168.1.5]:6767",
+        ] {
+            assert!(
+                daemon
+                    .enforce_bound_addr(addr.parse().unwrap(), addr)
+                    .is_err(),
+                "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_non_loopback_label_is_refused_without_credential() {
+        let (daemon, _home) = make_daemon(|_c: &mut DaemonConfig| {});
+        assert!(daemon
+            .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
+            .is_err());
+        let (daemon, _home) = make_daemon(|c| c.password = Some("test-password".into()));
+        assert!(daemon
+            .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
+            .is_ok());
+    }
 }
