@@ -141,8 +141,12 @@ pub fn merge_tool_call_items(previous: &TimelineItem, incoming: &TimelineItem) -
         return incoming.clone();
     };
     let status = in_status.clone().or_else(|| status.clone());
-    let error = match status.as_deref() {
-        Some("failed") => in_error.clone().or_else(|| error.clone()),
+    // Error selection keys off the *incoming* status only, matching
+    // the contract-tested agents-timeline merge: a `failed` update
+    // without an error does not resurrect the previous row's stale
+    // error, and completed/canceled clear it.
+    let error = match in_status.as_deref() {
+        Some("failed") => in_error.clone(),
         Some("completed") | Some("canceled") => None,
         _ => in_error.clone().or_else(|| error.clone()),
     };
@@ -440,10 +444,30 @@ mod tests {
                 name: "shell".into(),
                 input: None,
                 status: Some("running".into()),
-                error: None,
+                error: Some("stale".into()),
             },
         );
         p.append(call);
+        // A failed update carrying no error must not resurrect the
+        // stale previous error (contract merge semantics).
+        let failed_no_error = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::ToolCall {
+                call_id: "c1".into(),
+                name: "shell".into(),
+                input: None,
+                status: Some("failed".into()),
+                error: None,
+            },
+        );
+        p.append(failed_no_error);
+        match &p.rows()[0].kind {
+            TimelineKind::ToolCall { status, error, .. } => {
+                assert_eq!(status.as_deref(), Some("failed"));
+                assert_eq!(error, &None);
+            }
+            _ => panic!("expected tool call"),
+        }
         let update = TimelineItem::new(
             Some("t1".into()),
             TimelineKind::ToolCall {
