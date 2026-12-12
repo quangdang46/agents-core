@@ -21,10 +21,18 @@ on:
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     name: docker build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build image (no push)
@@ -46,3 +54,6 @@ jobs:
           docker logs agents-core-ci
           bash -c 'exec 3<>/dev/tcp/127.0.0.1/16767'
           docker stop agents-core-ci
+      - name: Clean up container
+        if: always()
+        run: docker rm -f agents-core-ci || true
