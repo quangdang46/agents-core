@@ -18,7 +18,7 @@
 //!   (`"Invalid cron expression"`) is dropped: every throw site in the
 //!   source is an `Error`.
 
-use agents_kernel_js::js_text::{is_js_whitespace, js_trim};
+use agents_kernel_js::js_text::{is_js_whitespace, js_number_to_string, js_trim};
 #[derive(Clone, Copy, Debug)]
 struct CronFieldBounds {
     min: f64,
@@ -119,60 +119,6 @@ fn js_parse_int_10(source: &str) -> f64 {
     } else {
         f64::NAN
     }
-}
-
-/// ECMAScript `String(number)` for the values this module round-trips
-/// (integer-valued f64 steps, plus `NaN`/`Infinity` from `parseInt`).
-/// Rust's `{:e}` yields the same shortest round-trip digits JS uses; they
-/// are re-rendered per the ECMAScript Number-to-String rules.
-fn js_number_to_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap();
-    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    let exponent: i64 = exponent.parse().unwrap();
-    // value = digits * 10^(point - digits.len()); point is one past the
-    // first digit's place.
-    let k = digits.len() as i64;
-    let point = exponent + 1;
-    let mut out = String::from(sign);
-    if k <= point && point <= 21 {
-        out.push_str(&digits);
-        out.push_str(&"0".repeat((point - k) as usize));
-    } else if 0 < point && point <= 21 {
-        let point = point as usize;
-        out.push_str(&digits[..point]);
-        out.push('.');
-        out.push_str(&digits[point..]);
-    } else if -6 < point && point <= 0 {
-        out.push_str("0.");
-        out.push_str(&"0".repeat((-point) as usize));
-        out.push_str(&digits);
-    } else {
-        out.push_str(&digits[..1]);
-        if k > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        if exponent >= 0 {
-            out.push('+');
-        }
-        out.push_str(&exponent.to_string());
-    }
-    out
 }
 
 /// TS `createRange`: `for (value = start; value <= end; value += step)` in

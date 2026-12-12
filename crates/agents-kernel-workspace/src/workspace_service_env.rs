@@ -81,18 +81,7 @@ pub fn assert_no_service_env_name_collisions(script_names: &[String]) -> Result<
 fn port_string(port: &Value) -> String {
     match port {
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                let _ = i;
-                n.to_string()
-            } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f.abs() < 1e21 {
-                    format!("{f:.0}")
-                } else {
-                    format!("{f}")
-                }
-            } else {
-                n.to_string()
-            }
+            agents_kernel_js::js_text::js_number_to_string(n.as_f64().unwrap_or(0.0))
         }
         Value::String(s) => s.clone(),
         _ => String::new(),

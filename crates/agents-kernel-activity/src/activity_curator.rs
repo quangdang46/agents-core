@@ -70,20 +70,10 @@ fn collapse_js_whitespace(s: &str) -> String {
     out
 }
 
-/// JS `String(value)` for JSON numbers (`5` not `5.0`, no exponent below 1e21).
+/// JS `String(value)` for JSON numbers; canonical implementation in
+/// `agents-kernel-js` (ECMAScript exponent rules, no `Display` drift).
 fn js_number_to_string(n: &serde_json::Number) -> String {
-    if let Some(i) = n.as_i64() {
-        return i.to_string();
-    }
-    if let Some(u) = n.as_u64() {
-        return u.to_string();
-    }
-    let f = n.as_f64().unwrap_or(0.0);
-    if f == f.trunc() && f.abs() < 1e21 {
-        format!("{f:.0}")
-    } else {
-        format!("{f}")
-    }
+    agents_kernel_js::js_text::js_number_to_string(n.as_f64().unwrap_or(0.0))
 }
 
 fn is_js_truthy(value: &Value) -> bool {
