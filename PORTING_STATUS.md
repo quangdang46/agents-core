@@ -107,8 +107,11 @@ The link manager then moved below the daemon into
 `serverId` routing can share one physical link per registration.
 MCP `serverId` routing landed next for `list_agents`,
 `create_agent`, `cancel_agent`, `archive_agent` (mapped allowlisted
-RPCs, unknown id errors, no local fallback; remote prompt and
-workspace tools explicitly not routed yet). Reconnect/backoff +
+RPCs, unknown id errors, no local fallback; remote prompt
+explicitly not routed yet). Workspace RPC slice landed next:
+daemon `workspace.list` / `workspace.create` (omitting `projectId`
+opens the project rooted at `cwd`), allowlisted for forwarding,
+and MCP `list_workspaces` / `create_workspace` route by `serverId`. Reconnect/backoff +
 keepalive landed next: transient connect failures retry with capped
 exponential backoff (auth/self/changed-identity do not retry),
 per-registration connect gate, keepalive ping with inbound-frame

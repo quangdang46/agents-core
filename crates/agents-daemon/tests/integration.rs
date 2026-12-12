@@ -1258,3 +1258,38 @@ async fn host_link_probe_and_forwarded_agent_list() {
     let _ = caller.shutdown.send(());
     let _ = dest.shutdown.send(());
 }
+
+#[tokio::test]
+async fn workspace_list_and_create_rpc() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "w1" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    assert_eq!(list["payload"]["workspaces"], json!([]));
+    // No projectId: the daemon opens the project rooted at cwd,
+    // which is the shape a routed caller from another host sends.
+    let cwd = daemon.home.path().to_string_lossy().into_owned();
+    client
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "w2",
+            "cwd": cwd,
+        }))
+        .await;
+    let created = client.next_of_type("workspace.create.response").await;
+    assert!(!created["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    assert_eq!(created["payload"]["workspace"]["cwd"], cwd);
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "w3" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}

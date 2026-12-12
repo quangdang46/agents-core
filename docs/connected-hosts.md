@@ -10,12 +10,14 @@
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
-> `list_agents`, `create_agent`, `cancel_agent`, and `archive_agent`
-> accept `serverId` and forward the mapped allowlisted RPC to the
-> host whose identity was pinned by `host.probe` (discover ids with
-> `list_hosts`); an unknown id errors, never falls back to local.
-> Remote `send_agent_message` and workspace tools are not routed yet
-> and say so. Transient connect failures retry with capped
+> `list_agents`, `create_agent`, `cancel_agent`, `archive_agent`,
+> `list_workspaces`, and `create_workspace` accept `serverId` and
+> forward the mapped allowlisted RPC (`workspace.list` /
+> `workspace.create` on the destination; omitting `projectId` opens
+> the project rooted at `cwd` there) to the host whose identity was
+> pinned by `host.probe` (discover ids with `list_hosts`); an
+> unknown id errors, never falls back to local. Remote
+> `send_agent_message` is not routed yet and says so. Transient connect failures retry with capped
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next
