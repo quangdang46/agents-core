@@ -7,6 +7,7 @@
 //! forbidden host code points, bad ports) so the `catch -> false` branch
 //! matches.
 
+use agents_kernel_js::js_url::resolve_dot_segments;
 use serde_json::{json, Map, Value};
 
 pub const PASEO_MCP_SERVER_NAME: &str = "paseo";
@@ -116,11 +117,15 @@ fn parse_pathname(url: &str) -> Option<String> {
                 String::new()
             });
         }
-        return Some(path.to_string());
+        // WHATWG pathname is dot-segment resolved (`..`, `%2e%2e`,
+        // `.`, `%2e` spellings) before `new URL(url).pathname`
+        // returns it; an unresolved path would let
+        // `/x/../mcp/agents` evade the internal-server match.
+        return Some(resolve_dot_segments(path));
     }
     if special {
         if scheme == "file" {
-            return Some(rest.replace('\\', "/"));
+            return Some(resolve_dot_segments(&rest.replace('\\', "/")));
         }
         return None;
     }
