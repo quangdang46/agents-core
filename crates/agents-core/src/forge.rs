@@ -429,7 +429,7 @@ mod tests {
         // explicit-host trust are different sets (see FORGE_HOST_TABLE).
         assert_eq!(cloud_hosts_for("gitea"), &[] as &[&str]);
         assert_eq!(cloud_hosts_for("codeberg"), &["codeberg.org"]);
-        assert!(validate_forge_host("gitea", "gitea.com").is_ok());
+        assert!(validate_forge_host("gitea", "gitea.com").is_err());
         assert!(validate_forge_host("codeberg", "codeberg.org").is_err());
         assert!(validate_forge_host("github", "ssh.github.com").is_err());
     }
