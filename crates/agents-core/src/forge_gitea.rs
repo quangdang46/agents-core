@@ -68,12 +68,26 @@ pub struct GiteaPullRequest {
     pub html_url: String,
     pub head: GiteaRef,
     pub base: GiteaRef,
+    /// Gitea reports a merged PR as `state: "closed"` plus this
+    /// flag; older `tea` output may omit it.
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaRef {
     #[serde(rename = "ref")]
     pub name: String,
+    #[serde(default)]
+    pub sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -135,6 +149,39 @@ impl GiteaClient {
             "json".into(),
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    /// Change-request facts as the open `forgeSpecific` envelope
+    /// (docs/forge-providers.md), mirroring the GitHub/GitLab
+    /// facts shape. The facts-family tag is always `gitea`, even
+    /// for Forgejo/Codeberg instances. Gitea reports merged PRs
+    /// as closed plus a `merged` flag, so the normalized state
+    /// prefers `merged`; the raw state is preserved. No checks
+    /// fields are emitted: Actions status is not read here, and
+    /// an absent field is honest where a fabricated `none`
+    /// would read as "no checks ran".
+    pub fn pull_request_facts(&self, repo: &str, index: u64) -> crate::Result<Value> {
+        let pr = self.pull_request(repo, index)?;
+        let state = if pr.merged {
+            "merged"
+        } else {
+            pr.state.as_str()
+        };
+        Ok(serde_json::json!({
+            "forge": "gitea",
+            "number": pr.index,
+            "title": pr.title,
+            "state": state,
+            "rawState": pr.state,
+            "url": pr.html_url,
+            "headRefName": pr.head.name,
+            "headRefOid": pr.head.sha,
+            "baseRefName": pr.base.name,
+            "isDraft": pr.draft,
+            "mergeable": pr.mergeable,
+            "mergedAt": pr.merged_at,
+            "updatedAt": pr.updated_at,
+        }))
     }
 
     pub fn issue(&self, repo: &str, index: u64) -> crate::Result<GiteaIssue> {
@@ -279,6 +326,31 @@ mod tests {
             .is_err());
         let calls = calls.lock().unwrap();
         assert!(calls.iter().flatten().any(|a| a == "t; rm -rf /"));
+    }
+
+    #[test]
+    fn pull_request_facts_envelope_and_merged_normalization() {
+        let runner: TeaRunner = Arc::new(move |args: &[String]| {
+            let joined = args.join(" ");
+            if joined.starts_with("pr ") && joined.contains("--output") {
+                Ok(r#"{"index":5,"title":"feat","state":"closed","html_url":"u","head":{"ref":"feat","sha":"abc123"},"base":{"ref":"main","sha":"def456"},"merged":true,"merged_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T01:00:00Z","draft":false,"mergeable":true}"#.to_string())
+            } else {
+                Err(crate::AgentsError::Other(format!(
+                    "unexpected tea args: {joined}"
+                )))
+            }
+        });
+        let client = GiteaClient::with_runner(runner);
+        let facts = client.pull_request_facts("o/r", 5).unwrap();
+        assert_eq!(facts["forge"], "gitea");
+        assert_eq!(facts["state"], "merged");
+        assert_eq!(facts["rawState"], "closed");
+        assert_eq!(facts["headRefOid"], "abc123");
+        assert_eq!(facts["baseRefName"], "main");
+        assert_eq!(facts["isDraft"], false);
+        assert_eq!(facts["mergeable"], true);
+        assert_eq!(facts["mergedAt"], "2026-12-12T00:00:00Z");
+        assert!(facts.get("checksStatus").is_none());
     }
 
     #[test]
