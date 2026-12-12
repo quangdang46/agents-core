@@ -21,7 +21,7 @@
 
 use serde_json::{json, Value};
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 struct ForgeDef {
     id: &'static str,

@@ -1,6 +1,6 @@
 //! Port of `packages/server/src/server/agent/system-prompt.ts`.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 /// `composeSystemPromptParts`: trim each part, drop null/undefined/empty,
 /// join with a blank line; `None` (`undefined` in TS) when nothing remains.

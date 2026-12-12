@@ -3,7 +3,7 @@
 //! The TS default generator is `uuidv4` (entropy); the port takes the
 //! generated id as an explicit parameter so the decision logic stays pure.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 /// `normalizeClientMessageId`: trimmed id, or `None` (`undefined` in TS)
 /// for missing/blank values.

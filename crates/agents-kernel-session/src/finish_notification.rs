@@ -6,7 +6,7 @@
 //! units like JS `String.length`/`slice`, dropping a trailing lone high
 //! surrogate at the cut (a Rust `String` cannot carry it).
 
-use crate::js_text::{js_len, js_trim};
+use agents_kernel_js::js_text::{js_len, js_trim};
 use serde_json::{json, Value};
 
 /// `finishNotificationEvents` reason → event.
