@@ -164,6 +164,7 @@ pub struct RpcContext {
     /// explicit unsafe opt-in and loopback-only (see server.rs).
     pub auth_required: bool,
     pub registry: SessionRegistry,
+    pub plugins: Arc<agents_plugins::PluginManager>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -1492,6 +1493,105 @@ async fn dispatch_admitted(
                     json!({ "agentId": agent_id, "subscribed": false }),
                 ),
             );
+        }
+        "plugin.list.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let plugins = ctx.plugins.list().await;
+            send(
+                out,
+                rpc_response(
+                    "plugin.list",
+                    request_id,
+                    json!({ "plugins": serde_json::to_value(plugins).unwrap_or_default() }),
+                ),
+            );
+        }
+        "plugin.logs.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.logs requires 'pluginId'",
+                );
+                return;
+            };
+            match ctx.plugins.logs(&plugin_id).await {
+                Ok(lines) => send(
+                    out,
+                    rpc_response(
+                        "plugin.logs",
+                        request_id,
+                        json!({ "pluginId": plugin_id, "lines": lines }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.tool.call.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(tool)) = (req_str(body, "pluginId"), req_str(body, "tool"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.tool.call requires 'pluginId' and 'tool'",
+                );
+                return;
+            };
+            let arguments = body.get("arguments").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .call_tool(&plugin_id, &tool, arguments, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.tool.call",
+                        request_id,
+                        json!({ "pluginId": plugin_id, "tool": tool, "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.restart.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.restart requires 'pluginId'",
+                );
+                return;
+            };
+            match ctx.plugins.restart(&plugin_id).await {
+                Ok(info) => send(
+                    out,
+                    rpc_response(
+                        "plugin.restart",
+                        request_id,
+                        json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
         }
         "server.info.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

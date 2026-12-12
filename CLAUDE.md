@@ -14,6 +14,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
+- `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs
@@ -32,7 +33,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/providers.md](docs/providers.md)                               | Adding a new agent provider end-to-end                                                                                         |
 | [docs/forge-providers.md](docs/forge-providers.md)                   | Adding a git forge: registry/manifest, drop-in checklist, self-host/GHES, the two facts tiers                                  |
 | [docs/custom-providers.md](docs/custom-providers.md)                 | Custom provider config: Z.AI, Alibaba/Qwen, ACP agents, profiles, custom binaries                                              |
-| [docs/plugins.md](docs/plugins.md)                                   | Local plugin manifest, directory source config, RPCs, native surfaces, and attachment sources                                  |
+| [docs/plugins.md](docs/plugins.md)                                   | Any-language process plugins: manifest, directory source config, stdio JSON-RPC protocol, permissions                                  |
 | [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes              |
 | [docs/development.md](docs/development.md)                           | Cargo build/run/test, scratch home, scoped cargo fmt                                                     |
 | [docs/docker.md](docs/docker.md) | Headless Docker image, /data volume, daemon auth in containers |
@@ -75,7 +76,7 @@ Do not:
 cargo build --workspace              # Build all Rust crates
 cargo test --workspace               # Run all Rust tests (incl. kernel contract tests)
 cargo test -p agents-core            # Tests for one crate only
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
 cargo clean            # Clean target/ regularly; never commit target/ (check `git status` before push)
 ./target/debug/agents ls              # List agents
 ./target/debug/agents daemon start    # Start the WebSocket daemon (port 6767)

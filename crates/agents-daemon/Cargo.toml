@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 agents-core.workspace = true
 agents-providers.workspace = true
+agents-plugins.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 serde.workspace = true

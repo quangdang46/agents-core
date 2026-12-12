@@ -96,6 +96,7 @@ embedded mode binds no public listener), `providers`, and the feature gates
 | `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon) |
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
 | `crates/agents-mcp` | MCP server over the tool catalog (stdio JSON-RPC) |
+| `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/paseo-core-protocol` | Contract-tested pure kernels (183 modules) — the SQLite backends live here; `agents-store` adapts them |
 | `docs/` | System docs (architecture, data model, lifecycle, boundary) — still the source of truth for behaviour |
 | `MIGRATION_POLICY.md` | Binding migration contract (test preservation, Rust port rules) |
@@ -110,7 +111,7 @@ The UI packages (`packages/app`, `packages/desktop`, `packages/website`,
 ```bash
 cargo build --workspace
 cargo test --workspace
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins
 ```
 
 ## Status and limits

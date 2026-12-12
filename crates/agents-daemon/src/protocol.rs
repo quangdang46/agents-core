@@ -121,6 +121,9 @@ pub struct ServerFeatures {
     /// `daemon.auth.credential.revoke`) is available.
     #[serde(default)]
     pub daemon_credentials: bool,
+    /// Any-language process plugins (`plugin.*` RPCs) are available.
+    #[serde(default)]
+    pub plugin_runtime: bool,
 }
 
 impl Default for ServerFeatures {
@@ -133,6 +136,7 @@ impl Default for ServerFeatures {
             daemon_password_management: true,
             daemon_pairing: true,
             daemon_credentials: true,
+            plugin_runtime: true,
         }
     }
 }

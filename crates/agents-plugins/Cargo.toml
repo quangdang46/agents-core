@@ -1,0 +1,22 @@
+[package]
+name = "agents-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Any-language process plugin runtime for agents-core (stdio JSON-RPC)"
+
+[lib]
+name = "agents_plugins"
+path = "src/lib.rs"
+
+[dependencies]
+agents-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

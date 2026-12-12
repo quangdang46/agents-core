@@ -117,6 +117,23 @@ enum Commands {
     /// Schedule commands.
     #[command(subcommand)]
     Schedule(ScheduleCommands),
+    /// Plugin commands (any-language process plugins, docs/plugins.md).
+    #[command(subcommand)]
+    Plugin(PluginCommands),
+}
+
+#[derive(Subcommand)]
+enum PluginCommands {
+    /// Start configured plugins, list them with tools/hooks, stop them.
+    Ls,
+    /// Call one plugin tool with JSON arguments.
+    Call {
+        plugin_id: String,
+        tool: String,
+        /// JSON arguments object.
+        #[arg(default_value = "{}")]
+        arguments: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -540,6 +557,86 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 }
             }
+        }
+        Commands::Plugin(command) => {
+            let core = AgentsCore::new(CoreConfig::new(home.clone()));
+            let config = core.load_daemon_config()?;
+            if !config.plugins_enabled {
+                return Err(agents_core::AgentsError::Other(
+                    "plugins are disabled: set pluginsEnabled=true in config.json".to_string(),
+                ));
+            }
+            let manager = agents_plugins::PluginManager::new(None, Some(home.clone()));
+            for (id, entry) in &config.plugins {
+                if !entry.enabled {
+                    continue;
+                }
+                let directory = {
+                    let path = PathBuf::from(&entry.path);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        home.join(path)
+                    }
+                };
+                if let Err(e) = manager
+                    .start_plugin(&directory, entry.permissions.as_deref())
+                    .await
+                {
+                    eprintln!("plugin '{id}' failed to start: {e}");
+                }
+            }
+            let result = match command {
+                PluginCommands::Ls => {
+                    let plugins = manager.list().await;
+                    if json_mode {
+                        print_json(true, &serde_json::json!({ "plugins": plugins }));
+                    } else if plugins.is_empty() {
+                        println!("no plugins configured");
+                    } else {
+                        for plugin in &plugins {
+                            let tools: Vec<&str> =
+                                plugin.tools.iter().map(|t| t.name.as_str()).collect();
+                            println!(
+                                "{}  {:?}  tools=[{}]  hooks=[{}]",
+                                plugin.id,
+                                plugin.status,
+                                tools.join(", "),
+                                plugin.hooks.join(", ")
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                PluginCommands::Call {
+                    plugin_id,
+                    tool,
+                    arguments,
+                } => {
+                    let arguments: serde_json::Value =
+                        serde_json::from_str(&arguments).map_err(|e| {
+                            agents_core::AgentsError::Other(format!("arguments must be JSON: {e}"))
+                        })?;
+                    // Local operator is owner-equivalent.
+                    let caller: std::collections::HashSet<String> =
+                        agents_core::plugins::KNOWN_PLUGIN_PERMISSIONS
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect();
+                    match manager
+                        .call_tool(&plugin_id, &tool, arguments, &caller)
+                        .await
+                    {
+                        Ok(result) => {
+                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            Ok(())
+                        }
+                        Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
+                    }
+                }
+            };
+            manager.shutdown_all().await;
+            result
         }
         Commands::Status => {
             let core = build_core(home.clone()).await?;

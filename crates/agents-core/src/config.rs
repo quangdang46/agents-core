@@ -5,7 +5,7 @@
 //! All fields are optional with sensible defaults, except `home`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 /// Runtime configuration for [`crate::AgentsCore`].
@@ -120,10 +120,31 @@ pub struct ToolPolicyConfig {
     pub disabled_tools: Vec<String>,
 }
 
+/// One configured plugin (`plugins.<id>` in `config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSourceConfig {
+    #[serde(default = "default_plugin_source")]
+    pub source: String,
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Operator-granted permissions; effective grant is the intersection
+    /// with the manifest's requested permissions. `None` grants everything
+    /// the manifest requests (the operator installed it deliberately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+fn default_plugin_source() -> String {
+    "directory".to_string()
+}
+
 /// Persisted daemon config (`$HOME/config.json`, version 1).
-/// Only the fields the core reads are modelled here; unknown fields are
-/// preserved on load and dropped on write by older daemons (see
-/// `docs/data-model.md` §2).
+/// Unknown fields are preserved through load/save via flattened maps so
+/// newer config sections (skills, relay, plugins) are never silently
+/// dropped by an older binary.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonConfig {
@@ -133,8 +154,12 @@ pub struct DaemonConfig {
     pub daemon: DaemonSettings,
     #[serde(default)]
     pub agents: AgentsSettings,
-    #[serde(default)]
+    #[serde(default, alias = "plugins_enabled")]
     pub plugins_enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, PluginSourceConfig>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn daemon_config_version() -> u32 {
@@ -150,6 +175,8 @@ pub struct DaemonSettings {
     pub git: GitLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_listen() -> String {
@@ -162,6 +189,7 @@ impl Default for DaemonSettings {
             listen: default_listen(),
             git: GitLimits::default(),
             append_system_prompt: None,
+            extra: Default::default(),
         }
     }
 }
@@ -208,6 +236,8 @@ pub struct AgentsSettings {
     /// `true` (default): collect idle runtimes after 1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_runtime_cleanup: Option<bool>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -231,5 +261,21 @@ mod tests {
         let back = serde_json::to_string(&cfg).unwrap();
         let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
         assert_eq!(cfg2.daemon.git.max_process_concurrency, 8);
+    }
+
+    #[test]
+    fn daemon_config_preserves_unknown_fields_and_plugins() {
+        let json = r#"{"version":1,"pluginsEnabled":true,"plugins":{"echo":{"source":"directory","path":"/tmp/echo","enabled":true,"permissions":["workspace.read"]}},"futureSection":{"x":1},"agents":{"providers":{},"skills":{"selection":["a"]}}}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.plugins_enabled);
+        assert_eq!(cfg.plugins["echo"].path, "/tmp/echo");
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(back.contains("futureSection"), "{back}");
+        assert!(back.contains("skills"), "{back}");
+        let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
+        assert_eq!(
+            cfg2.plugins["echo"].permissions.as_deref(),
+            Some(&["workspace.read".to_string()][..])
+        );
     }
 }

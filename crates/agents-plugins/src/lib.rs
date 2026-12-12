@@ -1,0 +1,938 @@
+//! Any-language process plugin runtime (issue #2, decision B).
+//!
+//! A plugin is any executable. The core spawns the manifest `command`
+//! argv directly (no shell, no Node assumption) and speaks
+//! newline-delimited JSON-RPC 2.0 over its stdio — the same framing as
+//! ACP, Codex AppServer, Muse MSP, and the MCP stdio server.
+//!
+//! Host → plugin requests: `initialize`, `plugin.tool.call`,
+//! `plugin.hook.invoke`, `plugin.ping`; notification `shutdown`.
+//! Plugin → host requests: `host.daemon.info` (daemon.read),
+//! `host.agent.list` (workspace.read), `host.notification.send`
+//! (daemon.manage). A plugin may only use permissions it requested in
+//! its manifest *and* the operator granted in config; a tool call also
+//! requires the calling session to hold the tool's required
+//! permissions. Permissions attenuate, never widen.
+//!
+//! The old TypeScript plugin API is deliberately incompatible.
+
+use agents_core::plugins::{validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+
+pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
+const MAX_LOG_LINES: usize = 200;
+const SECRET_ENV_KEYS: &[&str] = &[
+    "PASEO_PASSWORD",
+    "AGENTS_DAEMON_PASSWORD",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum PluginError {
+    #[error("plugin '{0}' not found")]
+    NotFound(String),
+    #[error("plugin manifest error: {0}")]
+    Manifest(String),
+    #[error("plugin '{plugin}' permission denied: {message}")]
+    PermissionDenied { plugin: String, message: String },
+    #[error("plugin '{plugin}' is not running: {message}")]
+    NotRunning { plugin: String, message: String },
+    #[error("plugin '{plugin}' timed out after {millis}ms")]
+    Timeout { plugin: String, millis: u64 },
+    #[error("plugin '{plugin}' RPC error {code}: {message}")]
+    Rpc {
+        plugin: String,
+        code: i64,
+        message: String,
+    },
+    #[error("plugin '{plugin}' io error: {message}")]
+    Io { plugin: String, message: String },
+}
+pub type Result<T> = std::result::Result<T, PluginError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolDefinition {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginStatus {
+    Running,
+    Stopped,
+    Crashed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub directory: String,
+    pub status: PluginStatus,
+    pub granted_permissions: Vec<String>,
+    pub tools: Vec<PluginToolDefinition>,
+    pub hooks: Vec<String>,
+    pub restart_count: u64,
+    pub malformed_lines: u64,
+    pub last_error: Option<String>,
+}
+
+/// Host services a plugin may call back into. Implementations must
+/// assume the permission check already passed.
+#[async_trait::async_trait]
+pub trait PluginHost: Send + Sync {
+    async fn handle(&self, plugin_id: &str, method: &str, params: Value) -> Result<Value>;
+}
+
+fn host_method_permission(method: &str) -> Option<&'static str> {
+    match method {
+        "host.daemon.info" => Some("daemon.read"),
+        "host.agent.list" => Some("workspace.read"),
+        "host.notification.send" => Some("daemon.manage"),
+        _ => None,
+    }
+}
+
+struct Pending {
+    tx: oneshot::Sender<std::result::Result<Value, (i64, String)>>,
+}
+
+struct ProcessInner {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    pending: HashMap<u64, Pending>,
+    next_id: u64,
+    status: PluginStatus,
+    tools: Vec<PluginToolDefinition>,
+    hooks: Vec<String>,
+    last_error: Option<String>,
+    malformed_lines: u64,
+}
+
+struct PluginProcess {
+    id: String,
+    directory: PathBuf,
+    manifest: PluginManifest,
+    granted: HashSet<String>,
+    inner: Mutex<ProcessInner>,
+    logs: StdMutex<VecDeque<String>>,
+    restart_count: AtomicU64,
+    auto_restart: bool,
+}
+
+impl PluginProcess {
+    fn log(&self, line: String) {
+        let mut logs = self.logs.lock().unwrap();
+        if logs.len() >= MAX_LOG_LINES {
+            logs.pop_front();
+        }
+        logs.push_back(line);
+    }
+    async fn info(&self) -> PluginInfo {
+        let mut inner = self.inner.lock().await;
+        if inner.status == PluginStatus::Running {
+            if let Some(child) = inner.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    inner.status = PluginStatus::Crashed;
+                    inner.last_error = Some(format!("plugin exited with {status}"));
+                }
+            }
+        }
+        let mut granted: Vec<String> = self.granted.iter().cloned().collect();
+        granted.sort();
+        PluginInfo {
+            id: self.id.clone(),
+            name: self.manifest.name.clone(),
+            description: self.manifest.description.clone(),
+            directory: self.directory.display().to_string(),
+            status: inner.status,
+            granted_permissions: granted,
+            tools: inner.tools.clone(),
+            hooks: inner.hooks.clone(),
+            restart_count: self.restart_count.load(Ordering::SeqCst),
+            malformed_lines: inner.malformed_lines,
+            last_error: inner.last_error.clone(),
+        }
+    }
+}
+
+pub struct PluginManager {
+    plugins: Mutex<BTreeMap<String, Arc<PluginProcess>>>,
+    host: Option<Arc<dyn PluginHost>>,
+    core_home: Option<PathBuf>,
+    pub initialize_timeout: Duration,
+    pub request_timeout: Duration,
+    pub auto_restart: bool,
+}
+
+impl PluginManager {
+    pub fn new(host: Option<Arc<dyn PluginHost>>, core_home: Option<PathBuf>) -> Self {
+        PluginManager {
+            plugins: Mutex::new(BTreeMap::new()),
+            host,
+            core_home,
+            initialize_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(30),
+            auto_restart: true,
+        }
+    }
+
+    /// Load + start one plugin directory. `operator_grant` is the config
+    /// entry's permission list; `None` grants all manifest requests.
+    pub async fn start_plugin(
+        &self,
+        directory: &Path,
+        operator_grant: Option<&[String]>,
+    ) -> Result<PluginInfo> {
+        let manifest_path = directory.join(MANIFEST_FILENAME);
+        let text = std::fs::read_to_string(&manifest_path).map_err(|e| PluginError::Io {
+            plugin: directory.display().to_string(),
+            message: format!("read {}: {e}", manifest_path.display()),
+        })?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|e| PluginError::Manifest(e.to_string()))?;
+        let manifest = validate_plugin_manifest(&value).map_err(PluginError::Manifest)?;
+        if manifest
+            .command
+            .as_ref()
+            .map(|c| c.is_empty())
+            .unwrap_or(true)
+        {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{}' has no 'command' argv; any-language plugins must declare one",
+                manifest.id
+            )));
+        }
+        let requested: HashSet<String> = manifest
+            .permissions
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let granted: HashSet<String> = match operator_grant {
+            Some(list) => requested
+                .intersection(&list.iter().cloned().collect())
+                .cloned()
+                .collect(),
+            None => requested,
+        };
+        let process = Arc::new(PluginProcess {
+            id: manifest.id.clone(),
+            directory: directory.to_path_buf(),
+            manifest,
+            granted,
+            inner: Mutex::new(ProcessInner {
+                child: None,
+                stdin: None,
+                pending: HashMap::new(),
+                next_id: 1,
+                status: PluginStatus::Stopped,
+                tools: Vec::new(),
+                hooks: Vec::new(),
+                last_error: None,
+                malformed_lines: 0,
+            }),
+            logs: StdMutex::new(VecDeque::new()),
+            restart_count: AtomicU64::new(0),
+            auto_restart: self.auto_restart,
+        });
+        self.spawn_and_initialize(&process).await?;
+        let info = process.info().await;
+        self.plugins
+            .lock()
+            .await
+            .insert(process.id.clone(), process);
+        Ok(info)
+    }
+
+    async fn spawn_and_initialize(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        let command = process.manifest.command.clone().unwrap_or_default();
+        let mut cmd = Command::new(resolve_program(&process.directory, &command[0]));
+        cmd.args(&command[1..])
+            .current_dir(&process.directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear();
+        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
+            if let Ok(v) = std::env::var(key) {
+                if !SECRET_ENV_KEYS.contains(&key) {
+                    cmd.env(key, v);
+                }
+            }
+        }
+        if let Some(env) = &process.manifest.env {
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("AGENTS_PLUGIN_ID", &process.id);
+        cmd.env("AGENTS_PLUGIN_DIRECTORY", &process.directory);
+        if let Some(home) = &self.core_home {
+            cmd.env("AGENTS_CORE_HOME", home);
+        }
+        let mut child = cmd.spawn().map_err(|e| PluginError::Io {
+            plugin: process.id.clone(),
+            message: format!("spawn '{}': {e}", command[0]),
+        })?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        {
+            let mut inner = process.inner.lock().await;
+            inner.child = Some(child);
+            inner.stdin = Some(stdin);
+            inner.pending.clear();
+            inner.status = PluginStatus::Running;
+            inner.last_error = None;
+        }
+        // stderr drain: bounded log buffer, never blocks the child.
+        let p = process.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                p.log(format!("stderr: {line}"));
+            }
+        });
+        // stdout JSON-RPC reader.
+        let p = process.clone();
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        handle_plugin_line(&p, host.clone(), &line).await;
+                    }
+                    _ => break,
+                }
+            }
+            let mut inner = p.inner.lock().await;
+            if inner.status == PluginStatus::Running {
+                inner.status = PluginStatus::Crashed;
+                inner.last_error = Some("plugin stdout closed".to_string());
+            }
+            for (_, pending) in inner.pending.drain() {
+                let _ = pending
+                    .tx
+                    .send(Err((-32000, "plugin process exited".to_string())));
+            }
+        });
+        let mut granted: Vec<String> = process.granted.iter().cloned().collect();
+        granted.sort();
+        let result = self
+            .request(
+                process,
+                "initialize",
+                json!({
+                    "protocolVersion": PLUGIN_PROTOCOL_VERSION,
+                    "pluginId": process.id,
+                    "pluginDirectory": process.directory.display().to_string(),
+                    "capabilities": ["tools", "hooks", "host.daemon.info", "host.agent.list", "host.notification.send"],
+                    "permissions": granted,
+                }),
+                self.initialize_timeout,
+            )
+            .await;
+        match result {
+            Ok(value) => {
+                let version = value
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if version == 0 || version > PLUGIN_PROTOCOL_VERSION as u64 {
+                    let _ = self.shutdown_process(process).await;
+                    return Err(PluginError::Manifest(format!(
+                        "plugin '{}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})",
+                        process.id
+                    )));
+                }
+                let tools: Vec<PluginToolDefinition> = value
+                    .get("tools")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen = HashSet::new();
+                for tool in &tools {
+                    if tool.name.trim().is_empty() || !seen.insert(tool.name.clone()) {
+                        let _ = self.shutdown_process(process).await;
+                        return Err(PluginError::Manifest(format!(
+                            "plugin '{}' declared duplicate/empty tool name '{}'",
+                            process.id, tool.name
+                        )));
+                    }
+                }
+                let hooks: Vec<String> = value
+                    .get("hooks")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut inner = process.inner.lock().await;
+                inner.tools = tools;
+                inner.hooks = hooks;
+                inner.status = PluginStatus::Running;
+                Ok(())
+            }
+            Err(e) => {
+                {
+                    let mut inner = process.inner.lock().await;
+                    inner.status = PluginStatus::Failed;
+                    inner.last_error = Some(e.to_string());
+                }
+                let _ = self.shutdown_process(process).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn request(
+        &self,
+        process: &Arc<PluginProcess>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let (id, rx) = {
+            let mut inner = process.inner.lock().await;
+            if inner.status != PluginStatus::Running {
+                return Err(PluginError::NotRunning {
+                    plugin: process.id.clone(),
+                    message: inner
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| format!("status {:?}", inner.status)),
+                });
+            }
+            let id = inner.next_id;
+            inner.next_id += 1;
+            let (tx, rx) = oneshot::channel();
+            inner.pending.insert(id, Pending { tx });
+            (id, rx)
+        };
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        }))
+        .unwrap();
+        if let Err(e) = write_line(process, &line).await {
+            process.inner.lock().await.pending.remove(&id);
+            return Err(e);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err((code, message)))) => Err(PluginError::Rpc {
+                plugin: process.id.clone(),
+                code,
+                message,
+            }),
+            Ok(Err(_)) => Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin process exited".to_string(),
+            }),
+            Err(_) => {
+                process.inner.lock().await.pending.remove(&id);
+                Err(PluginError::Timeout {
+                    plugin: process.id.clone(),
+                    millis: timeout.as_millis() as u64,
+                })
+            }
+        }
+    }
+
+    async fn get(&self, id: &str) -> Result<Arc<PluginProcess>> {
+        self.plugins
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| PluginError::NotFound(id.to_string()))
+    }
+
+    pub async fn list(&self) -> Vec<PluginInfo> {
+        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for p in processes {
+            out.push(p.info().await);
+        }
+        out
+    }
+
+    pub async fn logs(&self, id: &str) -> Result<Vec<String>> {
+        let p = self.get(id).await?;
+        let lines = p.logs.lock().unwrap().iter().cloned().collect();
+        Ok(lines)
+    }
+
+    async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        let status = process.info().await.status;
+        if status == PluginStatus::Running {
+            return Ok(());
+        }
+        if process.auto_restart {
+            process.restart_count.fetch_add(1, Ordering::SeqCst);
+            return self.spawn_and_initialize(process).await;
+        }
+        Err(PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: format!("status {status:?}"),
+        })
+    }
+
+    /// Call a plugin tool. The caller session must hold every permission
+    /// the tool requires, and the plugin must have been granted them.
+    pub async fn call_tool(
+        &self,
+        plugin_id: &str,
+        tool: &str,
+        arguments: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let process = self.get(plugin_id).await?;
+        self.ensure_running(&process).await?;
+        let definition = {
+            let inner = process.inner.lock().await;
+            inner
+                .tools
+                .iter()
+                .find(|t| t.name == tool)
+                .cloned()
+                .ok_or_else(|| PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!("plugin '{plugin_id}' has no tool '{tool}'"),
+                })?
+        };
+        for permission in &definition.required_permissions {
+            if !caller_permissions.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!("caller lacks '{permission}' required by tool '{tool}'"),
+                });
+            }
+            if !process.granted.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "plugin was not granted '{permission}' required by tool '{tool}'"
+                    ),
+                });
+            }
+        }
+        self.request(
+            &process,
+            "plugin.tool.call",
+            json!({ "name": tool, "arguments": arguments }),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    /// Invoke a lifecycle hook on every running plugin that declared it.
+    /// Returns per-plugin results; one plugin failing does not stop others.
+    pub async fn emit_hook(&self, hook: &str, payload: Value) -> Vec<(String, Result<Value>)> {
+        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for process in processes {
+            let declared = {
+                let inner = process.inner.lock().await;
+                inner.status == PluginStatus::Running && inner.hooks.iter().any(|h| h == hook)
+            };
+            if !declared {
+                continue;
+            }
+            let result = self
+                .request(
+                    &process,
+                    "plugin.hook.invoke",
+                    json!({ "name": hook, "payload": payload }),
+                    self.request_timeout,
+                )
+                .await;
+            out.push((process.id.clone(), result));
+        }
+        out
+    }
+
+    pub async fn restart(&self, id: &str) -> Result<PluginInfo> {
+        let process = self.get(id).await?;
+        let _ = self.shutdown_process(&process).await;
+        process.restart_count.fetch_add(1, Ordering::SeqCst);
+        self.spawn_and_initialize(&process).await?;
+        Ok(process.info().await)
+    }
+
+    async fn shutdown_process(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        let (mut child, stdin) = {
+            let mut inner = process.inner.lock().await;
+            inner.status = PluginStatus::Stopped;
+            (inner.child.take(), inner.stdin.take())
+        };
+        if let Some(mut stdin) = stdin {
+            let _ = stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"params\":{}}\n")
+                .await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        if let Some(child) = child.as_mut() {
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        for process in processes {
+            let _ = self.shutdown_process(&process).await;
+        }
+    }
+}
+
+fn resolve_program(directory: &Path, program: &str) -> PathBuf {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if program.contains('/') {
+        directory.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+async fn write_line(process: &Arc<PluginProcess>, line: &str) -> Result<()> {
+    let mut inner = process.inner.lock().await;
+    let stdin = inner
+        .stdin
+        .as_mut()
+        .ok_or_else(|| PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: "stdin closed".to_string(),
+        })?;
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .and_then(|_| {
+            // write_all is async; newline handled by second call below
+            Ok(())
+        })
+        .map_err(|e| PluginError::Io {
+            plugin: process.id.clone(),
+            message: e.to_string(),
+        })?;
+    stdin.write_all(b"\n").await.map_err(|e| PluginError::Io {
+        plugin: process.id.clone(),
+        message: e.to_string(),
+    })?;
+    stdin.flush().await.map_err(|e| PluginError::Io {
+        plugin: process.id.clone(),
+        message: e.to_string(),
+    })
+}
+
+async fn handle_plugin_line(
+    process: &Arc<PluginProcess>,
+    host: Option<Arc<dyn PluginHost>>,
+    line: &str,
+) {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut inner = process.inner.lock().await;
+            inner.malformed_lines += 1;
+            drop(inner);
+            process.log(format!("malformed stdout line ignored: {e}"));
+            return;
+        }
+    };
+    let id = value.get("id").cloned();
+    if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
+        // Plugin → host request or notification.
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if id.is_none() {
+            if method == "plugin.log" || method == "plugin.event" {
+                process.log(format!("{method}: {params}"));
+            }
+            return;
+        }
+        let response = match host_method_permission(method) {
+            None => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unknown host method '{method}'")}})
+            }
+            Some(permission) if !process.granted.contains(permission) => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":format!("permission denied: plugin was not granted '{permission}'")}})
+            }
+            Some(_) => match &host {
+                None => {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"host services unavailable"}})
+                }
+                Some(host) => match host.handle(&process.id, method, params).await {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    Err(e) => {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
+                    }
+                },
+            },
+        };
+        let _ = write_line(process, &response.to_string()).await;
+        return;
+    }
+    // Response to a host request.
+    if let Some(id) = id.as_ref().and_then(|v| v.as_u64()) {
+        let pending = process.inner.lock().await.pending.remove(&id);
+        if let Some(pending) = pending {
+            if let Some(error) = value.get("error") {
+                let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                let message = error
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("plugin error")
+                    .to_string();
+                let _ = pending.tx.send(Err((code, message)));
+            } else {
+                let _ = pending
+                    .tx
+                    .send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLUGIN_PY: &str = r#"
+import json, os, sys, time
+mode = os.environ.get("PLUGIN_MODE", "echo")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "shutdown":
+        break
+    if method == "initialize":
+        if mode == "garbage":
+            sys.stdout.write("this is not json\n"); sys.stdout.flush()
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}})
+    elif method == "plugin.tool.call":
+        name = msg["params"]["name"]
+        if mode == "crash":
+            os._exit(3)
+        if mode == "slow":
+            time.sleep(2)
+        if name == "hostcall":
+            send({"jsonrpc":"2.0","id":900,"method":"host.agent.list","params":{}})
+            reply = json.loads(sys.stdin.readline())
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"hostReply":reply}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
+    elif method == "plugin.hook.invoke":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
+    elif method == "plugin.ping":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"pong":True}})
+"#;
+
+    struct StubHost;
+    #[async_trait::async_trait]
+    impl PluginHost for StubHost {
+        async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+            Ok(json!({"method": method, "agents": []}))
+        }
+    }
+
+    fn write_plugin(mode: &str, permissions: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.py"), PLUGIN_PY).unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            json!({
+                "id": "test-plugin",
+                "name": "Test Plugin",
+                "command": ["python3", "plugin.py"],
+                "permissions": permissions,
+                "env": {"PLUGIN_MODE": mode}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn perms(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn spawn_initialize_tool_hook_and_shutdown() {
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.tools.len(), 2);
+        let result = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"hello": "world"}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["hello"], "world");
+        let hooks = manager
+            .emit_hook("agent.created", json!({"id": "a1"}))
+            .await;
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].1.as_ref().unwrap()["payload"]["id"], "a1");
+        manager.shutdown_all().await;
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn permission_denied_for_caller_and_ungranted_plugin() {
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        // Operator grants nothing: manifest request is attenuated away.
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool("test-plugin", "echo", json!({}), &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn host_callback_permission_gated() {
+        // Granted workspace.read: host.agent.list succeeds.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let result = manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        assert_eq!(result["hostReply"]["result"]["method"], "host.agent.list");
+        manager.shutdown_all().await;
+
+        // Not granted: host reply is a permission error, plugin still alive.
+        let dir = write_plugin("echo", &[]);
+        let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let result = manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        assert_eq!(result["hostReply"]["error"]["code"], -32003);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_line_ignored_and_counted() {
+        let dir = write_plugin("garbage", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(manager.list().await[0].malformed_lines, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_and_crash_then_restart() {
+        let dir = write_plugin("slow", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.request_timeout = Duration::from_millis(200);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::Timeout { .. }), "{err}");
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("crash", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PluginError::Rpc { .. } | PluginError::NotRunning { .. }
+            ),
+            "{err}"
+        );
+        // Restart respawns (it will crash again on call, but initialize works).
+        let info = manager.restart("test-plugin").await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn missing_command_is_manifest_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST_FILENAME), r#"{"id":"no-command"}"#).unwrap();
+        let manager = PluginManager::new(None, None);
+        let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+        assert!(matches!(err, PluginError::Manifest(_)), "{err}");
+    }
+}

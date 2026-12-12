@@ -35,6 +35,7 @@ owns business logic.
 | `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). A thin adapter over the kernel backends; it does not re-implement them |
 | `crates/agents-daemon` | WebSocket daemon: session layer and dotted-namespace RPCs over the core. Loopback by default (`127.0.0.1:6767`) |
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
+| `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls` |
 | `crates/paseo-core-protocol` | Contract-tested pure kernels (timeline, queue, coalescer, cron, …). `agents-store` adapts them; it does not re-implement them |
 

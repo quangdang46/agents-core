@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-daemon",
+ "agents-plugins",
  "agents-providers",
  "clap",
  "serde",
@@ -36,7 +37,9 @@ name = "agents-daemon"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-plugins",
  "agents-providers",
+ "async-trait",
  "bcrypt",
  "clap",
  "futures-util",
@@ -58,6 +61,19 @@ dependencies = [
  "agents-providers",
  "async-trait",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "agents-plugins"
+version = "0.1.0"
+dependencies = [
+ "agents-core",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 

@@ -162,6 +162,14 @@ impl Daemon {
             let _ = self.auth.write_local_credential();
         }
         let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let plugins = Arc::new(agents_plugins::PluginManager::new(
+            Some(Arc::new(DaemonPluginHost {
+                core: self.core.clone(),
+                server_id: self.config.server_id.clone(),
+            })),
+            Some(self.core.home().clone()),
+        ));
+        start_configured_plugins(&self.core, &plugins).await;
         let ctx = RpcContext {
             core: self.core.clone(),
             server_id: self.config.server_id.clone(),
@@ -169,13 +177,15 @@ impl Daemon {
             auth: self.auth.clone(),
             auth_required: self.config.auth_required,
             registry: registry.clone(),
+            plugins: plugins.clone(),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
         let fanout_core = self.core.clone();
         let fanout_registry = registry.clone();
+        let fanout_plugins = plugins.clone();
         let fanout = tokio::spawn(async move {
-            fanout_loop(fanout_core, fanout_registry).await;
+            fanout_loop(fanout_core, fanout_registry, fanout_plugins).await;
         });
 
         let mut conns = tokio::task::JoinSet::new();
@@ -212,6 +222,7 @@ impl Daemon {
         fanout.abort();
         let _ = fanout.await;
         self.auth.remove_local_credential();
+        plugins.shutdown_all().await;
         let _ = self.core.stop().await;
         Ok(())
     }
@@ -226,7 +237,11 @@ fn hostname() -> String {
 /// `hub.execute` + subscription match); unauthenticated sockets receive
 /// nothing. A lagged broadcast receiver skips to the newest event rather
 /// than blocking the core.
-async fn fanout_loop(core: AgentsCore, registry: SessionRegistry) {
+async fn fanout_loop(
+    core: AgentsCore,
+    registry: SessionRegistry,
+    plugins: Arc<agents_plugins::PluginManager>,
+) {
     let mut rx = core.subscribe();
     loop {
         let event = match rx.recv().await {
@@ -234,6 +249,28 @@ async fn fanout_loop(core: AgentsCore, registry: SessionRegistry) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
+        // Lifecycle hooks for plugins that declared them. Hook failures
+        // are logged, never fatal to fan-out.
+        let hook = match &event {
+            CoreEvent::AgentState { agent_id } => {
+                Some(("agent.state", json!({ "agentId": agent_id })))
+            }
+            CoreEvent::AgentRemoved { agent_id } => {
+                Some(("agent.removed", json!({ "agentId": agent_id })))
+            }
+            CoreEvent::Attention { agent_id, reason } => Some((
+                "agent.attention",
+                json!({ "agentId": agent_id, "reason": reason }),
+            )),
+            _ => None,
+        };
+        if let Some((name, payload)) = hook {
+            for (plugin_id, result) in plugins.emit_hook(name, payload).await {
+                if let Err(e) = result {
+                    eprintln!("daemon: plugin '{plugin_id}' hook '{name}' failed: {e}");
+                }
+            }
+        }
         let message: Value = match &event {
             CoreEvent::AgentStream { agent_id, event } => json!({
                 "type": "agent.stream.update",
@@ -429,4 +466,99 @@ async fn serve_connection(
     registry.lock().await.remove(&conn_id);
     let _ = addr;
     Ok(())
+}
+
+/// Host services exposed to plugins. Permission checks happen in
+/// `agents-plugins` before this is called.
+struct DaemonPluginHost {
+    core: AgentsCore,
+    server_id: String,
+}
+
+#[async_trait::async_trait]
+impl agents_plugins::PluginHost for DaemonPluginHost {
+    async fn handle(
+        &self,
+        _plugin_id: &str,
+        method: &str,
+        params: Value,
+    ) -> agents_plugins::Result<Value> {
+        match method {
+            "host.daemon.info" => Ok(json!({
+                "serverId": self.server_id,
+                "version": crate::protocol::DAEMON_VERSION,
+                "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+            })),
+            "host.agent.list" => {
+                let include_archived = params
+                    .get("includeArchived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let agents: Vec<Value> = self
+                    .core
+                    .list_snapshots(include_archived, false)
+                    .iter()
+                    .map(agent_json)
+                    .collect();
+                Ok(json!({ "agents": agents }))
+            }
+            "host.notification.send" => Err(agents_plugins::PluginError::Rpc {
+                plugin: _plugin_id.to_string(),
+                code: -32601,
+                message: "notification dispatcher is not ported yet".to_string(),
+            }),
+            other => Err(agents_plugins::PluginError::Rpc {
+                plugin: _plugin_id.to_string(),
+                code: -32601,
+                message: format!("unknown host method '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Start configured plugins when `pluginsEnabled` is true. A plugin that
+/// fails to start is logged and left out; it never blocks the daemon.
+async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugins::PluginManager>) {
+    let config = match core.load_daemon_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("daemon: could not load config.json for plugins: {e}");
+            return;
+        }
+    };
+    if !config.plugins_enabled {
+        return;
+    }
+    for (id, entry) in &config.plugins {
+        if !entry.enabled {
+            continue;
+        }
+        if entry.source != "directory" {
+            eprintln!(
+                "daemon: plugin '{id}': source '{}' is not supported (only 'directory')",
+                entry.source
+            );
+            continue;
+        }
+        let directory = {
+            let path = std::path::PathBuf::from(&entry.path);
+            if path.is_absolute() {
+                path
+            } else {
+                core.home().join(path)
+            }
+        };
+        match plugins
+            .start_plugin(&directory, entry.permissions.as_deref())
+            .await
+        {
+            Ok(info) => eprintln!(
+                "daemon: plugin '{}' started ({} tools, {} hooks)",
+                info.id,
+                info.tools.len(),
+                info.hooks.len()
+            ),
+            Err(e) => eprintln!("daemon: plugin '{id}' failed to start: {e}"),
+        }
+    }
 }

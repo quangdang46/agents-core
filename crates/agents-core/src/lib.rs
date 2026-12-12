@@ -51,7 +51,7 @@ pub mod workspace;
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
-pub use config::{CoreConfig, DaemonConfig, ProviderOverride};
+pub use config::{CoreConfig, DaemonConfig, PluginSourceConfig, ProviderOverride};
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
