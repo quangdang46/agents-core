@@ -2,7 +2,7 @@
 //! openSSH spawn / socket wiring remains TS-side.
 
 use agents_js::js_text::decode_uri_component as percent_decode;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 pub const DEFAULT_SSH_DAEMON_PORT: i64 = 6767;
 

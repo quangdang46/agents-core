@@ -58,14 +58,6 @@ pub enum MatchClass {
 }
 
 impl MatchClass {
-    fn as_str(&self) -> &'static str {
-        match self {
-            MatchClass::Word => "word",
-            MatchClass::InsideWord => "inside-word",
-            MatchClass::Scattered => "scattered",
-        }
-    }
-
     fn order(&self) -> i64 {
         match self {
             MatchClass::Word => 0,

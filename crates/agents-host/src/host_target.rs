@@ -9,7 +9,7 @@
 use agents_js::js_text::decode_uri_component as percent_decode;
 use serde_json::{json, Map, Value};
 
-use crate::connection_offer::{parse_connection_offer, parse_connection_offer_from_url};
+use crate::connection_offer::parse_connection_offer_from_url;
 use crate::daemon_endpoints::{
     build_daemon_websocket_url as build_daemon_ws, normalize_host_port,
     should_use_tls_for_default_hosted_relay,
