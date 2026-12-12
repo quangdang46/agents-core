@@ -3,7 +3,8 @@
 //! Ports `packages/agent-activity/src/timeline-projection.ts`
 //! (assistant-entry merge, tool-call merge, source rows) and the
 //! timeline ownership rules in `docs/timeline-sync.md`. The stream
-//! coalescer lives in `agents-kernel-activity` (contract-tested):
+//! coalescer lives in `agents-kernel-activity` (contract-tested) and is
+//! hosted on the live stream path by `crate::stream_coalescer`:
 //! rows are append-only with epochs, sequence numbers are the client dedup
 //! key, the default fetch page is 200 items.
 

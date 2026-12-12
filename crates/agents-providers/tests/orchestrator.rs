@@ -58,16 +58,31 @@ async fn create_run_completes_with_ordered_events() {
         .unwrap()
         .contains("Say hello"));
 
-    // The bus saw the turn complete.
+    // The bus saw the coalesced assistant chunks before the turn
+    // completed, with no text lost between leading/trailing flushes.
     let mut saw_completed = false;
+    let mut streamed_text = String::new();
     while let Ok(ev) = events.try_recv() {
         if let CoreEvent::AgentStream { event, .. } = ev {
-            if matches!(event, agents_core::AgentStreamEvent::TurnCompleted { .. }) {
-                saw_completed = true;
+            match event {
+                agents_core::AgentStreamEvent::Timeline { item, .. } => {
+                    assert!(
+                        !saw_completed,
+                        "timeline chunks publish before turn completion"
+                    );
+                    if let Some(text) = item.assistant_text() {
+                        streamed_text.push_str(text);
+                    }
+                }
+                agents_core::AgentStreamEvent::TurnCompleted { .. } => {
+                    saw_completed = true;
+                }
+                _ => {}
             }
         }
     }
     assert!(saw_completed);
+    assert_eq!(streamed_text, result.final_text);
 }
 
 #[tokio::test]

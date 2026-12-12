@@ -23,6 +23,7 @@ agents-kernel-schedule.workspace = true
 agents-kernel-config.workspace = true
 agents-kernel-text.workspace = true
 agents-kernel-tools.workspace = true
+agents-kernel-activity.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

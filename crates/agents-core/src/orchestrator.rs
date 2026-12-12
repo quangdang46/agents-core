@@ -21,6 +21,7 @@ use crate::provider::{
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{Schedule, ScheduleCadence, ScheduleTarget};
 use crate::session::ManagedAgent;
+use crate::stream_coalescer::StreamCoalescerHost;
 use crate::tasks::{ActiveTurnBehavior, MessageQueue, MessageSenderKind, QueuedMessage};
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
 use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
@@ -516,29 +517,66 @@ impl AgentsCore {
         let mut run_handle = tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await });
 
         let mut final_text = String::new();
+        let mut final_message_id: Option<String> = None;
         let mut usage = None;
         let mut failed: Option<String> = None;
         let mut canceled = false;
+        // Kernel stream coalescer, wired into the live path: bursts of
+        // assistant/reasoning/tool-call chunks collapse inside the
+        // trailing window, everything else flushes first so order is
+        // preserved (see `crate::stream_coalescer`).
+        let mut coalescer = StreamCoalescerHost::new();
         // Drain the event stream until the provider task finishes. Either
         // side may become ready first, so the run result is collected
         // separately from the channel close: breaking on channel close
         // alone would discard the run's final text.
         let mut run_outcome: Option<Result<AgentRunResult>> = None;
         loop {
+            // Timer host for the coalescer trailing window: sleep until
+            // the pending deadline (if any), then tick. The deadline is
+            // absolute in host time, so recreating the sleep each loop
+            // iteration does not extend the window.
+            let deadline = coalescer.next_deadline_ms();
+            let now_ms = coalescer.now_ms();
             tokio::select! {
                 ev = rx.recv() => {
                     match ev {
                         Some(event) => {
-                            self.handle_stream_event(id, &event, &mut final_text, &mut usage).await;
-                            if let AgentStreamEvent::TurnFailed { error, .. } = &event {
-                                failed = Some(error.clone());
-                            }
-                            if let AgentStreamEvent::TurnCanceled { .. } = &event {
-                                canceled = true;
-                            }
+                            let outputs = coalescer.handle(id, event);
+                            self.process_stream_outputs(
+                                id,
+                                outputs,
+                                &mut final_text,
+                                &mut final_message_id,
+                                &mut usage,
+                                &mut failed,
+                                &mut canceled,
+                            )
+                            .await;
                         }
                         None => break,
                     }
+                }
+                _ = async {
+                    match deadline {
+                        Some(deadline) => {
+                            let wait_ms = (deadline - now_ms).max(0) as u64;
+                            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let outputs = coalescer.tick();
+                    self.process_stream_outputs(
+                        id,
+                        outputs,
+                        &mut final_text,
+                        &mut final_message_id,
+                        &mut usage,
+                        &mut failed,
+                        &mut canceled,
+                    )
+                    .await;
                 }
                 done = &mut run_handle => {
                     run_outcome = Some(match done {
@@ -551,16 +589,33 @@ impl AgentsCore {
                 }
             }
         }
-        // Drain events the provider emitted just before returning.
+        // Drain events the provider emitted just before returning, then
+        // flush the coalescer: no buffered chunk outlives the turn, and
+        // the flush lands before the turn settles / status changes.
         while let Ok(event) = rx.try_recv() {
-            self.handle_stream_event(id, &event, &mut final_text, &mut usage)
-                .await;
-            if let AgentStreamEvent::TurnFailed { error, .. } = &event {
-                if failed.is_none() {
-                    failed = Some(error.clone());
-                }
-            }
+            let outputs = coalescer.handle(id, event);
+            self.process_stream_outputs(
+                id,
+                outputs,
+                &mut final_text,
+                &mut final_message_id,
+                &mut usage,
+                &mut failed,
+                &mut canceled,
+            )
+            .await;
         }
+        let outputs = coalescer.flush(id);
+        self.process_stream_outputs(
+            id,
+            outputs,
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut canceled,
+        )
+        .await;
         // If the loop ended on channel close, the run task has finished;
         // collect its result now.
         if run_outcome.is_none() {
@@ -635,11 +690,40 @@ impl AgentsCore {
         })
     }
 
+    /// Record/publish coalescer outputs in order, tracking terminal
+    /// outcomes from the flushed stream (a turn-terminal event only
+    /// surfaces after the chunks buffered before it).
+    #[allow(clippy::too_many_arguments)]
+    async fn process_stream_outputs(
+        &self,
+        agent_id: &str,
+        outputs: Vec<AgentStreamEvent>,
+        final_text: &mut String,
+        final_message_id: &mut Option<String>,
+        usage: &mut Option<crate::provider::AgentUsage>,
+        failed: &mut Option<String>,
+        canceled: &mut bool,
+    ) {
+        for event in &outputs {
+            self.handle_stream_event(agent_id, event, final_text, final_message_id, usage)
+                .await;
+            if let AgentStreamEvent::TurnFailed { error, .. } = event {
+                if failed.is_none() {
+                    *failed = Some(error.clone());
+                }
+            }
+            if let AgentStreamEvent::TurnCanceled { .. } = event {
+                *canceled = true;
+            }
+        }
+    }
+
     async fn handle_stream_event(
         &self,
         agent_id: &str,
         event: &AgentStreamEvent,
         final_text: &mut String,
+        final_message_id: &mut Option<String>,
         usage: &mut Option<crate::provider::AgentUsage>,
     ) {
         match event {
@@ -648,9 +732,18 @@ impl AgentsCore {
                 // the raw event item carries seq 0, the stored row
                 // carries the assigned sequence.
                 self.append_timeline_item(agent_id, item.clone()).await;
-                if let TimelineKind::AssistantMessage { text, .. } = &item.kind {
-                    if final_text.is_empty() {
+                if let TimelineKind::AssistantMessage { message_id, text } = &item.kind {
+                    // Coalesced flushes of one message arrive as a leading
+                    // chunk plus collapsed remainders: append same-message
+                    // continuations so `final_text` is the whole message,
+                    // not just its leading edge. A later distinct message
+                    // does not replace the first, as before; the provider
+                    // run result still wins when it carries final text.
+                    if final_message_id.as_deref() == Some(message_id.as_str()) {
+                        final_text.push_str(text);
+                    } else if final_text.is_empty() {
                         *final_text = text.clone();
+                        *final_message_id = Some(message_id.clone());
                     }
                 }
             }

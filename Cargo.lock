@@ -20,6 +20,7 @@ dependencies = [
 name = "agents-core"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-activity",
  "agents-kernel-config",
  "agents-kernel-forge",
  "agents-kernel-fs",
