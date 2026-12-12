@@ -52,6 +52,69 @@ pub fn encode_uri_component(value: &str) -> String {
     out
 }
 
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// JS `decodeURIComponent`: strict percent-decoding — malformed `%`
+/// escapes or non-UTF-8 results are errors (`None`); `+` stays literal.
+/// The single canonical copy; per-crate hand-rolled decoders diverged
+/// (one form variant skipped decoding entirely when no `+` was present).
+pub fn decode_uri_component(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            out.push((hex_value(bytes[i + 1])? << 4) | hex_value(bytes[i + 2])?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `application/x-www-form-urlencoded` decoding as `URLSearchParams`
+/// does it: `+` is a space, invalid `%` escapes stay literal, and the
+/// result is lossy UTF-8. Distinct from strict `decode_uri_component`.
+pub fn decode_form_component_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len()
+                && hex_value(bytes[i + 1]).is_some()
+                && hex_value(bytes[i + 2]).is_some() =>
+            {
+                out.push(
+                    (hex_value(bytes[i + 1]).unwrap() << 4) | hex_value(bytes[i + 2]).unwrap(),
+                );
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// ECMAScript `String(number)`: shortest round-trip digits (Rust `{:e}`
 /// yields the same digits JS uses) re-rendered per the ECMAScript
 /// Number-to-String rules — decimal notation inside `[1e-6, 1e21)`,
@@ -139,7 +202,8 @@ pub fn js_value_to_string(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod trim_tests {
     use super::{
-        encode_uri_component, is_js_whitespace, js_number_to_string, js_trim, js_trim_end,
+        decode_form_component_lossy, decode_uri_component, encode_uri_component, is_js_whitespace,
+        js_number_to_string, js_trim, js_trim_end,
     };
 
     #[test]
@@ -167,6 +231,25 @@ mod trim_tests {
         assert_eq!(js_number_to_string(f64::NAN), "NaN");
         assert_eq!(js_number_to_string(f64::INFINITY), "Infinity");
         assert_eq!(js_number_to_string(f64::NEG_INFINITY), "-Infinity");
+    }
+
+    #[test]
+    fn decode_uri_component_is_strict() {
+        assert_eq!(decode_uri_component("a%20b%2Fc"), Some("a b/c".into()));
+        assert_eq!(decode_uri_component("a+b"), Some("a+b".into()));
+        assert_eq!(decode_uri_component("%C3%A9"), Some("é".into()));
+        assert_eq!(decode_uri_component("%zz"), None);
+        // `u8::from_str_radix` copies accepted a leading `+` here.
+        assert_eq!(decode_uri_component("%+1"), None);
+        assert_eq!(decode_uri_component("%2"), None);
+        assert_eq!(decode_uri_component("%FF"), None);
+    }
+
+    #[test]
+    fn decode_form_component_lossy_matches_urlsearchparams() {
+        assert_eq!(decode_form_component_lossy("a+b%20c"), "a b c");
+        assert_eq!(decode_form_component_lossy("%zz"), "%zz");
+        assert_eq!(decode_form_component_lossy("100%"), "100%");
     }
 
     #[test]
