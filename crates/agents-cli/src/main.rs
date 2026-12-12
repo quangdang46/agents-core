@@ -663,7 +663,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 };
                 if let Err(e) = manager
-                    .start_plugin(&directory, entry.permissions.as_deref())
+                    .start_plugin_with_settings(
+                        &directory,
+                        entry.permissions.as_deref(),
+                        entry.settings.clone(),
+                    )
                     .await
                 {
                     eprintln!("plugin '{id}' failed to start: {e}");

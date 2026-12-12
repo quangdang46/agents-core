@@ -710,7 +710,11 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
             }
         };
         match plugins
-            .start_plugin(&directory, entry.permissions.as_deref())
+            .start_plugin_with_settings(
+                &directory,
+                entry.permissions.as_deref(),
+                entry.settings.clone(),
+            )
             .await
         {
             Ok(info) => eprintln!(
