@@ -106,9 +106,12 @@ only talks to a forge host that is either a known cloud host or one the
 forge CLI is already authenticated to. Adapter probes must not make
 anonymous HTTP requests to remote-derived hosts, and adapters must not
 route credentials to an unauthenticated host. An explicit `host`
-in a forge RPC is refused until per-CLI host pinning is wired and
-proven: clients run the operator's CLI default login, and accepting
-a host they then ignore would silently operate on the wrong instance.
+in a forge RPC is accepted only for GitHub's cloud host
+(`github.com`), where `gh` pinning is wired (host-qualified
+`--repo HOST/owner/repo`, `api --hostname`); every other explicit
+host is refused until per-CLI pinning is wired and proven, since
+accepting a host the client then ignores would silently operate
+on the wrong instance. Omit `host` for the operator default.
 
 ### Web links: `forgeWeb`
 

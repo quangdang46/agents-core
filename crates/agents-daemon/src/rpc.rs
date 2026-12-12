@@ -1704,14 +1704,23 @@ async fn skills_rpc<F>(
     }
 }
 
-async fn forge_rpc<F>(out: &Out, request_id: Option<&str>, rpc_name: &str, operation: F)
-where
+async fn forge_rpc<F>(
+    out: &Out,
+    request_id: Option<&str>,
+    rpc_name: &str,
+    host: Option<String>,
+    operation: F,
+) where
     F: FnOnce(&agents_core::forge_github::GitHubClient) -> agents_core::Result<Value>
         + Send
         + 'static,
 {
     match tokio::task::spawn_blocking(move || {
-        operation(&agents_core::forge_github::GitHubClient::new())
+        let client = match &host {
+            Some(host) => agents_core::forge_github::GitHubClient::with_host(host),
+            None => agents_core::forge_github::GitHubClient::new(),
+        };
+        operation(&client)
     })
     .await
     {
@@ -2828,7 +2837,7 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            forge_rpc(out, request_id, "forge.github.pull_request", move |c| {
+            forge_rpc(out, request_id, "forge.github.pull_request", req_str(body, "host"), move |c| {
                 let pr = c.pull_request(&repo, number)?;
                 let checks = c.pull_request_checks(&repo, number).unwrap_or_default();
                 Ok(json!({
@@ -2859,6 +2868,7 @@ async fn dispatch_admitted(
                 out,
                 request_id,
                 "forge.github.pull_request.facts",
+                req_str(body, "host"),
                 move |c| Ok(json!({ "forgeSpecific": c.pull_request_facts(&repo, number)? })),
             )
             .await;
@@ -2900,6 +2910,7 @@ async fn dispatch_admitted(
                 out,
                 request_id,
                 "forge.github.pull_request.poll",
+                req_str(body, "host"),
                 move |c| {
                     let now_unix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -2925,9 +2936,13 @@ async fn dispatch_admitted(
                 return;
             };
             let text = req_str(body, "body").unwrap_or_default();
-            forge_rpc(out, request_id, "forge.github.issue.create", move |c| {
-                Ok(json!({ "url": c.create_issue(&repo, &title, &text)? }))
-            })
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.issue.create",
+                req_str(body, "host"),
+                move |c| Ok(json!({ "url": c.create_issue(&repo, &title, &text)? })),
+            )
             .await;
         }
         "forge.github.issue.close.request" => {
@@ -2947,10 +2962,16 @@ async fn dispatch_admitted(
                 return;
             };
             let comment = req_str(body, "comment");
-            forge_rpc(out, request_id, "forge.github.issue.close", move |c| {
-                c.close_issue(&repo, number, comment.as_deref())?;
-                Ok(json!({ "closed": true, "number": number }))
-            })
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.issue.close",
+                req_str(body, "host"),
+                move |c| {
+                    c.close_issue(&repo, number, comment.as_deref())?;
+                    Ok(json!({ "closed": true, "number": number }))
+                },
+            )
             .await;
         }
         "forge.github.pull_request.merge.request" => {
@@ -2976,6 +2997,7 @@ async fn dispatch_admitted(
                 out,
                 request_id,
                 "forge.github.pull_request.merge",
+                req_str(body, "host"),
                 move |c| {
                     c.merge_pull_request(&repo, number, &method, delete_branch)?;
                     Ok(json!({ "merged": true, "number": number }))
@@ -3005,6 +3027,7 @@ async fn dispatch_admitted(
                 out,
                 request_id,
                 "forge.github.pull_request.checkout",
+                req_str(body, "host"),
                 move |c| {
                     c.checkout_pull_request(&repo, number, std::path::Path::new(&cwd))?;
                     Ok(json!({ "checkedOut": true, "number": number, "cwd": cwd }))
