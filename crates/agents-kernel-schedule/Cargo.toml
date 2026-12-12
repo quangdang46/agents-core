@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Schedule kernel helpers: cadence conversion and cron expression parsing (split from paseo-core-protocol, issue #4)"
+description = "Schedule kernel helpers: cadence conversion, cron expression parsing, next-run computation (split from paseo-core-protocol, issue #4)"
 
 [lib]
 name = "agents_kernel_schedule"
 path = "src/lib.rs"
 
 [dependencies]
+agents-kernel-js = { path = "../agents-kernel-js" }

@@ -122,7 +122,7 @@ pub mod repository_directory;
 pub mod resolve_workspace_id;
 pub mod runtime_mcp_config;
 pub mod scan_slice;
-pub mod schedule_cron;
+pub use agents_kernel_schedule::schedule_cron;
 pub mod send_while_running_stuck_test_utils;
 pub mod sequence_state;
 pub mod server_path_utils;

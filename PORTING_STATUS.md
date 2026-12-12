@@ -141,9 +141,10 @@ Schedule leaf split next into `crates/agents-kernel-schedule`
 (`cadence`, `cron_expression`; pure renames, no dependencies).
 JS semantics leaf split next into `crates/agents-kernel-js`
 (`js_text` from the store kernel, `js_date` from the protocol
-kernel; pure renames, only `serde_json`), so `schedule_cron` can
-move into the schedule crate without pulling in the SQLite store.
-Remaining domains split one at a time.
+kernel; pure renames, only `serde_json`). `schedule_cron` then
+moved into `crates/agents-kernel-schedule` (depends only on the JS
+leaf), completing the schedule domain. Remaining domains split
+one at a time.
 
 ## Forge GitHub writes
 
