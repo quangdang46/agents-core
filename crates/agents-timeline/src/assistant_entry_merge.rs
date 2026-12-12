@@ -3,11 +3,10 @@
 //!
 //! The TS function folds a later assistant-message chunk into the projected
 //! entry it continues: the chunk texts concatenate, the source seq coverage
-//! merges, and the entry is marked collapsed as `"assistant_merge"`. It is the
-//! smallest exported pure leaf of the projection not yet ported — the
-//! surrounding machinery (`mergeAssistantChunks` scanning user rows mid-stream,
-//! `assistantContinuationIndex`, the stateful `TimelineProjection` class) stays
-//! in TS.
+//! merges, and the entry is marked collapsed as `"assistant_merge"`. The
+//! surrounding machinery (`mergeAssistantChunks`,
+//! `assistantContinuationIndex`, the stateful `TimelineProjection` class)
+//! is ported in `timeline_projection.rs`.
 //!
 //! Entries are modeled as opaque JSON values, matching `source_row.rs` and
 //! `tool_call_merge.rs`: the `TimelineProjectionEntry` / `AgentTimelineItem`
