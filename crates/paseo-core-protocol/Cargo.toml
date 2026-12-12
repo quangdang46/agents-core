@@ -14,6 +14,7 @@ agents-kernel-tasks = { path = "../agents-kernel-tasks" }
 agents-kernel-schedule = { path = "../agents-kernel-schedule" }
 agents-kernel-js = { path = "../agents-kernel-js" }
 agents-kernel-tools = { path = "../agents-kernel-tools" }
+agents-kernel-plugin = { path = "../agents-kernel-plugin" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

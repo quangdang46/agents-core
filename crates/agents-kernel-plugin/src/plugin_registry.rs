@@ -1,10 +1,10 @@
 //! Pure helpers from `packages/protocol/src/plugin-registry.ts`.
 //! Schemas/types stay TS-owned.
 
-use crate::git_remote::{
+use agents_kernel_forge::git_remote::{
     is_git_hub_host, parse_git_hub_remote_identity, parse_git_remote_location,
 };
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_PLUGIN_REGISTRY_URL: &str = "https://plugins.paseo.sh";

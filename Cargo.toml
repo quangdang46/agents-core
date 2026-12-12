@@ -17,6 +17,7 @@ members = [
     "crates/agents-kernel-schedule",
     "crates/agents-kernel-js",
     "crates/agents-kernel-tools",
+    "crates/agents-kernel-plugin",
     "crates/paseo-core-protocol",
 ]
 
@@ -36,6 +37,7 @@ agents-kernel-tasks = { path = "crates/agents-kernel-tasks" }
 agents-kernel-schedule = { path = "crates/agents-kernel-schedule" }
 agents-kernel-js = { path = "crates/agents-kernel-js" }
 agents-kernel-tools = { path = "crates/agents-kernel-tools" }
+agents-kernel-plugin = { path = "crates/agents-kernel-plugin" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
