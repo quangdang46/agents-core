@@ -1,11 +1,11 @@
 //! Port of `packages/server/src/server/agent/provider-history-timestamps.ts`.
 //!
 //! String inputs keep the trimmed string when `Date.parse` accepts it
-//! (see [`crate::js_date`] for the ISO-subset grammar). Numeric inputs are
+//! (see [`agents_kernel_js::js_date`] for the ISO-subset grammar). Numeric inputs are
 //! seconds at or below 1e12 and milliseconds above it.
 
-use crate::js_date::{js_date_parse, js_date_to_iso};
-use crate::js_text::js_trim;
+use agents_kernel_js::js_date::{js_date_parse, js_date_to_iso};
+use agents_kernel_js::js_text::js_trim;
 
 /// `normalizeProviderReplayTimestamp` over a JSON input (string | number |
 /// anything else).

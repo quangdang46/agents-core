@@ -20,6 +20,7 @@ members = [
     "crates/agents-kernel-plugin",
     "crates/agents-kernel-cli",
     "crates/agents-kernel-hub",
+    "crates/agents-kernel-provider",
     "crates/paseo-core-protocol",
 ]
 
@@ -42,6 +43,7 @@ agents-kernel-tools = { path = "crates/agents-kernel-tools" }
 agents-kernel-plugin = { path = "crates/agents-kernel-plugin" }
 agents-kernel-cli = { path = "crates/agents-kernel-cli" }
 agents-kernel-hub = { path = "crates/agents-kernel-hub" }
+agents-kernel-provider = { path = "crates/agents-kernel-provider" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
