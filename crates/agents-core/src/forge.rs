@@ -54,16 +54,32 @@ pub fn normalize_host(host: &str) -> String {
     agents_forge::git_remote::normalize_host(host)
 }
 
+/// One row per forge: (forge id, manifest cloud hosts, explicit-host
+/// trust-gate hosts). The two host lists differ on purpose and must
+/// not be merged: the manifest list (forge-manifest.ts) drives
+/// host->forge recognition (`codeberg` is its own forge id there,
+/// `gitea` has no manifest cloud host), while the trust gate is the
+/// set an untrusted caller may name explicitly for a forge RPC
+/// (`gitea` RPCs serve both codeberg.org and gitea.com). The third
+/// table, `agents_forge::git_remote::forge_cloud_hosts`, is the
+/// contract-tested remote-parsing view (adds `ssh.github.com`,
+/// splits gitea/codeberg) and stays separate.
+const FORGE_HOST_TABLE: &[(&str, &[&str], &[&str])] = &[
+    ("github", &["github.com"], &["github.com"]),
+    ("gitlab", &["gitlab.com"], &["gitlab.com"]),
+    ("codeberg", &["codeberg.org"], &[]),
+    ("gitea", &[], &["codeberg.org", "gitea.com"]),
+];
+
 /// Cloud hosts a forge is known by, from the forge manifest
 /// (`packages/protocol/src/forge-manifest.ts`). Forges with no cloud hosts
 /// (Forgejo) are recognized only by runtime probe.
 pub fn cloud_hosts_for(forge_id: &str) -> &'static [&'static str] {
-    match forge_id {
-        "github" => &["github.com"],
-        "gitlab" => &["gitlab.com"],
-        "codeberg" => &["codeberg.org"],
-        _ => &[],
-    }
+    FORGE_HOST_TABLE
+        .iter()
+        .find(|(id, _, _)| *id == forge_id)
+        .map(|(_, manifest, _)| *manifest)
+        .unwrap_or(&[])
 }
 
 /// Validate a forge repository path from an untrusted caller.
@@ -109,12 +125,11 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
 /// rather than routed unauthenticated.
 pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
     let normalized = normalize_host(host);
-    let cloud: &[&str] = match forge_id {
-        "github" => &["github.com"],
-        "gitlab" => &["gitlab.com"],
-        "gitea" => &["codeberg.org", "gitea.com"],
-        _ => &[],
-    };
+    let cloud: &[&str] = FORGE_HOST_TABLE
+        .iter()
+        .find(|(id, _, _)| *id == forge_id)
+        .map(|(_, _, trust)| *trust)
+        .unwrap_or(&[]);
     if cloud.iter().any(|h| normalize_host(h) == normalized) {
         Ok(())
     } else {
@@ -405,5 +420,12 @@ mod tests {
         assert!(validate_forge_host("gitea", "codeberg.org").is_ok());
         assert!(validate_forge_host("github", "evil.example").is_err());
         assert!(validate_forge_host("github", "169.254.169.254").is_err());
+        // Pin the manifest/trust-gate divergence: recognition and
+        // explicit-host trust are different sets (see FORGE_HOST_TABLE).
+        assert_eq!(cloud_hosts_for("gitea"), &[] as &[&str]);
+        assert_eq!(cloud_hosts_for("codeberg"), &["codeberg.org"]);
+        assert!(validate_forge_host("gitea", "gitea.com").is_ok());
+        assert!(validate_forge_host("codeberg", "codeberg.org").is_err());
+        assert!(validate_forge_host("github", "ssh.github.com").is_err());
     }
 }
