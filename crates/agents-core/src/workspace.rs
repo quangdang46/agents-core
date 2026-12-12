@@ -264,8 +264,15 @@ fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &PathBuf) -> Res
 // ---------------------------------------------------------------------------
 
 /// Parsed git remote: `git@github.com:owner/repo.git` or an https URL.
-/// Port of `git_remote` (`crates/paseo-core-protocol/src/git_remote.rs`
-/// and `packages/server/src/server/workspace-git-metadata.ts`).
+///
+/// Converged onto the contract-tested kernel parser
+/// (`agents-kernel-forge::git_remote`); this wrapper only splits the
+/// normalized remote path into owner/repo. Kernel semantics win over
+/// the old local copy: any scp user (not just `git@`), explicit
+/// ports are parsed instead of leaking into the host, hosts are
+/// normalized, and malformed remotes the old copy accepted (extra
+/// path segments still yield owner + first repo segment, matching
+/// the kernel path normalization) follow the kernel contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitRemote {
     pub host: String,
@@ -274,76 +281,33 @@ pub struct GitRemote {
 }
 
 pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
-    let url = url.trim().trim_end_matches(".git");
-    // scp-like: git@github.com:owner/repo
-    if let Some(rest) = url.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        let (owner, repo) = path.split_once('/')?;
-        if owner.is_empty() || repo.is_empty() {
-            return None;
-        }
-        return Some(GitRemote {
-            host: host.to_string(),
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-        });
-    }
-    // https://host/owner/repo (or ssh://git@host/owner/repo)
-    let without_scheme = url.split("://").nth(1).unwrap_or(url);
-    let without_user = without_scheme
-        .split('@')
-        .next_back()
-        .unwrap_or(without_scheme);
-    let mut parts = without_user.split('/');
-    let host = parts.next()?;
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if host.is_empty() || owner.is_empty() || repo.is_empty() {
+    let location = agents_kernel_forge::git_remote::parse_git_remote_location(url)?;
+    let path = location.path.trim_matches('/');
+    let (owner, repo) = path.split_once('/')?;
+    let repo = repo.split('/').next()?;
+    if owner.is_empty() || repo.is_empty() {
         return None;
     }
     Some(GitRemote {
-        host: host.to_string(),
+        host: location.host,
         owner: owner.to_string(),
         repo: repo.to_string(),
     })
 }
 
-/// Validate a git branch slug. Port of `branch_slug` validation.
+/// Validate a git branch slug. Converged onto the kernel
+/// `validate_branch_slug`: lowercase letters, digits, hyphens and
+/// slashes only (uppercase, underscores and dots are invalid), no
+/// leading/trailing or consecutive hyphens, max 100 characters.
 pub fn is_valid_branch_slug(slug: &str) -> bool {
-    if slug.is_empty() || slug.len() > 100 {
-        return false;
-    }
-    if slug.starts_with(['-', '.', '/']) || slug.ends_with(['.', '/', '-']) {
-        return false;
-    }
-    if slug.contains("..") || slug.contains("//") || slug.contains("@{") {
-        return false;
-    }
-    slug.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+    agents_kernel_forge::branch_slug::validate_branch_slug(slug).valid
 }
 
-/// Slugify free text into a branch-safe slug (lowercase, `-` separators).
+/// Slugify free text into a branch-safe slug. Converged onto the
+/// kernel `slugify`: 50-char limit (the old local copy used 100),
+/// truncating at the last hyphen past the halfway point.
 pub fn slugify_branch(text: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = true; // trims leading separators
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out.truncate(100);
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    agents_kernel_forge::branch_slug::slugify(text)
 }
 
 #[cfg(test)]
@@ -370,6 +334,21 @@ mod tests {
         );
         assert_eq!(parse_git_remote("not-a-remote"), None);
         assert_eq!(parse_git_remote("https://github.com/only-owner"), None);
+        // Kernel semantics: explicit ssh port does not leak into the
+        // host, and any scp user is accepted, not just `git@`.
+        assert_eq!(
+            parse_git_remote("ssh://git@github.com:2222/quangdang46/agents-core.git"),
+            Some(GitRemote {
+                host: "github.com".into(),
+                owner: "quangdang46".into(),
+                repo: "agents-core".into(),
+            })
+        );
+        assert_eq!(
+            parse_git_remote("deploy@git.example.com:team/app.git")
+                .map(|r| (r.host, r.owner, r.repo)),
+            Some(("git.example.com".into(), "team".into(), "app".into()))
+        );
     }
 
     #[test]
@@ -385,6 +364,15 @@ mod tests {
             "fix-the-failing-test"
         );
         assert_eq!(slugify_branch("  spaced   out  "), "spaced-out");
+        // Kernel semantics: uppercase/underscore/dot invalid,
+        // consecutive hyphens invalid, slugify caps at 50 chars.
+        assert!(!is_valid_branch_slug("Feature/Add_Login"));
+        assert!(!is_valid_branch_slug("fix--1"));
+        let long = slugify_branch(
+            "a very long branch name that keeps going well past fifty characters for sure",
+        );
+        assert!(long.len() <= 50, "slug too long: {long}");
+        assert!(is_valid_branch_slug(&long));
     }
 
     #[test]

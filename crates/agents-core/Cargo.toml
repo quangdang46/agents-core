@@ -18,6 +18,7 @@ sqlite = ["dep:agents-store"]
 agents-store = { path = "../agents-store", optional = true }
 agents-kernel-fs = { path = "../agents-kernel-fs" }
 agents-kernel-host.workspace = true
+agents-kernel-forge.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
