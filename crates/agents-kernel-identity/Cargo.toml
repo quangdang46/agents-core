@@ -1,0 +1,17 @@
+[package]
+name = "agents-kernel-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Project/workspace identity kernel helpers: project key, repository directory, resolve workspace id (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_kernel_identity"
+path = "src/lib.rs"
+
+[dependencies]
+agents-kernel-forge = { path = "../agents-kernel-forge" }
+agents-kernel-git = { path = "../agents-kernel-git" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

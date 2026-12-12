@@ -189,6 +189,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-identity"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-forge",
+ "agents-kernel-git",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-js"
 version = "0.1.0"
 dependencies = [
@@ -974,6 +984,7 @@ dependencies = [
  "agents-kernel-highlight",
  "agents-kernel-host",
  "agents-kernel-hub",
+ "agents-kernel-identity",
  "agents-kernel-js",
  "agents-kernel-media",
  "agents-kernel-plugin",

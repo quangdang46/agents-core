@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 fn resolve(cwd: &str, p: &str) -> String {
-    crate::git_rev_parse_path::posix_resolve(cwd, p)
+    agents_kernel_git::git_rev_parse_path::posix_resolve(cwd, p)
 }
 
 fn archived_at(workspace: &Value) -> bool {

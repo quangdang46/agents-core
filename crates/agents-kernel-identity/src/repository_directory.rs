@@ -7,7 +7,7 @@
 /// `resolveRepositoryDirectory`.
 pub fn resolve_repository_directory(cwd: &str, is_instance: bool) -> String {
     if is_instance {
-        crate::git_rev_parse_path::posix_resolve(cwd, "")
+        agents_kernel_git::git_rev_parse_path::posix_resolve(cwd, "")
     } else {
         cwd.to_string()
     }
