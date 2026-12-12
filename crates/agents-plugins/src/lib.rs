@@ -32,7 +32,9 @@
 //!
 //! The old TypeScript plugin API is deliberately incompatible.
 
-use agents_core::plugins::{validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME};
+use agents_core::plugins::{
+    is_valid_plugin_id, validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -301,17 +303,6 @@ impl PluginSettingsStore {
     }
 }
 
-fn valid_plugin_id(plugin_id: &str) -> bool {
-    !plugin_id.is_empty()
-        && plugin_id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && plugin_id
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase())
-}
-
 fn install_error(plugin_id: &str, message: String) -> PluginError {
     PluginError::Io {
         plugin: plugin_id.to_string(),
@@ -422,7 +413,7 @@ fn install_git_plugin(
     plugin_id: &str,
     entry: &agents_core::PluginSourceConfig,
 ) -> Result<PathBuf> {
-    if !valid_plugin_id(plugin_id) {
+    if !is_valid_plugin_id(plugin_id) {
         return Err(install_error(
             plugin_id,
             format!("invalid plugin id '{plugin_id}' for git install"),

@@ -249,7 +249,6 @@ version = "0.1.0"
 dependencies = [
  "agents-kernel-js",
  "agents-kernel-tools",
- "serde",
  "serde_json",
 ]
 
