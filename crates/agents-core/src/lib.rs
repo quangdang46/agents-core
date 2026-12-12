@@ -72,4 +72,4 @@ pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
 
-pub use hosts::{load_or_create_server_id, HostRegistry, HostTarget, HostView};
+pub use hosts::{load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView};

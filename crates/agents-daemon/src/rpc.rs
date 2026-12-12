@@ -168,6 +168,7 @@ pub struct RpcContext {
     pub plugins: Arc<agents_plugins::PluginManager>,
     pub skills: Arc<agents_core::SkillsController>,
     pub hosts: Arc<agents_core::HostRegistry>,
+    pub host_links: Arc<crate::host_link::HostLinkManager>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -1629,6 +1630,7 @@ async fn dispatch_admitted(
                 kind: req_str(body, "kind").unwrap_or_else(|| "direct".to_string()),
                 url,
                 credential: req_str(body, "credential"),
+                auth_kind: req_str(body, "authKind"),
             };
             match ctx.hosts.add(
                 &producer,
@@ -1690,6 +1692,60 @@ async fn dispatch_admitted(
                     ),
                 ),
                 Err(e) => err(out, request_id, "host_error", &e.to_string()),
+            }
+        }
+        "host.probe.request" => {
+            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+                return;
+            }
+            let Some(registration_id) = req_str(body, "registrationId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "host.probe requires 'registrationId'",
+                );
+                return;
+            };
+            match ctx.host_links.probe(&registration_id).await {
+                Ok(payload) => send(out, rpc_response("host.probe", request_id, payload)),
+                Err(e) => err(out, request_id, "host_error", &e),
+            }
+        }
+        "host.call.request" => {
+            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+                return;
+            }
+            let (Some(registration_id), Some(rpc)) =
+                (req_str(body, "registrationId"), req_str(body, "rpc"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "host.call requires 'registrationId' and 'rpc'",
+                );
+                return;
+            };
+            let params = body.get("params").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .host_links
+                .call(&registration_id, &rpc, params, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "host.call",
+                        request_id,
+                        json!({ "registrationId": registration_id, "rpc": rpc, "result": result }),
+                    ),
+                ),
+                Err(e) if e.starts_with("permission_denied") => {
+                    err(out, request_id, "permission_denied", &e)
+                }
+                Err(e) => err(out, request_id, "host_error", &e),
             }
         }
         "plugin.list.request" => {

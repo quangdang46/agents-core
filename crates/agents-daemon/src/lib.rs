@@ -10,6 +10,7 @@
 //! `docs/permissions.md` for the model.
 
 pub mod auth;
+pub mod host_link;
 pub mod protocol;
 pub mod rpc;
 pub mod server;
