@@ -640,3 +640,46 @@ keep/delete, Discord link for templates, protocol fmt
 exclusion permanence, dead public wrappers in agents-core,
 plugin registry protocol/hosting, relay/hub hosting,
 GitLab/Gitea polling shape, contributed-provider lifecycle.
+
+## Converge batch (timeline purity, dead code, host tables)
+
+Verified at `f0a6f9b`: `cargo test --workspace --offline`
+**708 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+This batch: stale slice/TS-era comments and docs corrected
+(host registry/link/multiplexing landed, hub doc row, full CLI
+surface, agents-store workspace fields); the SQLite backends
+(`queue_store`, `timeline_backend`) moved from `agents-timeline`
+into `agents-store` (bundled rusqlite follows), so
+`agents-timeline` is pure and `agents-core
+--no-default-features` no longer pulls SQLite transitively
+through `agents-activity` (verified with `cargo tree`, contract
+tests unchanged via the protocol shim re-exporting from
+`agents-store`); seven dead napi-seam helpers with zero callers
+deleted (recorded in `CLEANUP.md`); strict base64url decode
+converged into `agents-text` (pagination cursor and
+connection-offer copies deleted, alphabet strictness pinned per
+caller); forge manifest vs trust-gate host sets unified into one
+table in `agents-core::forge` with the divergence pinned by
+tests (the contract remote-parsing table in `agents-forge`
+stays separate on purpose); explicit forge `host` in RPCs now
+fails closed until per-CLI pinning is wired and proven, instead
+of validating then ignoring it.
+Expected after this batch merges: **709 passed, 0 failed,
+2 ignored** (one new strict-base64url test; no test deleted or
+weakened — forge host assertions tightened to the fail-closed
+behavior).
+
+Still deferred: TLS client for `wss://` (dependency + CA/self-
+signed decision), explicit forge host pinning, OpenCode prompt
+transport (needs real-CLI proof), wildcard git
+filter/textconv/merge-driver residual in untrusted repos,
+macOS/Windows native file inventory, provider-switch executor.
+Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
+keep/delete, Discord link, protocol fmt exclusion permanence,
+dead public wrappers in agents-core, plugin registry
+protocol/hosting, relay/hub hosting, GitLab/Gitea polling
+shape, contributed-provider lifecycle, authenticated provider
+proof (issue #1).
