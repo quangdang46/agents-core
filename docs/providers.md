@@ -45,8 +45,14 @@ resumed after the runtime is closed or the daemon restarts.
 Rules that hold for every adapter:
 
 - **Stream, don't batch.** Emit timeline events as the provider produces
-  them; the core coalesces. An adapter that buffers a whole turn makes
-  the agent look hung.
+  them. An adapter that buffers a whole turn makes the agent look hung.
+  The core currently forwards stream events uncoalesced; the
+  contract-tested kernel coalescer (`agents-kernel-activity`) is not yet
+  wired into the live path. Wiring it is a separate slice: it needs an
+  item-shape adapter (core timeline rows use `message_id`/`call_id`, the
+  coalescer reads the TS `messageId`/`callId`), a timer host for the
+  trailing window, and ordering rules against non-timeline events and
+  turn-terminal flushes.
 - **Interrupt means stop.** `interrupt` cancels the provider-side
   request, not just local waiting. A provider that keeps running after
   the core reports the turn stopped will corrupt the next turn.
