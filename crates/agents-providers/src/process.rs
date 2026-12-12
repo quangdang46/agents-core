@@ -116,25 +116,7 @@ pub fn strip_child_secret_env(cmd: &mut Command) {
     }
 }
 
-/// Spawn, retrying briefly on ETXTBSY ("Text file busy", os error 26).
-/// A just-written executable (provider update, test mock) can be held
-/// open for writing by an inherited fd in a sibling process; the file
-/// becomes exec-able once that fd closes. Bounded: 50 x 10ms.
-pub async fn spawn_retrying_etxtbsy(
-    mut build: impl FnMut() -> Command,
-) -> std::io::Result<tokio::process::Child> {
-    let mut attempt = 0;
-    loop {
-        match build().spawn() {
-            Ok(child) => return Ok(child),
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 50 => {
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
+pub use agents_core::subprocess::spawn_retrying_etxtbsy;
 
 /// Spawn a provider CLI in one-shot mode, piping the prompt on stdin and
 /// streaming stdout lines to `on_line`. Returns the process exit status.

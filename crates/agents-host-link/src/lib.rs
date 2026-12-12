@@ -281,28 +281,32 @@ impl HostLinkManager {
                 let daemon_port = target["daemonPort"].as_i64().unwrap_or(6767);
                 let args = agents_host::ssh_transport::build_ssh_tunnel_args(&target)
                     .map_err(ConnectError::Fatal)?;
-                let mut command = tokio::process::Command::new(&self.ssh_program);
-                command.args(&args);
-                // The ssh child (and any ProxyCommand it runs) must
-                // not inherit daemon/operator secrets.
-                for key in agents_core::SECRET_ENV_KEYS {
-                    command.env_remove(key);
-                }
-                for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
-                    command.env_remove(key);
-                }
-                let mut child = command
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| {
-                        ConnectError::Fatal(format!(
-                            "failed to spawn ssh transport '{}': {e}",
-                            self.ssh_program
-                        ))
-                    })?;
+                let ssh_program = self.ssh_program.clone();
+                let mut child = agents_core::subprocess::spawn_retrying_etxtbsy(|| {
+                    let mut command = tokio::process::Command::new(&ssh_program);
+                    command.args(&args);
+                    // The ssh child (and any ProxyCommand it runs) must
+                    // not inherit daemon/operator secrets.
+                    for key in agents_core::SECRET_ENV_KEYS {
+                        command.env_remove(key);
+                    }
+                    for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
+                        command.env_remove(key);
+                    }
+                    command
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true);
+                    command
+                })
+                .await
+                .map_err(|e| {
+                    ConnectError::Fatal(format!(
+                        "failed to spawn ssh transport '{}': {e}",
+                        self.ssh_program
+                    ))
+                })?;
                 let stdout = child.stdout.take().expect("ssh stdout piped");
                 let stdin = child.stdin.take().expect("ssh stdin piped");
                 let stream = tokio::io::join(stdout, stdin);
@@ -1126,17 +1130,21 @@ pump(sock, sys.stdout.buffer)
         // The program field is a single argv[0]; wrap the fake in
         // an executable script so no shell interpolation is involved
         // in the production spawn path.
+        // Write-temp-then-rename so the exec path is never open for
+        // writing (ETXTBSY) when parallel tests fork.
         let wrapper = home.path().join("fake-ssh");
+        let wrapper_tmp = home.path().join("fake-ssh.tmp");
         std::fs::write(
-            &wrapper,
+            &wrapper_tmp,
             format!("#!/bin/sh\nexec python3 {} \"$@\"\n", script_path.display()),
         )
         .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&wrapper_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
         let links = HostLinkManager::with_policy(registry, "self-server".to_string(), policy)
             .with_ssh_program(wrapper.display().to_string());
         std::env::set_var("PASEO_PASSWORD", "should-not-leak");

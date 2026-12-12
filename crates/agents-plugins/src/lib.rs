@@ -753,32 +753,44 @@ impl PluginManager {
 
     async fn spawn_and_initialize(&self, process: &Arc<PluginProcess>) -> Result<()> {
         let command = process.manifest.command.clone().unwrap_or_default();
-        let mut cmd = Command::new(resolve_program(&process.directory, &command[0]));
-        cmd.args(&command[1..])
-            .current_dir(&process.directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear();
-        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
-            if let Ok(v) = std::env::var(key) {
-                if !agents_core::SECRET_ENV_KEYS.contains(&key) {
-                    cmd.env(key, v);
+        // A just-installed plugin executable can hit ETXTBSY; retry
+        // briefly via the shared spawner (command rebuilt per attempt).
+        let directory = process.directory.clone();
+        let plugin_id = process.id.clone();
+        let manifest_env = process.manifest.env.clone();
+        let core_home = self.core_home.clone();
+        let program = resolve_program(&directory, &command[0]);
+        let args: Vec<String> = command[1..].to_vec();
+        let mut child = agents_core::subprocess::spawn_retrying_etxtbsy(|| {
+            let mut cmd = Command::new(&program);
+            cmd.args(&args)
+                .current_dir(&directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .env_clear();
+            for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
+                if let Ok(v) = std::env::var(key) {
+                    if !agents_core::SECRET_ENV_KEYS.contains(&key) {
+                        cmd.env(key, v);
+                    }
                 }
             }
-        }
-        if let Some(env) = &process.manifest.env {
-            for (k, v) in env {
-                cmd.env(k, v);
+            if let Some(env) = &manifest_env {
+                for (k, v) in env {
+                    cmd.env(k, v);
+                }
             }
-        }
-        cmd.env("AGENTS_PLUGIN_ID", &process.id);
-        cmd.env("AGENTS_PLUGIN_DIRECTORY", &process.directory);
-        if let Some(home) = &self.core_home {
-            cmd.env("AGENTS_CORE_HOME", home);
-        }
-        let mut child = cmd.spawn().map_err(|e| PluginError::Io {
+            cmd.env("AGENTS_PLUGIN_ID", &plugin_id);
+            cmd.env("AGENTS_PLUGIN_DIRECTORY", &directory);
+            if let Some(home) = &core_home {
+                cmd.env("AGENTS_CORE_HOME", home);
+            }
+            cmd
+        })
+        .await
+        .map_err(|e| PluginError::Io {
             plugin: process.id.clone(),
             message: format!("spawn '{}': {e}", command[0]),
         })?;

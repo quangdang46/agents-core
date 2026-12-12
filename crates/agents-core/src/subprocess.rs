@@ -14,6 +14,28 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+/// Spawn a tokio child, retrying briefly on ETXTBSY ("Text file
+/// busy", os error 26). A just-written executable (provider update,
+/// freshly installed plugin, test mock) can be held open for writing
+/// by an inherited fd in a sibling process; the file becomes
+/// exec-able once that fd closes. Bounded: 50 x 10ms. The command is
+/// rebuilt per attempt because a failed spawn consumes it.
+pub async fn spawn_retrying_etxtbsy(
+    mut build: impl FnMut() -> tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match build().spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 50 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct BoundedCommand {
     pub program: String,
     pub args: Vec<String>,
