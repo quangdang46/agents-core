@@ -12,8 +12,12 @@
 //! (they stay in error until the registration changes). A keepalive
 //! ping runs on the physical link; a link with no inbound frame
 //! inside the keepalive timeout is dropped, pending calls fail with
-//! outcome unknown, and the next call reconnects. Multiplexed
-//! virtual sessions, SSH, and relay are later slices.
+//! outcome unknown, and the next call reconnects. SSH targets spawn
+//! a fresh OpenSSH process per physical link (`ssh -W` stdio
+//! forwarding to the destination daemon port, argv built by the
+//! contract-tested kernel helpers; BatchMode, so no password prompt
+//! can hang the link) and run the same WebSocket hello over the
+//! pipe. Multiplexed virtual sessions and relay are later slices.
 //!
 //! This manager lives in its own crate below the daemon so both the
 //! daemon RPC layer and the MCP adapter (`serverId` routing) share
@@ -105,6 +109,15 @@ struct Link {
     server_id: String,
     permissions: Vec<String>,
     alive: Mutex<bool>,
+    /// SSH transport process for `ssh` targets; killed when the
+    /// link dies so no orphan tunnel outlives its registration.
+    transport_child: Arc<Mutex<Option<tokio::process::Child>>>,
+}
+
+async fn kill_transport(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
+    if let Some(mut child) = child.lock().await.take() {
+        let _ = child.kill().await;
+    }
 }
 
 pub struct HostLinkManager {
@@ -115,6 +128,9 @@ pub struct HostLinkManager {
     /// a single physical link instead of racing duplicate connects.
     connect_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     policy: ReconnectPolicy,
+    /// OpenSSH program for `ssh` targets. A field (not a shell
+    /// string) so tests can substitute a fake transport process.
+    ssh_program: String,
 }
 
 impl HostLinkManager {
@@ -133,7 +149,13 @@ impl HostLinkManager {
             links: Mutex::new(HashMap::new()),
             connect_gates: Mutex::new(HashMap::new()),
             policy,
+            ssh_program: "ssh".to_string(),
         }
+    }
+
+    pub fn with_ssh_program(mut self, program: impl Into<String>) -> Self {
+        self.ssh_program = program.into();
+        self
     }
 
     async fn connect(&self, registration: &HostRegistration) -> Result<Arc<Link>, ConnectError> {
@@ -143,13 +165,100 @@ impl HostLinkManager {
                 registration.source_key
             )));
         }
-        let (ws, _) = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(&registration.target.url),
-        )
-        .await
-        .map_err(|_| ConnectError::Retryable("host connect timed out".to_string()))?
-        .map_err(|e| ConnectError::Retryable(format!("host connect failed: {e}")))?;
+        match registration.target.kind.as_str() {
+            "direct" => {
+                let (ws, _) = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    tokio_tungstenite::connect_async(&registration.target.url),
+                )
+                .await
+                .map_err(|_| ConnectError::Retryable("host connect timed out".to_string()))?
+                .map_err(|e| ConnectError::Retryable(format!("host connect failed: {e}")))?;
+                self.finish_connect(registration, ws, None).await
+            }
+            "ssh" => {
+                // Kernel contract: parse the URI, build the OpenSSH
+                // argv (`-W 127.0.0.1:<daemonPort>`, BatchMode).
+                // A fresh SSH process per physical link; it reaches
+                // an already running daemon, never starts one.
+                let target = agents_kernel_host::ssh_transport::parse_ssh_transport_uri(
+                    &registration.target.url,
+                )
+                .map_err(ConnectError::Fatal)?;
+                let daemon_port = target["daemonPort"].as_i64().unwrap_or(6767);
+                let args = agents_kernel_host::ssh_transport::build_ssh_tunnel_args(&target)
+                    .map_err(ConnectError::Fatal)?;
+                let mut child = tokio::process::Command::new(&self.ssh_program)
+                    .args(&args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| {
+                        ConnectError::Fatal(format!(
+                            "failed to spawn ssh transport '{}': {e}",
+                            self.ssh_program
+                        ))
+                    })?;
+                let stdout = child.stdout.take().expect("ssh stdout piped");
+                let stdin = child.stdin.take().expect("ssh stdin piped");
+                let stream = tokio::io::join(stdout, stdin);
+                let child = Arc::new(Mutex::new(Some(child)));
+                let ws = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    tokio_tungstenite::client_async(
+                        format!("ws://127.0.0.1:{daemon_port}/"),
+                        stream,
+                    ),
+                )
+                .await
+                .map_err(|_| ConnectError::Retryable("host ssh connect timed out".to_string()))
+                .and_then(|result| {
+                    result.map_err(|e| {
+                        ConnectError::Retryable(format!("host ssh connect failed: {e}"))
+                    })
+                });
+                match ws {
+                    Ok((ws, _)) => self.finish_connect(registration, ws, Some(child)).await,
+                    Err(error) => {
+                        // An ssh process that already exited (auth
+                        // failure under BatchMode, unknown host key)
+                        // will not succeed on retry; surface it as
+                        // fatal instead of burning the backoff budget.
+                        let exited = {
+                            let mut guard = child.lock().await;
+                            match guard.as_mut() {
+                                Some(c) => c.try_wait().ok().flatten(),
+                                None => None,
+                            }
+                        };
+                        kill_transport(&child).await;
+                        match exited {
+                            Some(status) => Err(ConnectError::Fatal(format!(
+                                "ssh transport exited before hello: {status}"
+                            ))),
+                            None => Err(error),
+                        }
+                    }
+                }
+            }
+            other => Err(ConnectError::Fatal(format!(
+                "host target kind '{other}' is not supported yet"
+            ))),
+        }
+    }
+
+    async fn finish_connect<S>(
+        &self,
+        registration: &HostRegistration,
+        ws: tokio_tungstenite::WebSocketStream<S>,
+        transport_child: Option<Arc<Mutex<Option<tokio::process::Child>>>>,
+    ) -> Result<Arc<Link>, ConnectError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let transport_child = transport_child.unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let (mut write, mut read) = ws.split();
         let auth = match (
             registration.target.auth_kind.as_deref(),
@@ -250,6 +359,7 @@ impl HostLinkManager {
             server_id,
             permissions,
             alive: Mutex::new(true),
+            transport_child,
         });
         let writer_link = link.clone();
         tokio::spawn(async move {
@@ -259,6 +369,7 @@ impl HostLinkManager {
                 }
             }
             *writer_link.alive.lock().await = false;
+            kill_transport(&writer_link.transport_child).await;
         });
         // Keepalive: ping on an interval so a silently dead peer is
         // noticed by the reader timeout below instead of hanging a
@@ -327,6 +438,7 @@ impl HostLinkManager {
                 }
             }
             *reader_link.alive.lock().await = false;
+            kill_transport(&reader_link.transport_child).await;
             for (_, tx) in reader_link.pending.lock().await.drain() {
                 let _ = tx.send(Err("host link lost (outcome unknown)".to_string()));
             }
@@ -442,7 +554,11 @@ impl HostLinkManager {
     }
 
     pub async fn disconnect_all(&self) {
-        self.links.lock().await.clear();
+        let links: Vec<Arc<Link>> = self.links.lock().await.drain().map(|(_, l)| l).collect();
+        for link in links {
+            *link.alive.lock().await = false;
+            kill_transport(&link.transport_child).await;
+        }
     }
 
     /// Resolve a learned destination `serverId` (pinned on first
@@ -696,6 +812,93 @@ mod tests {
                 _ => {}
             }
         }
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn ssh_target_tunnels_through_spawned_process() {
+        // Fake destination daemon on a real TCP port, reached only
+        // through a fake `ssh` program that proxies its stdio to
+        // that port and records its argv. This proves the -W pipe
+        // wiring and the kernel-built argv without a real SSH host.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, _events) = fake_host(FakeMode::Keepalive).await;
+        let dest = url.trim_start_matches("ws://").to_string();
+        let argv_path = home.path().join("ssh-argv.txt");
+        let script_path = home.path().join("fake-ssh.py");
+        let (dest_host, dest_port) = dest.rsplit_once(':').unwrap();
+        let script = r#"
+import socket, sys, threading
+open(ARGV_PATH, 'w').write('\n'.join(sys.argv[1:]))
+sock = socket.create_connection((DEST_HOST, DEST_PORT))
+def pump(src, dst):
+    try:
+        while True:
+            data = src.read1(65536) if hasattr(src, 'read1') else src.recv(65536)
+            if not data:
+                break
+            if hasattr(dst, 'sendall'):
+                dst.sendall(data)
+            else:
+                dst.write(data)
+                dst.flush()
+    except Exception:
+        pass
+threading.Thread(target=pump, args=(sys.stdin.buffer, sock), daemon=True).start()
+pump(sock, sys.stdout.buffer)
+"#
+        .replace(
+            "ARGV_PATH",
+            &format!("{:?}", argv_path.display().to_string()),
+        )
+        .replace("DEST_HOST", &format!("{dest_host:?}"))
+        .replace("DEST_PORT", dest_port);
+        std::fs::write(&script_path, script).unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let view = registry
+            .add(
+                "producer",
+                "ssh-dest",
+                None,
+                HostTarget {
+                    kind: "ssh".into(),
+                    url: "ssh://user@example.com:2222?daemonPort=7000".into(),
+                    credential: None,
+                    auth_kind: None,
+                },
+                false,
+            )
+            .unwrap();
+        let policy = ReconnectPolicy {
+            max_attempts: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            keepalive_interval: Duration::from_secs(30),
+            keepalive_timeout: Duration::from_secs(5),
+        };
+        // The program field is a single argv[0]; wrap the fake in
+        // an executable script so no shell interpolation is involved
+        // in the production spawn path.
+        let wrapper = home.path().join("fake-ssh");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 {} \"$@\"\n", script_path.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let links = HostLinkManager::with_policy(registry, "self-server".to_string(), policy)
+            .with_ssh_program(wrapper.display().to_string());
+        let probe = links.probe(&view.registration_id).await.unwrap();
+        assert_eq!(probe["serverId"], "dest-server");
+        let argv = std::fs::read_to_string(&argv_path).unwrap();
+        assert!(argv.contains("-W\n127.0.0.1:7000"), "argv: {argv}");
+        assert!(argv.contains("-p\n2222"), "argv: {argv}");
+        assert!(argv.contains("BatchMode=yes"), "argv: {argv}");
+        assert!(argv.ends_with("user@example.com"), "argv: {argv}");
         links.disconnect_all().await;
     }
 

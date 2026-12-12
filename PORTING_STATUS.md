@@ -123,7 +123,12 @@ keepalive landed next: transient connect failures retry with capped
 exponential backoff (auth/self/changed-identity do not retry),
 per-registration connect gate, keepalive ping with inbound-frame
 timeout, explicit pong replies on both link and daemon sides.
-Multiplexing/SSH/relay remain later slices.
+SSH transport slice landed next: `ssh` target kind validated by
+the kernel URI parser at registration; the link spawns a fresh
+OpenSSH process per physical link (`-W` stdio forwarding,
+BatchMode) and runs hello/auth + allowlisted forwarding over the
+pipe, killing the process when the link dies. Multiplexing/relay
+remain later slices.
 
 ## Kernel split (issue #4)
 
