@@ -131,6 +131,7 @@ Host → plugin:
 | `plugin.worktree.restore` | `request` | one settled object |
 | `plugin.provider.status` | `providerId` | one settled status object |
 | `plugin.provider.catalog` | `providerId` | one settled catalog object |
+| `plugin.provider.session.run` | `providerId`, `sessionId`, `request` | one settled session object |
 | `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; killed after 2s |
 
@@ -215,7 +216,7 @@ plain record path.
 
 A plugin may also contribute agent providers in the
 `initialize` result: `"providers": [{"id": "acme", "label":
-"Acme", "hasStatus": true, "hasCatalog": true,
+"Acme", "hasStatus": true, "hasCatalog": true, "hasSession": true,
 "requiredPermissions": ["daemon.read"]}]`. Duplicate or empty
 provider ids fail startup. Status sends
 `plugin.provider.status` with `{providerId}`; catalog sends
@@ -226,10 +227,20 @@ the matching `hasStatus`/`hasCatalog` capability was
 advertised. The host stamps `pluginId`/`providerId`. Caller and
 plugin grants must both hold `requiredPermissions`. Daemon
 RPCs: `plugin.provider.status.request` and
-`plugin.provider.catalog.request` (both `daemon.read`). This
-is the operator surface: running agent sessions through a
-contributed provider is not integrated yet, and contributed
-providers do not join the built-in provider registry.
+`plugin.provider.catalog.request` (both `daemon.read`).
+
+With `"hasSession": true` a provider also runs one settled
+session: `plugin.provider.session.run` sends `{providerId,
+sessionId, request}` where the host mints `sessionId` and
+`request` is `{prompt, cwd?, model?, mode?}` (`prompt`
+required, the rest non-empty strings when present). The plugin
+returns one settled object, for example `{status: "completed",
+text: "…"}`; `status`/`text`, when present, must be strings.
+The host stamps `pluginId`/`providerId`/`sessionId`. Daemon RPC
+`plugin.provider.session.run.request` is `daemon.manage` plus
+the provider permissions. This is an operator surface: a session
+run creates no agent record, and contributed providers do not
+join the built-in provider registry or agent lifecycle.
 
 Plugin → host requests (permission in parentheses):
 
@@ -296,6 +307,7 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.worktree.restore.request` | `daemon.manage` + manager permissions |
 | `plugin.provider.status.request` | `daemon.read` + provider permissions |
 | `plugin.provider.catalog.request` | `daemon.read` + provider permissions |
+| `plugin.provider.session.run.request` | `daemon.manage` + provider permissions |
 
 ## Lifecycle
 
@@ -312,9 +324,10 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
 ## Not implemented yet
 
-Registry install. Usage-source, tunnel-provider,
-worktree-manager, and provider status/catalog contributions
-landed (see above); provider session execution through a
-contributed provider has not. These were TypeScript
+Registry install: no registry protocol or hosting is settled
+in these docs, so no registry source is implemented; use a
+directory or git source. Usage-source, tunnel-provider,
+worktree-manager, and provider status/catalog/session-run
+contributions landed (see above). These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

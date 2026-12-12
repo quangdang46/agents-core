@@ -11,15 +11,16 @@
 //! `plugin.tunnel.close`, `plugin.worktree.create`,
 //! `plugin.worktree.remove`, `plugin.worktree.restore`,
 //! `plugin.provider.status`, `plugin.provider.catalog`,
-//! `plugin.ping`; notification `shutdown`.
+//! `plugin.provider.session.run`, `plugin.ping`; notification `shutdown`.
 //! A plugin may contribute usage sources, tunnel providers, and
 //! agent providers in its `initialize` result; checking a usage
 //! source returns one settled usage report object
 //! (docs/glossary.md), a tunnel provider opens/closes exposures
 //! for a validated target, and an agent provider reports settled
-//! status/catalog objects. Running agent sessions through a
-//! contributed provider is a later slice; status/catalog is the
-//! operator surface, not a session integration claim.
+//! status/catalog objects and, when `hasSession` is advertised,
+//! runs one settled provider session (`plugin.provider.session.run`).
+//! That is an operator surface: contributed providers still do not
+//! join the built-in registry or agent lifecycle.
 //! Plugin → host requests: `host.daemon.info` (daemon.read),
 //! `host.agent.list` (workspace.read), `host.notification.send`
 //! (daemon.manage), `host.settings.get` (daemon.read) and
@@ -153,6 +154,8 @@ pub struct PluginProviderContribution {
     pub has_status: bool,
     #[serde(default)]
     pub has_catalog: bool,
+    #[serde(default)]
+    pub has_session: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_permissions: Vec<String>,
 }
@@ -1467,6 +1470,7 @@ impl PluginManager {
         plugin_id: &str,
         provider_id: &str,
         method: &str,
+        params: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
         let (process, provider) = self
@@ -1475,6 +1479,7 @@ impl PluginManager {
         let capability = match method {
             "plugin.provider.status" => provider.has_status,
             "plugin.provider.catalog" => provider.has_catalog,
+            "plugin.provider.session.run" => provider.has_session,
             _ => false,
         };
         if !capability {
@@ -1487,12 +1492,7 @@ impl PluginManager {
             });
         }
         let result = self
-            .request(
-                &process,
-                method,
-                json!({ "providerId": provider_id }),
-                self.request_timeout,
-            )
+            .request(&process, method, params, self.request_timeout)
             .await?;
         let mut result = match result {
             Value::Object(map) => Value::Object(map),
@@ -1506,6 +1506,21 @@ impl PluginManager {
                 })
             }
         };
+        if method == "plugin.provider.session.run" {
+            for key in ["status", "text"] {
+                if let Some(value) = result.get(key) {
+                    if !value.is_string() {
+                        return Err(PluginError::Rpc {
+                            plugin: plugin_id.to_string(),
+                            code: -32000,
+                            message: format!(
+                                "provider '{provider_id}' session '{key}' must be a string"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         if method == "plugin.provider.catalog" {
             for key in ["models", "modes"] {
                 if let Some(value) = result.get(key) {
@@ -1541,6 +1556,7 @@ impl PluginManager {
             plugin_id,
             provider_id,
             "plugin.provider.status",
+            json!({ "providerId": provider_id }),
             caller_permissions,
         )
         .await
@@ -1559,9 +1575,75 @@ impl PluginManager {
             plugin_id,
             provider_id,
             "plugin.provider.catalog",
+            json!({ "providerId": provider_id }),
             caller_permissions,
         )
         .await
+    }
+
+    /// Run one settled session through a contributed provider;
+    /// only when `hasSession` was advertised. The host mints the
+    /// session id and validates the request shape (`prompt`
+    /// required; `cwd`/`model`/`mode` optional non-empty strings)
+    /// before calling. This does not create an agent record or
+    /// join the built-in provider registry.
+    pub async fn provider_session_run(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let obj = request.as_object().ok_or_else(|| PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: "provider session request must be an object".to_string(),
+        })?;
+        let prompt_ok = obj
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !prompt_ok {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: "provider session request requires a non-empty 'prompt'".to_string(),
+            });
+        }
+        for key in ["cwd", "model", "mode"] {
+            if let Some(value) = obj.get(key) {
+                if !value.as_str().is_some_and(|v| !v.trim().is_empty()) {
+                    return Err(PluginError::Rpc {
+                        plugin: plugin_id.to_string(),
+                        code: -32602,
+                        message: format!("provider session '{key}' must be a non-empty string"),
+                    });
+                }
+            }
+        }
+        static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let session_id = format!(
+            "plugin-session-{}-{}",
+            std::process::id(),
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut result = self
+            .provider_call(
+                plugin_id,
+                provider_id,
+                "plugin.provider.session.run",
+                json!({
+                    "providerId": provider_id,
+                    "sessionId": session_id,
+                    "request": request,
+                }),
+                caller_permissions,
+            )
+            .await?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("sessionId".to_string(), json!(session_id));
+        }
+        Ok(result)
     }
 
     async fn worktree_manager(
@@ -1949,7 +2031,7 @@ for line in sys.stdin:
         if mode == "tunnel":
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         if mode == "provider":
-            result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
+            result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"hasSession":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
         if mode == "worktree":
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
@@ -1988,6 +2070,8 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.provider.catalog":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1","label":"Acme 1"}],"modes":[{"id":"default"}]}})
+    elif method == "plugin.provider.session.run":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
     elif method == "plugin.usage.check":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
@@ -2488,6 +2572,44 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(catalog["models"][0]["id"], "acme-1");
         assert_eq!(catalog["modes"][0]["id"], "default");
+        let run = manager
+            .provider_session_run(
+                "test-plugin",
+                "acme",
+                json!({"prompt": "fix it", "cwd": "/tmp", "model": "acme-1"}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["text"], "ran: fix it");
+        assert_eq!(run["pluginId"], "test-plugin");
+        assert_eq!(run["providerId"], "acme");
+        assert!(run["sessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("plugin-session-"));
+        assert_eq!(run["session"], run["sessionId"]);
+        // Empty prompt and unadvertised session capability fail
+        // explicitly instead of fabricating a run.
+        assert!(manager
+            .provider_session_run(
+                "test-plugin",
+                "acme",
+                json!({"prompt": "  "}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .is_err());
+        assert!(manager
+            .provider_session_run(
+                "test-plugin",
+                "bare",
+                json!({"prompt": "hi"}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .is_err());
         // Unadvertised capability is an explicit error, not a
         // fabricated status.
         assert!(manager
