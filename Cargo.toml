@@ -26,6 +26,7 @@ members = [
     "crates/agents-kernel-highlight",
     "crates/agents-kernel-workspace",
     "crates/agents-kernel-git",
+    "crates/agents-kernel-agent",
     "crates/paseo-core-protocol",
 ]
 

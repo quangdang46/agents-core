@@ -12,7 +12,7 @@ pub const MAX_TEXT_LENGTH: usize = 256;
 const TONES: [&str; 4] = ["default", "ok", "warning", "danger"];
 
 fn slice_utf16(s: &str, max_units: usize) -> String {
-    if crate::js_text::js_len(s) <= max_units {
+    if agents_kernel_js::js_text::js_len(s) <= max_units {
         return s.to_string();
     }
     let mut units: Vec<u16> = s.encode_utf16().take(max_units).collect();

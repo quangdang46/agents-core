@@ -1,6 +1,6 @@
 //! Port of `packages/server/src/server/lifecycle-reasons.ts`.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 pub const CLIENT_SHUTDOWN_RPC_REASON: &str = "client_shutdown_rpc";
 pub const DEFAULT_CLIENT_RESTART_RPC_REASON: &str = "client_restart_rpc";

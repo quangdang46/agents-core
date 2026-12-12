@@ -38,12 +38,12 @@ pub fn apply_parent_agent_label(
     let mut out = labels.clone();
     if let Some(id) = parent_agent_id {
         out.insert(
-            crate::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
+            agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
             serde_json::Value::String(id.to_string()),
         );
     }
     if legacy_detached {
-        out.shift_remove(crate::agent_labels::PARENT_AGENT_ID_LABEL);
+        out.shift_remove(agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL);
     }
     out
 }
