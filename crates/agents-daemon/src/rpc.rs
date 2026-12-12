@@ -39,6 +39,7 @@ use crate::protocol::{
     InboundMessage, ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
+use agents_core::timeline::DEFAULT_FETCH_PAGE;
 use agents_core::AgentsCore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -1785,7 +1786,7 @@ async fn dispatch_admitted(
                 return;
             };
             let after_seq = req_u64(body, "afterSeq", 0);
-            let limit = req_u64(body, "limit", 200).min(1000) as usize;
+            let limit = req_u64(body, "limit", DEFAULT_FETCH_PAGE as u64).min(1000) as usize;
             if ctx.core.snapshot(&agent_id).is_none() {
                 err(
                     out,
