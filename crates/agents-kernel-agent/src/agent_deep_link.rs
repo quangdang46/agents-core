@@ -8,7 +8,7 @@
 //! before segment decoding. Build-side percent-encoding is JS
 //! `encodeURIComponent` (unescaped set `A-Za-z0-9-_.!~*'()`).
 
-use agents_kernel_js::js_text::js_trim;
+use agents_kernel_js::js_text::{encode_uri_component, js_trim};
 /// `AgentDeepLinkTarget`: the routed `{ serverId, agentId }` pair.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentDeepLinkTarget {
@@ -29,29 +29,6 @@ fn normalize_target(server_id: &str, agent_id: &str) -> Result<(String, String),
         return Err(DEEP_LINK_ERROR.to_string());
     }
     Ok((server_id.to_string(), agent_id.to_string()))
-}
-
-/// JS `encodeURIComponent`.
-fn encode_uri_component(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// `buildAgentDeepLinkRoute`.

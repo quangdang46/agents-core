@@ -432,22 +432,6 @@ fn encode_query_value(s: &str) -> String {
     out
 }
 
-fn encode_uri_component(s: &str) -> String {
-    // JS encodeURIComponent
-    fn enc_byte(b: u8) -> bool {
-        matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'\'' | b'(' | b')')
-    }
-    let mut out = String::new();
-    for b in s.bytes() {
-        if enc_byte(b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
 pub fn parse_host_target(input: &str) -> Result<Value, String> {
     parse_inner(input).map_err(|_| invalid())
 }
@@ -550,7 +534,7 @@ fn relay_target(offer: &Value, password: Option<String>) -> Result<Value, String
         Value::String(format!(
             "relay://{}/{}",
             endpoint,
-            encode_uri_component(&server_id)
+            crate::js_text::encode_uri_component(&server_id)
         )),
     );
     Ok(Value::Object(out))
