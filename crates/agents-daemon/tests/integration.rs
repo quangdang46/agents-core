@@ -51,6 +51,29 @@ impl Client {
         Client { ws }
     }
 
+    /// Upgrade attempt that reports the HTTP status on rejection
+    /// instead of panicking (Host/Origin gate tests).
+    async fn try_connect_with_headers(url: &str, headers: &[(&str, String)]) -> Result<Self, u16> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().expect("client request");
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
+                    name.as_bytes(),
+                )
+                .unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => Ok(Client { ws }),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Err(response.status().as_u16())
+            }
+            Err(other) => panic!("unexpected connect error: {other}"),
+        }
+    }
+
     async fn send(&mut self, value: Value) {
         let text = serde_json::to_string(&value).unwrap();
         self.ws
@@ -1106,6 +1129,98 @@ async fn unsafe_disable_auth_admits_owner_on_loopback() {
     assert_eq!(list["payload"]["agents"], json!([]));
     client.close().await;
     let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn host_origin_gate_blocks_rebinding_and_foreign_browser() {
+    // Unsafe mode: a foreign page must not get an owner session,
+    // neither via a rebound Host nor via direct-IP + foreign Origin
+    // (the Host allowlist accepts IP literals by design).
+    let daemon = start_daemon_with(|config| config.auth_required = false).await;
+    for headers in [
+        vec![
+            ("host", "evil.example:6767".to_string()),
+            ("origin", "http://evil.example".to_string()),
+        ],
+        vec![
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "https://evil.example".to_string()),
+        ],
+        vec![("host", "evil.example:6767".to_string())],
+        vec![
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "null".to_string()),
+        ],
+    ] {
+        let status = Client::try_connect_with_headers(&daemon.url, &headers)
+            .await
+            .err()
+            .expect("upgrade rejected");
+        assert_eq!(status, 403, "headers {headers:?}");
+    }
+    // Loopback origin and no-origin native clients still admitted.
+    for headers in [
+        vec![
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "http://localhost:5173".to_string()),
+        ],
+        vec![("host", "foo.localhost:6767".to_string())],
+    ] {
+        let mut client = Client::try_connect_with_headers(&daemon.url, &headers)
+            .await
+            .unwrap_or_else(|status| panic!("upgrade admitted, got {status}"));
+        client
+            .send(json!({ "type": "agent.list.request", "requestId": "r1" }))
+            .await;
+        let list = client.next_of_type("agent.list.response").await;
+        assert_eq!(list["payload"]["agents"], json!([]));
+        client.close().await;
+    }
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+
+    // Auth mode: Host gate applies; configured hostname patterns and
+    // origin allowlist are honored.
+    let daemon = start_daemon_with(|config| {
+        config.hostnames = Some(json!([".example.com"]));
+        config.allowed_origins = Some(vec!["https://app.example.com".to_string()]);
+    })
+    .await;
+    let status =
+        Client::try_connect_with_headers(&daemon.url, &[("host", "evil.other:6767".to_string())])
+            .await
+            .err()
+            .expect("unknown host rejected in auth mode");
+    assert_eq!(status, 403);
+    let status = Client::try_connect_with_headers(
+        &daemon.url,
+        &[
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "https://evil.example".to_string()),
+        ],
+    )
+    .await
+    .err()
+    .expect("unlisted origin rejected when allowlist configured");
+    assert_eq!(status, 403);
+    for headers in [
+        vec![("host", "foo.example.com:6767".to_string())],
+        vec![
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "https://app.example.com".to_string()),
+        ],
+        vec![
+            ("host", "127.0.0.1:6767".to_string()),
+            ("origin", "http://127.0.0.1:5173".to_string()),
+        ],
+    ] {
+        let mut client = Client::try_connect_with_headers(&daemon.url, &headers)
+            .await
+            .unwrap_or_else(|status| panic!("upgrade admitted, got {status}"));
+        client.close().await;
+    }
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
 }
 
 #[tokio::test]
