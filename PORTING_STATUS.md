@@ -11,12 +11,13 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 14 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 15 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
 `agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
 `agents-kernel-forge`, `agents-kernel-tasks`,
+`agents-kernel-schedule`,
 `paseo-core-protocol`).
 
 ## Verified at snapshot
@@ -136,7 +137,10 @@ duplicate git-remote/branch-slug copies in `agents-core` is a
 separate behavior-change unit. Tasks domain split next into
 `crates/agents-kernel-tasks` (`task_graph`, `background_work`,
 `workflow_machine`; pure renames, contract count identical).
-Remaining domains split one at a time.
+Schedule leaf split next into `crates/agents-kernel-schedule`
+(`cadence`, `cron_expression`; pure renames, no dependencies;
+`schedule_cron` stays in the kernel until its `js_date` dependency
+moves). Remaining domains split one at a time.
 
 ## Forge GitHub writes
 

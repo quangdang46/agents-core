@@ -21,6 +21,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
 - `crates/agents-kernel-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)
 - `crates/agents-kernel-tasks` — task graph, background work, workflow machine (split from the kernel, issue #4)
+- `crates/agents-kernel-schedule` — cadence conversion, cron expression parsing (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs

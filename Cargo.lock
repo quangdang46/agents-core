@@ -94,6 +94,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-schedule"
+version = "0.1.0"
+
+[[package]]
 name = "agents-kernel-store"
 version = "0.1.0"
 dependencies = [
@@ -778,6 +782,7 @@ dependencies = [
  "agents-kernel-forge",
  "agents-kernel-fs",
  "agents-kernel-host",
+ "agents-kernel-schedule",
  "agents-kernel-store",
  "agents-kernel-tasks",
  "rusqlite",
