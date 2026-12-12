@@ -294,6 +294,7 @@ identical).
  Media/usage domain split next into `crates/agents-kernel-media` (5 modules: audio utils, image dimensions, legacy usage icons with their SVG assets, source row, usage presentation; pure renames, JS-text import points at the JS leaf, contract count identical; rendering stays a UI-consumer concern).
  Identity domain split next into `crates/agents-kernel-identity` (3 modules: project key, repository directory, resolve workspace id; pure renames, forge/git imports point at sibling leaves, contract count identical).
  Compat/test-util domain split last into `crates/agents-kernel-compat` (4 modules: legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform; pure renames, only `serde_json`, contract count identical). `paseo-core-protocol` now contains only `lib.rs` re-exports of the split kernel crates plus its contract tests.
+ Cleanup after the last split: `paseo-core-protocol` dropped its now-unused `rusqlite`/`serde` dependencies (`serde_json` is dev-only, for contract tests) and the root workspace dropped nine unused `agents-kernel-*` workspace-dependency entries; recorded in `CLEANUP.md`.
 
 ## Forge GitHub writes
 

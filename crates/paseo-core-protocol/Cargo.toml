@@ -2,7 +2,7 @@
 name = "paseo-core-protocol"
 version = "0.1.0"
 edition = "2021"
-description = "Rust port of @agentcore/protocol units (pilot: tool-name-normalization)"
+description = "Re-export shim over the split agents-kernel-* crates; hosts the kernel contract tests (issue #4)"
 license = "Apache-2.0"
 
 [dependencies]
@@ -33,6 +33,6 @@ agents-kernel-config = { path = "../agents-kernel-config" }
 agents-kernel-media = { path = "../agents-kernel-media" }
 agents-kernel-identity = { path = "../agents-kernel-identity" }
 agents-kernel-compat = { path = "../agents-kernel-compat" }
-rusqlite = { version = "0.31", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
