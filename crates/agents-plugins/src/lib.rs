@@ -10,11 +10,16 @@
 //! `plugin.tunnel.status`, `plugin.tunnel.open`,
 //! `plugin.tunnel.close`, `plugin.worktree.create`,
 //! `plugin.worktree.remove`, `plugin.worktree.restore`,
+//! `plugin.provider.status`, `plugin.provider.catalog`,
 //! `plugin.ping`; notification `shutdown`.
-//! A plugin may contribute usage sources and tunnel providers in
-//! its `initialize` result; checking a usage source returns one
-//! settled usage report object (docs/glossary.md), and a tunnel
-//! provider opens/closes exposures for a validated target.
+//! A plugin may contribute usage sources, tunnel providers, and
+//! agent providers in its `initialize` result; checking a usage
+//! source returns one settled usage report object
+//! (docs/glossary.md), a tunnel provider opens/closes exposures
+//! for a validated target, and an agent provider reports settled
+//! status/catalog objects. Running agent sessions through a
+//! contributed provider is a later slice; status/catalog is the
+//! operator surface, not a session integration claim.
 //! Plugin → host requests: `host.daemon.info` (daemon.read),
 //! `host.agent.list` (workspace.read), `host.notification.send`
 //! (daemon.manage), `host.settings.get` (daemon.read) and
@@ -130,6 +135,28 @@ pub struct PluginTunnelProvider {
     pub required_permissions: Vec<String>,
 }
 
+/// An agent provider contributed by a plugin in its `initialize`
+/// result. Status and catalog are settled objects; the host
+/// stamps `pluginId`/`providerId` on results. `has_status` /
+/// `has_catalog` gate the matching calls explicitly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProviderContribution {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default)]
+    pub has_status: bool,
+    #[serde(default)]
+    pub has_catalog: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_permissions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginStatus {
@@ -156,6 +183,8 @@ pub struct PluginInfo {
     pub tunnel_providers: Vec<PluginTunnelProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_manager: Option<PluginWorktreeManager>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<PluginProviderContribution>,
     pub restart_count: u64,
     pub malformed_lines: u64,
     pub last_error: Option<String>,
@@ -557,6 +586,7 @@ struct ProcessInner {
     usage_sources: Vec<PluginUsageSource>,
     tunnel_providers: Vec<PluginTunnelProvider>,
     worktree_manager: Option<PluginWorktreeManager>,
+    providers: Vec<PluginProviderContribution>,
     last_error: Option<String>,
     malformed_lines: u64,
 }
@@ -607,6 +637,7 @@ impl PluginProcess {
             usage_sources: inner.usage_sources.clone(),
             tunnel_providers: inner.tunnel_providers.clone(),
             worktree_manager: inner.worktree_manager.clone(),
+            providers: inner.providers.clone(),
             restart_count: self.restart_count.load(Ordering::SeqCst),
             malformed_lines: inner.malformed_lines,
             last_error: inner.last_error.clone(),
@@ -705,6 +736,7 @@ impl PluginManager {
                 usage_sources: Vec::new(),
                 tunnel_providers: Vec::new(),
                 worktree_manager: None,
+                providers: Vec::new(),
                 last_error: None,
                 malformed_lines: 0,
             }),
@@ -817,7 +849,7 @@ impl PluginManager {
                     "protocolVersion": PLUGIN_PROTOCOL_VERSION,
                     "pluginId": process.id,
                     "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
+                    "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "provider", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                     "permissions": granted,
                     "settings": self.current_settings(process),
                 }),
@@ -887,6 +919,22 @@ impl PluginManager {
                         )));
                     }
                 }
+                let providers: Vec<PluginProviderContribution> = value
+                    .get("providers")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen_providers = HashSet::new();
+                for provider in &providers {
+                    if provider.id.trim().is_empty() || !seen_providers.insert(provider.id.clone())
+                    {
+                        let _ = self.shutdown_process(process).await;
+                        return Err(PluginError::Manifest(format!(
+                            "plugin '{}' declared duplicate/empty provider id '{}'",
+                            process.id, provider.id
+                        )));
+                    }
+                }
                 let worktree_manager: Option<PluginWorktreeManager> =
                     match value.get("worktreeManager") {
                         None | Some(Value::Null) => None,
@@ -903,6 +951,7 @@ impl PluginManager {
                     };
                 let mut inner = process.inner.lock().await;
                 inner.worktree_manager = worktree_manager;
+                inner.providers = providers;
                 inner.tools = tools;
                 inner.hooks = hooks;
                 inner.usage_sources = usage_sources;
@@ -1371,6 +1420,150 @@ impl PluginManager {
         Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
     }
 
+    async fn provider_contribution(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<(Arc<PluginProcess>, PluginProviderContribution)> {
+        let process = self.get(plugin_id).await?;
+        self.ensure_running(&process).await?;
+        let provider = {
+            let inner = process.inner.lock().await;
+            inner
+                .providers
+                .iter()
+                .find(|p| p.id == provider_id)
+                .cloned()
+                .ok_or_else(|| PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!("plugin '{plugin_id}' has no provider '{provider_id}'"),
+                })?
+        };
+        for permission in &provider.required_permissions {
+            if !caller_permissions.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "caller lacks '{permission}' required by provider '{provider_id}'"
+                    ),
+                });
+            }
+            if !process.granted.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "plugin was not granted '{permission}' required by provider '{provider_id}'"
+                    ),
+                });
+            }
+        }
+        Ok((process, provider))
+    }
+
+    async fn provider_call(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        method: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let (process, provider) = self
+            .provider_contribution(plugin_id, provider_id, caller_permissions)
+            .await?;
+        let capability = match method {
+            "plugin.provider.status" => provider.has_status,
+            "plugin.provider.catalog" => provider.has_catalog,
+            _ => false,
+        };
+        if !capability {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32601,
+                message: format!(
+                    "plugin '{plugin_id}' provider '{provider_id}' does not support {method}"
+                ),
+            });
+        }
+        let result = self
+            .request(
+                &process,
+                method,
+                json!({ "providerId": provider_id }),
+                self.request_timeout,
+            )
+            .await?;
+        let mut result = match result {
+            Value::Object(map) => Value::Object(map),
+            other => {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32000,
+                    message: format!(
+                        "provider '{provider_id}' returned a non-object result: {other}"
+                    ),
+                })
+            }
+        };
+        if method == "plugin.provider.catalog" {
+            for key in ["models", "modes"] {
+                if let Some(value) = result.get(key) {
+                    if !value.is_array() {
+                        return Err(PluginError::Rpc {
+                            plugin: plugin_id.to_string(),
+                            code: -32000,
+                            message: format!(
+                                "provider '{provider_id}' catalog '{key}' must be an array"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+            obj.insert("providerId".to_string(), json!(provider_id));
+        }
+        Ok(result)
+    }
+
+    /// Settled status of one contributed agent provider. Caller
+    /// and plugin grants must both hold its required permissions;
+    /// only when `hasStatus` was advertised.
+    pub async fn provider_status(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.provider_call(
+            plugin_id,
+            provider_id,
+            "plugin.provider.status",
+            caller_permissions,
+        )
+        .await
+    }
+
+    /// Settled model/mode catalog of one contributed agent
+    /// provider; only when `hasCatalog` was advertised. Model
+    /// and mode ids are provider-owned strings, passed through.
+    pub async fn provider_catalog(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.provider_call(
+            plugin_id,
+            provider_id,
+            "plugin.provider.catalog",
+            caller_permissions,
+        )
+        .await
+    }
+
     async fn worktree_manager(
         &self,
         plugin_id: &str,
@@ -1755,6 +1948,8 @@ for line in sys.stdin:
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
         if mode == "tunnel":
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
+        if mode == "provider":
+            result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
         if mode == "worktree":
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
@@ -1789,6 +1984,10 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":"/tmp/wt-1"}})
+    elif method == "plugin.provider.status":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
+    elif method == "plugin.provider.catalog":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1","label":"Acme 1"}],"modes":[{"id":"default"}]}})
     elif method == "plugin.usage.check":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
@@ -2267,6 +2466,58 @@ for line in sys.stdin:
         let mut bad = entry.clone();
         bad.source = "registry".to_string();
         assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_contribution_status_and_catalog() {
+        let dir = write_plugin("provider", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(info.providers.len(), 2);
+        assert_eq!(info.providers[0].id, "acme");
+        let status = manager
+            .provider_status("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(status["status"], "ready");
+        assert_eq!(status["pluginId"], "test-plugin");
+        assert_eq!(status["providerId"], "acme");
+        let catalog = manager
+            .provider_catalog("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(catalog["models"][0]["id"], "acme-1");
+        assert_eq!(catalog["modes"][0]["id"], "default");
+        // Unadvertised capability is an explicit error, not a
+        // fabricated status.
+        assert!(manager
+            .provider_status("test-plugin", "bare", &perms(&["daemon.read"]))
+            .await
+            .is_err());
+        // Caller without the required permission is denied, and an
+        // unknown provider is an explicit error.
+        let err = manager
+            .provider_status("test-plugin", "acme", &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert!(manager
+            .provider_catalog("test-plugin", "nope", &perms(&["daemon.read"]))
+            .await
+            .is_err());
+        manager.shutdown_all().await;
+
+        // Operator grants nothing: provider declared, status denied
+        // because the plugin itself was not granted daemon.read.
+        let dir = write_plugin("provider", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        let err = manager
+            .provider_status("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

@@ -80,8 +80,11 @@ Rules that hold for every adapter:
    [custom-providers.md](custom-providers.md).
 
 Plugin-contributed providers are part of the plugin contract in
-[plugins.md](plugins.md); the plugin runtime is not ported yet, so today
-new providers land as adapters in this crate.
+[plugins.md](plugins.md): a plugin declares providers at
+initialize and serves settled status/catalog objects over the
+daemon RPCs. Running agent sessions through a contributed
+provider is not integrated yet, so a provider that must run
+agents today still lands as an adapter in this crate.
 
 ## Testing
 

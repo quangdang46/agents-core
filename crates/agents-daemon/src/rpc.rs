@@ -2760,6 +2760,51 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.provider.status.request" | "plugin.provider.catalog.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let is_status = msg_type == "plugin.provider.status.request";
+            let (Some(plugin_id), Some(provider_id)) =
+                (req_str(body, "pluginId"), req_str(body, "providerId"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.provider status/catalog requires 'pluginId' and 'providerId'",
+                );
+                return;
+            };
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            let result = if is_status {
+                ctx.plugins
+                    .provider_status(&plugin_id, &provider_id, &caller)
+                    .await
+            } else {
+                ctx.plugins
+                    .provider_catalog(&plugin_id, &provider_id, &caller)
+                    .await
+            };
+            match result {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        if is_status {
+                            "plugin.provider.status"
+                        } else {
+                            "plugin.provider.catalog"
+                        },
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.worktree.create.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
