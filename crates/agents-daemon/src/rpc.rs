@@ -2213,8 +2213,22 @@ async fn dispatch_admitted(
                 return;
             }
             let agent_id = req_str(body, "agentId");
+            if agent_id.as_deref().map(str::len).unwrap_or(0) > 256 {
+                err(out, request_id, "invalid_request", "agentId too long");
+                return;
+            }
             {
                 let mut s = session.lock().await;
+                if !s.subscriptions.contains(&agent_id) && s.subscriptions.len() >= 1024 {
+                    drop(s);
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "too many subscriptions on this connection",
+                    );
+                    return;
+                }
                 s.subscriptions.insert(agent_id.clone());
             }
             send(
