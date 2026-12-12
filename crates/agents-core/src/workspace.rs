@@ -306,7 +306,7 @@ fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &PathBuf) -> Res
 /// Parsed git remote: `git@github.com:owner/repo.git` or an https URL.
 ///
 /// Converged onto the contract-tested kernel parser
-/// (`agents-kernel-forge::git_remote`); this wrapper only splits the
+/// (`agents-forge::git_remote`); this wrapper only splits the
 /// normalized remote path into owner/repo. Kernel semantics win over
 /// the old local copy: any scp user (not just `git@`), explicit
 /// ports are parsed instead of leaking into the host, hosts are
@@ -321,7 +321,7 @@ pub struct GitRemote {
 }
 
 pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
-    let location = agents_kernel_forge::git_remote::parse_git_remote_location(url)?;
+    let location = agents_forge::git_remote::parse_git_remote_location(url)?;
     let path = location.path.trim_matches('/');
     let (owner, repo) = path.split_once('/')?;
     let repo = repo.split('/').next()?;
@@ -340,14 +340,14 @@ pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
 /// slashes only (uppercase, underscores and dots are invalid), no
 /// leading/trailing or consecutive hyphens, max 100 characters.
 pub fn is_valid_branch_slug(slug: &str) -> bool {
-    agents_kernel_forge::branch_slug::validate_branch_slug(slug).valid
+    agents_forge::branch_slug::validate_branch_slug(slug).valid
 }
 
 /// Slugify free text into a branch-safe slug. Converged onto the
 /// kernel `slugify`: 50-char limit (the old local copy used 100),
 /// truncating at the last hyphen past the halfway point.
 pub fn slugify_branch(text: &str) -> String {
-    agents_kernel_forge::branch_slug::slugify(text)
+    agents_forge::branch_slug::slugify(text)
 }
 
 #[cfg(test)]

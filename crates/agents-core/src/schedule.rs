@@ -3,7 +3,7 @@
 //! Ports `packages/server/src/server/schedule/` and the cron rules in
 //! `docs/data-model.md` §3 (schedule record). Expression validation,
 //! next-run computation, and rolling `everyMs` conversion delegate to
-//! the contract-tested `agents-kernel-schedule` crate — this module
+//! the contract-tested `agents-schedule` crate — this module
 //! owns only the schedule record shape. Cadence is a discriminated
 //! union: `cron` (canonical) or `every` (legacy rolling interval,
 //! still readable and executable).
@@ -158,8 +158,7 @@ impl ScheduleCadence {
                 // Kernel validation is the contract: month/day names
                 // and day-of-week 7 are invalid, matching the TS
                 // cron-expression parser.
-                match agents_kernel_schedule::cron_expression::validate_cron_expression(expression)
-                {
+                match agents_schedule::cron_expression::validate_cron_expression(expression) {
                     Some(message) => Err(AgentsError::InvalidConfig(message)),
                     None => Ok(()),
                 }
@@ -182,7 +181,7 @@ impl ScheduleCadence {
                 Some(from + chrono::Duration::milliseconds(*every_ms as i64))
             }
             ScheduleCadence::Cron { expression, .. } => {
-                let iso = agents_kernel_schedule::schedule_cron::compute_next_run_at_utc(
+                let iso = agents_schedule::schedule_cron::compute_next_run_at_utc(
                     expression,
                     from.timestamp_millis(),
                 )
@@ -199,7 +198,7 @@ impl ScheduleCadence {
     /// (kernel `cadence` contract). Intervals cron cannot express
     /// exactly stay rolling `Every` cadences.
     pub fn from_every_ms(every_ms: u64) -> ScheduleCadence {
-        match agents_kernel_schedule::cadence::every_ms_to_five_field_cron(every_ms as f64) {
+        match agents_schedule::cadence::every_ms_to_five_field_cron(every_ms as f64) {
             Some(expression) => ScheduleCadence::Cron {
                 expression,
                 timezone: None,

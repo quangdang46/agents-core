@@ -17,7 +17,7 @@
 //! shapes (unknown keys rejected where TS uses `.strict()`) and the
 //! asset-path rule from `manifest.ts`.
 
-use agents_kernel_js::js_text::js_trim;
+use agents_js::js_text::js_trim;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -117,7 +117,7 @@ pub struct PluginManifest {
 /// Daemon permission names a plugin may request (docs/permissions.md).
 /// Single source of truth is the contract-tested kernel list.
 pub fn known_plugin_permissions() -> Vec<String> {
-    agents_kernel_host::session_authorization::daemon_permissions()
+    agents_host::session_authorization::daemon_permissions()
 }
 
 fn trimmed_non_empty(value: &Value) -> Option<String> {
@@ -269,7 +269,7 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
             let text = part.as_str().ok_or_else(|| {
                 "plugin manifest: 'permissions' entries must be strings".to_string()
             })?;
-            if !agents_kernel_host::session_authorization::is_daemon_permission(text) {
+            if !agents_host::session_authorization::is_daemon_permission(text) {
                 return Err(format!("plugin manifest: unknown permission '{text}'"));
             }
             if !parsed.contains(&text.to_string()) {

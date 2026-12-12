@@ -61,10 +61,10 @@ pub fn sort_utf16(names: &mut [String]) {
 /// Coerce an unknown value to a sorted, de-duplicated list of skill names.
 ///
 /// Delegates to the contract-tested kernel implementation
-/// (`agents-kernel-config::skill_selection`); kernel semantics win, so
+/// (`agents-config::skill_selection`); kernel semantics win, so
 /// trimming is JS `trim()` (e.g. U+FEFF is stripped), not Rust `trim()`.
 pub fn coerce_skill_names(value: &Value) -> Vec<String> {
-    agents_kernel_config::skill_selection::coerce_skill_names(value)
+    agents_config::skill_selection::coerce_skill_names(value)
 }
 
 /// Coerce an unknown value to a [`SkillSelection`].
@@ -73,7 +73,7 @@ pub fn coerce_skill_names(value: &Value) -> Vec<String> {
 /// JSON envelope onto the typed enum: non-records, unknown modes, and
 /// records without a usable mode all fall back to `{ mode: "all" }`.
 pub fn coerce_skill_selection(value: &Value) -> SkillSelection {
-    let coerced = agents_kernel_config::skill_selection::coerce_skill_selection(value);
+    let coerced = agents_config::skill_selection::coerce_skill_selection(value);
     match coerced.get("mode").and_then(|m| m.as_str()) {
         Some("custom") => SkillSelection::Custom {
             skills: coerced

@@ -86,7 +86,7 @@ fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String>
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let path = store_path(home);
     let body = Value::Array(subscriptions.iter().map(|s| s.to_json()).collect()).to_string();
-    agents_kernel_fs::atomic_file::write_file_atomic_private(&path, body.as_bytes())
+    agents_fs::atomic_file::write_file_atomic_private(&path, body.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 

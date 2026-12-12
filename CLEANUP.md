@@ -253,7 +253,7 @@ Clean audit (verified with rg + cargo check on both workspaces):
   (verified: no member crate references them via `workspace = true`;
   cargo warned `unused workspace dependency` for each).
 - Removed unused `serde` dependencies from eight kernel crates
-  (`agents-kernel-activity`, `-cli`, `-compat`, `-config`, `-host`,
+  (`agents-activity`, `-cli`, `-compat`, `-config`, `-host`,
   `-identity`, `-media`, `-store`; verified: no `serde::` or derive
   use in their sources, only `serde_json`). Fixed stale docs that
   still claimed forge clients / plugin runtime / connected hosts were
@@ -261,29 +261,29 @@ Clean audit (verified with rg + cargo check on both workspaces):
   `forge.rs` module doc).
 - Converged exact duplicates: plugin-id validation (agents-plugins
   copy deleted), plugin permission list (single source in
-  agents-kernel-host), skills-controller config save (kernel atomic
+  agents-host), skills-controller config save (kernel atomic
   write instead of fixed temp name). Removed the ninth unused
-  `serde` dep (agents-kernel-session), a duplicate
+  `serde` dep (agents-session), a duplicate
   tokio-tungstenite dev-dependency in agents-daemon, and dead
   .gitignore comment remnants.
 - Deleted dead duplicate helpers in `agents-core` with no caller
   outside their own unit tests (verified by `git grep` across all
   crates): `DaemonPermission` (stale incomplete permission list;
-  the single source is `agents-kernel-host`), `PermissionDecision`
+  the single source is `agents-host`), `PermissionDecision`
   + `UnattendedPermissionPolicy` (invented decide() policy; the
   contract-tested TS port is
-  `agents-kernel-tools::unattended_permission_policy`),
+  `agents-tools::unattended_permission_policy`),
   `ModePrivilege` + `classify_mode_privilege` (simplified copy;
   contract-tested rank classification is
-  `agents-kernel-agent::create_agent_mode`), `TaskNode` +
+  `agents-agent-model::create_agent_mode`), `TaskNode` +
   `TaskGraph` (contract-tested helpers are
-  `agents-kernel-tasks::task_graph`), and the timeline
+  `agents-tasks::task_graph`), and the timeline
   `AgentStreamCoalescer` copy (contract-tested port is
-  `agents-kernel-activity::agent_stream_coalescer`). Their seven
+  `agents-activity::agent_stream_coalescer`). Their seven
   self-only unit tests were deleted with them; the kernel contract
   tests covering the real TS semantics are unchanged.
 - Deleted five dead private helpers in
-  `agents-kernel-workspace::workspace_script_runtime_store`
+  `agents-workspace::workspace_script_runtime_store`
   (`entries`, `entries_or_empty`, `by_ws`, `set_entry_obj`,
   `remove_entry_obj`) with no caller in the file, plus their
   now-unused `Map`/`BTreeMap` imports. The public contract surface

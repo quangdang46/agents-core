@@ -258,7 +258,7 @@ impl AgentRecord {
     /// Parent agent id from the `paseo.parent-agent-id` label,
     /// JS-trimmed; a blank label reads as absent (kernel label policy).
     pub fn parent_agent_id(&self) -> Option<&str> {
-        agents_kernel_tools::agent_labels::get_parent_agent_id_from_label_map(&self.labels)
+        agents_tools::agent_labels::get_parent_agent_id_from_label_map(&self.labels)
     }
 
     /// Is this agent a managed subagent of another agent?

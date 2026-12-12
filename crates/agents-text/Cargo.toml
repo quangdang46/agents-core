@@ -1,0 +1,16 @@
+[package]
+name = "agents-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Text/data kernel helpers: base64, display model, duration, error, JS scanner, JSON render/sanitize, scan slice, text match, YAML stringify (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_text"
+path = "src/lib.rs"
+
+[dependencies]
+agents-js = { path = "../agents-js" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

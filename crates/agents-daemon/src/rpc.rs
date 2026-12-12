@@ -76,7 +76,7 @@ pub enum Outbound {
 /// (docs/timeline-sync.md: the daemon closes a socket whose outbound
 /// buffer passes 64 MiB; kernel contract constant).
 pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
-    agents_kernel_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
+    agents_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
 
 /// Bounded outbound sender: queued bytes are accounted on send and
 /// released by the writer after each frame is written. A frame that

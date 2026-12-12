@@ -1,0 +1,18 @@
+[package]
+name = "agents-frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Binary frame kernel helpers: demux, diff batches/frame, file transfer frame (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_frame"
+path = "src/lib.rs"
+
+[dependencies]
+agents-host = { path = "../agents-host" }
+agents-js = { path = "../agents-js" }
+agents-plugin-contract = { path = "../agents-plugin-contract" }
+agents-terminal = { path = "../agents-terminal" }
+serde_json = { version = "1", features = ["preserve_order"] }

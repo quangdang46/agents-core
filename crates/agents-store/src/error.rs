@@ -1,7 +1,7 @@
 //! Error type for `agents-store`.
 
-use agents_kernel_store::queue_store::QueueStoreError;
-use agents_kernel_store::timeline_backend::TimelineError;
+use agents_timeline::queue_store::QueueStoreError;
+use agents_timeline::timeline_backend::TimelineError;
 
 #[derive(Debug)]
 pub enum StoreError {

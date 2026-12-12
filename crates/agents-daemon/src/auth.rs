@@ -54,7 +54,7 @@ pub const PERM_HUB_EXECUTE: &str = "hub.execute";
 
 /// All daemon permissions (owner grant set).
 pub fn owner_permissions() -> Vec<String> {
-    agents_kernel_host::session_authorization::daemon_permissions()
+    agents_host::session_authorization::daemon_permissions()
 }
 
 /// UI presets expanded into explicit permissions; never persisted as roles.
@@ -81,7 +81,7 @@ pub fn validate_permissions(perms: &[String]) -> Result<Vec<String>, AuthError> 
         .iter()
         .map(|p| serde_json::Value::String(p.clone()))
         .collect();
-    agents_kernel_host::session_authorization::parse_daemon_permissions(&values)
+    agents_host::session_authorization::parse_daemon_permissions(&values)
         .map_err(|_| AuthError::InvalidPermission)
 }
 
@@ -189,7 +189,7 @@ fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
 
 /// base64url without padding (RFC 4648 §5), as used by the TS daemon.
 pub fn base64url_encode(data: &[u8]) -> String {
-    agents_kernel_text::base64_codec::base64url_encode(data)
+    agents_text::base64_codec::base64url_encode(data)
 }
 
 /// Random 32-byte base64url token (local credential shape).
@@ -231,7 +231,7 @@ pub fn now_secs() -> i64 {
 /// via the kernel-fs private atomic write (temp created owner-only,
 /// synced, renamed over the target).
 fn write_file_0600_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    agents_kernel_fs::atomic_file::write_file_atomic_private(path, contents)
+    agents_fs::atomic_file::write_file_atomic_private(path, contents)
 }
 
 // ---------------------------------------------------------------------------
@@ -981,7 +981,7 @@ pub fn is_loopback_host(host: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
         // Same resolved-address classification as the bound-address
         // gate, so `::ffff:127.0.0.1` agrees in both places.
-        Ok(ip) => agents_kernel_host::loopback::is_loopback_ip(ip),
+        Ok(ip) => agents_host::loopback::is_loopback_ip(ip),
         Err(_) => false,
     }
 }

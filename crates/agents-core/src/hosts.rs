@@ -35,7 +35,7 @@ pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
 }
 
 fn write_private(path: &Path, text: &str) -> crate::Result<()> {
-    agents_kernel_fs::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
+    agents_fs::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -176,7 +176,7 @@ impl HostRegistry {
             "ssh" => {
                 // Validate with the contract-tested kernel parser so a
                 // bad URI fails at registration, not at connect time.
-                agents_kernel_host::ssh_transport::parse_ssh_transport_uri(&target.url)
+                agents_host::ssh_transport::parse_ssh_transport_uri(&target.url)
                     .map_err(crate::AgentsError::Other)?;
             }
             other => {

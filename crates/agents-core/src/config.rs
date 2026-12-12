@@ -290,7 +290,7 @@ pub struct DaemonSettings {
     pub append_system_prompt: Option<String>,
     /// Host-header allowlist (`true | string[]`, Vite semantics; see
     /// SECURITY.md). Raw JSON: `HostnamesConfig::from_json` in
-    /// agents-kernel-host decodes it, forgiving malformed shapes.
+    /// agents-host decodes it, forgiving malformed shapes.
     /// Legacy alias `allowedHosts` is accepted on load.
     #[serde(
         default,

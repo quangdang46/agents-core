@@ -16,34 +16,34 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
-- `crates/agents-kernel-store` — timeline/queue kernel store incl. source row (split from the kernel, issue #4)
-- `crates/agents-kernel-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
-- `crates/agents-kernel-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)
-- `crates/agents-kernel-tasks` — task graph, background work, workflow machine (split from the kernel, issue #4)
-- `crates/agents-kernel-schedule` — cadence conversion, cron expression parsing, next-run computation (split from the kernel, issue #4)
-- `crates/agents-kernel-js` — JS text/Date semantics leaf (only `serde_json`) (split from the kernel, issue #4)
-- `crates/agents-kernel-tools` — agent labels, tool policy/config, name normalization, presentation sections (split from the kernel, issue #4)
-- `crates/agents-kernel-plugin` — plugin registry/frame/source kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-cli` — CLI dispatch/formatting/row kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-hub` — hub failure/origin/problem/run-input kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-provider` — provider history/model/options/snapshot/usage kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-checkout` — change-request checkout, checkout error/git/status kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-terminal` — terminal capture/input/palette/profiles/replay/serializer kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-highlight` — highlight colors/parsers/themes kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-workspace` — workspace/worktree/sha256 kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-git` — git metadata/process/quoted-path/rev-parse kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-agent` — agent archive/attention/configuration/message/metrics/title/create-agent/lifecycle kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-frame` — binary frame demux, diff batches/frame, file-transfer frame kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-collection` — collection query/reducer, versioned collection, pager/cursor, fetch page, record patch, shallow equal kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-text` — base64/display/duration/error/JS-scanner/JSON/scan/text-match/YAML kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-activity` — ACP tool-call detail, activity curator, stream coalescer, timeline content, hook activity, handoff context, tool-call parser kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-session` — client message id, finish notification, message defaults, notification preferences, prompt attachments, retry/report/sequence/admission/subscription/system-prompt kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-config` — config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path, skill selection kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-media` — audio utils, image dimensions, legacy usage icons, usage presentation kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-identity` — project key, repository directory, resolve workspace id kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-compat` — legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform kernel helpers (split from the kernel, issue #4)
-- `crates/paseo-core-protocol` — Re-export shim over the split `agents-kernel-*` crates (issue #4 complete: no modules of its own left); hosts the kernel contract tests
+- `crates/agents-timeline` — timeline/queue kernel store incl. source row (split from the kernel, issue #4)
+- `crates/agents-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
+- `crates/agents-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
+- `crates/agents-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)
+- `crates/agents-tasks` — task graph, background work, workflow machine (split from the kernel, issue #4)
+- `crates/agents-schedule` — cadence conversion, cron expression parsing, next-run computation (split from the kernel, issue #4)
+- `crates/agents-js` — JS text/Date semantics leaf (only `serde_json`) (split from the kernel, issue #4)
+- `crates/agents-tools` — agent labels, tool policy/config, name normalization, presentation sections (split from the kernel, issue #4)
+- `crates/agents-plugin-contract` — plugin registry/frame/source kernel helpers (split from the kernel, issue #4)
+- `crates/agents-cli-format` — CLI dispatch/formatting/row kernel helpers (split from the kernel, issue #4)
+- `crates/agents-hub` — hub failure/origin/problem/run-input kernel helpers (split from the kernel, issue #4)
+- `crates/agents-provider-model` — provider history/model/options/snapshot/usage kernel helpers (split from the kernel, issue #4)
+- `crates/agents-checkout` — change-request checkout, checkout error/git/status kernel helpers (split from the kernel, issue #4)
+- `crates/agents-terminal` — terminal capture/input/palette/profiles/replay/serializer kernel helpers (split from the kernel, issue #4)
+- `crates/agents-highlight` — highlight colors/parsers/themes kernel helpers (split from the kernel, issue #4)
+- `crates/agents-workspace` — workspace/worktree/sha256 kernel helpers (split from the kernel, issue #4)
+- `crates/agents-git` — git metadata/process/quoted-path/rev-parse kernel helpers (split from the kernel, issue #4)
+- `crates/agents-agent-model` — agent archive/attention/configuration/message/metrics/title/create-agent/lifecycle kernel helpers (split from the kernel, issue #4)
+- `crates/agents-frame` — binary frame demux, diff batches/frame, file-transfer frame kernel helpers (split from the kernel, issue #4)
+- `crates/agents-collection` — collection query/reducer, versioned collection, pager/cursor, fetch page, record patch, shallow equal kernel helpers (split from the kernel, issue #4)
+- `crates/agents-text` — base64/display/duration/error/JS-scanner/JSON/scan/text-match/YAML kernel helpers (split from the kernel, issue #4)
+- `crates/agents-activity` — ACP tool-call detail, activity curator, stream coalescer, timeline content, hook activity, handoff context, tool-call parser kernel helpers (split from the kernel, issue #4)
+- `crates/agents-session` — client message id, finish notification, message defaults, notification preferences, prompt attachments, retry/report/sequence/admission/subscription/system-prompt kernel helpers (split from the kernel, issue #4)
+- `crates/agents-config` — config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path, skill selection kernel helpers (split from the kernel, issue #4)
+- `crates/agents-media` — audio utils, image dimensions, legacy usage icons, usage presentation kernel helpers (split from the kernel, issue #4)
+- `crates/agents-identity` — project key, repository directory, resolve workspace id kernel helpers (split from the kernel, issue #4)
+- `crates/agents-compat` — legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform kernel helpers (split from the kernel, issue #4)
+- `crates/paseo-core-protocol` — Re-export shim over the split domain crates (issue #4 complete: no modules of its own left); hosts the kernel contract tests
 
 ## Docs
 
@@ -104,7 +104,7 @@ Do not:
 cargo build --workspace              # Build all Rust crates
 cargo test --workspace               # Run all Rust tests (incl. kernel contract tests)
 cargo test -p agents-core            # Tests for one crate only
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace -p agents-kernel-git -p agents-kernel-plugin -p agents-kernel-store   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-activity -p agents-agent-model -p agents-checkout -p agents-cli-format -p agents-collection -p agents-compat -p agents-config -p agents-forge -p agents-frame -p agents-fs -p agents-highlight -p agents-host -p agents-hub -p agents-identity -p agents-js -p agents-media -p agents-provider-model -p agents-schedule -p agents-session -p agents-tasks -p agents-terminal -p agents-text -p agents-tools -p agents-workspace -p agents-git -p agents-plugin-contract -p agents-timeline   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
 cargo clean            # Clean target/ regularly; never commit target/ (check `git status` before push)
 ./target/debug/agents ls              # List agents
 ./target/debug/agents daemon start    # Start the WebSocket daemon (port 6767)

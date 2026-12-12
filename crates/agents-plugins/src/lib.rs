@@ -280,12 +280,12 @@ impl PluginSettingsStore {
             plugin: plugin_id.to_string(),
             message: format!("create settings dir: {e}"),
         })?;
-        agents_kernel_fs::atomic_file::write_file_atomic_private(&path, text.as_bytes()).map_err(
-            |e| PluginError::Io {
+        agents_fs::atomic_file::write_file_atomic_private(&path, text.as_bytes()).map_err(|e| {
+            PluginError::Io {
                 plugin: plugin_id.to_string(),
                 message: format!("write settings: {e}"),
-            },
-        )
+            }
+        })
     }
 }
 

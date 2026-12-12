@@ -38,7 +38,7 @@ owns business logic.
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
 | `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls`, `agents host ls|add|remove`, `agents plugin ls|call` |
-| `crates/agents-kernel-*` | Contract-tested pure kernel domains, one crate per domain (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, git, agent, frame, collection, text, activity, session, config, media, identity, compat) |
+| `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, git, agent, frame, collection, text, activity, session, config, media, identity, compat) |
 | `crates/paseo-core-protocol` | Re-export shim over the kernel crates (split complete, no modules of its own); hosts the kernel contract tests |
 
 Dependency direction is one way: surfaces depend on `agents-core`,
@@ -87,7 +87,7 @@ message queues, with legacy JSONL timelines imported on migration). See
 No UI of any kind: desktop, mobile, and web clients are consumers in
 their own repos. Terminal/PTY execution and browser-tab tools are UI
 concerns and are deliberately not ported; the pure terminal decision
-helpers live in `crates/agents-kernel-terminal` for consumers that need
+helpers live in `crates/agents-terminal` for consumers that need
 them.
 
 Daemon authentication is required by default: per-run local credential,

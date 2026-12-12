@@ -354,7 +354,7 @@ fn start_native_watcher(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{Notify, Path, PathBuf, DEBOUNCE, DEBOUNCE_MAX_WAIT, MAX_WATCHES};
-    use agents_kernel_git::git_metadata_event_rules::{
+    use agents_git::git_metadata_event_rules::{
         classify_git_metadata_path, get_pruned_git_metadata_paths, GitMetadataEffect,
         GitMetadataScope,
     };

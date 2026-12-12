@@ -1,0 +1,15 @@
+[package]
+name = "agents-collection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Collection/data kernel helpers: query, reducer, versioned collection, pager, cursor, fetch page, record patch, shallow equal (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_collection"
+path = "src/lib.rs"
+
+[dependencies]
+agents-js = { path = "../agents-js" }
+serde_json = { version = "1", features = ["preserve_order"] }

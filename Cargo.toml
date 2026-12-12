@@ -9,33 +9,33 @@ members = [
     "crates/agents-host-link",
     "crates/agents-mcp",
     "crates/agents-plugins",
-    "crates/agents-kernel-store",
-    "crates/agents-kernel-host",
-    "crates/agents-kernel-fs",
-    "crates/agents-kernel-forge",
-    "crates/agents-kernel-tasks",
-    "crates/agents-kernel-schedule",
-    "crates/agents-kernel-js",
-    "crates/agents-kernel-tools",
-    "crates/agents-kernel-plugin",
-    "crates/agents-kernel-cli",
-    "crates/agents-kernel-hub",
-    "crates/agents-kernel-provider",
-    "crates/agents-kernel-checkout",
-    "crates/agents-kernel-terminal",
-    "crates/agents-kernel-highlight",
-    "crates/agents-kernel-workspace",
-    "crates/agents-kernel-git",
-    "crates/agents-kernel-agent",
-    "crates/agents-kernel-frame",
-    "crates/agents-kernel-collection",
-    "crates/agents-kernel-text",
-    "crates/agents-kernel-activity",
-    "crates/agents-kernel-session",
-    "crates/agents-kernel-config",
-    "crates/agents-kernel-media",
-    "crates/agents-kernel-identity",
-    "crates/agents-kernel-compat",
+    "crates/agents-timeline",
+    "crates/agents-host",
+    "crates/agents-fs",
+    "crates/agents-forge",
+    "crates/agents-tasks",
+    "crates/agents-schedule",
+    "crates/agents-js",
+    "crates/agents-tools",
+    "crates/agents-plugin-contract",
+    "crates/agents-cli-format",
+    "crates/agents-hub",
+    "crates/agents-provider-model",
+    "crates/agents-checkout",
+    "crates/agents-terminal",
+    "crates/agents-highlight",
+    "crates/agents-workspace",
+    "crates/agents-git",
+    "crates/agents-agent-model",
+    "crates/agents-frame",
+    "crates/agents-collection",
+    "crates/agents-text",
+    "crates/agents-activity",
+    "crates/agents-session",
+    "crates/agents-config",
+    "crates/agents-media",
+    "crates/agents-identity",
+    "crates/agents-compat",
     "crates/paseo-core-protocol",
 ]
 
@@ -47,15 +47,15 @@ repository = "https://github.com/quangdang46/agents-core"
 
 [workspace.dependencies]
 agents-plugins = { path = "crates/agents-plugins" }
-agents-kernel-host = { path = "crates/agents-kernel-host" }
-agents-kernel-js = { path = "crates/agents-kernel-js" }
-agents-kernel-fs = { path = "crates/agents-kernel-fs" }
-agents-kernel-tools = { path = "crates/agents-kernel-tools" }
-agents-kernel-forge = { path = "crates/agents-kernel-forge" }
-agents-kernel-schedule = { path = "crates/agents-kernel-schedule" }
-agents-kernel-config = { path = "crates/agents-kernel-config" }
-agents-kernel-text = { path = "crates/agents-kernel-text" }
-agents-kernel-activity = { path = "crates/agents-kernel-activity" }
+agents-host = { path = "crates/agents-host" }
+agents-js = { path = "crates/agents-js" }
+agents-fs = { path = "crates/agents-fs" }
+agents-tools = { path = "crates/agents-tools" }
+agents-forge = { path = "crates/agents-forge" }
+agents-schedule = { path = "crates/agents-schedule" }
+agents-config = { path = "crates/agents-config" }
+agents-text = { path = "crates/agents-text" }
+agents-activity = { path = "crates/agents-activity" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }

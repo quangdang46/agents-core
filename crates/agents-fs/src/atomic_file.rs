@@ -1,0 +1,281 @@
+//! Port of `packages/daemon-files/src/atomic-file.ts` (`writeFileAtomic` /
+//! `writeJsonFileAtomic`), the temp-file + rename persistence primitive used
+//! by agent storage, schedules, watches, and receipts.
+//!
+//! Semantics mirrored from TS:
+//! - Parent directories are created recursively.
+//! - Data is written to a hidden temp file in the same directory
+//!   (`.<name>.<pid>.<millis>.<uuid>.tmp`) and renamed over the target.
+//! - On any failure the temp file is removed best-effort and the error is
+//!   returned; the previous target contents are preserved.
+//! - On Windows, rename failures with `EPERM`/`EACCES`/`EBUSY` retry with
+//!   exponential backoff (10ms doubling, capped at 100ms) inside a 1000ms
+//!   budget. The budget clock is injectable via [`ReplaceRuntime`] so tests
+//!   can drive the exact TS vectors deterministically.
+//!
+//! No napi binding: this is daemon-file IO, not protocol surface. The Rust
+//! core will call it directly once it owns storage.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Operations seam mirroring TS `AtomicFileRuntime`, so tests can inject a
+/// fake clock/sleeper/rename and assert the retry schedule without sleeping.
+pub trait ReplaceRuntime {
+    fn platform(&self) -> Platform;
+    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    fn now_ms(&self) -> f64;
+    fn sleep_ms(&self, milliseconds: f64);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Win32,
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Win32
+        } else {
+            Platform::Other
+        }
+    }
+}
+
+/// Production runtime backed by `std::fs` and a monotonic clock.
+pub struct SystemRuntime;
+
+impl ReplaceRuntime for SystemRuntime {
+    fn platform(&self) -> Platform {
+        Platform::current()
+    }
+
+    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        fs::rename(source, destination)
+    }
+
+    fn now_ms(&self) -> f64 {
+        // `Instant` has no epoch; track elapsed via a process-wide base is
+        // unnecessary here — only differences within one replace matter.
+        // Use a thread-local anchor set on first call.
+        thread_local! {
+            static BASE: std::cell::OnceCell<Instant> = const { std::cell::OnceCell::new() };
+        }
+        BASE.with(|base| {
+            let anchor = base.get_or_init(Instant::now);
+            anchor.elapsed().as_secs_f64() * 1000.0
+        })
+    }
+
+    fn sleep_ms(&self, milliseconds: f64) {
+        if milliseconds > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(milliseconds / 1000.0));
+        }
+    }
+}
+
+/// Error codes TS retries on Windows (`EPERM`, `EACCES`, `EBUSY`).
+fn is_retryable_windows_error(error: &io::Error) -> bool {
+    // std::io::ErrorKind has no EPERM/EACCES distinction on all platforms;
+    // match the raw OS error where available, plus PermissionDenied which
+    // covers EACCES/EPERM on Windows, and AddrInUse-style sharing violations
+    // surface as PermissionDenied too. EBUSY has no std kind; check raw code.
+    match error.raw_os_error() {
+        // Windows: ERROR_ACCESS_DENIED=5, ERROR_SHARING_VIOLATION=32,
+        // ERROR_LOCK_VIOLATION=33 (EBUSY analogue), ERROR_INVALID_FUNCTION...
+        Some(5) | Some(32) | Some(33) => true,
+        // POSIX equivalents when running tests on non-Windows hosts with a
+        // win32-platform fake: EPERM=1, EACCES=13, EBUSY=16.
+        Some(1) | Some(13) | Some(16) => true,
+        _ => error.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Mirror of TS `replaceFile`: rename with bounded Windows retry.
+pub fn replace_file(
+    source: &Path,
+    destination: &Path,
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    let deadline = runtime.now_ms() + 1000.0;
+    let mut delay = 10.0_f64;
+    loop {
+        match runtime.rename(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if runtime.platform() != Platform::Win32 || !is_retryable_windows_error(&error) {
+                    return Err(error);
+                }
+                let remaining = deadline - runtime.now_ms();
+                if remaining <= 0.0 {
+                    return Err(error);
+                }
+                runtime.sleep_ms(delay.min(remaining));
+                if runtime.now_ms() >= deadline {
+                    return Err(error);
+                }
+                delay = (delay * 2.0).min(100.0);
+            }
+        }
+    }
+}
+
+fn temp_path_for(file_path: &Path) -> PathBuf {
+    let directory = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = file_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let unique = format!(
+        "{}.{:x}",
+        std::process::id(),
+        // std-only uniqueness: pid + millis + address entropy. Collisions
+        // are impossible in practice within one directory write burst
+        // because the filename also carries the target basename; use a
+        // counter to keep it monotonic.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            (millis as u64) ^ (n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }
+    );
+    directory.join(format!(".{file_name}.{unique}.tmp"))
+}
+
+fn write_file_atomic_inner(
+    file_path: &Path,
+    data: &[u8],
+    runtime: &dyn ReplaceRuntime,
+    private: bool,
+) -> io::Result<()> {
+    if let Some(parent) = file_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let temp_path = temp_path_for(file_path);
+    let result = (|| -> io::Result<()> {
+        if private {
+            // Create the temp file owner-only before any secret bytes land
+            // in it, then fsync before rename so a crash cannot expose a
+            // truncated credential store as the new contents.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+            }
+        } else {
+            fs::write(&temp_path, data)?;
+        }
+        replace_file(&temp_path, file_path, runtime)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Write `data` to `file_path` atomically (temp file + rename), creating
+/// parent directories. On failure the temp file is removed best-effort.
+pub fn write_file_atomic_with(
+    file_path: &Path,
+    data: &[u8],
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    write_file_atomic_inner(file_path, data, runtime, false)
+}
+
+/// Production-path convenience wrapper (system rename/clock/sleeper).
+pub fn write_file_atomic(file_path: &Path, data: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(file_path, data, &SystemRuntime)
+}
+
+/// Private variant for credential-bearing files: the temp file is created
+/// mode `0600` on Unix before writing, synced, then renamed over the
+/// target. Parent directories are created; on failure the temp file is
+/// removed best-effort and previous contents are preserved.
+pub fn write_file_atomic_private_with(
+    file_path: &Path,
+    data: &[u8],
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    write_file_atomic_inner(file_path, data, runtime, true)
+}
+
+/// Production-path private convenience wrapper.
+pub fn write_file_atomic_private(file_path: &Path, data: &[u8]) -> io::Result<()> {
+    write_file_atomic_private_with(file_path, data, &SystemRuntime)
+}
+
+/// JSON variant mirroring TS `writeJsonFileAtomic(file, value)`:
+/// `JSON.stringify(value, null, 2)` with no trailing newline.
+pub fn write_json_file_atomic_with<T: serde::Serialize>(
+    file_path: &Path,
+    value: &T,
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_file_atomic_with(file_path, text.as_bytes(), runtime)
+}
+
+/// Production-path JSON convenience wrapper.
+pub fn write_json_file_atomic<T: serde::Serialize>(file_path: &Path, value: &T) -> io::Result<()> {
+    write_json_file_atomic_with(file_path, value, &SystemRuntime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_write_overwrites_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "agents-fs-private-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("nested").join("secret.json");
+        write_file_atomic_private(&path, b"one").unwrap();
+        write_file_atomic_private(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

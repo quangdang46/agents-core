@@ -8,7 +8,7 @@
 
 use crate::error::StoreError;
 use crate::SqliteStore;
-use agents_kernel_store::timeline_backend::{
+use agents_timeline::timeline_backend::{
     AppendResult, RetireResult, TimelineChild, TimelineEntry, TimelineHead, TimelineScope,
     TimelineSeed,
 };

@@ -1,7 +1,7 @@
 //! The `paseo.db` schema, as SQL text.
 //!
 //! These constants are the documented schema: verbatim copies of the
-//! migrations the kernel crate (`crates/agents-kernel-store`,
+//! migrations the kernel crate (`crates/agents-timeline`,
 //! `timeline_backend.rs` / `queue_store.rs`) applies, which are themselves
 //! verbatim copies of the TS migrations
 //! (`packages/server/src/server/agent/timeline/internal/sqlite-backend.ts`,

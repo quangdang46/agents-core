@@ -3,6 +3,35 @@
 version = 4
 
 [[package]]
+name = "agents-activity"
+version = "0.1.0"
+dependencies = [
+ "agents-fs",
+ "agents-js",
+ "agents-timeline",
+ "agents-tools",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-agent-model"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "agents-tools",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-checkout"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-cli"
 version = "0.1.0"
 dependencies = [
@@ -17,21 +46,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-cli-format"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-collection"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-compat"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "agents-config"
+version = "0.1.0"
+dependencies = [
+ "agents-git",
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-core"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-activity",
- "agents-kernel-checkout",
- "agents-kernel-config",
- "agents-kernel-forge",
- "agents-kernel-fs",
- "agents-kernel-git",
- "agents-kernel-host",
- "agents-kernel-js",
- "agents-kernel-schedule",
- "agents-kernel-text",
- "agents-kernel-tools",
+ "agents-activity",
+ "agents-checkout",
+ "agents-config",
+ "agents-forge",
+ "agents-fs",
+ "agents-git",
+ "agents-host",
+ "agents-js",
+ "agents-schedule",
  "agents-store",
+ "agents-text",
+ "agents-tools",
  "async-trait",
  "chrono",
  "libc",
@@ -48,14 +109,14 @@ dependencies = [
 name = "agents-daemon"
 version = "0.1.0"
 dependencies = [
+ "agents-config",
  "agents-core",
+ "agents-fs",
+ "agents-host",
  "agents-host-link",
- "agents-kernel-config",
- "agents-kernel-fs",
- "agents-kernel-host",
- "agents-kernel-text",
  "agents-plugins",
  "agents-providers",
+ "agents-text",
  "async-trait",
  "bcrypt",
  "clap",
@@ -70,11 +131,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-forge"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-frame"
+version = "0.1.0"
+dependencies = [
+ "agents-host",
+ "agents-js",
+ "agents-plugin-contract",
+ "agents-terminal",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-fs"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-git"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-highlight"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "agents-host"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-host-link"
 version = "0.1.0"
 dependencies = [
  "agents-core",
- "agents-kernel-host",
+ "agents-host",
  "futures-util",
  "serde_json",
  "tempfile",
@@ -84,236 +197,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "agents-kernel-activity"
+name = "agents-hub"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-fs",
- "agents-kernel-js",
- "agents-kernel-store",
- "agents-kernel-tools",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-agent"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "agents-kernel-tools",
+ "agents-js",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "agents-kernel-checkout"
+name = "agents-identity"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-js",
+ "agents-forge",
+ "agents-git",
  "serde_json",
 ]
 
 [[package]]
-name = "agents-kernel-cli"
+name = "agents-js"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-js",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-collection"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-compat"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-config"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-git",
- "agents-kernel-js",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-forge"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-frame"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-host",
- "agents-kernel-js",
- "agents-kernel-plugin",
- "agents-kernel-terminal",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-fs"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-git"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-highlight"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-host"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-hub"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-identity"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-forge",
- "agents-kernel-git",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-js"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-media"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-plugin"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-forge",
- "agents-kernel-host",
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-provider"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-schedule"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
-]
-
-[[package]]
-name = "agents-kernel-session"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "agents-kernel-tools",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-store"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "rusqlite",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-tasks"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-terminal"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-text"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-tools"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-js",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agents-kernel-workspace"
-version = "0.1.0"
-dependencies = [
- "agents-kernel-forge",
- "agents-kernel-js",
- "serde",
  "serde_json",
 ]
 
@@ -322,8 +226,8 @@ name = "agents-mcp"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-fs",
  "agents-host-link",
- "agents-kernel-fs",
  "agents-providers",
  "async-trait",
  "futures-util",
@@ -334,11 +238,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-media"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-plugin-contract"
+version = "0.1.0"
+dependencies = [
+ "agents-forge",
+ "agents-host",
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-plugins"
 version = "0.1.0"
 dependencies = [
  "agents-core",
- "agents-kernel-fs",
+ "agents-fs",
  "async-trait",
  "serde",
  "serde_json",
@@ -348,13 +271,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-provider-model"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-providers"
 version = "0.1.0"
 dependencies = [
  "agents-core",
- "agents-kernel-js",
- "agents-kernel-text",
+ "agents-js",
  "agents-store",
+ "agents-text",
  "async-trait",
  "serde_json",
  "tempfile",
@@ -363,13 +295,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-schedule"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+]
+
+[[package]]
+name = "agents-session"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "agents-tools",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-store"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-store",
+ "agents-timeline",
  "rusqlite",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "agents-tasks"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "agents-terminal"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-text"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-timeline"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-tools"
+version = "0.1.0"
+dependencies = [
+ "agents-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-workspace"
+version = "0.1.0"
+dependencies = [
+ "agents-forge",
+ "agents-js",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -989,33 +989,33 @@ dependencies = [
 name = "paseo-core-protocol"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-activity",
- "agents-kernel-agent",
- "agents-kernel-checkout",
- "agents-kernel-cli",
- "agents-kernel-collection",
- "agents-kernel-compat",
- "agents-kernel-config",
- "agents-kernel-forge",
- "agents-kernel-frame",
- "agents-kernel-fs",
- "agents-kernel-git",
- "agents-kernel-highlight",
- "agents-kernel-host",
- "agents-kernel-hub",
- "agents-kernel-identity",
- "agents-kernel-js",
- "agents-kernel-media",
- "agents-kernel-plugin",
- "agents-kernel-provider",
- "agents-kernel-schedule",
- "agents-kernel-session",
- "agents-kernel-store",
- "agents-kernel-tasks",
- "agents-kernel-terminal",
- "agents-kernel-text",
- "agents-kernel-tools",
- "agents-kernel-workspace",
+ "agents-activity",
+ "agents-agent-model",
+ "agents-checkout",
+ "agents-cli-format",
+ "agents-collection",
+ "agents-compat",
+ "agents-config",
+ "agents-forge",
+ "agents-frame",
+ "agents-fs",
+ "agents-git",
+ "agents-highlight",
+ "agents-host",
+ "agents-hub",
+ "agents-identity",
+ "agents-js",
+ "agents-media",
+ "agents-plugin-contract",
+ "agents-provider-model",
+ "agents-schedule",
+ "agents-session",
+ "agents-tasks",
+ "agents-terminal",
+ "agents-text",
+ "agents-timeline",
+ "agents-tools",
+ "agents-workspace",
  "serde_json",
 ]
 

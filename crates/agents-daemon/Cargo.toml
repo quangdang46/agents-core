@@ -15,7 +15,7 @@ name = "agents-daemon"
 path = "src/main.rs"
 
 [dependencies]
-agents-kernel-fs.workspace = true
+agents-fs.workspace = true
 agents-core.workspace = true
 agents-host-link.workspace = true
 agents-providers.workspace = true
@@ -27,9 +27,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 bcrypt.workspace = true
-agents-kernel-host.workspace = true
-agents-kernel-config.workspace = true
-agents-kernel-text.workspace = true
+agents-host.workspace = true
+agents-config.workspace = true
+agents-text.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 uuid.workspace = true

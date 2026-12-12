@@ -39,7 +39,7 @@ fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
     // Read-only git must not take optional locks or refresh the index
     // on disk (kernel checkout contract); never prompt.
     cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
-    if let Some(env) = agents_kernel_checkout::checkout_git_utils::read_only_git_env().as_object() {
+    if let Some(env) = agents_checkout::checkout_git_utils::read_only_git_env().as_object() {
         for (key, value) in env {
             if let Some(value) = value.as_str() {
                 cmd.env_set.push((key.clone(), value.to_string()));
