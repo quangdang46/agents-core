@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Media/usage kernel helpers: audio utils, image dimensions, legacy usage icons, source row, usage presentation (split from paseo-core-protocol, issue #4)"
+description = "Media/usage kernel helpers: audio utils, image dimensions, legacy usage icons, usage presentation (split from paseo-core-protocol, issue #4)"
 
 [lib]
 name = "agents_kernel_media"

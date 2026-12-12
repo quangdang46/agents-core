@@ -32,7 +32,7 @@ pub struct TimelineEntryInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentTimelineRow {
-    pub seq: u64,
+    pub seq: i64,
     pub timestamp: String,
     pub item: Value,
     pub provider: Option<String>,
@@ -44,7 +44,7 @@ pub struct AgentTimelineRow {
 }
 
 /// The source row an entry commits as, at `seq`.
-pub fn build_source_row(entry: &TimelineEntryInput, seq: u64, timestamp: &str) -> AgentTimelineRow {
+pub fn build_source_row(entry: &TimelineEntryInput, seq: i64, timestamp: &str) -> AgentTimelineRow {
     AgentTimelineRow {
         seq,
         timestamp: entry
@@ -64,7 +64,7 @@ pub fn build_source_row(entry: &TimelineEntryInput, seq: u64, timestamp: &str) -
 
 /// JSON shape compatible with the TS `AgentTimelineRow` contract test vectors.
 /// Optional fields are omitted when absent, matching JS object-literal spread.
-pub fn build_source_row_json(entry: &TimelineEntryInput, seq: u64, timestamp: &str) -> Value {
+pub fn build_source_row_json(entry: &TimelineEntryInput, seq: i64, timestamp: &str) -> Value {
     let row = build_source_row(entry, seq, timestamp);
     let mut obj = serde_json::Map::new();
     obj.insert("seq".to_string(), Value::from(row.seq));
