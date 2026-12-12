@@ -1693,7 +1693,9 @@ impl AgentsCore {
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                if let Ok(text) =
+                    crate::read_to_string_capped(&entry.path(), crate::MAX_STATE_FILE_BYTES)
+                {
                     if let Ok(schedule) = serde_json::from_str::<Schedule>(&text) {
                         map.insert(schedule.id.clone(), schedule);
                     }
@@ -1765,7 +1767,7 @@ impl AgentsCore {
 
     pub fn load_daemon_config(&self) -> Result<DaemonConfig> {
         let path = self.home().join("config.json");
-        match std::fs::read_to_string(&path) {
+        match crate::read_to_string_capped(&path, crate::MAX_STATE_FILE_BYTES) {
             Ok(text) => Ok(serde_json::from_str(&text)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
             Err(e) => Err(e.into()),

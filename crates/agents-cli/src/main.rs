@@ -492,7 +492,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             // pid is still this agent's worker.
             let pid_file = worker_pid_file(&home, &agent_id);
             if let Some(pid_file) = pid_file.filter(|path| path.exists()) {
-                let pid = std::fs::read_to_string(&pid_file)
+                let pid = agents_core::read_to_string_capped(&pid_file, 4096)
                     .ok()
                     .and_then(|text| parse_worker_pid(&text));
                 let Some(pid) = pid.filter(|pid| pid_is_worker(*pid, &agent_id)) else {
