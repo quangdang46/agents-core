@@ -976,7 +976,9 @@ pub fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
+        // Same resolved-address classification as the bound-address
+        // gate, so `::ffff:127.0.0.1` agrees in both places.
+        Ok(ip) => agents_kernel_host::loopback::is_loopback_ip(ip),
         Err(_) => false,
     }
 }

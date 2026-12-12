@@ -58,7 +58,9 @@ pub mod workspace_git;
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
-pub use config::{CoreConfig, DaemonConfig, PluginSourceConfig, ProviderOverride, SkillsSettings};
+pub use config::{
+    CoreConfig, CorsSettings, DaemonConfig, PluginSourceConfig, ProviderOverride, SkillsSettings,
+};
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};

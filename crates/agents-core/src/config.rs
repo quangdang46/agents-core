@@ -237,6 +237,31 @@ pub struct DaemonSettings {
     pub git: GitLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    /// Host-header allowlist (`true | string[]`, Vite semantics; see
+    /// SECURITY.md). Raw JSON: `HostnamesConfig::from_json` in
+    /// agents-kernel-host decodes it, forgiving malformed shapes.
+    /// Legacy alias `allowedHosts` is accepted on load.
+    #[serde(
+        default,
+        alias = "allowedHosts",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hostnames: Option<serde_json::Value>,
+    /// Browser-origin allowlist for the WebSocket upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<CorsSettings>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `daemon.cors` settings (docs/data-model.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorsSettings {
+    /// Exact origins (`scheme://host[:port]`) allowed at the
+    /// WebSocket upgrade in addition to loopback origins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_origins: Vec<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -251,6 +276,8 @@ impl Default for DaemonSettings {
             listen: default_listen(),
             git: GitLimits::default(),
             append_system_prompt: None,
+            hostnames: None,
+            cors: None,
             extra: Default::default(),
         }
     }
@@ -337,6 +364,24 @@ mod tests {
         let back = serde_json::to_string(&cfg).unwrap();
         let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
         assert_eq!(cfg2.daemon.git.max_process_concurrency, 8);
+    }
+
+    #[test]
+    fn daemon_config_hostnames_and_cors_round_trip() {
+        let json = r#"{"version":1,"daemon":{"allowedHosts":[".example.com"],"cors":{"allowedOrigins":["https://app.example.com"],"future":true}}}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.daemon.hostnames,
+            Some(serde_json::json!([".example.com"]))
+        );
+        let cors = cfg.daemon.cors.as_ref().unwrap();
+        assert_eq!(cors.allowed_origins, ["https://app.example.com"]);
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(back.contains("\"hostnames\":["), "{back}");
+        assert!(back.contains("allowedOrigins"), "{back}");
+        assert!(back.contains("future"), "{back}");
+        let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
+        assert_eq!(cfg2.daemon.hostnames, cfg.daemon.hostnames);
     }
 
     #[test]

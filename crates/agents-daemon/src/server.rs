@@ -31,6 +31,11 @@ use crate::rpc::{
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
+use agents_kernel_host::hostnames::{
+    is_hostname_allowed, merge_hostnames, normalize_allowed_origin, parse_hostnames_env,
+    HostnamesConfig, Origin,
+};
+use agents_kernel_host::loopback::is_loopback_ip;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -63,6 +68,13 @@ pub struct DaemonConfig {
     pub skills_source: Option<std::path::PathBuf>,
     /// User home for skill install roots. Default: `$HOME`.
     pub skills_user_home: Option<std::path::PathBuf>,
+    /// Host-header allowlist override (`true | string[]` JSON, Vite
+    /// semantics). Merged with `daemon.hostnames` from config.json
+    /// and `PASEO_HOSTNAMES` at serve time; `true` anywhere wins.
+    pub hostnames: Option<Value>,
+    /// Browser-origin allowlist override. Merged with
+    /// `daemon.cors.allowedOrigins` and `PASEO_CORS_ORIGINS`.
+    pub allowed_origins: Option<Vec<String>>,
 }
 
 impl Default for DaemonConfig {
@@ -75,6 +87,8 @@ impl Default for DaemonConfig {
             password: None,
             skills_source: None,
             skills_user_home: None,
+            hostnames: None,
+            allowed_origins: None,
         }
     }
 }
@@ -147,7 +161,7 @@ impl Daemon {
         // or the fail-closed non-loopback policy. Dropping the listener
         // on error closes the socket before anything is served.
         let bound = listener.local_addr()?;
-        if !bound.ip().is_loopback() && !warned_non_loopback {
+        if !is_loopback_ip(bound.ip()) && !warned_non_loopback {
             self.enforce_non_loopback_policy(&format!(
                 "{} (resolved to {bound})",
                 self.config.host
@@ -164,14 +178,7 @@ impl Daemon {
     /// (post-bind in `bind`, or an embedder-supplied listener in
     /// `serve`). IPv4-mapped IPv6 loopback counts as loopback.
     fn enforce_bound_addr(&self, addr: SocketAddr, label: &str) -> std::io::Result<()> {
-        let ip = match addr.ip() {
-            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => std::net::IpAddr::V4(v4),
-                None => std::net::IpAddr::V6(v6),
-            },
-            v4 => v4,
-        };
-        if ip.is_loopback() {
+        if is_loopback_ip(addr.ip()) {
             return Ok(());
         }
         self.enforce_non_loopback_policy(label)
@@ -207,6 +214,53 @@ impl Daemon {
              Put it behind TLS/a tunnel or use the relay for remote access."
         );
         Ok(())
+    }
+
+    /// Snapshot the Host/Origin handshake policy from config.json,
+    /// env, and embedder overrides. Taken once at serve time;
+    /// changing it requires a restart (docs/data-model.md: env and
+    /// startup fields are launch snapshots).
+    fn handshake_policy(&self) -> HandshakePolicy {
+        let file = self.core.load_daemon_config().unwrap_or_default();
+        let file_hostnames = file
+            .daemon
+            .hostnames
+            .as_ref()
+            .map(HostnamesConfig::from_json)
+            .unwrap_or(HostnamesConfig::Undefined);
+        let env_hostnames = parse_hostnames_env(std::env::var("PASEO_HOSTNAMES").ok().as_deref());
+        let override_hostnames = self
+            .config
+            .hostnames
+            .as_ref()
+            .map(HostnamesConfig::from_json)
+            .unwrap_or(HostnamesConfig::Undefined);
+        let hostnames = merge_hostnames(&[file_hostnames, env_hostnames, override_hostnames]);
+        let mut allowed_origins: Vec<String> = Vec::new();
+        let mut push_origins = |entries: &[String]| {
+            for entry in entries {
+                if let Some(normalized) = normalize_allowed_origin(entry) {
+                    if !allowed_origins.contains(&normalized) {
+                        allowed_origins.push(normalized);
+                    }
+                }
+            }
+        };
+        if let Some(cors) = &file.daemon.cors {
+            push_origins(&cors.allowed_origins);
+        }
+        if let Ok(raw) = std::env::var("PASEO_CORS_ORIGINS") {
+            let entries: Vec<String> = raw.split(',').map(str::to_string).collect();
+            push_origins(&entries);
+        }
+        if let Some(entries) = &self.config.allowed_origins {
+            push_origins(entries);
+        }
+        HandshakePolicy {
+            hostnames,
+            allowed_origins,
+            auth_required: self.config.auth_required,
+        }
     }
 
     /// Serve `listener` until `shutdown` fires, then close sockets,
@@ -276,6 +330,7 @@ impl Daemon {
             fanout_loop(fanout_core, fanout_registry, fanout_plugins).await;
         });
 
+        let handshake = Arc::new(self.handshake_policy());
         let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -290,8 +345,11 @@ impl Daemon {
                     };
                     let ctx = ctx.clone();
                     let registry = registry.clone();
+                    let handshake = handshake.clone();
                     conns.spawn(async move {
-                        if let Err(e) = serve_connection(stream, addr, ctx, registry).await {
+                        if let Err(e) =
+                            serve_connection(stream, addr, ctx, registry, handshake).await
+                        {
                             eprintln!("daemon: connection {addr} ended with error: {e}");
                         }
                     });
@@ -415,24 +473,59 @@ async fn fanout_loop(
     }
 }
 
+/// Host/Origin gate for the WebSocket upgrade (SECURITY.md, DNS
+/// rebinding). Snapshot at serve time; see `Daemon::handshake_policy`.
+struct HandshakePolicy {
+    hostnames: HostnamesConfig,
+    /// Normalized exact origins allowed in addition to loopback
+    /// origins. Empty means "not configured".
+    allowed_origins: Vec<String>,
+    auth_required: bool,
+}
+
+impl HandshakePolicy {
+    /// `Ok(())` admits the upgrade; `Err(body)` rejects with 403.
+    ///
+    /// Host is always checked against the Vite-style allowlist
+    /// (default: localhost, *.localhost, any IP literal), so a
+    /// rebound name never reaches admission. Origin is checked
+    /// whenever a browser sends one and either auth is disabled —
+    /// where a foreign page would otherwise get an owner session
+    /// from a direct-IP WebSocket, which the Host check cannot stop
+    /// because IP literals are allowed — or an origin allowlist is
+    /// configured. Loopback origins and configured origins pass;
+    /// `null`/malformed origins never do. No Origin header (CLI,
+    /// native clients) is inside the trust boundary of both modes.
+    /// `hostnames: true` disables only the Host check, never Origin.
+    fn check(&self, host: Option<&str>, origin: Option<&str>) -> Result<(), &'static str> {
+        if !is_hostname_allowed(host, &self.hostnames) {
+            return Err("Host not allowed");
+        }
+        if let Some(raw) = origin {
+            let enforce = !self.auth_required || !self.allowed_origins.is_empty();
+            if enforce {
+                let parsed = Origin::parse(raw).ok_or("Origin not allowed")?;
+                if !parsed.is_loopback() && !self.allowed_origins.contains(&parsed.serialize()) {
+                    return Err("Origin not allowed");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn serve_connection(
     stream: TcpStream,
     addr: SocketAddr,
     ctx: RpcContext,
     registry: SessionRegistry,
+    handshake: Arc<HandshakePolicy>,
 ) -> std::io::Result<()> {
     if !ctx.auth_required {
         // Defense in depth for the unsafe no-auth mode: owner
         // admission is loopback-only at the peer level too, whatever
         // address the listener ended up on.
-        let ip = match addr.ip() {
-            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => std::net::IpAddr::V4(v4),
-                None => std::net::IpAddr::V6(v6),
-            },
-            v4 => v4,
-        };
-        if !ip.is_loopback() {
+        if !is_loopback_ip(addr.ip()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("refusing non-loopback peer {addr} with auth disabled"),
@@ -451,6 +544,28 @@ async fn serve_connection(
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
          mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
             let headers = request.headers();
+            // Host/Origin gate first: a rejected upgrade never gets
+            // to present credentials. Duplicate or non-UTF8 Host /
+            // Origin headers are rejected outright.
+            let single_header = |name: &str| -> Result<Option<&str>, ()> {
+                let mut values = headers.get_all(name).iter();
+                match (values.next(), values.next()) {
+                    (None, _) => Ok(None),
+                    (Some(value), None) => value.to_str().map(Some).map_err(|_| ()),
+                    (Some(_), Some(_)) => Err(()),
+                }
+            };
+            let gate = match (single_header("host"), single_header("origin")) {
+                (Ok(host), Ok(origin)) => handshake.check(host, origin),
+                _ => Err("Host not allowed"),
+            };
+            if let Err(body) = gate {
+                let mut rejected =
+                    tokio_tungstenite::tungstenite::http::Response::new(Some(body.to_string()));
+                *rejected.status_mut() =
+                    tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(rejected);
+            }
             if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
                 if let Some(token) = value
                     .strip_prefix("Bearer ")

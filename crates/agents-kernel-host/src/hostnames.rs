@@ -238,3 +238,134 @@ pub fn parse_hostnames_env(raw: Option<&str>) -> HostnamesConfig {
             .collect(),
     )
 }
+
+/// A parsed `Origin` header value: `scheme://host[:port]`, normalized
+/// (scheme and host lowercased, default port dropped). Browsers send
+/// exactly this shape; anything else (`null`, a path, userinfo, a
+/// fragment) is not an origin and parses as `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl Origin {
+    pub fn parse(raw: &str) -> Option<Origin> {
+        let raw = js_trim(raw);
+        let (scheme, rest) = raw.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ', '\t', '%']) {
+            return None;
+        }
+        let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+            let (addr, tail) = bracketed.split_once(']')?;
+            let port = match tail {
+                "" => None,
+                _ => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
+            };
+            (addr.to_ascii_lowercase(), port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((host, port))
+                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    (host.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?))
+                }
+                _ => (rest.to_ascii_lowercase(), None),
+            }
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let port = match (scheme.as_str(), port) {
+            ("http", Some(80)) | ("https", Some(443)) => None,
+            (_, port) => port,
+        };
+        Some(Origin { scheme, host, port })
+    }
+
+    /// Canonical serialized form, for exact-match allowlists.
+    pub fn serialize(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(port) => format!("{}://{}:{}", self.scheme, host, port),
+            None => format!("{}://{}", self.scheme, host),
+        }
+    }
+
+    /// Loopback origin: `localhost`, `*.localhost`, or a loopback IP
+    /// literal (IPv4-mapped IPv6 unwrapped; zone ids rejected — a
+    /// browser origin never carries one).
+    pub fn is_loopback(&self) -> bool {
+        if self.host == "localhost" || self.host.ends_with(".localhost") {
+            return true;
+        }
+        match self.host.parse::<IpAddr>() {
+            Ok(ip) => crate::loopback::is_loopback_ip(ip),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Normalize a configured allowed-origin entry the same way incoming
+/// origins are parsed. A trailing slash is tolerated in config;
+/// entries that do not parse as origins never match.
+pub fn normalize_allowed_origin(raw: &str) -> Option<String> {
+    Origin::parse(raw.trim_end_matches('/')).map(|origin| origin.serialize())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn origin_parse_and_loopback() {
+        for (raw, loopback) in [
+            ("http://localhost:5173", true),
+            ("https://foo.localhost", true),
+            ("http://127.0.0.1:5173", true),
+            ("http://127.0.0.2", true),
+            ("http://[::1]:6767", true),
+            ("http://[::ffff:127.0.0.1]", true),
+            ("https://evil.example", false),
+            ("http://192.168.1.5:6767", false),
+            ("http://localhost.evil.example", false),
+            ("http://evillocalhost", false),
+        ] {
+            let origin = Origin::parse(raw).unwrap_or_else(|| panic!("parse {raw}"));
+            assert_eq!(origin.is_loopback(), loopback, "{raw}");
+        }
+        for raw in [
+            "null",
+            "",
+            "evil.example",
+            "ftp://localhost",
+            "http://localhost/path",
+            "http://user@localhost",
+            "http://localhost:99999",
+            "http://[fe80::1%25lo0]",
+            "http://",
+        ] {
+            assert!(Origin::parse(raw).is_none(), "{raw}");
+        }
+        assert_eq!(
+            Origin::parse("HTTPS://App.Example.COM:443")
+                .unwrap()
+                .serialize(),
+            "https://app.example.com"
+        );
+        assert_eq!(
+            normalize_allowed_origin("https://app.example.com/").as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(normalize_allowed_origin("not an origin"), None);
+    }
+}
