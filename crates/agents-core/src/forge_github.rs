@@ -174,6 +174,110 @@ pub fn aggregate_checks(checks: &[NormalizedCheck]) -> &'static str {
     "success"
 }
 
+/// One retained change-request target for a poll wave.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PollTarget {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// Hard cap on targets in one poll wave; the wave is one GraphQL
+/// request regardless of target count up to this cap.
+pub const MAX_POLL_TARGETS: usize = 50;
+
+/// Account-wide GraphQL budget guard for polling
+/// (docs/forge-providers.md): one budget per account, shared by
+/// every retained target. When the last observed `remaining`
+/// drops below `reserve`, polling stops until GitHub's reset
+/// time; it never degrades into per-target requests.
+#[derive(Debug, Clone)]
+pub struct PollBudget {
+    pub reserve: u64,
+    pub remaining: Option<u64>,
+    pub reset_at_unix: Option<i64>,
+}
+
+impl Default for PollBudget {
+    fn default() -> Self {
+        PollBudget {
+            reserve: 100,
+            remaining: None,
+            reset_at_unix: None,
+        }
+    }
+}
+
+impl PollBudget {
+    /// True when a poll wave may run at `now_unix` (seconds).
+    pub fn allows(&self, now_unix: i64) -> bool {
+        match (self.remaining, self.reset_at_unix) {
+            (Some(remaining), Some(reset_at)) if remaining < self.reserve => now_unix >= reset_at,
+            _ => true,
+        }
+    }
+
+    pub fn record(&mut self, remaining: Option<u64>, reset_at_unix: Option<i64>) {
+        if remaining.is_some() {
+            self.remaining = remaining;
+        }
+        if reset_at_unix.is_some() {
+            self.reset_at_unix = reset_at_unix;
+        }
+    }
+
+    pub fn exhausted(&self, now_unix: i64) -> bool {
+        !self.allows(now_unix)
+    }
+}
+
+fn valid_repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Build the single batched GraphQL query for a poll wave.
+/// Targets are deduplicated in order; repo parts are validated
+/// before interpolation so no query injection is possible.
+pub fn build_poll_query(targets: &[PollTarget]) -> crate::Result<(String, Vec<PollTarget>)> {
+    let mut deduped: Vec<PollTarget> = Vec::new();
+    for target in targets {
+        if !deduped.contains(target) {
+            deduped.push(target.clone());
+        }
+    }
+    if deduped.len() > MAX_POLL_TARGETS {
+        return Err(crate::AgentsError::Other(format!(
+            "poll wave has {} targets, cap is {MAX_POLL_TARGETS}",
+            deduped.len()
+        )));
+    }
+    let mut query = String::from("query { rateLimit { cost remaining resetAt }");
+    for (i, target) in deduped.iter().enumerate() {
+        let (owner, name) = target.repo.split_once('/').ok_or_else(|| {
+            crate::AgentsError::Other(format!(
+                "poll target repo '{}' is not owner/name",
+                target.repo
+            ))
+        })?;
+        if !valid_repo_part(owner) || !valid_repo_part(name) || target.number == 0 {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid poll target {}#{}",
+                target.repo, target.number
+            )));
+        }
+        query.push_str(&format!(
+            " t{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {}) {{ number title state url headRefName baseRefName mergeable mergedAt headRefOid isDraft reviewDecision updatedAt }} }}",
+            target.number
+        ));
+    }
+    query.push_str(" }");
+    Ok((query, deduped))
+}
+
 /// Runs one `gh` invocation in a working directory (checkout).
 pub type GhCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
 
@@ -373,6 +477,130 @@ impl GitHubClient {
         }))
     }
 
+    /// One poll wave: every retained target in a single batched
+    /// GraphQL request against the shared account budget
+    /// (docs/forge-providers.md). Never one request per target.
+    /// A target that is missing or errors becomes an `error`
+    /// entry; it does not fail the wave. Facts omit checks —
+    /// `pull_request_facts` is the checks-bearing read. When the
+    /// budget reserve is exhausted, no request is made at all
+    /// and every target reports `budget_exhausted`.
+    pub fn poll_pull_requests(
+        &self,
+        targets: &[PollTarget],
+        budget: &mut PollBudget,
+        now_unix: i64,
+    ) -> crate::Result<Value> {
+        let (query, deduped) = build_poll_query(targets)?;
+        if deduped.is_empty() {
+            return Ok(serde_json::json!({
+                "results": [],
+                "rateLimit": null,
+                "budgetExhausted": budget.exhausted(now_unix),
+            }));
+        }
+        if budget.exhausted(now_unix) {
+            let results: Vec<Value> = deduped
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "repo": t.repo, "number": t.number, "error": "budget_exhausted",
+                    })
+                })
+                .collect();
+            return Ok(serde_json::json!({
+                "results": results,
+                "rateLimit": {
+                    "remaining": budget.remaining,
+                    "resetAtUnix": budget.reset_at_unix,
+                    "reserve": budget.reserve,
+                },
+                "budgetExhausted": true,
+            }));
+        }
+        let args: Vec<String> = vec![
+            "api".into(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+        ];
+        let stdout = (self.runner)(&args)?;
+        let payload: Value = serde_json::from_str(&stdout).map_err(crate::AgentsError::from)?;
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let rate = data.get("rateLimit").cloned().unwrap_or(Value::Null);
+        budget.record(
+            rate.get("remaining").and_then(|v| v.as_u64()),
+            rate.get("resetAt")
+                .and_then(|v| v.as_str())
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .map(|v| v.timestamp()),
+        );
+        let errors = payload
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut results = Vec::new();
+        for (i, target) in deduped.iter().enumerate() {
+            let alias = format!("t{i}");
+            let pr_value = data
+                .get(&alias)
+                .and_then(|repo| repo.get("pullRequest"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if pr_value.is_null() {
+                let message = errors
+                    .iter()
+                    .find(|e| {
+                        e.get("path")
+                            .and_then(|p| p.as_array())
+                            .and_then(|p| p.first())
+                            .and_then(|p| p.as_str())
+                            == Some(alias.as_str())
+                    })
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("pull request not found")
+                    .to_string();
+                results.push(serde_json::json!({
+                    "repo": target.repo, "number": target.number, "error": message,
+                }));
+                continue;
+            }
+            match serde_json::from_value::<GitHubPullRequest>(pr_value) {
+                Ok(pr) => results.push(serde_json::json!({
+                    "repo": target.repo,
+                    "number": target.number,
+                    "forgeSpecific": {
+                        "forge": "github",
+                        "number": pr.number,
+                        "title": pr.title,
+                        "state": pr.state.to_ascii_lowercase(),
+                        "rawState": pr.state,
+                        "url": pr.url,
+                        "headRefName": pr.head_ref_name,
+                        "headRefOid": pr.head_ref_oid,
+                        "baseRefName": pr.base_ref_name,
+                        "isDraft": pr.is_draft,
+                        "mergeable": pr.mergeable,
+                        "reviewDecision": pr.review_decision,
+                        "mergedAt": pr.merged_at,
+                        "updatedAt": pr.updated_at,
+                    },
+                })),
+                Err(e) => results.push(serde_json::json!({
+                    "repo": target.repo, "number": target.number,
+                    "error": format!("poll facts parse: {e}"),
+                })),
+            }
+        }
+        Ok(serde_json::json!({
+            "results": results,
+            "rateLimit": rate,
+            "budgetExhausted": budget.exhausted(now_unix),
+        }))
+    }
+
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
         (self.runner)(args)
     }
@@ -523,6 +751,8 @@ mod tests {
                 }
             } else if joined.starts_with("repo view") {
                 r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":{"nameWithOwner":"up/repo","defaultBranchRef":{"name":"main"},"parent":null,"url":"https://github.com/up/repo"},"url":"https://github.com/me/fork"}"#.to_string()
+            } else if joined.starts_with("api graphql") {
+                r#"{"data":{"rateLimit":{"cost":1,"remaining":4999,"resetAt":"2026-12-12T11:00:00Z"},"t0":{"pullRequest":{"number":9,"title":"auth","state":"OPEN","url":"u","headRefName":"feat","baseRefName":"main","mergeable":"MERGEABLE","mergedAt":null,"headRefOid":"abc","isDraft":false,"reviewDecision":null,"updatedAt":"2026-12-12T10:00:00Z"}},"t1":null},"errors":[{"message":"Could not resolve to a Repository","path":["t1"]}]}"#.to_string()
             } else if joined.starts_with("pr view") {
                 r#"{"number":9,"title":"auth","state":"MERGED","url":"u","headRefName":"feat","baseRefName":"main","mergeable":"MERGEABLE","mergedAt":"2026-12-12T00:00:00Z"}"#.to_string()
             } else if joined.starts_with("pr list") {
@@ -612,6 +842,56 @@ mod tests {
         assert_eq!(manual.status, "failure");
         assert_eq!(manual.traits, vec!["action_required".to_string()]);
         assert_eq!(aggregate_checks(&[]), "none");
+    }
+
+    #[test]
+    fn poll_wave_is_one_batched_graphql_request_with_budget_guard() {
+        let (client, calls) = mock_client();
+        let targets = vec![
+            PollTarget {
+                repo: "o/r".into(),
+                number: 9,
+            },
+            PollTarget {
+                repo: "o/r".into(),
+                number: 9,
+            },
+            PollTarget {
+                repo: "up/repo".into(),
+                number: 3,
+            },
+        ];
+        let mut budget = PollBudget::default();
+        let out = client
+            .poll_pull_requests(&targets, &mut budget, 1_797_071_400)
+            .unwrap();
+        // Exactly one gh invocation for the whole wave.
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(out["results"].as_array().unwrap().len(), 2);
+        assert_eq!(out["results"][0]["forgeSpecific"]["state"], "open");
+        assert_eq!(out["results"][0]["forgeSpecific"]["headRefOid"], "abc");
+        assert!(out["results"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Could not resolve"));
+        assert_eq!(out["rateLimit"]["remaining"], 4999);
+        assert_eq!(budget.remaining, Some(4999));
+        // Reserve exhausted before reset: no request is made.
+        budget.remaining = Some(10);
+        let out = client
+            .poll_pull_requests(&targets, &mut budget, 1_797_071_400)
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(out["budgetExhausted"], true);
+        assert_eq!(out["results"][0]["error"], "budget_exhausted");
+        // After reset time the guard allows polling again.
+        assert!(budget.allows(1_797_073_201));
+        // Query injection through repo parts is rejected.
+        assert!(build_poll_query(&[PollTarget {
+            repo: "o\") { rateLimit { remaining } } x: repository(owner: \"a".into(),
+            number: 1,
+        }])
+        .is_err());
     }
 
     #[test]

@@ -195,6 +195,9 @@ pub struct RpcContext {
     pub skills: Arc<agents_core::SkillsController>,
     pub hosts: Arc<agents_core::HostRegistry>,
     pub host_links: Arc<crate::host_link::HostLinkManager>,
+    /// Shared account-wide GitHub GraphQL poll budget
+    /// (docs/forge-providers.md); retained across poll waves.
+    pub forge_poll_budget: Arc<std::sync::Mutex<agents_core::forge_github::PollBudget>>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -2363,6 +2366,54 @@ async fn dispatch_admitted(
                 request_id,
                 "forge.github.pull_request.facts",
                 move |c| Ok(json!({ "forgeSpecific": c.pull_request_facts(&repo, number)? })),
+            )
+            .await;
+        }
+        "forge.github.pull_request.poll.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
+                return;
+            }
+            let Some(raw_targets) = body.get("targets").and_then(|v| v.as_array()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.pull_request.poll requires 'targets' array",
+                );
+                return;
+            };
+            let mut targets = Vec::new();
+            for raw in raw_targets {
+                let (Some(repo), Some(number)) = (
+                    raw.get("repo").and_then(|v| v.as_str()),
+                    raw.get("number").and_then(|v| v.as_u64()),
+                ) else {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "forge.github.pull_request.poll targets need 'repo' and 'number'",
+                    );
+                    return;
+                };
+                targets.push(agents_core::forge_github::PollTarget {
+                    repo: repo.to_string(),
+                    number,
+                });
+            }
+            let budget = ctx.forge_poll_budget.clone();
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.pull_request.poll",
+                move |c| {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let mut guard = budget.lock().unwrap_or_else(|e| e.into_inner());
+                    c.poll_pull_requests(&targets, &mut guard, now_unix)
+                },
             )
             .await;
         }

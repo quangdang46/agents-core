@@ -284,7 +284,14 @@ state, head oid/draft/review fields) with checks normalized to a
 stable status plus trait constants (`manual`/`action_required`/
 `warning`, raw status preserved) and an aggregate `checksStatus`;
 daemon RPC `forge.github.pull_request.facts` is `workspace.read`.
-Polling (batched, one GraphQL budget) remains a later slice.
+GitHub polling landed next: `poll_pull_requests` reads every
+retained target in one batched GraphQL request (aliases, dedupe,
+cap 50, repo parts validated against query injection) against a
+shared account-wide `PollBudget` retained by the daemon; below
+the reserve it makes no request until GitHub's reset time and
+targets report `budget_exhausted`. Daemon RPC
+`forge.github.pull_request.poll` is `workspace.read`; poll facts
+omit checks.
 GitLab change-request facts landed next with the same envelope
 shape (`forge: "gitlab"`, `opened` normalized to `open`, head
 sha/draft/merge status, head pipeline normalized to a stable
