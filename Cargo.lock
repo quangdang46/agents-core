@@ -119,6 +119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-compat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-config"
 version = "0.1.0"
 dependencies = [
@@ -976,6 +984,7 @@ dependencies = [
  "agents-kernel-checkout",
  "agents-kernel-cli",
  "agents-kernel-collection",
+ "agents-kernel-compat",
  "agents-kernel-config",
  "agents-kernel-forge",
  "agents-kernel-frame",

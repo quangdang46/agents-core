@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 35 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 36 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -23,7 +23,7 @@ TypeScript tree, no `rust/` folder: 35 crates under root `crates/`
 `agents-kernel-provider`, `agents-kernel-checkout`,
 `agents-kernel-terminal`, `agents-kernel-highlight`,
 `agents-kernel-workspace`, `agents-kernel-git`,
-`agents-kernel-agent`, `agents-kernel-frame`, `agents-kernel-collection`, `agents-kernel-text`, `agents-kernel-activity`, `agents-kernel-session`, `agents-kernel-config`, `agents-kernel-media`, `agents-kernel-identity`, `paseo-core-protocol`).
+`agents-kernel-agent`, `agents-kernel-frame`, `agents-kernel-collection`, `agents-kernel-text`, `agents-kernel-activity`, `agents-kernel-session`, `agents-kernel-config`, `agents-kernel-media`, `agents-kernel-identity`, `agents-kernel-compat`, `paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -293,6 +293,7 @@ identical).
  Config/environment domain split next into `crates/agents-kernel-config` (11 modules: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection; pure renames, JS/git imports point at sibling leaves, contract count identical).
  Media/usage domain split next into `crates/agents-kernel-media` (5 modules: audio utils, image dimensions, legacy usage icons with their SVG assets, source row, usage presentation; pure renames, JS-text import points at the JS leaf, contract count identical; rendering stays a UI-consumer concern).
  Identity domain split next into `crates/agents-kernel-identity` (3 modules: project key, repository directory, resolve workspace id; pure renames, forge/git imports point at sibling leaves, contract count identical).
+ Compat/test-util domain split last into `crates/agents-kernel-compat` (4 modules: legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform; pure renames, only `serde_json`, contract count identical). `paseo-core-protocol` now contains only `lib.rs` re-exports of the split kernel crates plus its contract tests.
 
 ## Forge GitHub writes
 
