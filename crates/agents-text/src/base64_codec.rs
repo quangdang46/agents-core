@@ -153,3 +153,76 @@ pub fn base64_to_array_buffer(base64: &str) -> Result<Vec<u8>, String> {
     }
     to_byte_array(&normalized)
 }
+
+/// Strict unpadded base64url decode: rejects padding, whitespace and
+/// any character outside the alphabet, and a dangling single-char
+/// remainder. `accept_standard` also admits `+`/`/` (connection-offer
+/// wire compat); pagination cursors pass `false`. Unlike
+/// `to_byte_array` (base64-js bug-compatible), nothing coerces.
+pub fn base64url_decode_strict(input: &str, accept_standard: bool) -> Option<Vec<u8>> {
+    fn val(c: u8, accept_standard: bool) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            b'+' if accept_standard => Some(62),
+            b'/' if accept_standard => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let n = (val(chunk[0], accept_standard)? << 18)
+            | (val(chunk[1], accept_standard)? << 12)
+            | (val(chunk[2], accept_standard)? << 6)
+            | val(chunk[3], accept_standard)?;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        1 => return None,
+        2 => {
+            let a = val(rem[0], accept_standard)?;
+            let b = val(rem[1], accept_standard)?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+        }
+        _ => {
+            let a = val(rem[0], accept_standard)?;
+            let b = val(rem[1], accept_standard)?;
+            let c = val(rem[2], accept_standard)?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+
+    #[test]
+    fn strict_round_trip_and_rejections() {
+        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"\xfb\xff\xfe"] {
+            assert_eq!(
+                base64url_decode_strict(&base64url_encode(data), false).as_deref(),
+                Some(data)
+            );
+        }
+        assert_eq!(base64url_decode_strict("Zg==", false), None);
+        assert_eq!(base64url_decode_strict("Z", false), None);
+        assert_eq!(base64url_decode_strict("Z g", false), None);
+        assert_eq!(base64url_decode_strict("+/8", false), None);
+        assert_eq!(
+            base64url_decode_strict("+/8", true),
+            base64url_decode_strict("-_8", false)
+        );
+    }
+}

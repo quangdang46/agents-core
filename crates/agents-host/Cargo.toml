@@ -12,4 +12,5 @@ path = "src/lib.rs"
 
 [dependencies]
 agents-js = { path = "../agents-js" }
+agents-text = { path = "../agents-text" }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -58,6 +58,7 @@ name = "agents-collection"
 version = "0.1.0"
 dependencies = [
  "agents-js",
+ "agents-text",
  "serde_json",
 ]
 
@@ -179,6 +180,7 @@ name = "agents-host"
 version = "0.1.0"
 dependencies = [
  "agents-js",
+ "agents-text",
  "serde_json",
 ]
 
