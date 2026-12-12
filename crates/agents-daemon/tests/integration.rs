@@ -386,6 +386,60 @@ async fn create_run_stream_and_logs_with_mock_provider() {
 }
 
 #[tokio::test]
+async fn auto_archive_archives_after_first_terminal_turn() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "aa-create",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+            "autoArchive": true,
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    assert_eq!(created["payload"]["agent"]["autoArchive"], true);
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "aa-run",
+            "agentId": agent_id,
+            "prompt": "one and done",
+        }))
+        .await;
+    // Drain stream frames until the run response; auto-archive
+    // settles inside run_agent before it returns.
+    loop {
+        let v = client.next().await;
+        if v.get("type").and_then(|t| t.as_str()) == Some("agent.run.response") {
+            break;
+        }
+    }
+    client
+        .send(json!({
+            "type": "agent.list.request",
+            "requestId": "aa-list",
+            "includeArchived": true,
+        }))
+        .await;
+    let list = client.next_of_type("agent.list.response").await;
+    let agent = &list["payload"]["agents"][0];
+    assert_eq!(agent["id"], agent_id);
+    assert!(
+        agent["archivedAt"].is_string(),
+        "auto-archived after terminal turn: {agent}"
+    );
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn ping_and_rpc_before_hello_close_4002() {
     let daemon = start_daemon().await;
 

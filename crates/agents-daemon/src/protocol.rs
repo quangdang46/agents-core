@@ -162,6 +162,10 @@ pub struct ServerFeatures {
     /// sessions cannot manage their own access (docs/hub.md).
     #[serde(default)]
     pub daemon_service_principals: bool,
+    /// `agent.create` accepts `autoArchive` (archive after the
+    /// first terminal turn event).
+    #[serde(default)]
+    pub auto_archive: bool,
 }
 
 impl Default for ServerFeatures {
@@ -186,6 +190,7 @@ impl Default for ServerFeatures {
             workspace_file_observation: true,
             workspace_title_set: true,
             daemon_service_principals: true,
+            auto_archive: true,
         }
     }
 }
@@ -292,6 +297,7 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
         "attentionReason": r.attention_reason,
         "lastError": r.last_error,
         "archivedAt": r.archived_at,
+        "autoArchive": r.auto_archive,
         "pendingPermissions": snapshot.pending_permissions,
         "children": snapshot.children,
     })
