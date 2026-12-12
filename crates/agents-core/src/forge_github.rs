@@ -16,6 +16,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -98,9 +99,37 @@ pub struct GitHubCheck {
     pub link: Option<String>,
 }
 
+/// Runs one `gh` invocation in a working directory (checkout).
+pub type GhCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
+
+fn default_cwd_runner() -> GhCwdRunner {
+    Arc::new(|args: &[String], cwd: &Path| {
+        let output = Command::new("gh")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| {
+                crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn gh: {e}")))
+            })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(crate::AgentsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "gh {} failed: {}",
+                    args.first().map(String::as_str).unwrap_or(""),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )))
+        }
+    })
+}
+
 /// GitHub client over the `gh` CLI.
 pub struct GitHubClient {
     runner: GhRunner,
+    cwd_runner: GhCwdRunner,
 }
 
 impl Default for GitHubClient {
@@ -113,11 +142,16 @@ impl GitHubClient {
     pub fn new() -> Self {
         GitHubClient {
             runner: default_runner(),
+            cwd_runner: default_cwd_runner(),
         }
     }
 
     pub fn with_runner(runner: GhRunner) -> Self {
-        GitHubClient { runner }
+        let cwd_runner: GhCwdRunner = {
+            let runner = runner.clone();
+            Arc::new(move |args: &[String], _cwd: &Path| runner(args))
+        };
+        GitHubClient { runner, cwd_runner }
     }
 
     fn run_json(&self, args: &[&str]) -> crate::Result<Value> {
@@ -329,8 +363,7 @@ impl GitHubClient {
         Ok(())
     }
 
-    /// Argv for checking out a PR in a working directory. Execution
-    /// needs a cwd, so callers run this themselves; kept pure for tests.
+    /// Argv for checking out a PR in a working directory.
     pub fn checkout_pull_request_args(repo: &str, number: u64) -> Vec<String> {
         vec![
             "pr".into(),
@@ -339,6 +372,23 @@ impl GitHubClient {
             "--repo".into(),
             repo.into(),
         ]
+    }
+
+    /// Check out a PR branch in an existing working directory.
+    /// Mutates that checkout; callers permission-gate it
+    /// (daemon RPC layer requires `daemon.manage`). A missing or
+    /// non-directory `cwd` is an explicit error, never a fallback
+    /// to the daemon's own directory.
+    pub fn checkout_pull_request(&self, repo: &str, number: u64, cwd: &Path) -> crate::Result<()> {
+        if !cwd.is_dir() {
+            return Err(crate::AgentsError::Other(format!(
+                "checkout cwd '{}' is not an existing directory",
+                cwd.display()
+            )));
+        }
+        let args = Self::checkout_pull_request_args(repo, number);
+        (self.cwd_runner)(&args, cwd)?;
+        Ok(())
     }
 }
 
@@ -378,7 +428,10 @@ mod tests {
                 "https://github.com/o/r/issues/10\n".to_string()
             } else if joined.starts_with("issue comment") || joined.starts_with("pr comment") {
                 "https://github.com/o/r/issues/8#issuecomment-1\n".to_string()
-            } else if joined.starts_with("issue close") || joined.starts_with("pr merge") {
+            } else if joined.starts_with("issue close")
+                || joined.starts_with("pr merge")
+                || joined.starts_with("pr checkout")
+            {
                 "".to_string()
             } else {
                 return Err(crate::AgentsError::Io(std::io::Error::new(
@@ -415,6 +468,19 @@ mod tests {
         assert!(calls
             .iter()
             .any(|args| args.contains(&"--delete-branch".to_string())));
+    }
+
+    #[test]
+    fn checkout_execution_validates_cwd_and_runs_argv() {
+        let (client, calls) = mock_client();
+        let dir = std::env::temp_dir();
+        client.checkout_pull_request("o/r", 9, &dir).unwrap();
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &vec!["pr", "checkout", "9", "--repo", "o/r"]
+        );
+        let missing = dir.join("agents-core-no-such-checkout-dir");
+        assert!(client.checkout_pull_request("o/r", 9, &missing).is_err());
     }
 
     #[test]

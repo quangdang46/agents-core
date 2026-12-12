@@ -251,7 +251,11 @@ Issue create/comment/close, PR comment/merge (merge|squash|rebase,
 optional branch delete), checkout argv — argv-only via `gh`, mock
 tested, no real writes in tests. Daemon RPCs `forge.github.*`:
 read workspace.read, issue writes workspace.write, merge
-daemon.manage, behind `forgeGithub` feature flag. GitLab client landed next (glab argv, mock-tested, `forge.gitlab.*`
+daemon.manage, behind `forgeGithub` feature flag. Checkout
+execution landed later: `checkout_pull_request` runs the argv in
+a validated existing cwd (missing cwd errors, no daemon-dir
+fallback), daemon RPC `forge.github.pull_request.checkout` is
+`daemon.manage` because it mutates a working tree. GitLab client landed next (glab argv, mock-tested, `forge.gitlab.*`
 RPCs); Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs).
 
 ## MCP workspace tools + list_hosts
