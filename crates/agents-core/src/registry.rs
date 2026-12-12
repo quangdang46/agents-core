@@ -107,7 +107,7 @@ impl AgentRegistry {
     }
 
     fn read_file(&self, file: &Path) -> Result<Option<AgentRecord>> {
-        let text = std::fs::read_to_string(file)?;
+        let text = crate::read_to_string_capped(file, crate::MAX_STATE_FILE_BYTES)?;
         match serde_json::from_str::<AgentRecord>(&text) {
             Ok(record) => Ok(Some(record)),
             Err(e) => {

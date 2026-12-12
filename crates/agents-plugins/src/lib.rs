@@ -229,7 +229,7 @@ impl PluginSettingsStore {
     /// reset — the operator should see and fix it.
     pub fn get(&self, plugin_id: &str) -> Result<Value> {
         let path = self.path_for(plugin_id)?;
-        match std::fs::read_to_string(&path) {
+        match agents_core::read_to_string_capped(&path, agents_core::MAX_STATE_FILE_BYTES) {
             Ok(text) => {
                 let value: Value = serde_json::from_str(&text).map_err(|e| PluginError::Io {
                     plugin: plugin_id.to_string(),
@@ -677,10 +677,12 @@ impl PluginManager {
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
         let manifest_path = directory.join(MANIFEST_FILENAME);
-        let text = std::fs::read_to_string(&manifest_path).map_err(|e| PluginError::Io {
-            plugin: directory.display().to_string(),
-            message: format!("read {}: {e}", manifest_path.display()),
-        })?;
+        let text =
+            agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
+                .map_err(|e| PluginError::Io {
+                    plugin: directory.display().to_string(),
+                    message: format!("read {}: {e}", manifest_path.display()),
+                })?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| PluginError::Manifest(e.to_string()))?;
         let manifest = validate_plugin_manifest(&value).map_err(PluginError::Manifest)?;
