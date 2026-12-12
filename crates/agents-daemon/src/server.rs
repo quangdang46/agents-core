@@ -220,6 +220,9 @@ impl Daemon {
             skills,
             hosts: hosts.clone(),
             host_links: host_links.clone(),
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.

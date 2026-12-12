@@ -13,8 +13,9 @@
 > `forgeSpecific` envelope (`forge.github.pull_request.facts` with
 > normalized checks and trait constants,
 > `forge.gitlab.merge_request.facts`,
-> `forge.gitea.pull_request.facts`); polling depth is the
-> remaining follow-up;
+> `forge.gitea.pull_request.facts`), and GitHub polling is one
+> batched GraphQL wave per retained-target set against a shared
+> account budget (`forge.github.pull_request.poll`);
 > this document is the contract for that work.
 
 The forge layer is a registry/manifest system. A forge is a runtime
