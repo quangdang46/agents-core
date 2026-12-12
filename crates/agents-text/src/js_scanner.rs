@@ -195,10 +195,3 @@ pub fn find_closing_brace(text: &str, start: i32) -> i32 {
     let units: Vec<u16> = text.encode_utf16().collect();
     find_closing_brace_units(&units, start, -1, 0)
 }
-
-/// `findClosingBrace` with an explicit end position (seam for the
-/// `isEnd` callback, which the TS callers close over template state).
-pub fn find_closing_brace_at(text: &str, start: i32, is_end_at: i32) -> i32 {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    find_closing_brace_units(&units, start, is_end_at, 0)
-}

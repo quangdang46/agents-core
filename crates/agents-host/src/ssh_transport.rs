@@ -279,10 +279,6 @@ pub fn build_ssh_tunnel_args(target: &Value) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-pub fn ssh_transport_target_json(target: &Value) -> Value {
-    json!(target)
-}
-
 #[cfg(test)]
 mod percent_decode_plus_tests {
     use super::percent_decode_plus;

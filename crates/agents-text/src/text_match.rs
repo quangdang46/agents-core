@@ -613,8 +613,3 @@ pub fn text_fields_match_class(
     }
     Some(loosest)
 }
-
-/// The class string (`"word"` / `"inside-word"` / `"scattered"`).
-pub fn match_class_str(class: MatchClass) -> &'static str {
-    class.as_str()
-}

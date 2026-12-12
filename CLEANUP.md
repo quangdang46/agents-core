@@ -288,3 +288,10 @@ Clean audit (verified with rg + cargo check on both workspaces):
   `remove_entry_obj`) with no caller in the file, plus their
   now-unused `Map`/`BTreeMap` imports. The public contract surface
   of the module is unchanged.
+- Deleted seven dead napi-seam helpers with zero callers repo-wide
+  (verified by grep across crates/docs, contract tests included):
+  `parse_host_target_json`, `local_listen_of_host_target_json`,
+  `_parse_offer_check` (agents-host), `ssh_transport_target_json`
+  (agents-host), `find_closing_brace_at`, `match_class_str`,
+  `sanitize_for_test_only` (agents-text). Each was a thin wrapper
+  over a live function that remains.

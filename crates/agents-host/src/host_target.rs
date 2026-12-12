@@ -677,19 +677,3 @@ pub fn local_listen_of_host_target(target: &Value) -> Option<String> {
     };
     Some(format!("{}:{}", u.hostname, port))
 }
-
-// JSON string boundary helpers (napi seam)
-pub fn parse_host_target_json(input: &str) -> Result<String, String> {
-    let v = parse_host_target(input)?;
-    Ok(serde_json::to_string(&v).unwrap_or_default())
-}
-
-pub fn local_listen_of_host_target_json(target_json: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(target_json).ok()?;
-    local_listen_of_host_target(&v)
-}
-
-// helper alias used in tests
-pub fn _parse_offer_check(payload: &Value) -> Result<Value, String> {
-    parse_connection_offer(payload)
-}
