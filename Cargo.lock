@@ -103,6 +103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-tasks"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "agents-mcp"
 version = "0.1.0"
 dependencies = [
@@ -772,6 +779,7 @@ dependencies = [
  "agents-kernel-fs",
  "agents-kernel-host",
  "agents-kernel-store",
+ "agents-kernel-tasks",
  "rusqlite",
  "serde",
  "serde_json",
