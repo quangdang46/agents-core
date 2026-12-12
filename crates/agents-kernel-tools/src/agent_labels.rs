@@ -7,9 +7,10 @@
 //! TS); a JSON `null` reads the value as absent, matching the crate's other
 //! units. Non-string label values are ignored, exactly like the TS
 //! `typeof === "string"` checks, and trims mirror JS
-//! `String.prototype.trim()` (White_Space + U+FEFF; Rust
-//! `char::is_whitespace` covers White_Space).
+//! `String.prototype.trim()` via `agents-kernel-js` (JS whitespace
+//! differs from Rust: U+FEFF trims, U+0085 NEL does not).
 
+use agents_kernel_js::js_text::js_trim;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -33,9 +34,6 @@ pub struct AgentAddress {
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF),
 /// same predicate as `hostnames`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-}
 
 fn trimmed_non_empty(s: &str) -> Option<&str> {
     let trimmed = js_trim(s);

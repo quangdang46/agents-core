@@ -28,6 +28,7 @@
 //!   stripped on success (Zod default), and `activeForm` is emitted only when
 //!   present. Any mismatch yields `[]`.
 
+use agents_kernel_js::js_text::{is_js_whitespace, js_trim};
 use serde_json::Value;
 
 /// One validated todo (TS `TodoItem`).
@@ -40,23 +41,6 @@ pub struct TodoItem {
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF),
 /// matching the predicate documented in `timeline_projection.rs`.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
 
 /// Length of the `^/bin/(zsh|bash|sh)\s+(?:-[a-zA-Z]+\s+)?` prefix, or None.
 fn shell_wrapper_prefix_len(command: &str) -> Option<usize> {

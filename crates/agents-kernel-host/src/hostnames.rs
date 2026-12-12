@@ -18,6 +18,7 @@
 //! Rust's parser except inside an IPv4-mapped IPv6 tail, which is checked
 //! explicitly).
 
+use agents_kernel_js::js_text::js_trim;
 use serde_json::Value;
 use std::net::IpAddr;
 
@@ -57,13 +58,6 @@ impl HostnamesConfig {
             HostnamesConfig::Undefined => Value::Null,
         }
     }
-}
-
-/// JS `String.prototype.trim` whitespace set (WhiteSpace + LineTerminator):
-/// the same characters `char::is_whitespace` covers, plus U+FEFF, which
-/// Rust does not classify as whitespace but JS trims.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
 /// JS `String.prototype.toLowerCase` is locale-insensitive Unicode default

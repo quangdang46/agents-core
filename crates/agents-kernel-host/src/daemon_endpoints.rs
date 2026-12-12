@@ -3,11 +3,8 @@
 //! WHATWG `URL` serialization differences (trailing `?`, default-port elision,
 //! percent-encoding) are approximated for the tested grammars — see inline notes.
 
+use agents_kernel_js::js_text::js_trim;
 use serde_json::Value;
-
-fn js_trim(s: &str) -> &str {
-    crate::js_text::js_trim(s)
-}
 
 fn parse_port(port_str: &str, context: &str) -> Result<i64, String> {
     // JS Number(portStr): only decimal digits reach here (regex \d{1,5}).

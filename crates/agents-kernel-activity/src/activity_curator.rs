@@ -24,6 +24,7 @@
 //! `isTimelineTurnTrigger` is private in `timeline_projection.rs`, so its
 //! ~15 lines are inlined here (crate convention), not made `pub(crate)`.
 
+use agents_kernel_js::js_text::{is_js_whitespace, js_trim, js_trim_end};
 use serde_json::{Map, Value};
 
 use agents_kernel_tools::tool_name_normalization::{
@@ -49,27 +50,6 @@ fn js_slice(s: &str, start: usize, max_units: usize) -> String {
 }
 
 /// Chars in JS `\s` / trim's WhiteSpace + LineTerminator set.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
-
-fn js_trim_end(s: &str) -> &str {
-    s.trim_end_matches(is_js_whitespace)
-}
 
 /// JS `s.replace(/\s+/g, " ")`.
 fn collapse_js_whitespace(s: &str) -> String {

@@ -18,6 +18,7 @@
 //!   (`"Invalid cron expression"`) is dropped: every throw site in the
 //!   source is an `Error`.
 
+use agents_kernel_js::js_text::{is_js_whitespace, js_trim};
 #[derive(Clone, Copy, Debug)]
 struct CronFieldBounds {
     min: f64,
@@ -85,23 +86,6 @@ fn is_integer(value: f64) -> bool {
 }
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
 
 /// `Number.parseInt(s, 10)`: leading JS whitespace, an optional sign, then
 /// the longest run of ASCII digits accumulated in f64. No digits -> `NaN`.

@@ -3,6 +3,7 @@
 //! Works over timeline JSON items/candidates. `projectedMessageIds` logic is
 //! mirrored locally (user_message ids + tool_call paseo-agent-message/change-request prefixes).
 
+use agents_kernel_js::js_text::js_trim;
 use serde_json::Value;
 
 pub fn projected_message_ids(item: &Value) -> Vec<String> {
@@ -27,10 +28,6 @@ pub fn projected_message_ids(item: &Value) -> Vec<String> {
         }
     }
     Vec::new()
-}
-
-fn js_trim(s: &str) -> &str {
-    agents_kernel_js::js_text::js_trim(s)
 }
 
 /// `findSubmitted(history, candidates)` -> submitted candidate ids in input order.

@@ -7,6 +7,7 @@
 //! units and case folding follows Rust's full Unicode lowercase (final
 //! sigma included, matching JS).
 
+use agents_kernel_js::js_text::{is_js_whitespace, js_trim};
 /// One scored match. `spread` is absent (`None`) on every tier but the
 /// subsequence and fuzzy tiers.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,24 +91,8 @@ const TIER_SUBSEQUENCE: i64 = 5;
 const TIER_FUZZY: i64 = 6;
 
 /// Chars in the JS `\s` set (White_Space + line terminators + U+FEFF).
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
 
 /// JS `String.prototype.trim()` (the `\s` set above).
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
 
 fn js_len(s: &str) -> usize {
     s.encode_utf16().count()

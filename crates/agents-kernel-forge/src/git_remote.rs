@@ -26,6 +26,7 @@
 //! - `normalize_host` / `normalize_remote_path` mirror JS `trim()`
 //!   (whitespace set + U+FEFF), hence the explicit predicate below.
 
+use agents_kernel_js::js_text::js_trim;
 /// One parsed git remote (TS `GitRemoteLocation`). `port` is the explicit
 /// non-default port as a string, or `None` for default-port/scp remotes;
 /// it is omitted from JSON when `None`, matching TS `undefined`.
@@ -59,23 +60,6 @@ fn forge_cloud_hosts(forge: &str) -> &'static [&'static str] {
 }
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
 
 fn transport_for_protocol(protocol: &str) -> Option<&'static str> {
     match protocol {
