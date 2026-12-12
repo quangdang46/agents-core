@@ -11,8 +11,9 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 11 crates under root `crates/`
-(`agents-core`, `agents-cli`, `agents-daemon`, `agents-mcp`,
+TypeScript tree, no `rust/` folder: 12 crates under root `crates/`
+(`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
+`agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
 `agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
 `paseo-core-protocol`).
@@ -99,6 +100,9 @@ pinning with explicit replacement), `host.*` RPCs behind
 `hostRegistry` feature flag, `agents host ls|add|remove`. Physical link slice landed next: WebSocket connector, hello/auth,
 capability + pinned-identity + self checks, `host.probe`, allowlisted
 `host.call` forwarding with caller-permission intersection.
+The link manager then moved below the daemon into
+`crates/agents-host-link` (pure move, daemon re-exports it) so MCP
+`serverId` routing can share one physical link per registration.
 Multiplexing/routed MCP/SSH/relay remain later slices.
 
 ## Kernel split (issue #4)

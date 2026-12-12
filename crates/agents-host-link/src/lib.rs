@@ -10,6 +10,10 @@
 //! Multiplexed virtual sessions, reconnect/backoff, SSH, and relay
 //! are later slices; a dropped link fails pending calls and the next
 //! call reconnects.
+//!
+//! This manager lives in its own crate below the daemon so both the
+//! daemon RPC layer and the MCP adapter (`serverId` routing) share
+//! one physical link per registration.
 
 use agents_core::{HostRegistration, HostRegistry};
 use futures_util::{SinkExt, StreamExt};

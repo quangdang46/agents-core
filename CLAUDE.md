@@ -14,6 +14,8 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
+- `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
+- `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
 - `crates/agents-kernel-store` — timeline/queue kernel store (split from the kernel, issue #4)
 - `crates/agents-kernel-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)

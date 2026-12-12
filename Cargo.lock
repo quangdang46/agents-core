@@ -38,6 +38,7 @@ name = "agents-daemon"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-host-link",
  "agents-plugins",
  "agents-providers",
  "async-trait",
@@ -49,6 +50,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
+name = "agents-host-link"
+version = "0.1.0"
+dependencies = [
+ "agents-core",
+ "futures-util",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
  "uuid",
