@@ -293,6 +293,43 @@ fn default_cwd_runner() -> GhCwdRunner {
     })
 }
 
+/// Pin a `gh` argv to `host`: host-qualify every `--repo`
+/// value and the `repo view` positional (`HOST/owner/repo` is
+/// gh's documented host selection), and add `--hostname` to
+/// `api` calls (GraphQL poll). Without this an explicit host
+/// would be validate-then-ignored and gh would use the
+/// operator default login host.
+pub fn pin_gh_args(args: &[String], host: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--repo" && i + 1 < args.len() {
+            out.push(arg.clone());
+            out.push(format!("{host}/{}", args[i + 1]));
+            i += 2;
+        } else if arg == "api" && out.is_empty() {
+            out.push(arg.clone());
+            out.push("--hostname".into());
+            out.push(host.to_string());
+            i += 1;
+        } else if arg == "view"
+            && out.len() == 1
+            && out[0] == "repo"
+            && i + 1 < args.len()
+            && !args[i + 1].starts_with('-')
+        {
+            out.push(arg.clone());
+            out.push(format!("{host}/{}", args[i + 1]));
+            i += 2;
+        } else {
+            out.push(arg.clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// GitHub client over the `gh` CLI.
 pub struct GitHubClient {
     runner: GhRunner,
@@ -310,6 +347,25 @@ impl GitHubClient {
         GitHubClient {
             runner: default_runner(),
             cwd_runner: default_cwd_runner(),
+        }
+    }
+
+    /// Client pinned to an explicit host (validated by
+    /// `forge::validate_forge_host` at the RPC gate).
+    pub fn with_host(host: &str) -> Self {
+        Self::new().pinned(host)
+    }
+
+    pub fn pinned(self, host: &str) -> Self {
+        let host = host.to_string();
+        let runner = self.runner;
+        let host2 = host.clone();
+        let cwd_runner = self.cwd_runner;
+        GitHubClient {
+            runner: Arc::new(move |args: &[String]| runner(&pin_gh_args(args, &host))),
+            cwd_runner: Arc::new(move |args: &[String], cwd: &Path| {
+                cwd_runner(&pin_gh_args(args, &host2), cwd)
+            }),
         }
     }
 
@@ -926,5 +982,33 @@ mod tests {
         assert!(calls.lock().unwrap().iter().all(|args| args
             .iter()
             .any(|a| a == "o/r" || a == "me/fork" || a == "auth")));
+    }
+    #[test]
+    fn pin_gh_args_qualifies_repo_and_api() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            pin_gh_args(&v(&["pr", "view", "9", "--repo", "o/r"]), "github.com"),
+            v(&["pr", "view", "9", "--repo", "github.com/o/r"])
+        );
+        assert_eq!(
+            pin_gh_args(&v(&["repo", "view", "o/r", "--json", "url"]), "github.com"),
+            v(&["repo", "view", "github.com/o/r", "--json", "url"])
+        );
+        assert_eq!(
+            pin_gh_args(&v(&["api", "graphql", "-f", "query=x"]), "github.com"),
+            v(&[
+                "api",
+                "--hostname",
+                "github.com",
+                "graphql",
+                "-f",
+                "query=x"
+            ])
+        );
+        // Pinned client: recorded argv carries the host.
+        let (client, calls) = mock_client();
+        let client = client.pinned("github.com");
+        let _ = client.pull_request("o/r", 9).unwrap();
+        assert!(calls.lock().unwrap()[0].contains(&"github.com/o/r".to_string()));
     }
 }
