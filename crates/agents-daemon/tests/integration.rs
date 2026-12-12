@@ -1337,3 +1337,117 @@ async fn agent_prompt_acknowledges_acceptance() {
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
+
+#[tokio::test]
+async fn plugin_notification_dispatch_dedupe_and_fanout() {
+    let home = tempfile::tempdir().expect("temp home");
+    let plugin_dir = home.path().join("notify-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("paseo-plugin.json"),
+        json!({
+            "id": "notify-plugin",
+            "command": ["python3", "plugin.py"],
+            "permissions": ["daemon.manage"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def host_call(method, params):
+    send({"jsonrpc":"2.0","id":900,"method":method,"params":params})
+    return json.loads(sys.stdin.readline())
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "shutdown":
+        break
+    if msg.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[{"name":"notify","description":"notify","requiredPermissions":["daemon.manage"]}],"hooks":[]}})
+    elif msg.get("method") == "plugin.tool.call":
+        first = host_call("host.notification.send", {"title":"Build done","body":"ok","dedupeKey":"build-1"})
+        second = host_call("host.notification.send", {"title":"Build done","body":"ok","dedupeKey":"build-1"})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"first":first.get("result"),"second":second.get("result")}})
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "notify-plugin": {
+                    "source": "directory",
+                    "path": plugin_dir.display().to_string(),
+                    "enabled": true,
+                    "permissions": ["daemon.manage"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut owner = Client::connect(&url).await;
+    hello_local(&mut owner, &home).await;
+    owner
+        .send(json!({
+            "type": "plugin.tool.call.request",
+            "requestId": "n1",
+            "pluginId": "notify-plugin",
+            "tool": "notify",
+            "arguments": {}
+        }))
+        .await;
+    // The notification frame fans out to the admitted owner session;
+    // the tool response carries both dispatch results.
+    let mut notification = None;
+    let mut called = None;
+    for _ in 0..10 {
+        let frame = owner.next().await;
+        match frame.get("type").and_then(|t| t.as_str()) {
+            Some("plugin.notification") => notification = Some(frame),
+            Some("plugin.tool.call.response") => {
+                called = Some(frame);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let notification = notification.expect("plugin.notification frame");
+    assert_eq!(notification["payload"]["title"], "Build done");
+    assert_eq!(notification["payload"]["pluginId"], "notify-plugin");
+    let called = called.expect("tool call response");
+    assert_eq!(called["payload"]["result"]["first"]["status"], "sent");
+    assert_eq!(called["payload"]["result"]["first"]["delivered"], 1);
+    assert_eq!(
+        called["payload"]["result"]["second"]["status"],
+        "deduplicated"
+    );
+    owner.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}

@@ -73,9 +73,12 @@ ls|call`; example `plugin-examples/echo-python` (Python stdlib). The
 TypeScript plugin API is deliberately incompatible (see
 `docs/plugins.md`); the 8 TS server examples were deleted. Tests:
 **584 passed, 0 failed, 2 ignored** (baseline 575/0/2); kernel
-contract 413 preserved. Not yet: provider/tunnel/worktree/usage
-contributions, registry/Git install, plugin settings, notification
-dispatcher.
+contract 413 preserved. Notification dispatcher landed later:
+`host.notification.send` validates title/level, dedupes by
+`dedupeKey` (60s), rate-limits per plugin (30/min), and fans a
+`plugin.notification` frame to admitted `daemon.read` sessions.
+Not yet: provider/tunnel/worktree/usage contributions, registry/Git
+install, plugin settings.
 
 ## Skills controller (issue #5)
 

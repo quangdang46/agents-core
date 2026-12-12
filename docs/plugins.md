@@ -123,7 +123,16 @@ Plugin → host requests (permission in parentheses):
 | --- | --- | --- |
 | `host.daemon.info` | `daemon.read` | `serverId`, `version`, `protocolVersion` |
 | `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`) |
-| `host.notification.send` | `daemon.manage` | not implemented: `-32601` until the notification dispatcher is ported |
+| `host.notification.send` | `daemon.manage` | `{status, notificationId?, delivered?}` |
+
+`host.notification.send` takes `{title, body?, level?, dedupeKey?}`
+(`level`: `info` | `warning` | `error`). The headless core has no OS
+notification surface: dispatch fans a `plugin.notification` frame
+out to admitted sessions holding `daemon.read` for UI consumers to
+render. A repeated `dedupeKey` from the same plugin inside 60s
+returns `status: "deduplicated"`; more than 30 sends per minute
+returns `status: "rate_limited"`; otherwise `status: "sent"` with
+the delivered session count.
 
 An ungranted host method returns error `-32003`; an unknown method
 returns `-32601`. Plugins may send `plugin.log` / `plugin.event`
@@ -165,7 +174,6 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 ## Not implemented yet
 
 Provider, tunnel, worktree-manager, and usage-source contributions;
-registry/Git install; plugin settings storage; the notification
-dispatcher behind `host.notification.send`. These were TypeScript SDK
-surfaces. Each needs its own design on top of this protocol; do not
-fake them in a plugin.
+registry/Git install; plugin settings storage. These were TypeScript
+SDK surfaces. Each needs its own design on top of this protocol; do
+not fake them in a plugin.
