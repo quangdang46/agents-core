@@ -2,11 +2,17 @@
 
 > **Status: relationship not ported yet.** This document is the design
 > contract for the follow-up port. No Hub enrollment, login, or wire
-> connection runs in the Rust core today. The one local slice that does
-> run is `workspace.title.set.request` (`workspace.manage|hub.execute`,
-> feature `workspaceTitleSet`): a principal already holding
-> `hub.execute` may title a workspace, exactly as the authority
-> section below requires, without any Hub relationship existing.
+> connection runs in the Rust core today. Two local slices do run
+> without any Hub relationship existing: `workspace.title.set.request`
+> (`workspace.manage|hub.execute`, feature `workspaceTitleSet`), and
+> typed service principals (feature `daemonServicePrincipals`): a
+> pairing invitation can mint a `service` principal with an opaque
+> `externalSubject`, and a service session cannot manage its own
+> access — no self-revoke, no minting a replacement service
+> principal — while linked device principals stay manageable with
+> `access.manage` (see [permissions.md](permissions.md#principal-kinds)).
+> That is the principal shape a Hub relationship would authenticate
+> as; enrollment, login, and wire hosting remain unported.
 
 Paseo Hub is an explicit opt-in connection from one Paseo daemon to one Hub. Running a daemon does
 not register it with a Hub. The relationship begins only when a user runs

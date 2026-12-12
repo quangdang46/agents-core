@@ -54,6 +54,12 @@ A delegating principal can grant only authority it already possesses. A session 
 
 Workspace-scoped grants require every resource-bearing operation and outbound observation to enforce the same workspace boundary. File preview currently accepts any daemon-readable regular file outside daemon state (see [SECURITY.md](../SECURITY.md#local-daemon-trust-boundary)), so it must gain resource enforcement before workspace-specific access ships.
 
+## Principal kinds
+
+A principal is typed `device` or `service`, fixed when its pairing invitation is issued (`daemon.auth.pairing.create` with `principalKind`, or `agents daemon pair --kind service`; feature `daemonServicePrincipals`). Stores written before kinds existed load as `device`. Either kind may carry an opaque `externalSubject` (1-256 bytes, no control characters) naming the external identity it acts for; the daemon stores and echoes it in principal views but never interprets it, enforces no uniqueness, and offers no lookup by subject.
+
+A service session cannot manage its own access, even with `access.manage`: it cannot revoke its own principal or credential, and it cannot mint another service principal (that would let it replace itself). It may create and revoke linked device principals when granted `access.manage`. Only a normal device or owner session mints or revokes a service principal. The guard follows the principal kind onto virtual channels, so a routed session cannot bypass it.
+
 ## Hub
 
 The Hub authenticates as a service principal. Its locally selected grants decide whether it may execute agents, manage the daemon, manage tunnels, or manage access.
