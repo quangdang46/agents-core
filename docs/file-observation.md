@@ -16,7 +16,9 @@
 > removal); dropping without unsubscribe signals shutdown and the
 > loop joins the native watcher itself. Watch failure,
 > the watch cap, non-git roots, and non-Linux platforms degrade to
-> bounded polling (5s doubling to 60s while unchanged). Feature
+> bounded polling (5s doubling to 60s while unchanged); a poll
+> that later sees a git repository retries the native watcher
+> instead of polling for the whole subscription. Feature
 > `workspaceFileObservation`. Fully git-ignored directory roots
 > (`workspace_ignored_roots`, Git owns ignore evaluation via
 > `ls-files --directory`, so directories containing tracked files
