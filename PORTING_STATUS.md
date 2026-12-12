@@ -683,3 +683,51 @@ dead public wrappers in agents-core, plugin registry
 protocol/hosting, relay/hub hosting, GitLab/Gitea polling
 shape, contributed-provider lifecycle, authenticated provider
 proof (issue #1).
+
+## Host-pin/TLS batch (forge pinning, wss client, read caps)
+
+Verified at `f1993cb`: `cargo test --workspace --offline`
+**709 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+This batch: remaining unbounded state reads capped (daemon
+`config.json` both loaders, projects/workspaces registries,
+schedule files, skills transaction manifest, managed-files
+manifest, local-credential and worker pid files at 4 KiB);
+skill file hash/compare/copy streamed in 64 KiB chunks instead
+of slurping whole assets; explicit forge `host` accepted for
+GitHub cloud only, with `gh` argv pinning wired (host-qualified
+`--repo HOST/owner/repo`, `repo view HOST/owner/repo`,
+`api --hostname`) and threaded through every
+`forge.github.*` RPC — glab/tea explicit hosts still fail
+closed until their pinning is wired and proven; `wss://`
+host-link targets connect over rustls with WebPKI roots (no
+self-signed/private-CA acceptance: the hello credential is sent
+before any identity pin check, so accept-any would leak it);
+provider API keys stripped from non-provider children
+(workspace scripts, git/forge CLIs) while provider spawns keep
+their own auth; OpenCode `serve` startup polls child liveness
+and fails fast if the child died (port-squatter TOCTOU), with
+per-spawn server password + real-CLI proof still required
+before registering that client; timeline JSONL load streamed
+line-by-line with a per-line cap.
+Expected after this batch merges: **711 passed, 0 failed,
+2 ignored** (new gh-pin and wss tests; no test deleted or
+weakened — forge host assertions updated for the pinned
+github.com acceptance).
+
+Still deferred: glab/tea explicit-host pinning and self-hosted
+probe+pin, private-CA/self-signed wss (owner decision),
+OpenCode prompt transport + serve password (needs real-CLI
+proof), wildcard git filter/textconv/merge-driver residual in
+untrusted repos (enumerate-override would break LFS),
+timeline retention and agent/workspace count caps (policy
+values unsettled), macOS/Windows native file inventory,
+provider-switch executor.
+Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
+keep/delete, Discord link, protocol fmt exclusion permanence,
+dead public wrappers in agents-core, plugin registry
+protocol/hosting, relay/hub hosting, GitLab/Gitea polling
+shape, contributed-provider lifecycle, authenticated provider
+proof (issue #1).
