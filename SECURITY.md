@@ -56,25 +56,11 @@ By default, the daemon binds to `127.0.0.1` and **authentication is required**: 
 
 Non-loopback binds fail closed unless auth is enabled *and* a password is configured or a live paired credential exists. Direct WebSocket is plaintext: credentials and agent traffic are not encrypted on that socket, so put non-loopback binds behind TLS or a tunnel.
 
-The optional shared-secret password is set via `PASEO_PASSWORD` (or `--password-env`) and stored bcrypt-hashed. WebSocket clients send the password in `hello`. Direct connections also accept a bearer header or WebSocket bearer subprotocol for older clients; the value is tried at hello as local credential, then credential token, then password. There is no HTTP surface in this daemon: no health endpoint, no file download, no MCP-over-HTTP.
+The optional shared-secret password is set via `PASEO_PASSWORD` (or `--password-env`); the env value itself is not persisted. A password set through the daemon is stored bcrypt-hashed in `daemon-auth.json`. WebSocket clients send the password in `hello`. Direct connections also accept a bearer header or WebSocket bearer subprotocol for older clients; the value is tried at hello as local credential, then credential token, then password. There is no HTTP surface in this daemon: no health endpoint, no file download, no MCP-over-HTTP.
 
 The daemon writes a new `$AGENTS_CORE_HOME/local-credential` on every run with mode `0600` and removes it on shutdown. A same-user process can read this credential, so the password protects against network clients and other OS users, not processes running as the daemon user. Protect `$AGENTS_CORE_HOME` accordingly.
 
-Connected clients act with the permissions of the daemon user. Through the daemon file API, a client can access any regular file the daemon user can read outside `$AGENTS_CORE_HOME`. Workspace paths are a UI convenience, so they do not restrict which files a client can open.
-
-To protect daemon secrets, the file API refuses secret files inside `$AGENTS_CORE_HOME` for every client, including owners. This blocks reads, writes, directory listings, watches, downloads, and path suggestions for `local-credential`, `daemon-auth.json`, `daemon-keypair.json`, `hub-relationship.json`, `hub-credentials.json`, `hosts.json`, and `terminal-worker/`. The daemon resolves `..` and symlinks before checking the path, so it also refuses links from a workspace into those files.
-
-Clients with owner permissions (`daemon.manage` and `access.manage`) can still access non-secret files inside `$AGENTS_CORE_HOME`, such as `config.json` and `daemon.log`. For scoped clients without those permissions, the file API refuses all of `$AGENTS_CORE_HOME` except five user-content folders:
-
-- The managed worktrees folder (`worktrees/`, or `worktrees.root` when it is inside `$AGENTS_CORE_HOME`)
-- `uploads/`
-- `paseo-attachments/`
-- `desktop-attachments/`
-- `plans/`
-
-This restriction applies only to client file requests. Every other file the daemon user can read remains accessible. Coding agents and terminals run as the daemon user and can still read `$AGENTS_CORE_HOME` directly.
-
-When Paseo checks out a change request from a different repository, it does not run that workspace's `paseo.json` setup, automatic terminals, named scripts, or teardown until you explicitly run setup for that workspace. The decision lasts for the workspace and does not re-prompt after new commits. Same-repository changes, ordinary branches, local workspaces, agent launches, terminals, explicit shell commands, and metadata-generation instructions are outside this gate.
+Connected clients act with the permissions of their principal (see `docs/permissions.md`); there is no general file API in the Rust daemon, so no RPC reads or writes arbitrary paths on a client's behalf. Coding agents, plugins, and workspace scripts run as the daemon user and can read `$AGENTS_CORE_HOME` directly — treat agent/script execution as daemon-user code execution. Daemon secret files (`local-credential`, `daemon-auth.json`, host registry and plugin settings) are written mode `0600`.
 
 If you expose the daemon beyond loopback, such as by binding to `0.0.0.0`, forwarding it through a tunnel or reverse proxy, or publishing it from a Docker container, you are responsible for restricting and securing that access. Setting a password is strongly recommended in that case.
 
