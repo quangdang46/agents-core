@@ -619,8 +619,12 @@ validates the agent id, pid, and (on Linux) worker identity
 before signalling; plugin stdin writes have a deadline; GitHub
 list `state` is allowlisted before argv; small state/manifest
 files are read with hard caps; the detached worker prompt
-travels on stdin, not argv.
-Expected after this batch merges: **707 passed, 0 failed,
+travels on stdin, not argv; Claude/Codex prompts likewise ride
+stdin (OpenCode `run` still positional); inherited `GIT_*`
+environment is stripped for git/forge children and command-
+scope config neutralization propagates via `GIT_CONFIG_*` env
+to git grandchildren of forge checkout.
+Expected after this batch merges: **708 passed, 0 failed,
 2 ignored**.
 
 Still deferred: TLS client for `wss://` (dependency + CA/self-
@@ -628,8 +632,9 @@ signed decision), explicit self-hosted forge host probe+pin,
 macOS/Windows native file inventory, git-dir canary, health
 metrics, setup-timeout ladder, 250k inventory cap, plugin clone
 disk cap, workspace/agent idempotency receipts, timeline
-freshness check, provider-switch executor, prompt-via-stdin for
-provider CLIs (needs authenticated real-CLI proof, issue #1).
+freshness check, provider-switch executor, OpenCode prompt
+transport, wildcard git filter/textconv/merge-driver residual
+in untrusted repos.
 Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
 keep/delete, Discord link for templates, protocol fmt
 exclusion permanence, dead public wrappers in agents-core,
