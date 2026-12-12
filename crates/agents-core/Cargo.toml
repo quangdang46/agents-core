@@ -26,6 +26,7 @@ agents-kernel-tools.workspace = true
 agents-kernel-activity.workspace = true
 agents-kernel-checkout = { path = "../agents-kernel-checkout" }
 agents-kernel-git = { path = "../agents-kernel-git" }
+agents-kernel-js = { path = "../agents-kernel-js" }
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
