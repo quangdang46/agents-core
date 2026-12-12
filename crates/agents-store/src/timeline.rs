@@ -8,7 +8,7 @@
 
 use crate::error::StoreError;
 use crate::SqliteStore;
-use paseo_core_protocol::timeline_backend::{
+use agents_kernel_store::timeline_backend::{
     AppendResult, RetireResult, TimelineChild, TimelineEntry, TimelineHead, TimelineScope,
     TimelineSeed,
 };

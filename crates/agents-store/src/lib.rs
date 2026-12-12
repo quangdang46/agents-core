@@ -2,7 +2,7 @@
 //! Rust core.
 //!
 //! This crate is a thin adapter over the already-ported, contract-tested
-//! SQLite backends in `crates/paseo-core-protocol` — it does **not**
+//! SQLite backends in `crates/agents-kernel-store` — it does **not**
 //! re-implement them. The kernel crate owns the SQL, the row shapes and
 //! the fold/migration semantics; this crate owns:
 //!
@@ -47,12 +47,12 @@ pub fn paseo_db_path(home: &std::path::Path) -> std::path::PathBuf {
 }
 
 // Re-exported kernel types, so `agents-core` depends on this crate only.
-pub use paseo_core_protocol::queue_store::{
+pub use agents_kernel_store::queue_store::{
     assert_valid_recipient_id, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
     PromoteStoreResult, QueueStoreError, QueuedMessageState, QueuedMessageUrgency,
     SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
 };
-pub use paseo_core_protocol::timeline_backend::{
+pub use agents_kernel_store::timeline_backend::{
     AppendResult, CommitProviderSwitchResult, RetireResult, SqliteTimelineBackend, TimelineChild,
     TimelineEntry, TimelineError, TimelineHead, TimelineScope, TimelineSeed,
 };

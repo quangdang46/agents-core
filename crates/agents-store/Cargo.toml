@@ -14,7 +14,7 @@ description = "SQLite timeline + message-queue store for the headless Rust core 
 # verification is `cargo test -p agents-store` once it is a member (or
 # `cargo test -p agents-core`, which exercises it through the store module).
 [dependencies]
-paseo-core-protocol = { path = "../paseo-core-protocol" }
+agents-kernel-store = { path = "../agents-kernel-store" }
 rusqlite = "0.31"
 serde_json = "1"
 

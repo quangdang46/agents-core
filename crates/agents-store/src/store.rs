@@ -9,8 +9,8 @@
 //! to one WAL-mode file are safe; both backends set a 5 s busy timeout.
 
 use crate::error::StoreError;
-use paseo_core_protocol::queue_store::SqliteAgentMessageQueueStore;
-use paseo_core_protocol::timeline_backend::SqliteTimelineBackend;
+use agents_kernel_store::queue_store::SqliteAgentMessageQueueStore;
+use agents_kernel_store::timeline_backend::SqliteTimelineBackend;
 use std::path::{Path, PathBuf};
 
 /// The timeline + queue stores over one `paseo.db` file.
@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn reopen_persists_across_instances() {
         use crate::timeline::TimelineStore as _;
-        use paseo_core_protocol::timeline_backend::{TimelineEntry, TimelineScope};
+        use agents_kernel_store::timeline_backend::{TimelineEntry, TimelineScope};
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();

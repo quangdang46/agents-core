@@ -100,6 +100,14 @@ capability + pinned-identity + self checks, `host.probe`, allowlisted
 `host.call` forwarding with caller-permission intersection.
 Multiplexing/routed MCP/SSH/relay remain later slices.
 
+## Kernel split, store domain (issue #4)
+
+Timeline/queue modules (10 files, 100% renames) moved from
+`paseo-core-protocol` to `crates/agents-kernel-store`;
+`paseo-core-protocol` re-exports them, `agents-store` depends on the
+new crate directly. Kernel contract count identical: 413 passed
+(415 listed with 2 ignored). Remaining domains split one at a time.
+
 ## Remaining toward the GOAL
 
 Full clean Rust headless core. Host link next, then
