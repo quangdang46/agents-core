@@ -101,12 +101,13 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
 }
 
 /// Validate an explicit forge host from an untrusted caller.
-/// Only the forge's known cloud hosts are accepted explicitly;
-/// a self-hosted instance is reached through the operator's CLI
-/// default login by omitting `host` (the operator configured and
-/// authenticated that host). Probing + pinning an arbitrary
-/// caller-supplied host is not wired, so it is refused explicitly
-/// rather than routed unauthenticated.
+/// Explicit hosts are refused outright for now: the forge clients
+/// run the operator's CLI default login and do not pin a
+/// caller-supplied host, so accepting one would validate-then-ignore
+/// it and silently operate on whatever host the operator default
+/// points at. Omit `host` to use that default; explicit-host
+/// support returns when per-CLI pinning is wired and proven
+/// against real `gh`/`glab`/`tea`.
 pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
     let normalized = normalize_host(host);
     let cloud: &[&str] = match forge_id {
@@ -116,7 +117,9 @@ pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
         _ => &[],
     };
     if cloud.iter().any(|h| normalize_host(h) == normalized) {
-        Ok(())
+        Err(format!(
+            "explicit forge host '{host}' is not supported yet (host pinning is not wired); omit 'host' to use the operator-configured CLI default"
+        ))
     } else {
         Err(format!(
             "forge host '{host}' is not a known {forge_id} cloud host; omit 'host' to use the operator-configured CLI default"
@@ -399,10 +402,12 @@ mod tests {
             assert!(validate_forge_repo("github", bad).is_err(), "{bad}");
         }
         assert!(validate_forge_repo("gitlab", "onlyone").is_err());
-        assert!(validate_forge_host("github", "github.com").is_ok());
-        assert!(validate_forge_host("github", "GitHub.com.").is_ok());
-        assert!(validate_forge_host("gitlab", "gitlab.com").is_ok());
-        assert!(validate_forge_host("gitea", "codeberg.org").is_ok());
+        // Explicit hosts fail closed until pinning is wired: even a
+        // known cloud host must not validate-then-ignore.
+        assert!(validate_forge_host("github", "github.com").is_err());
+        assert!(validate_forge_host("github", "GitHub.com.").is_err());
+        assert!(validate_forge_host("gitlab", "gitlab.com").is_err());
+        assert!(validate_forge_host("gitea", "codeberg.org").is_err());
         assert!(validate_forge_host("github", "evil.example").is_err());
         assert!(validate_forge_host("github", "169.254.169.254").is_err());
     }
