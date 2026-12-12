@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Timeline and message-queue kernel store (split from paseo-core-protocol, issue #4)"
+description = "Pure timeline projection/merge helpers (split from paseo-core-protocol, issue #4)"
 
 [lib]
 name = "agents_timeline"
@@ -12,5 +12,4 @@ path = "src/lib.rs"
 
 [dependencies]
 agents-js = { path = "../agents-js" }
-rusqlite = { version = "0.31", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }

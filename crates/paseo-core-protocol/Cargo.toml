@@ -7,6 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 agents-timeline = { path = "../agents-timeline" }
+agents-store = { path = "../agents-store" }
 agents-host = { path = "../agents-host" }
 agents-fs = { path = "../agents-fs" }
 agents-forge = { path = "../agents-forge" }

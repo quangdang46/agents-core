@@ -16,7 +16,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
-- `crates/agents-timeline` — timeline/queue kernel store incl. source row (split from the kernel, issue #4)
+- `crates/agents-timeline` — pure timeline projection/merge helpers incl. source row, no SQLite (split from the kernel, issue #4)
 - `crates/agents-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
 - `crates/agents-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
 - `crates/agents-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)

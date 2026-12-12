@@ -32,7 +32,7 @@ owns business logic.
 | --- | --- |
 | `crates/agents-core` | Orchestration library: agent lifecycle, provider registry, event bus, timeline model, workspaces/projects, tool catalog, schedules, tasks, skills, config, and the plugin/forge boundary types (`plugins.rs`, `forge.rs`) |
 | `crates/agents-providers` | Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP. Providers handle their own authentication; the core never manages API keys |
-| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). A thin adapter over the `agents-timeline` backends; it does not re-implement them |
+| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). Owns the SQLite backends; pure projection/merge helpers live in `agents-timeline` |
 | `crates/agents-daemon` | WebSocket daemon: session layer and dotted-namespace RPCs over the core. Loopback by default (`127.0.0.1:6767`) |
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |

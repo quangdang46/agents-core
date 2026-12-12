@@ -1,4 +1,4 @@
-//! Timeline and message-queue kernel store.
+//! Pure timeline projection/merge helpers (no IO, no SQLite).
 //!
 //! Split out of `paseo-core-protocol` as the first kernel domain
 //! (issue #4): pure move, no behavior change. `paseo-core-protocol`
@@ -8,9 +8,7 @@
 pub mod assistant_entry_merge;
 pub mod assistant_message;
 pub use agents_js::js_text;
-pub mod queue_store;
 pub mod source_row;
-pub mod timeline_backend;
 pub mod timeline_identity;
 pub mod timeline_projection;
 pub mod timeline_prompt_index;
