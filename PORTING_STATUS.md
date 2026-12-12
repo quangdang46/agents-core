@@ -103,7 +103,11 @@ capability + pinned-identity + self checks, `host.probe`, allowlisted
 The link manager then moved below the daemon into
 `crates/agents-host-link` (pure move, daemon re-exports it) so MCP
 `serverId` routing can share one physical link per registration.
-Multiplexing/routed MCP/SSH/relay remain later slices.
+MCP `serverId` routing landed next for `list_agents`,
+`create_agent`, `cancel_agent`, `archive_agent` (mapped allowlisted
+RPCs, unknown id errors, no local fallback; remote prompt and
+workspace tools explicitly not routed yet).
+Multiplexing/SSH/relay remain later slices.
 
 ## Kernel split (issue #4)
 
@@ -138,7 +142,8 @@ RPCs); Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs).
 output, 120s timeout) implemented in the MCP executor; `list_hosts`
 added to the catalog and executor (self serverId + registry views).
 Browser-tab tools remain explicit UI-consumer errors. `serverId`
-routing in MCP waits on moving the link manager below the daemon.
+routing in MCP now shares the link manager below the daemon
+(see Connected hosts).
 
 ## ACP resume + restart recovery
 

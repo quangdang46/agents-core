@@ -283,4 +283,98 @@ impl HostLinkManager {
     pub async fn disconnect_all(&self) {
         self.links.lock().await.clear();
     }
+
+    /// Resolve a learned destination `serverId` (pinned on first
+    /// connection, see `probe`) to its registration id. Consumers
+    /// select hosts by `serverId`; management uses `registrationId`.
+    /// Unknown ids are an error — never a silent local fallback.
+    pub fn resolve_registration_id(&self, server_id: &str) -> Result<String, String> {
+        if server_id == self.self_server_id {
+            return Err("serverId selects this daemon; omit it for local calls".to_string());
+        }
+        let hosts = self.registry.list().map_err(|e| e.to_string())?;
+        hosts
+            .into_iter()
+            .find(|h| h.server_id.as_deref() == Some(server_id))
+            .map(|h| h.registration_id)
+            .ok_or_else(|| {
+                format!(
+                    "no connected host with serverId '{server_id}'; \
+                     register and probe it first (host.probe pins the identity), \
+                     then discover ids with list_hosts"
+                )
+            })
+    }
+
+    /// Forward one allowlisted RPC to the host selected by learned
+    /// `serverId`. Same authority intersection as [`Self::call`].
+    pub async fn call_by_server_id(
+        &self,
+        server_id: &str,
+        rpc: &str,
+        params: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value, String> {
+        let registration_id = self.resolve_registration_id(server_id)?;
+        self.call(&registration_id, rpc, params, caller_permissions)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agents_core::{HostRegistry, HostTarget};
+
+    fn manager(home: &std::path::Path) -> HostLinkManager {
+        HostLinkManager::new(Arc::new(HostRegistry::new(home)), "self-server".to_string())
+    }
+
+    #[test]
+    fn resolve_by_pinned_server_id() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let view = registry
+            .add(
+                "producer",
+                "dest",
+                None,
+                HostTarget {
+                    kind: "direct".into(),
+                    url: "ws://127.0.0.1:9".into(),
+                    credential: None,
+                    auth_kind: None,
+                },
+                false,
+            )
+            .unwrap();
+        let links = manager(home.path());
+        // Not probed yet: identity not learned, resolution fails
+        // explicitly instead of falling back to local.
+        assert!(links.resolve_registration_id("dest-server").is_err());
+        registry
+            .pin_server_id(&view.registration_id, "dest-server", false)
+            .unwrap();
+        assert_eq!(
+            links.resolve_registration_id("dest-server").unwrap(),
+            view.registration_id
+        );
+        assert!(links.resolve_registration_id("unknown").is_err());
+        assert!(links.resolve_registration_id("self-server").is_err());
+    }
+
+    #[test]
+    fn forwarded_rpc_allowlist_refuses_second_hop() {
+        assert_eq!(
+            forwarded_rpc_permission("agent.list"),
+            Some("workspace.read")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.create"),
+            Some("workspace.write")
+        );
+        assert_eq!(forwarded_rpc_permission("host.call"), None);
+        assert_eq!(forwarded_rpc_permission("host.add"), None);
+        assert_eq!(forwarded_rpc_permission("daemon.auth.password.set"), None);
+    }
 }
