@@ -299,10 +299,13 @@ fn install_error(plugin_id: &str, message: String) -> PluginError {
 /// Run one `git` argv (never a shell) with terminal prompts disabled
 /// so a credential prompt cannot hang daemon startup.
 fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+    let args_owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = agents_core::subprocess::BoundedCommand::new("git", &args_owned);
+    // Clone/fetch of a large plugin repo gets the checkout budget;
+    // local status/remote calls finish far inside it.
+    cmd.timeout = std::time::Duration::from_secs(300);
+    cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let output = agents_core::subprocess::run_bounded(cmd)
         .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

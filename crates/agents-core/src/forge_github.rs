@@ -17,7 +17,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 /// Runs one `gh` invocation, returning stdout. Injectable for tests.
@@ -25,21 +24,13 @@ pub type GhRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync
 
 fn default_runner() -> GhRunner {
     Arc::new(|args: &[String]| {
-        let output = Command::new("gh").args(args).output().map_err(|e| {
-            crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn gh: {e}")))
-        })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(crate::AgentsError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "gh {} failed: {}",
-                    args.first().map(String::as_str).unwrap_or(""),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            )))
-        }
+        crate::subprocess::run_cli_text(
+            "gh",
+            args,
+            None,
+            std::time::Duration::from_secs(60),
+            &["GH_TOKEN", "GITHUB_TOKEN"],
+        )
     })
 }
 
@@ -283,25 +274,13 @@ pub type GhCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + S
 
 fn default_cwd_runner() -> GhCwdRunner {
     Arc::new(|args: &[String], cwd: &Path| {
-        let output = Command::new("gh")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .map_err(|e| {
-                crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn gh: {e}")))
-            })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(crate::AgentsError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "gh {} failed: {}",
-                    args.first().map(String::as_str).unwrap_or(""),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            )))
-        }
+        crate::subprocess::run_cli_text(
+            "gh",
+            args,
+            Some(cwd.to_path_buf()),
+            std::time::Duration::from_secs(300),
+            &["GH_TOKEN", "GITHUB_TOKEN"],
+        )
     })
 }
 
