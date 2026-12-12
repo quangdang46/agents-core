@@ -315,6 +315,7 @@ dependencies = [
 name = "agents-store"
 version = "0.1.0"
 dependencies = [
+ "agents-js",
  "agents-timeline",
  "rusqlite",
  "serde_json",
@@ -350,7 +351,6 @@ name = "agents-timeline"
 version = "0.1.0"
 dependencies = [
  "agents-js",
- "rusqlite",
  "serde_json",
 ]
 
@@ -1011,6 +1011,7 @@ dependencies = [
  "agents-provider-model",
  "agents-schedule",
  "agents-session",
+ "agents-store",
  "agents-tasks",
  "agents-terminal",
  "agents-text",

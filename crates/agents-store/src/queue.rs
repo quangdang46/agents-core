@@ -7,11 +7,11 @@
 //! in the kernel crate; this trait is the seam `agents-core` depends on.
 
 use crate::error::StoreError;
-use crate::SqliteStore;
-use agents_timeline::queue_store::{
+use crate::queue_store::{
     EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage, PromoteStoreResult,
     QueuedMessageUrgency, WithdrawStoreResult,
 };
+use crate::SqliteStore;
 
 /// Durable per-recipient message queue (the "queue track" in
 /// `docs/agent-lifecycle.md`).
@@ -145,7 +145,7 @@ impl MessageQueueStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_timeline::queue_store::QueuedMessageState;
+    use crate::queue_store::QueuedMessageState;
     use serde_json::json;
 
     fn input(id: &str, recipient: &str, text: &str) -> EnqueueStoreInput {

@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-use crate::timeline_projection::{
+use agents_timeline::timeline_projection::{
     coalesce_timeline_retirements, fold_timeline_row, select_projected_entries_after,
     TimelineProjection,
 };
@@ -126,35 +126,7 @@ impl TimelineScope {
 
 /// One timeline entry as committed. Same shape as the source-row
 /// input; the alias keeps one definition for both.
-pub use crate::source_row::TimelineEntryInput as TimelineEntry;
-
-impl TimelineEntry {
-    pub fn new(item: Value) -> Self {
-        Self {
-            item,
-            provider: None,
-            timestamp: None,
-            turn_id: None,
-            provider_message_id: None,
-            provider_prompt_text: None,
-            rejected: false,
-            turn_metrics: None,
-        }
-    }
-
-    pub fn with_turn(item: Value, turn_id: &str, timestamp: &str) -> Self {
-        Self {
-            item,
-            provider: None,
-            timestamp: Some(timestamp.to_string()),
-            turn_id: Some(turn_id.to_string()),
-            provider_message_id: None,
-            provider_prompt_text: None,
-            rejected: false,
-            turn_metrics: None,
-        }
-    }
-}
+pub use agents_timeline::source_row::TimelineEntryInput as TimelineEntry;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TimelineSeed {
@@ -377,7 +349,11 @@ impl SqliteTimelineBackend {
         let timestamp = now_iso();
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
-            let row = crate::source_row::build_source_row_json(entry, record.next_seq, &timestamp);
+            let row = agents_timeline::source_row::build_source_row_json(
+                entry,
+                record.next_seq,
+                &timestamp,
+            );
             fold_source_row(&*tx, &mut record, &row)?;
             let seq = row
                 .get("seq")
@@ -402,7 +378,7 @@ impl SqliteTimelineBackend {
                 return Ok(true);
             }
         }
-        let identity = crate::timeline_identity::timeline_item_identity(&entry.item);
+        let identity = agents_timeline::timeline_identity::timeline_item_identity(&entry.item);
         let Some(identity) = identity else {
             return Ok(false);
         };
@@ -464,8 +440,11 @@ impl SqliteTimelineBackend {
         let tx = self.begin()?;
         let mut record = require_scope(&*tx, scope)?;
         let timestamp = now_iso();
-        let row =
-            crate::source_row::build_source_row_json(marker_entry, record.next_seq, &timestamp);
+        let row = agents_timeline::source_row::build_source_row_json(
+            marker_entry,
+            record.next_seq,
+            &timestamp,
+        );
         fold_source_row(&*tx, &mut record, &row)?;
         let seq = row
             .get("seq")
@@ -966,7 +945,7 @@ fn item_text(item: &Value) -> String {
     }
 }
 fn continues_shape(p: &RowShape, n: &RowShape) -> bool {
-    crate::timeline_turn::continues_timeline_turn(
+    agents_timeline::timeline_turn::continues_timeline_turn(
         p.turn_id.as_deref(),
         n.turn_id.as_deref(),
         n.turn_trigger == 1,
@@ -1032,13 +1011,13 @@ fn insert_row(
         None
     };
     sql.execute("INSERT INTO timeline_rows (scope_id,seq_start,seq_end,retired_by,span_start,identity,identity_live,turn_id,turn_trigger,item_type,client_message_id,row) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
-      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, crate::timeline_identity::timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
+      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, agents_timeline::timeline_identity::timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
     Ok(())
 }
 fn save_row(sql: &Connection, scope_id: i64, row: &Value) -> Result<()> {
     let item = &row["item"];
     sql.execute("UPDATE timeline_rows SET seq_end=?1,turn_id=?2,turn_trigger=?3,row=?4 WHERE scope_id=?5 AND seq_start=?6",
-      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])?;
+      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])?;
     Ok(())
 }
 fn insert_text(
@@ -1190,7 +1169,7 @@ fn create_scope(
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                crate::source_row::build_source_row_json(
+                agents_timeline::source_row::build_source_row_json(
                     entry,
                     start_seq + index as i64,
                     &timestamp,
@@ -1238,7 +1217,9 @@ fn create_scope(
     let mut live_identity_at: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     for row in &rows {
-        if let Some(identity) = crate::timeline_identity::timeline_item_identity(&row["item"]) {
+        if let Some(identity) =
+            agents_timeline::timeline_identity::timeline_item_identity(&row["item"])
+        {
             if row["item"].get("type").and_then(Value::as_str) == Some("tool_call")
                 && seq_of(row, "seqStart").unwrap_or(0) <= active_segment_start_seq
             {
@@ -1251,7 +1232,7 @@ fn create_scope(
     let mut ranges: Vec<(i64, i64, i64)> = Vec::new();
     for row in &rows {
         let seq_start = seq_of(row, "seqStart").unwrap_or(0);
-        let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
+        let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
         insert_row(
             sql,
             record.id,
@@ -1290,8 +1271,8 @@ fn create_scope(
 }
 
 fn continues_assistant_rows(previous: &Value, next: &Value) -> bool {
-    crate::assistant_message::continues_assistant_message(
-        &crate::assistant_message::MessageRowInput {
+    agents_timeline::assistant_message::continues_assistant_message(
+        &agents_timeline::assistant_message::MessageRowInput {
             item_type: previous["item"]
                 .get("type")
                 .and_then(Value::as_str)
@@ -1310,7 +1291,7 @@ fn continues_assistant_rows(previous: &Value, next: &Value) -> bool {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         },
-        &crate::assistant_message::MessageRowInput {
+        &agents_timeline::assistant_message::MessageRowInput {
             item_type: next["item"]
                 .get("type")
                 .and_then(Value::as_str)
@@ -1366,7 +1347,7 @@ fn find_steered_assistant_row(
 }
 
 fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> Result<()> {
-    let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
+    let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
     if let Some(identity_name) = identity.as_deref() {
         if let Some(identity_record) = find_identity_row(sql, record.id, identity_name)? {
             let identity_row = parse_row(&identity_record);
@@ -1418,8 +1399,10 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
         && folded_row["item"].get("messageId").is_some()
     {
         if let Some(steered) = find_steered_assistant_row(sql, record.id, &folded_row)? {
-            let merged =
-                crate::assistant_entry_merge::merge_assistant_entries(&steered, &folded_row);
+            let merged = agents_timeline::assistant_entry_merge::merge_assistant_entries(
+                &steered,
+                &folded_row,
+            );
             let mut updated = merged.as_object().cloned().unwrap_or_default();
             updated.insert(
                 "seq".to_string(),
