@@ -19,67 +19,15 @@ fn error_envelope_message(value: &Value) -> Option<&str> {
     }
 }
 
-/// JS `Number.prototype.toString()` for the values JSON can carry: shortest
-/// round-trip digits (ryu via serde_json), decimal notation for exponents in
-/// `[-6, 21)`, JS-style exponential (`1e+21`, `1e-7`) outside it.
-fn js_number(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    if !value.is_finite() {
-        return if value.is_nan() {
-            "NaN"
-        } else if value > 0.0 {
-            "Infinity"
-        } else {
-            "-Infinity"
-        }
-        .to_string();
-    }
-    let text = serde_json::Number::from_f64(value)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| value.to_string());
-    if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        return if (-6..21).contains(&exponent) {
-            expand_exponent(mantissa, exponent)
-        } else if exponent >= 0 {
-            format!("{mantissa}e+{exponent}")
-        } else {
-            format!("{mantissa}e{exponent}")
-        };
-    }
-    if value.fract() == 0.0 && value.abs() < 1e21 {
-        return format!("{value:.0}");
-    }
-    text
-}
-
-fn expand_exponent(mantissa: &str, exponent: i32) -> String {
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", mantissa.strip_prefix('+').unwrap_or(mantissa)),
-    };
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let int_len = mantissa.split('.').next().unwrap_or("").len() as i32;
-    let point = int_len + exponent;
-    let body = if point <= 0 {
-        format!("0.{}{}", "0".repeat((-point) as usize), digits)
-    } else if point as usize >= digits.len() {
-        format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
-    } else {
-        let point = point as usize;
-        format!("{}.{}", &digits[..point], &digits[point..])
-    };
-    format!("{sign}{body}")
-}
-
 /// JS `String(value)` for JSON-carried values.
 fn js_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.as_f64().map(js_number).unwrap_or_else(|| n.to_string()),
+        Value::Number(n) => n
+            .as_f64()
+            .map(agents_kernel_js::js_text::js_number_to_string)
+            .unwrap_or_else(|| n.to_string()),
         Value::String(s) => s.clone(),
         Value::Array(items) => items
             .iter()

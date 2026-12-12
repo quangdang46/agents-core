@@ -65,18 +65,7 @@ fn scalar(value: &Value) -> String {
         Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else {
-                let f = n.as_f64().unwrap_or(0.0);
-                if f == f.trunc() && f.abs() < 1e21 {
-                    format!("{}", f as i64)
-                } else {
-                    format!("{f}")
-                }
-            }
+            agents_kernel_js::js_text::js_number_to_string(n.as_f64().unwrap_or(0.0))
         }
         Value::String(s) => {
             if needs_quotes(s) {
