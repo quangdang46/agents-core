@@ -54,7 +54,7 @@ pub const PERM_HUB_EXECUTE: &str = "hub.execute";
 
 /// All daemon permissions (owner grant set).
 pub fn owner_permissions() -> Vec<String> {
-    paseo_core_protocol::session_authorization::daemon_permissions()
+    agents_kernel_host::session_authorization::daemon_permissions()
 }
 
 /// UI presets expanded into explicit permissions; never persisted as roles.
@@ -81,7 +81,7 @@ pub fn validate_permissions(perms: &[String]) -> Result<Vec<String>, AuthError> 
         .iter()
         .map(|p| serde_json::Value::String(p.clone()))
         .collect();
-    paseo_core_protocol::session_authorization::parse_daemon_permissions(&values)
+    agents_kernel_host::session_authorization::parse_daemon_permissions(&values)
         .map_err(|_| AuthError::InvalidPermission)
 }
 
@@ -184,25 +184,7 @@ fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
 
 /// base64url without padding (RFC 4648 §5), as used by the TS daemon.
 pub fn base64url_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0] as u32,
-            *chunk.get(1).unwrap_or(&0) as u32,
-            *chunk.get(2).unwrap_or(&0) as u32,
-        ];
-        let n = (b[0] << 16) | (b[1] << 8) | b[2];
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[n as usize & 63] as char);
-        }
-    }
-    out
+    agents_kernel_text::base64_codec::base64url_encode(data)
 }
 
 /// Random 32-byte base64url token (local credential shape).
@@ -941,6 +923,15 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_ne!(token, generate_token().unwrap());
+    }
+
+    #[test]
+    fn base64url_fixed_vectors() {
+        assert_eq!(base64url_encode(b""), "");
+        assert_eq!(base64url_encode(b"f"), "Zg");
+        assert_eq!(base64url_encode(b"fo"), "Zm8");
+        assert_eq!(base64url_encode(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode(&[0xfb, 0xff, 0xfe]), "-__-");
     }
 
     #[test]

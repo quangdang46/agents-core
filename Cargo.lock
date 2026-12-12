@@ -25,6 +25,7 @@ dependencies = [
  "agents-kernel-fs",
  "agents-kernel-host",
  "agents-kernel-schedule",
+ "agents-kernel-text",
  "agents-store",
  "async-trait",
  "chrono",
@@ -43,13 +44,14 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-host-link",
+ "agents-kernel-host",
+ "agents-kernel-text",
  "agents-plugins",
  "agents-providers",
  "async-trait",
  "bcrypt",
  "clap",
  "futures-util",
- "paseo-core-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -336,6 +338,7 @@ name = "agents-providers"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-kernel-text",
  "agents-store",
  "async-trait",
  "serde_json",

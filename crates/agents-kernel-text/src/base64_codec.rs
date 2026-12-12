@@ -36,6 +36,32 @@ pub fn from_byte_array(bytes: &[u8]) -> String {
     out
 }
 
+const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64url without padding (RFC 4648 section 5), as used for daemon
+/// credentials and server ids. Exact inverse of the URL-safe alphabet
+/// `to_byte_array` already accepts.
+pub fn base64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(URL_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(URL_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(URL_ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(URL_ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
 fn rev_lookup(unit: u16) -> i64 {
     match unit {
         65..=90 => (unit - 65) as i64,       // A-Z

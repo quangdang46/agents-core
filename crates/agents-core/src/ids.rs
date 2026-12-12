@@ -36,29 +36,10 @@ pub fn new_schedule_id() -> String {
 
 /// New daemon/server id: `srv_<base64url>`.
 pub fn new_server_id() -> String {
-    use std::fmt::Write as _;
-    let uuid = Uuid::new_v4();
-    let bytes = uuid.as_bytes();
-    let mut out = String::from("srv_");
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut acc: u32 = 0;
-    let mut nbits = 0;
-    for &b in bytes {
-        acc = (acc << 8) | b as u32;
-        nbits += 8;
-        while nbits >= 6 {
-            nbits -= 6;
-            let _ = write!(out, "{}", ALPHABET[((acc >> nbits) & 63) as usize] as char);
-        }
-    }
-    if nbits > 0 {
-        let _ = write!(
-            out,
-            "{}",
-            ALPHABET[((acc << (6 - nbits)) & 63) as usize] as char
-        );
-    }
-    out
+    format!(
+        "srv_{}",
+        agents_kernel_text::base64_codec::base64url_encode(Uuid::new_v4().as_bytes())
+    )
 }
 
 /// Derive the on-disk directory name for an agent's `cwd`.
