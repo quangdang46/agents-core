@@ -190,3 +190,9 @@ To add `acme`:
   until GitHub's reset time when the reserve is exhausted. Never add a
   per-target GitHub request to the poll path. Resolve fork requests
   through their parent repository without abandoning the shared batch.
+- GitLab and Gitea polling is not settled here: no batched read shape or
+  account budget is defined for `glab`/`tea`, so there is no
+  `forge.gitlab.*.poll` or `forge.gitea.*.poll` RPC. The facts RPCs are
+  the current read path. Do not mirror the GitHub poll wave with
+  per-target CLI calls; settle the batch shape and budget in this doc
+  first.

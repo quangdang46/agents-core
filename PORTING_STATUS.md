@@ -332,10 +332,13 @@ session). Restart recovery resends the resume prompt to agents left
 
 ## Remaining toward the GOAL
 
-Full clean Rust headless core. Host link next, then
-kernel split
-(#4) one domain at a time, forge beyond GitHub read-only one client
-at a time, MCP/ACP/recovery gaps one at a time. Interactive
+Full clean Rust headless core. Kernel split (#4) continues one
+domain at a time. GitLab/Gitea polling has no settled batch shape
+or budget in `docs/forge-providers.md`, so it is not implemented;
+the facts RPCs are the read path. Plugin registry install and
+relay/hub hosting wait on protocol/hosting decisions the docs do
+not settle. Contributed plugin providers are an operator surface,
+not yet in the built-in registry or agent lifecycle. Interactive
 providers (#1) are not registry defaults until proven against
-authenticated real CLIs. Terminal/PTY is deliberately not ported
-(UI concern).
+authenticated real CLIs. Terminal/PTY and browser-tab tools are
+deliberately not ported (UI concern).
