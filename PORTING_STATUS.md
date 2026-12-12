@@ -592,3 +592,51 @@ freshness check, provider-switch executor. Owner decisions
 pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
 link for templates, protocol fmt exclusion permanence, dead
 public wrappers in agents-core.
+
+## Security hardening batch (untrusted workspace / transport)
+
+Verified at `84fe2ea`: `cargo test --workspace --offline`
+**696 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+This batch: every `git` invocation through the shared bounded
+runner neutralizes repo-configured `core.fsmonitor`,
+`core.hooksPath`, `core.pager`, and `protocol.ext` via `-c`
+overrides, so reading status of an untrusted clone is not code
+execution; direct host links refuse to send a credential over
+plaintext `ws://` to a non-loopback host (no TLS client compiled
+in yet — `wss://` still fails at connect, ssh targets are the
+remote path); the SSH transport child no longer inherits daemon
+secrets; provider children drain stderr (no pipe deadlock), run
+in their own process group with `kill_on_drop`, and one-shot
+interrupt actually kills the group and reports `TurnCanceled`;
+the daemon caps simultaneous connections at 256, pings admitted
+sessions every 30s, and closes peers idle for 90s; host-link
+uses the settled 100 MiB WebSocket config with bounded outbound
+queue, pending-call cap, and writer deadline; CLI `stop`
+validates the agent id, pid, and (on Linux) worker identity
+before signalling; plugin stdin writes have a deadline; GitHub
+list `state` is allowlisted before argv; small state/manifest
+files are read with hard caps; the detached worker prompt
+travels on stdin, not argv; Claude/Codex prompts likewise ride
+stdin (OpenCode `run` still positional); inherited `GIT_*`
+environment is stripped for git/forge children and command-
+scope config neutralization propagates via `GIT_CONFIG_*` env
+to git grandchildren of forge checkout.
+Expected after this batch merges: **708 passed, 0 failed,
+2 ignored**.
+
+Still deferred: TLS client for `wss://` (dependency + CA/self-
+signed decision), explicit self-hosted forge host probe+pin,
+macOS/Windows native file inventory, git-dir canary, health
+metrics, setup-timeout ladder, 250k inventory cap, plugin clone
+disk cap, workspace/agent idempotency receipts, timeline
+freshness check, provider-switch executor, OpenCode prompt
+transport, wildcard git filter/textconv/merge-driver residual
+in untrusted repos.
+Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
+keep/delete, Discord link for templates, protocol fmt
+exclusion permanence, dead public wrappers in agents-core,
+plugin registry protocol/hosting, relay/hub hosting,
+GitLab/Gitea polling shape, contributed-provider lifecycle.
