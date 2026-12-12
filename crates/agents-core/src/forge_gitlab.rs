@@ -8,11 +8,39 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 /// Runs one `glab` invocation, returning stdout. Injectable for tests.
 pub type GlabRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+
+/// Runs one `glab` invocation in a working directory (checkout).
+pub type GlabCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
+
+fn default_cwd_runner() -> GlabCwdRunner {
+    Arc::new(|args: &[String], cwd: &Path| {
+        let output = Command::new("glab")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| {
+                crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn glab: {e}")))
+            })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(crate::AgentsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "glab {} failed: {}",
+                    args.first().map(String::as_str).unwrap_or(""),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )))
+        }
+    })
+}
 
 fn default_runner() -> GlabRunner {
     Arc::new(|args: &[String]| {
@@ -54,6 +82,7 @@ pub struct GitLabIssue {
 
 pub struct GitLabClient {
     runner: GlabRunner,
+    cwd_runner: GlabCwdRunner,
 }
 
 impl Default for GitLabClient {
@@ -66,11 +95,16 @@ impl GitLabClient {
     pub fn new() -> Self {
         GitLabClient {
             runner: default_runner(),
+            cwd_runner: default_cwd_runner(),
         }
     }
 
     pub fn with_runner(runner: GlabRunner) -> Self {
-        GitLabClient { runner }
+        let cwd_runner: GlabCwdRunner = {
+            let runner = runner.clone();
+            Arc::new(move |args: &[String], _cwd: &Path| runner(args))
+        };
+        GitLabClient { runner, cwd_runner }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {
@@ -194,6 +228,34 @@ impl GitLabClient {
         self.run_text(&args)?;
         Ok(())
     }
+
+    /// Argv for checking out a merge request in a working directory.
+    pub fn checkout_merge_request_args(repo: &str, iid: u64) -> Vec<String> {
+        vec![
+            "mr".into(),
+            "checkout".into(),
+            iid.to_string(),
+            "--repo".into(),
+            repo.into(),
+        ]
+    }
+
+    /// Check out a merge-request branch in an existing working
+    /// directory. Mutates that checkout; callers permission-gate it
+    /// (daemon RPC layer requires `daemon.manage`). A missing or
+    /// non-directory `cwd` is an explicit error, never a fallback
+    /// to the daemon's own directory.
+    pub fn checkout_merge_request(&self, repo: &str, iid: u64, cwd: &Path) -> crate::Result<()> {
+        if !cwd.is_dir() {
+            return Err(crate::AgentsError::Other(format!(
+                "checkout cwd '{}' is not an existing directory",
+                cwd.display()
+            )));
+        }
+        let args = Self::checkout_merge_request_args(repo, iid);
+        (self.cwd_runner)(&args, cwd)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -221,7 +283,10 @@ mod tests {
                 r#"{"iid":3,"title":"bug","state":"opened","web_url":"u"}"#.to_string()
             } else if joined.starts_with("issue create") {
                 "https://gitlab.com/o/r/-/issues/4\n".to_string()
-            } else if joined.starts_with("issue close") || joined.starts_with("mr merge") {
+            } else if joined.starts_with("issue close")
+                || joined.starts_with("mr merge")
+                || joined.starts_with("mr checkout")
+            {
                 "".to_string()
             } else {
                 return Err(crate::AgentsError::Other(format!(
@@ -255,5 +320,20 @@ mod tests {
         assert!(calls
             .iter()
             .any(|args| args.contains(&"--remove-source-branch".to_string())));
+    }
+
+    #[test]
+    fn checkout_execution_validates_cwd_and_runs_argv() {
+        let (client, calls) = mock_client();
+        let dir = std::env::temp_dir();
+        client.checkout_merge_request("o/r", 7, &dir).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.last().unwrap(),
+            &vec!["mr", "checkout", "7", "--repo", "o/r"]
+        );
+        drop(calls);
+        let missing = dir.join("agents-core-no-such-checkout-dir");
+        assert!(client.checkout_merge_request("o/r", 7, &missing).is_err());
     }
 }

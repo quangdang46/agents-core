@@ -262,7 +262,10 @@ execution landed later: `checkout_pull_request` runs the argv in
 a validated existing cwd (missing cwd errors, no daemon-dir
 fallback), daemon RPC `forge.github.pull_request.checkout` is
 `daemon.manage` because it mutates a working tree. GitLab client landed next (glab argv, mock-tested, `forge.gitlab.*`
-RPCs); Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs).
+RPCs), including merge-request checkout execution in a validated
+cwd (`forge.gitlab.merge_request.checkout`, `daemon.manage`;
+`glab` not present on the dev VM, so no real-CLI proof claimed).
+Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs).
 
 ## MCP workspace tools + list_hosts
 
