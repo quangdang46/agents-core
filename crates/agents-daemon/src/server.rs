@@ -694,19 +694,11 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
         if !entry.enabled {
             continue;
         }
-        if entry.source != "directory" {
-            eprintln!(
-                "daemon: plugin '{id}': source '{}' is not supported (only 'directory')",
-                entry.source
-            );
-            continue;
-        }
-        let directory = {
-            let path = std::path::PathBuf::from(&entry.path);
-            if path.is_absolute() {
-                path
-            } else {
-                core.home().join(path)
+        let directory = match agents_plugins::resolve_plugin_source(core.home(), id, entry) {
+            Ok(directory) => directory,
+            Err(e) => {
+                eprintln!("daemon: plugin '{id}' failed to resolve source: {e}");
+                continue;
             }
         };
         match plugins

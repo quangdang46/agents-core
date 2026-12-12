@@ -126,7 +126,27 @@ pub struct ToolPolicyConfig {
 pub struct PluginSourceConfig {
     #[serde(default = "default_plugin_source")]
     pub source: String,
+    /// Directory source: plugin directory (absolute, or relative to
+    /// the core home). Empty for other sources.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// Git source: repository URL cloned into
+    /// `<core-home>/plugin-installs/<id>` on start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Git source: branch, tag, or commit to check out. `None`
+    /// tracks the remote default branch.
+    #[serde(
+        default,
+        rename = "ref",
+        alias = "revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub git_ref: Option<String>,
+    /// Git source: plugin directory inside the checkout, relative
+    /// to the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Operator-granted permissions; effective grant is the intersection

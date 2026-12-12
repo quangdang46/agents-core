@@ -654,12 +654,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if !entry.enabled {
                     continue;
                 }
-                let directory = {
-                    let path = PathBuf::from(&entry.path);
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        home.join(path)
+                let directory = match agents_plugins::resolve_plugin_source(&home, id, entry) {
+                    Ok(directory) => directory,
+                    Err(e) => {
+                        eprintln!("plugin '{id}' failed to resolve source: {e}");
+                        continue;
                     }
                 };
                 if let Err(e) = manager

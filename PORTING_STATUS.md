@@ -81,8 +81,13 @@ Plugin settings storage landed later: per-plugin JSON object at
 `plugin-settings/<id>.json` (atomic, 0600, 64 KiB cap),
 `host.settings.get/set` gated by daemon.read/daemon.manage,
 operator seed from config written once, daemon
-`plugin.settings.get/set` RPCs. Not yet: provider/tunnel/
-worktree/usage contributions, registry/Git install.
+`plugin.settings.get/set` RPCs. Git install source landed later:
+`source: "git"` with `url`/`ref`/`subdir` clones into
+`plugin-installs/<id>`, fetches and checks out the pinned ref (or
+remote default branch) on each start, argv-only git with prompts
+disabled, embedded-credential URLs rejected, changed-origin or
+dirty installs error instead of resetting. Not yet: provider/tunnel/
+worktree/usage contributions, registry install.
 
 ## Skills controller (issue #5)
 
