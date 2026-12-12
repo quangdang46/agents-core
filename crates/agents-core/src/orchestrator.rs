@@ -348,6 +348,7 @@ impl AgentsCore {
         record.title = config.title.clone();
         record.last_mode_id = config.mode_id.clone();
         record.background = config.background;
+        record.auto_archive = config.auto_archive;
         record.config = Some(SerializableConfig {
             title: config.title.clone(),
             mode_id: config.mode_id.clone(),
@@ -434,6 +435,7 @@ impl AgentsCore {
             parent_agent_id: record.parent_agent_id().map(str::to_string),
             workspace_id: record.workspace_id.clone(),
             background: record.background,
+            auto_archive: record.auto_archive,
         }
     }
 
@@ -479,6 +481,12 @@ impl AgentsCore {
     pub async fn run_agent(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
         self.require_started()?;
         let mut result = self.run_turn(id, prompt).await?;
+        // autoArchive: archive after the first terminal turn event
+        // (completed/failed/canceled all settle through run_turn),
+        // before any queued follow-up can dispatch.
+        if self.maybe_auto_archive(id).await {
+            return Ok(result);
+        }
         // Drain the queue: queued messages dispatch after the turn settles.
         loop {
             let batch = {
@@ -1233,6 +1241,53 @@ impl AgentsCore {
             }
         }
         self.set_status(id, AgentStatus::Closed, None).await
+    }
+
+    /// autoArchive hook: when the record opted in and is not yet
+    /// archived, archive it after its first terminal turn. An
+    /// isolated (worktree / paseo-owned) workspace is archived too
+    /// once no other active agent references it. Returns whether
+    /// the agent was archived.
+    async fn maybe_auto_archive(&self, id: &str) -> bool {
+        let (opted_in, workspace_id) = {
+            let registry = self.inner.registry.read().await;
+            match registry.get(id) {
+                Some(r) => (
+                    r.auto_archive == Some(true) && r.archived_at.is_none(),
+                    r.workspace_id.clone(),
+                ),
+                None => (false, None),
+            }
+        };
+        if !opted_in || self.archive_agent(id).await.is_err() {
+            return false;
+        }
+        if let Some(workspace_id) = workspace_id {
+            let still_referenced = {
+                let registry = self.inner.registry.read().await;
+                registry.list(true, true).iter().any(|r| {
+                    r.id != id
+                        && r.archived_at.is_none()
+                        && r.workspace_id.as_deref() == Some(workspace_id.as_str())
+                })
+            };
+            if !still_referenced {
+                let isolated = self
+                    .list_workspaces(true)
+                    .await
+                    .into_iter()
+                    .find(|w| w.workspace_id == workspace_id)
+                    .map(|w| {
+                        w.is_paseo_owned_worktree
+                            || matches!(w.kind, crate::workspace::WorkspaceKind::Worktree)
+                    })
+                    .unwrap_or(false);
+                if isolated {
+                    let _ = self.archive_workspace(&workspace_id).await;
+                }
+            }
+        }
+        true
     }
 
     /// Archive (soft delete) an agent, cascading to managed children.

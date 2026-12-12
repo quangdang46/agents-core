@@ -136,6 +136,8 @@ pub struct AgentSessionConfig {
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive: Option<bool>,
 }
 
 /// Normalized tool-call detail (see `packages/protocol/...` timeline types).

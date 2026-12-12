@@ -1864,6 +1864,7 @@ async fn dispatch_admitted(
                 provider: provider.into(),
                 cwd,
                 title: req_str(body, "title"),
+                auto_archive: body.get("autoArchive").and_then(|v| v.as_bool()),
                 mode_id: req_str(body, "modeId"),
                 model: req_str(body, "model"),
                 ..Default::default()

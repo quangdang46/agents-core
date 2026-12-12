@@ -217,6 +217,10 @@ pub struct AgentRecord {
     /// (see `docs/agent-lifecycle.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// Archive after the first terminal turn event
+    /// (`docs/agent-lifecycle.md` autoArchive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive: Option<bool>,
 }
 
 impl AgentRecord {
@@ -248,6 +252,7 @@ impl AgentRecord {
             internal: None,
             archived_at: None,
             background: None,
+            auto_archive: None,
         }
     }
 
