@@ -37,6 +37,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
+/// Max wait for a pending burst: continuous writes closer together
+/// than the trailing debounce must not starve the refresh forever.
+const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(2);
 const POLL_MIN: Duration = Duration::from_secs(5);
 const POLL_MAX: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
@@ -282,7 +285,7 @@ fn start_native_watcher(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Path, PathBuf, DEBOUNCE, MAX_WATCHES};
+    use super::{Path, PathBuf, DEBOUNCE, DEBOUNCE_MAX_WAIT, MAX_WATCHES};
     use agents_kernel_git::git_metadata_event_rules::{
         classify_git_metadata_path, get_pruned_git_metadata_paths, GitMetadataEffect,
         GitMetadataScope,
@@ -528,9 +531,22 @@ mod linux {
         }))
     }
 
+    fn mark_pending(pending: &mut Option<(Instant, Instant)>) {
+        let now = Instant::now();
+        match pending {
+            Some((_, last)) => *last = now,
+            None => *pending = Some((now, now)),
+        }
+    }
+
+    pub(crate) fn debounce_due(first: Instant, last: Instant, now: Instant) -> bool {
+        now.duration_since(last) >= DEBOUNCE || now.duration_since(first) >= DEBOUNCE_MAX_WAIT
+    }
+
     fn run(mut watcher: Watcher, notify: mpsc::Sender<()>, stop: Arc<AtomicBool>) {
         let mut buf = vec![0u8; 64 * 1024];
-        let mut pending_since: Option<Instant> = None;
+        // (first, last) relevant-event instants of the pending burst.
+        let mut pending: Option<(Instant, Instant)> = None;
         while !stop.load(Ordering::SeqCst) {
             let mut pfd = libc::pollfd {
                 fd: watcher.fd,
@@ -561,7 +577,7 @@ mod linux {
                         };
                         offset += 16 + name_len;
                         if mask & libc::IN_Q_OVERFLOW != 0 {
-                            pending_since = Some(Instant::now());
+                            mark_pending(&mut pending);
                             continue;
                         }
                         let Some(dir) = watcher.dirs.get(&wd).cloned() else {
@@ -583,15 +599,17 @@ mod linux {
                             }
                         }
                         if watcher.relevant(&path) {
-                            pending_since = Some(Instant::now());
+                            mark_pending(&mut pending);
                         }
                     }
                 }
             }
-            // Trailing debounce: one refresh per burst.
-            if let Some(since) = pending_since {
-                if since.elapsed() >= DEBOUNCE {
-                    pending_since = None;
+            // Trailing debounce with a max wait: one refresh per
+            // burst, but a burst that never goes quiet still
+            // refreshes every DEBOUNCE_MAX_WAIT.
+            if let Some((first, last)) = pending {
+                if debounce_due(first, last, Instant::now()) {
+                    pending = None;
                     let _ = notify.try_send(());
                 }
             }
@@ -632,6 +650,32 @@ mod tests {
         })
         .await
         .expect("workspace git status event within timeout")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn debounce_flushes_on_max_wait_during_continuous_writes() {
+        use super::linux::debounce_due;
+        let first = std::time::Instant::now();
+        // Quiet for the trailing window: due.
+        assert!(debounce_due(
+            first,
+            first,
+            first + Duration::from_millis(300)
+        ));
+        // Still writing, inside both windows: not due.
+        assert!(!debounce_due(
+            first,
+            first + Duration::from_millis(900),
+            first + Duration::from_millis(1000)
+        ));
+        // Continuous writes past the max wait: due even though the
+        // trailing window never went quiet.
+        assert!(debounce_due(
+            first,
+            first + Duration::from_millis(1950),
+            first + Duration::from_millis(2000)
+        ));
     }
 
     #[tokio::test]
