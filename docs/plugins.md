@@ -123,6 +123,9 @@ Host → plugin:
 | `plugin.tool.call` | `name`, `arguments` | tool result, any JSON |
 | `plugin.hook.invoke` | `name`, `payload` | any JSON |
 | `plugin.usage.check` | `sourceId` | one settled usage report object |
+| `plugin.tunnel.status` | `providerId` | one settled status object |
+| `plugin.tunnel.open` | `providerId`, `exposureId`, `target` | one settled exposure object |
+| `plugin.tunnel.close` | `providerId`, `exposureId` | one settled object |
 | `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; killed after 2s |
 
@@ -158,6 +161,25 @@ calling session and the plugin grant must both hold the source's
 (`daemon.read`, one `usage.list_reports.update` per settled report
 across all running plugins, then a terminal response; a failing
 source yields an error entry and does not stop the others).
+
+A plugin may also contribute tunnel providers in the
+`initialize` result: `"tunnelProviders": [{"id": "edge",
+"label": "Edge", "requiredPermissions": ["daemon.read"]}]`.
+Duplicate or empty provider ids fail startup. Status sends
+`plugin.tunnel.status` with `{providerId}`. Opening sends
+`plugin.tunnel.open` with `{providerId, exposureId, target}`,
+where the host mints `exposureId` and validates `target` as
+`{id, host, port}` (non-empty strings, port 1..=65535, optional
+`label`/`slug` pass through); the plugin returns one settled
+object, for example `{status: "ready", url: "https://…"}`.
+Closing sends `plugin.tunnel.close` with
+`{providerId, exposureId}`. Results must be objects; the host
+stamps `pluginId`/`providerId` (and `exposureId` on open/close).
+The calling session and the plugin grant must both hold the
+provider's `requiredPermissions`. Daemon RPCs:
+`plugin.tunnel.status.request` (`daemon.read`),
+`plugin.tunnel.open.request` and `plugin.tunnel.close.request`
+(`daemon.manage`, because an exposure publishes a local target).
 
 Plugin → host requests (permission in parentheses):
 
@@ -216,6 +238,9 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.settings.set.request` | `daemon.manage` |
 | `plugin.usage.check.request` | `daemon.read` + source permissions |
 | `usage.list_reports.request` | `daemon.read` + source permissions |
+| `plugin.tunnel.status.request` | `daemon.read` + provider permissions |
+| `plugin.tunnel.open.request` | `daemon.manage` + provider permissions |
+| `plugin.tunnel.close.request` | `daemon.manage` + provider permissions |
 
 ## Lifecycle
 
@@ -232,7 +257,8 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
 ## Not implemented yet
 
-Provider, tunnel, and worktree-manager contributions; registry
-install. Usage-source contributions landed (see above). These were TypeScript
+Provider and worktree-manager contributions; registry install.
+Usage-source and tunnel-provider contributions landed (see
+above). These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

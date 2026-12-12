@@ -6,10 +6,13 @@
 //! ACP, Codex AppServer, Muse MSP, and the MCP stdio server.
 //!
 //! Host → plugin requests: `initialize`, `plugin.tool.call`,
-//! `plugin.hook.invoke`, `plugin.usage.check`, `plugin.ping`;
-//! notification `shutdown`. A plugin may contribute usage sources
-//! in its `initialize` result; checking one returns one settled
-//! usage report object (docs/glossary.md).
+//! `plugin.hook.invoke`, `plugin.usage.check`,
+//! `plugin.tunnel.status`, `plugin.tunnel.open`,
+//! `plugin.tunnel.close`, `plugin.ping`; notification `shutdown`.
+//! A plugin may contribute usage sources and tunnel providers in
+//! its `initialize` result; checking a usage source returns one
+//! settled usage report object (docs/glossary.md), and a tunnel
+//! provider opens/closes exposures for a validated target.
 //! Plugin → host requests: `host.daemon.info` (daemon.read),
 //! `host.agent.list` (workspace.read), `host.notification.send`
 //! (daemon.manage), `host.settings.get` (daemon.read) and
@@ -93,6 +96,24 @@ pub struct PluginUsageSource {
     pub required_permissions: Vec<String>,
 }
 
+/// A tunnel provider contributed by a plugin in its `initialize`
+/// result. Opening an exposure (`plugin.tunnel.open`) forwards a
+/// validated `{id, host, port}` target; the host mints the
+/// `exposureId` and stamps `pluginId`/`providerId` on results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTunnelProvider {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_permissions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginStatus {
@@ -115,6 +136,8 @@ pub struct PluginInfo {
     pub hooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_sources: Vec<PluginUsageSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_providers: Vec<PluginTunnelProvider>,
     pub restart_count: u64,
     pub malformed_lines: u64,
     pub last_error: Option<String>,
@@ -514,6 +537,7 @@ struct ProcessInner {
     tools: Vec<PluginToolDefinition>,
     hooks: Vec<String>,
     usage_sources: Vec<PluginUsageSource>,
+    tunnel_providers: Vec<PluginTunnelProvider>,
     last_error: Option<String>,
     malformed_lines: u64,
 }
@@ -562,6 +586,7 @@ impl PluginProcess {
             tools: inner.tools.clone(),
             hooks: inner.hooks.clone(),
             usage_sources: inner.usage_sources.clone(),
+            tunnel_providers: inner.tunnel_providers.clone(),
             restart_count: self.restart_count.load(Ordering::SeqCst),
             malformed_lines: inner.malformed_lines,
             last_error: inner.last_error.clone(),
@@ -577,6 +602,7 @@ pub struct PluginManager {
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
     pub auto_restart: bool,
+    next_exposure: AtomicU64,
 }
 
 impl PluginManager {
@@ -590,6 +616,7 @@ impl PluginManager {
             initialize_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             auto_restart: true,
+            next_exposure: AtomicU64::new(1),
         }
     }
 
@@ -656,6 +683,7 @@ impl PluginManager {
                 tools: Vec::new(),
                 hooks: Vec::new(),
                 usage_sources: Vec::new(),
+                tunnel_providers: Vec::new(),
                 last_error: None,
                 malformed_lines: 0,
             }),
@@ -768,7 +796,7 @@ impl PluginManager {
                     "protocolVersion": PLUGIN_PROTOCOL_VERSION,
                     "pluginId": process.id,
                     "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "usage", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
+                    "capabilities": ["tools", "hooks", "usage", "tunnel", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                     "permissions": granted,
                     "settings": self.current_settings(process),
                 }),
@@ -823,10 +851,26 @@ impl PluginManager {
                         )));
                     }
                 }
+                let tunnel_providers: Vec<PluginTunnelProvider> = value
+                    .get("tunnelProviders")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen_tunnels = HashSet::new();
+                for provider in &tunnel_providers {
+                    if provider.id.trim().is_empty() || !seen_tunnels.insert(provider.id.clone()) {
+                        let _ = self.shutdown_process(process).await;
+                        return Err(PluginError::Manifest(format!(
+                            "plugin '{}' declared duplicate/empty tunnel provider id '{}'",
+                            process.id, provider.id
+                        )));
+                    }
+                }
                 let mut inner = process.inner.lock().await;
                 inner.tools = tools;
                 inner.hooks = hooks;
                 inner.usage_sources = usage_sources;
+                inner.tunnel_providers = tunnel_providers;
                 inner.status = PluginStatus::Running;
                 Ok(())
             }
@@ -1119,6 +1163,178 @@ impl PluginManager {
         reports
     }
 
+    async fn tunnel_provider(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<(Arc<PluginProcess>, PluginTunnelProvider)> {
+        let process = self.get(plugin_id).await?;
+        self.ensure_running(&process).await?;
+        let provider = {
+            let inner = process.inner.lock().await;
+            inner
+                .tunnel_providers
+                .iter()
+                .find(|p| p.id == provider_id)
+                .cloned()
+                .ok_or_else(|| PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!("plugin '{plugin_id}' has no tunnel provider '{provider_id}'"),
+                })?
+        };
+        for permission in &provider.required_permissions {
+            if !caller_permissions.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "caller lacks '{permission}' required by tunnel provider '{provider_id}'"
+                    ),
+                });
+            }
+            if !process.granted.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "plugin was not granted '{permission}' required by tunnel provider '{provider_id}'"
+                    ),
+                });
+            }
+        }
+        Ok((process, provider))
+    }
+
+    fn stamp_tunnel_result(
+        plugin_id: &str,
+        provider_id: &str,
+        exposure_id: Option<&str>,
+        result: Value,
+    ) -> Result<Value> {
+        let mut result = match result {
+            Value::Object(map) => Value::Object(map),
+            other => {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32000,
+                    message: format!(
+                        "tunnel provider '{provider_id}' returned a non-object result: {other}"
+                    ),
+                })
+            }
+        };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+            obj.insert("providerId".to_string(), json!(provider_id));
+            if let Some(exposure_id) = exposure_id {
+                obj.insert("exposureId".to_string(), json!(exposure_id));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Status of one contributed tunnel provider. Caller and plugin
+    /// grants must both hold the provider's required permissions.
+    pub async fn tunnel_status(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let (process, _provider) = self
+            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .await?;
+        let result = self
+            .request(
+                &process,
+                "plugin.tunnel.status",
+                json!({ "providerId": provider_id }),
+                self.request_timeout,
+            )
+            .await?;
+        Self::stamp_tunnel_result(plugin_id, provider_id, None, result)
+    }
+
+    /// Open one tunnel exposure for a validated target. The host
+    /// mints the exposure id; the plugin returns a settled object
+    /// (for example `{status: "ready", url: "https://…"}`).
+    pub async fn tunnel_open(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        target: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let valid_target = target
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+            && target
+                .get("host")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            && target
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|p| (1..=65535).contains(&p));
+        if !valid_target {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message:
+                    "tunnel target requires non-empty 'id' and 'host' and a 'port' in 1..=65535"
+                        .to_string(),
+            });
+        }
+        let (process, _provider) = self
+            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .await?;
+        let exposure_id = format!("exp-{}", self.next_exposure.fetch_add(1, Ordering::SeqCst));
+        let result = self
+            .request(
+                &process,
+                "plugin.tunnel.open",
+                json!({
+                    "providerId": provider_id,
+                    "exposureId": exposure_id,
+                    "target": target,
+                }),
+                self.request_timeout,
+            )
+            .await?;
+        Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)
+    }
+
+    /// Close one tunnel exposure previously opened through
+    /// [`Self::tunnel_open`].
+    pub async fn tunnel_close(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        exposure_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        if exposure_id.trim().is_empty() {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: "tunnel close requires a non-empty 'exposureId'".to_string(),
+            });
+        }
+        let (process, _provider) = self
+            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .await?;
+        let result = self
+            .request(
+                &process,
+                "plugin.tunnel.close",
+                json!({ "providerId": provider_id, "exposureId": exposure_id }),
+                self.request_timeout,
+            )
+            .await?;
+        Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
+    }
+
     /// Invoke a lifecycle hook on every running plugin that declared it.
     /// Returns per-plugin results; one plugin failing does not stop others.
     pub async fn emit_hook(&self, hook: &str, payload: Value) -> Vec<(String, Result<Value>)> {
@@ -1343,6 +1559,8 @@ for line in sys.stdin:
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
         if mode == "usage":
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
+        if mode == "tunnel":
+            result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
@@ -1366,6 +1584,13 @@ for line in sys.stdin:
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
     elif method == "plugin.hook.invoke":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
+    elif method == "plugin.tunnel.status":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
+    elif method == "plugin.tunnel.open":
+        t = msg["params"]["target"]
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
+    elif method == "plugin.tunnel.close":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method == "plugin.usage.check":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
@@ -1591,6 +1816,74 @@ for line in sys.stdin:
         manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
         let err = manager
             .check_usage("test-plugin", "quota", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_provider_contribution_status_open_close() {
+        let dir = write_plugin("tunnel", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(info.tunnel_providers.len(), 1);
+        assert_eq!(info.tunnel_providers[0].id, "edge");
+        let status = manager
+            .tunnel_status("test-plugin", "edge", &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(status["status"], "ready");
+        assert_eq!(status["pluginId"], "test-plugin");
+        assert_eq!(status["providerId"], "edge");
+        let opened = manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                json!({"id": "web", "host": "127.0.0.1", "port": 3000}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened["url"], "https://web.example.test");
+        assert_eq!(opened["target"]["port"], 3000);
+        let exposure = opened["exposureId"].as_str().unwrap().to_string();
+        assert_eq!(opened["exposure"], exposure);
+        let closed = manager
+            .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["exposureId"], exposure);
+        // Caller without the required permission is denied.
+        let err = manager
+            .tunnel_status("test-plugin", "edge", &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        // Invalid target and unknown provider are explicit errors.
+        assert!(manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                json!({"id": "web", "host": "127.0.0.1", "port": 0}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .is_err());
+        assert!(manager
+            .tunnel_status("test-plugin", "nope", &perms(&["daemon.read"]))
+            .await
+            .is_err());
+        manager.shutdown_all().await;
+
+        // Operator grants nothing: provider declared, status denied
+        // because the plugin itself was not granted daemon.read.
+        let dir = write_plugin("tunnel", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        let err = manager
+            .tunnel_status("test-plugin", "edge", &perms(&["daemon.read"]))
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
