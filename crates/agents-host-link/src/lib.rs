@@ -259,8 +259,14 @@ impl HostLinkManager {
                 let daemon_port = target["daemonPort"].as_i64().unwrap_or(6767);
                 let args = agents_host::ssh_transport::build_ssh_tunnel_args(&target)
                     .map_err(ConnectError::Fatal)?;
-                let mut child = tokio::process::Command::new(&self.ssh_program)
-                    .args(&args)
+                let mut command = tokio::process::Command::new(&self.ssh_program);
+                command.args(&args);
+                // The ssh child (and any ProxyCommand it runs) must
+                // not inherit daemon/operator secrets.
+                for key in agents_core::SECRET_ENV_KEYS {
+                    command.env_remove(key);
+                }
+                let mut child = command
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
@@ -994,8 +1000,8 @@ mod tests {
         let script_path = home.path().join("fake-ssh.py");
         let (dest_host, dest_port) = dest.rsplit_once(':').unwrap();
         let script = r#"
-import socket, sys, threading
-open(ARGV_PATH, 'w').write('\n'.join(sys.argv[1:]))
+import os, socket, sys, threading
+open(ARGV_PATH, 'w').write('\n'.join(sys.argv[1:]) + '\nPASEO_PASSWORD=' + ('present' if 'PASEO_PASSWORD' in os.environ else 'absent') + '\nGH_TOKEN=' + ('present' if 'GH_TOKEN' in os.environ else 'absent'))
 sock = socket.create_connection((DEST_HOST, DEST_PORT))
 def pump(src, dst):
     try:
@@ -1058,13 +1064,19 @@ pump(sock, sys.stdout.buffer)
         }
         let links = HostLinkManager::with_policy(registry, "self-server".to_string(), policy)
             .with_ssh_program(wrapper.display().to_string());
+        std::env::set_var("PASEO_PASSWORD", "should-not-leak");
+        std::env::set_var("GH_TOKEN", "should-not-leak");
         let probe = links.probe(&view.registration_id).await.unwrap();
+        std::env::remove_var("PASEO_PASSWORD");
+        std::env::remove_var("GH_TOKEN");
         assert_eq!(probe["serverId"], "dest-server");
         let argv = std::fs::read_to_string(&argv_path).unwrap();
         assert!(argv.contains("-W\n127.0.0.1:7000"), "argv: {argv}");
         assert!(argv.contains("-p\n2222"), "argv: {argv}");
         assert!(argv.contains("BatchMode=yes"), "argv: {argv}");
-        assert!(argv.ends_with("user@example.com"), "argv: {argv}");
+        assert!(argv.contains("user@example.com"), "argv: {argv}");
+        assert!(argv.contains("PASEO_PASSWORD=absent"), "argv: {argv}");
+        assert!(argv.contains("GH_TOKEN=absent"), "argv: {argv}");
         links.disconnect_all().await;
     }
 
