@@ -221,17 +221,7 @@ fn percent_decode_plus(s: &str) -> String {
 }
 
 pub fn percent_encode_component(s: &str) -> String {
-    // encodeURIComponent
-    let mut out = String::new();
-    for &b in s.as_bytes() {
-        let c = b as char;
-        if c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c) {
-            out.push(c);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    crate::js_text::encode_uri_component(s)
 }
 
 pub fn serialize_ssh_transport_uri(target: &Value) -> Result<String, String> {

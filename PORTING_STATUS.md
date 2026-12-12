@@ -371,7 +371,10 @@ semantics; forge `normalize_host` delegates to
 writes — host registry, daemon auth, finish subscriptions,
 plugin settings — now delegate to the kernel-fs private
 atomic write, temp created owner-only and synced before
-rename). Dead duplicate helpers with no caller outside their own
+rename). The three `encodeURIComponent` copies converged onto
+`agents-kernel-js::js_text::encode_uri_component`; the host-target
+copy had escaped `*` (`%2A`) where JS keeps it literal, so relay
+descriptions for server ids containing `*` now match JS. Dead duplicate helpers with no caller outside their own
 tests (`DaemonPermission`, `UnattendedPermissionPolicy`,
 `classify_mode_privilege`, `TaskGraph`, the timeline coalescer
 copy) were deleted; the contract-tested kernel versions are the

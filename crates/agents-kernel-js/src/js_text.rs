@@ -27,6 +27,31 @@ pub fn js_trim_end(s: &str) -> &str {
     s.trim_end_matches(is_js_whitespace)
 }
 
+/// JS `encodeURIComponent`: unescaped set is
+/// `A-Za-z0-9-_.!~*'()`; every other UTF-8 byte is `%XX` uppercase.
+/// Note `*` stays literal — copies that escaped it diverged from JS.
+pub fn encode_uri_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// JS string length in UTF-16 code units.
 pub fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
@@ -64,7 +89,7 @@ pub fn js_value_to_string(value: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod trim_tests {
-    use super::{is_js_whitespace, js_trim, js_trim_end};
+    use super::{encode_uri_component, is_js_whitespace, js_trim, js_trim_end};
 
     #[test]
     fn nel_is_not_js_whitespace() {
@@ -73,5 +98,13 @@ mod trim_tests {
         assert_eq!(js_trim("\u{85}x\u{85}"), "\u{85}x\u{85}");
         assert_eq!(js_trim_end("x\u{85}"), "x\u{85}");
         assert_eq!(js_trim("\u{feff} x "), "x");
+    }
+
+    #[test]
+    fn encode_uri_component_keeps_js_unescaped_set() {
+        assert_eq!(encode_uri_component("a!~*'()z"), "a!~*'()z");
+        assert_eq!(encode_uri_component("srv*test"), "srv*test");
+        assert_eq!(encode_uri_component("a b/c?d"), "a%20b%2Fc%3Fd");
+        assert_eq!(encode_uri_component("é"), "%C3%A9");
     }
 }
