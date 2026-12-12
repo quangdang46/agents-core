@@ -360,6 +360,13 @@ impl GitHubClient {
         state: &str,
         limit: u32,
     ) -> crate::Result<Vec<GitHubPullRequest>> {
+        // Allowlist before argv: a dash-leading state must never
+        // be reinterpreted as another gh flag.
+        if !matches!(state, "open" | "closed" | "merged" | "all") {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid pull request state '{state}' (open|closed|merged|all)"
+            )));
+        }
         let value = self.run_json(&[
             "pr",
             "list",
@@ -394,6 +401,11 @@ impl GitHubClient {
         state: &str,
         limit: u32,
     ) -> crate::Result<Vec<GitHubIssue>> {
+        if !matches!(state, "open" | "closed" | "all") {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid issue state '{state}' (open|closed|all)"
+            )));
+        }
         let value = self.run_json(&[
             "issue",
             "list",
@@ -896,6 +908,8 @@ mod tests {
         assert_eq!(client.list_pull_requests("o/r", "all", 5).unwrap().len(), 1);
         assert_eq!(client.issue("o/r", 8).unwrap().state, "CLOSED");
         assert_eq!(client.list_issues("o/r", "all", 5).unwrap().len(), 1);
+        assert!(client.list_pull_requests("o/r", "--json", 5).is_err());
+        assert!(client.list_issues("o/r", "merged", 5).is_err());
         let checks = client.pull_request_checks("o/r", 9).unwrap();
         assert_eq!(checks[0].bucket.as_deref(), Some("pass"));
         assert_eq!(checks[1].state, "FAILURE");
