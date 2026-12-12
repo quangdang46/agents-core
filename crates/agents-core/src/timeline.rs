@@ -327,22 +327,34 @@ impl TimelineStore {
 
     pub fn load(&self, agent_id: &str) -> std::io::Result<Vec<TimelineItem>> {
         let path = self.path_for(agent_id);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        // Stream line by line with a per-line cap: the JSONL file
+        // is append-only and legitimately large, but one hostile
+        // line must not be slurped whole.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
+        let mut reader = std::io::BufReader::new(file);
         let mut out: Vec<TimelineItem> = Vec::new();
         // The store is append-only, but the projection folds continuations
         // in place: an update to an existing row is appended as a new line
         // with the SAME seq. Loading keeps the last line per seq (the
         // folded version), mirroring the SQLite backend's fold behaviour.
         let mut by_seq: HashMap<u64, usize> = HashMap::new();
-        for line in text.lines() {
+        loop {
+            let Some(line) = read_line_capped_sync(
+                &mut reader,
+                crate::line_reader::MAX_STDIO_LINE_BYTES as u64,
+            )?
+            else {
+                break;
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            let item = serde_json::from_str::<TimelineItem>(line).map_err(std::io::Error::other)?;
+            let item =
+                serde_json::from_str::<TimelineItem>(&line).map_err(std::io::Error::other)?;
             match by_seq.get(&item.seq) {
                 Some(&pos) => out[pos] = item,
                 None => {
@@ -512,4 +524,51 @@ mod tests {
         assert_eq!(loaded[0].assistant_text(), Some("hello"));
         assert!(store.load("missing").unwrap().is_empty());
     }
+}
+
+/// Read one line (without trailing newline) with allocation
+/// bounded by `cap + 1`; `Ok(None)` at EOF.
+pub(crate) fn read_line_capped_sync(
+    reader: &mut impl std::io::BufRead,
+    cap: u64,
+) -> std::io::Result<Option<String>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let (chunk, done) = match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => (&buf[..=pos], true),
+            None => (buf, false),
+        };
+        if bytes.len() as u64 + chunk.len() as u64 > cap + 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line exceeds {cap} byte limit"),
+            ));
+        }
+        bytes.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > cap && !(bytes.len() as u64 == cap + 1 && bytes.last() == Some(&b'\n'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("line exceeds {cap} byte limit"),
+        ));
+    }
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
