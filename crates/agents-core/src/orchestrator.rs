@@ -100,6 +100,7 @@ struct Inner {
     queues: Mutex<HashMap<String, MessageQueue>>,
     pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
     workspaces: Mutex<WorkspaceRegistry>,
+    observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
     providers: RwLock<ProviderRegistry>,
     bus: EventBus,
@@ -128,6 +129,7 @@ impl AgentsCore {
                 queues: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
+                observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
                 providers: RwLock::new(ProviderRegistry::new()),
                 bus: EventBus::new(),
@@ -205,6 +207,23 @@ impl AgentsCore {
         let loaded = self.inner.registry.write().await.load_from_disk()?;
         let _ = loaded;
         self.inner.workspaces.lock().await.load()?;
+        // File observation: one observer per active workspace
+        // (docs/file-observation.md). Baseline snapshots are not
+        // published; changes fan out as WorkspaceGitStatus events.
+        {
+            let active: Vec<Workspace> = self
+                .inner
+                .workspaces
+                .lock()
+                .await
+                .list_workspaces(false)
+                .into_iter()
+                .cloned()
+                .collect();
+            for workspace in active {
+                self.observe_workspace(&workspace).await;
+            }
+        }
         self.load_schedules().await?;
         // Repair stale running records: a crash between saving intent and
         // dispatching leaves them `running` with no live runtime.
@@ -280,6 +299,15 @@ impl AgentsCore {
     pub async fn stop(&self) -> Result<()> {
         if !self.is_started() {
             return Ok(());
+        }
+        // Observation teardown is an awaited barrier: no workspace
+        // event can publish after stop resolves.
+        let observations: Vec<_> = {
+            let mut map = self.inner.observations.lock().await;
+            map.drain().map(|(_, o)| o).collect()
+        };
+        for observation in observations {
+            observation.unsubscribe().await;
         }
         let sessions: Vec<Arc<dyn AgentSession>> = {
             let mut map = self.inner.sessions.lock().await;
@@ -1442,11 +1470,34 @@ impl AgentsCore {
         cwd: String,
         kind: WorkspaceKind,
     ) -> Result<Workspace> {
-        self.inner
+        let workspace = self
+            .inner
             .workspaces
             .lock()
             .await
-            .create_workspace(project_id, cwd, kind)
+            .create_workspace(project_id, cwd, kind)?;
+        if self.is_started() {
+            self.observe_workspace(&workspace).await;
+        }
+        Ok(workspace)
+    }
+
+    /// Start (or replace) file observation for one workspace.
+    async fn observe_workspace(&self, workspace: &Workspace) {
+        let observation = crate::file_observer::observe_workspace(
+            workspace.workspace_id.clone(),
+            workspace.cwd.clone(),
+            self.inner.bus.clone(),
+        );
+        let previous = self
+            .inner
+            .observations
+            .lock()
+            .await
+            .insert(workspace.workspace_id.clone(), observation);
+        if let Some(previous) = previous {
+            previous.unsubscribe().await;
+        }
     }
 
     pub async fn create_workspace_detailed(
@@ -1457,11 +1508,16 @@ impl AgentsCore {
         worktree_root: Option<String>,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
-        self.inner
+        let workspace = self
+            .inner
             .workspaces
             .lock()
             .await
-            .create_workspace_detailed(project_id, cwd, kind, worktree_root, metadata)
+            .create_workspace_detailed(project_id, cwd, kind, worktree_root, metadata)?;
+        if self.is_started() {
+            self.observe_workspace(&workspace).await;
+        }
+        Ok(workspace)
     }
 
     pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {
@@ -1476,6 +1532,12 @@ impl AgentsCore {
     }
 
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        // Unsubscribe barrier first: no observed-status event can
+        // publish after archive resolves.
+        let observation = self.inner.observations.lock().await.remove(workspace_id);
+        if let Some(observation) = observation {
+            observation.unsubscribe().await;
+        }
         self.inner
             .workspaces
             .lock()

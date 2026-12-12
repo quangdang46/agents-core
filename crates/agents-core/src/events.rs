@@ -39,10 +39,17 @@ pub enum CoreEvent {
     },
     /// An agent's attention flag changed.
     Attention { agent_id: String, reason: String },
+    /// A workspace's observed git snapshot changed
+    /// (`docs/file-observation.md`); not agent-scoped.
+    WorkspaceGitStatus {
+        workspace_id: String,
+        status: crate::workspace_git::WorkspaceGitStatus,
+    },
 }
 
 impl CoreEvent {
-    pub fn agent_id(&self) -> &str {
+    /// Owning agent, or `None` for workspace-scoped events.
+    pub fn agent_id(&self) -> Option<&str> {
         match self {
             CoreEvent::AgentState { agent_id }
             | CoreEvent::AgentRemoved { agent_id }
@@ -50,7 +57,8 @@ impl CoreEvent {
             | CoreEvent::TimelineRetirement { agent_id }
             | CoreEvent::ProviderSubagent { agent_id, .. }
             | CoreEvent::BackgroundWork { agent_id, .. }
-            | CoreEvent::Attention { agent_id, .. } => agent_id,
+            | CoreEvent::Attention { agent_id, .. } => Some(agent_id),
+            CoreEvent::WorkspaceGitStatus { .. } => None,
         }
     }
 }
@@ -108,7 +116,7 @@ impl AgentSubscription {
     pub async fn recv(&mut self) -> std::result::Result<CoreEvent, broadcast::error::RecvError> {
         loop {
             let event = self.rx.recv().await?;
-            if event.agent_id() == self.agent_id {
+            if event.agent_id() == Some(self.agent_id.as_str()) {
                 return Ok(event);
             }
         }
@@ -128,7 +136,7 @@ mod tests {
             agent_id: "a1".into(),
         });
         let ev = rx.recv().await.unwrap();
-        assert_eq!(ev.agent_id(), "a1");
+        assert_eq!(ev.agent_id(), Some("a1"));
     }
 
     #[tokio::test]
@@ -146,7 +154,7 @@ mod tests {
             },
         });
         let ev = sub.recv().await.unwrap();
-        assert_eq!(ev.agent_id(), "a1");
+        assert_eq!(ev.agent_id(), Some("a1"));
         assert!(matches!(ev, CoreEvent::AgentStream { .. }));
     }
 

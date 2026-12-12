@@ -31,6 +31,7 @@ pub mod agent;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod file_observer;
 pub mod forge;
 pub mod forge_gitea;
 pub mod forge_github;

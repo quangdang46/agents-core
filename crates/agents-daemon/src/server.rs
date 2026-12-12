@@ -346,16 +346,26 @@ async fn fanout_loop(
             CoreEvent::BackgroundWork { agent_id, items } => {
                 json!({ "type": "agent.background_work", "payload": { "agentId": agent_id, "items": items } })
             }
+            CoreEvent::WorkspaceGitStatus {
+                workspace_id,
+                status,
+            } => {
+                json!({ "type": "workspace.git.status.update", "payload": { "workspaceId": workspace_id, "status": status } })
+            }
         };
         let text = serde_json::to_string(&message).unwrap_or_default();
-        let agent_id = event.agent_id().to_string();
+        let agent_id = event.agent_id().map(str::to_string);
         let handles: Vec<ConnHandle> = {
             let conns = registry.lock().await;
             conns.values().cloned().collect()
         };
         for handle in handles {
             let session = handle.session.lock().await;
-            if session.may_receive_events(&agent_id) {
+            let allowed = match &agent_id {
+                Some(agent_id) => session.may_receive_events(agent_id),
+                None => session.may_receive_workspace_events(),
+            };
+            if allowed {
                 let _ = handle.tx.send(Outbound::Text(text.clone()));
             }
         }
