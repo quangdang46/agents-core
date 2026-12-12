@@ -29,8 +29,8 @@ Open a [GitHub issue](https://github.com/quangdang46/agents-core/issues) and fil
 Include:
 
 - What you did, what you expected, and what happened.
-- Reproduction steps, Paseo version, and platform.
-- Relevant logs, screenshots, or a recording.
+- Reproduction steps, `agents --version` (or commit SHA), and platform.
+- Relevant raw logs or protocol captures, with credentials redacted.
 
 If an agent investigated, include the evidence and reproduction steps it collected. Its explanation of the cause still needs verification.
 
@@ -38,7 +38,7 @@ Focused fixes for reproducible bugs are welcome. If you submit one, follow the p
 
 ## Discuss workflows before proposing features
 
-Product discussions, including feature requests, belong in [GitHub Discussions](https://github.com/getpaseo/paseo/discussions). Feature requests opened as issues will be closed.
+Product discussions, including feature requests, belong in [GitHub Discussions](https://github.com/quangdang46/agents-core/discussions). Feature requests opened as issues will be closed.
 
 Explain:
 
