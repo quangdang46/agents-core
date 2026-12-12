@@ -517,7 +517,52 @@ pub async fn spawn_server(
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
     let http = OpenCodeHttp::new("127.0.0.1", port);
-    match http.wait_ready(SERVER_STARTUP_TIMEOUT).await {
+    // Poll child liveness while waiting: free_port() drops its
+    // listener before spawn (TOCTOU), so a local squatter can win
+    // the port and answer /global/health itself. If our serve
+    // child died (e.g. EADDRINUSE), fail fast instead of trusting
+    // whoever answers. NOTE: this client is not registered yet;
+    // per-spawn server password + real-CLI proof are still
+    // required before wiring it into the registry.
+    let ready = async {
+        let start = tokio::time::Instant::now();
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(AgentsError::provider(
+                    "opencode",
+                    format!("OpenCode server exited during startup: {status}"),
+                ));
+            }
+            match http
+                .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
+                .await
+            {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    // Re-check liveness after a 200: the answer
+                    // must come from our child, not a squatter
+                    // that raced it.
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Err(AgentsError::provider(
+                            "opencode",
+                            format!("OpenCode server exited during startup: {status}"),
+                        ));
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    if start.elapsed() >= SERVER_STARTUP_TIMEOUT {
+                        return Err(AgentsError::provider(
+                            "opencode",
+                            "OpenCode server did not become ready",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+    .await;
+    match ready {
         Ok(()) => Ok((http, child)),
         Err(e) => {
             let _ = child.kill().await;
