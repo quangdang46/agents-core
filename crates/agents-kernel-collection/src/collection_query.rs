@@ -22,7 +22,7 @@ fn is_nullish(v: &Value) -> bool {
 }
 
 fn js_string(v: &Value) -> String {
-    crate::js_text::js_value_to_string(v)
+    agents_kernel_js::js_text::js_value_to_string(v)
 }
 
 pub fn compare_values(left: &Value, right: &Value, direction: i64) -> i64 {

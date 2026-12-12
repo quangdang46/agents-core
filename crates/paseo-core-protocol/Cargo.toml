@@ -25,6 +25,7 @@ agents-kernel-workspace = { path = "../agents-kernel-workspace" }
 agents-kernel-git = { path = "../agents-kernel-git" }
 agents-kernel-agent = { path = "../agents-kernel-agent" }
 agents-kernel-frame = { path = "../agents-kernel-frame" }
+agents-kernel-collection = { path = "../agents-kernel-collection" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -35,6 +35,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-git` — git metadata/process/quoted-path/rev-parse kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-agent` — agent archive/attention/configuration/message/metrics/title/create-agent/lifecycle kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-frame` — binary frame demux, diff batches/frame, file-transfer frame kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-collection` — collection query/reducer, versioned collection, pager/cursor, fetch page, record patch, shallow equal kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs
