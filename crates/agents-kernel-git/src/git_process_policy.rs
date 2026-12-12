@@ -16,7 +16,10 @@ fn parse_positive_integer(value: Option<&str>) -> Option<i64> {
         return None;
     }
     // Reject floats/exponents by requiring an integer token.
-    if !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'+' || b == b'-') {
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'+' || b == b'-')
+    {
         // also allow plain integer; fall through to parse for sign
     }
     let parsed: i64 = trimmed.parse().ok()?;
