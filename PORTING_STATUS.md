@@ -386,7 +386,14 @@ or budget in `docs/forge-providers.md`, so it is not implemented;
 the facts RPCs are the read path. Plugin registry install and
 relay/hub hosting wait on protocol/hosting decisions the docs do
 not settle. Contributed plugin providers are an operator surface,
-not yet in the built-in registry or agent lifecycle. Interactive
+not yet in the built-in registry or agent lifecycle. The kernel
+stream coalescer is contract-tested but not yet wired into the live stream path: the daemon forwards stream events
+uncoalesced, and wiring needs an item-shape adapter
+(`message_id`/`call_id` vs TS `messageId`/`callId`), a timer host
+for the trailing window, and ordering rules against non-timeline
+events and turn-terminal flushes. CI formatting checks cover 35
+of 36 crates; only the `paseo-core-protocol` re-export shim stays
+excluded so contract diffs stay stable. Interactive
 providers (#1) are not registry defaults until proven against
 authenticated real CLIs. Terminal/PTY and browser-tab tools are
 deliberately not ported (UI concern).

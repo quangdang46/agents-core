@@ -166,9 +166,9 @@ Stdio newline-delimited JSON-RPC 2.0: `initialize` (negotiates
 core: `list_agents`, `create_agent` (+ optional background `prompt`),
 `send_agent_message`, `cancel_agent`, `archive_agent`,
 `create_workspace`, `list_workspaces`, `schedule_create` (cron),
-`schedule_list`. Listed but explicitly unimplemented in v1 (tool error,
-not a silent no-op): `workspace_status`, `run_script`,
-`browser_new_tab`, `browser_list_tabs`.
+`schedule_list`, `workspace_status`, `run_script`, `list_hosts`.
+Listed but explicitly unimplemented (tool error, not a silent no-op,
+UI-consumer concern): `browser_new_tab`, `browser_list_tabs`.
 
 ### Kernel convergence (phase 2)
 
@@ -254,17 +254,17 @@ port, `CHANGELOG.zh-CN.md` as history.
 - Provider `run` for CLI providers is one-shot (a fresh process per
   turn); interactive clients (Codex AppServer, OpenCode server, Pi RPC,
   MSP) exist but are not yet the registry defaults.
-- ACP `resumeSession` degrades to a fresh session in v1 (the provider's
-  own session files keep the history).
-- Restart recovery repairs stale `running` records to `closed` but does
-  not yet re-send the resume prompt (that needs `agents.resumeOnStartup`
-  + provider resume, a follow-up).
+- ACP resume sends `session/load` with the persisted session id; on
+  error the orchestrator falls back to a fresh session.
+- Restart recovery resends the resume prompt to agents left `running`
+  by a crash (`agents.resumeOnStartup` default true,
+  `agents.resumePrompt` overrides the text).
 - `rewind` retires owned timeline rows; the provider-side conversation
   rewind (`revertConversation`) is not yet wired.
 - Config keys `features.dictation` / `features.voiceMode` are parsed and
   ignored (voice runtime already excised upstream).
-- MCP `workspace_status`, `run_script`, `browser_*` tools are listed but
-  fail explicitly as unimplemented in v1.
+- MCP `browser_*` tools are listed but fail explicitly as a UI-consumer
+  concern; `workspace_status` and `run_script` are implemented.
 - Daemon auth is required by default (issue #8), a deliberate break
   from the TS daemon's unprotected loopback admission: same-user
   clients use the per-run `local-credential` file (0600), remote

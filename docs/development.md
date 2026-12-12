@@ -34,9 +34,13 @@ agent state:
 
 Add `--json` to CLI commands for machine-readable output.
 
-The daemon binds loopback by default and has no authentication yet. Never
-expose it beyond `127.0.0.1`, and never restart a daemon that is managing
-live agents without permission — restarting it kills the agents it owns.
+The daemon binds loopback by default and authentication is required:
+same-user clients use the per-run `local-credential` file (0600) in the
+core home, remote clients use a paired credential or the daemon password
+(`PASEO_PASSWORD`). Non-loopback binds fail closed without a password or
+a live paired credential, and direct WebSocket is plaintext, so prefer
+loopback or a tunnel. Never restart a daemon that is managing live
+agents without permission — restarting it kills the agents it owns.
 
 ## Tests
 
@@ -56,7 +60,9 @@ Format only the crates you touched:
 cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace -p agents-kernel-git -p agents-kernel-plugin -p agents-kernel-store
 ```
 
-Never `cargo fmt --all`: it reformats `crates/paseo-core-protocol`,
+CI checks formatting for 35 of the 36 workspace crates (the list above
+plus every `agents-kernel-*` crate). Never `cargo fmt --all`: it also
+reformats `crates/paseo-core-protocol`, the one crate outside the gate,
 whose layout is kept stable for contract diffs.
 
 ## Debugging
