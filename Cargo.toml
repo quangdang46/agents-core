@@ -22,6 +22,7 @@ members = [
     "crates/agents-kernel-hub",
     "crates/agents-kernel-provider",
     "crates/agents-kernel-checkout",
+    "crates/agents-kernel-terminal",
     "crates/paseo-core-protocol",
 ]
 

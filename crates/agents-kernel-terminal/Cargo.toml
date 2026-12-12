@@ -1,0 +1,15 @@
+[package]
+name = "agents-kernel-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal kernel helpers: capture/input/palette/profiles/replay/restore/serializer/ownership/stream-frame/subscription-key (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_kernel_terminal"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
