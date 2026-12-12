@@ -1,7 +1,14 @@
 # File observation
 
-> **Status: not ported yet.** This document is the design contract for
-> the follow-up port. No file watcher runs in the Rust core today.
+> **Status: observer not ported yet.** This document is the design
+> contract for the follow-up port. No file watcher runs in the Rust
+> core today. The WorkspaceGit status consumer has landed:
+> `agents-core::workspace_git` reads one read-only git snapshot,
+> shared by the daemon `workspace.git.status.request` RPC
+> (`workspace.read`, feature `workspaceGitStatus`, forwardable over
+> host links) and the MCP `workspace_status` tool (local and
+> `serverId`-routed). The observer slice refreshes through that
+> snapshot; it does not shell out itself.
 
 Recursive filesystem observation goes through one observer service in the core. Create one observer service at the owning service boundary, subscribe roots through it, and close it during owner shutdown. Keep platform watchers, directory discovery, exclusion reconciliation, event batching, failure cleanup, diagnostics, and teardown inside the module. A consumer supplies a root and excluded subtrees; it must not branch on the platform or manage child watchers.
 

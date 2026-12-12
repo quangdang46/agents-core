@@ -52,6 +52,7 @@ pub mod tasks;
 pub mod timeline;
 pub mod tools;
 pub mod workspace;
+pub mod workspace_git;
 
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
@@ -74,5 +75,6 @@ pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
+pub use workspace_git::{workspace_git_status, WorkspaceGitStatus};
 
 pub use hosts::{load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView};

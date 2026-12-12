@@ -24,6 +24,7 @@ agents-kernel-config.workspace = true
 agents-kernel-text.workspace = true
 agents-kernel-tools.workspace = true
 agents-kernel-activity.workspace = true
+agents-kernel-checkout = { path = "../agents-kernel-checkout" }
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

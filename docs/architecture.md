@@ -108,3 +108,7 @@ Known gaps, tracked in `PORTING_STATUS.md`:
   the built-in provider registry or agent lifecycle.
 - Interactive providers join the registry defaults only after proof
   against an authenticated real CLI.
+- File observation ([file-observation.md](file-observation.md)) has
+  its WorkspaceGit status consumer (`workspace.git.status` RPC, MCP
+  `workspace_status`) but no watcher yet; status is read on request,
+  not pushed on change.

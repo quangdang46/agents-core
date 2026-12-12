@@ -1483,6 +1483,29 @@ impl AgentsCore {
             .archive_workspace(workspace_id)
     }
 
+    /// Read-only git snapshot for one workspace record. The git
+    /// subprocess runs on a blocking thread; a missing workspace is
+    /// an explicit error, a non-git cwd reports `is_git_repository:
+    /// false` in the snapshot.
+    pub async fn workspace_git_status(
+        &self,
+        workspace_id: &str,
+    ) -> Result<crate::workspace_git::WorkspaceGitStatus> {
+        let workspace = self
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let id = workspace.workspace_id.clone();
+        let cwd = workspace.cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::workspace_git::workspace_git_status_for(Some(id), &cwd)
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("workspace git status task: {e}")))?
+    }
+
     // -- schedules -----------------------------------------------------------
 
     fn schedules_path(&self) -> PathBuf {

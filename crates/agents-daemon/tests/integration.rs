@@ -1290,6 +1290,40 @@ async fn workspace_list_and_create_rpc() {
         .await;
     let list = client.next_of_type("workspace.list.response").await;
     assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    // WorkspaceGit status by workspaceId and by cwd (routed shape);
+    // the daemon home is not a git repository.
+    let workspace_id = created["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "workspace.git.status.request",
+            "requestId": "w4",
+            "workspaceId": workspace_id,
+        }))
+        .await;
+    let status = client.next_of_type("workspace.git.status.response").await;
+    assert_eq!(status["payload"]["status"]["isGitRepository"], false);
+    assert_eq!(status["payload"]["status"]["workspaceId"], workspace_id);
+    client
+        .send(json!({
+            "type": "workspace.git.status.request",
+            "requestId": "w5",
+            "cwd": cwd,
+        }))
+        .await;
+    let status = client.next_of_type("workspace.git.status.response").await;
+    assert_eq!(status["payload"]["status"]["cwd"], cwd);
+    client
+        .send(json!({
+            "type": "workspace.git.status.request",
+            "requestId": "w6",
+            "workspaceId": "no-such-workspace",
+        }))
+        .await;
+    let denied = client.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "workspace_git_status_failed");
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
