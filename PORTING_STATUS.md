@@ -452,3 +452,44 @@ principal titles without workspace.manage, and `server_info`
 advertises `workspaceTitleSet`. This does not claim the Hub
 relationship: enrollment, CLI login/connect, relationship store,
 and wire hosting remain unported pending hosting decisions.
+
+## PR #101-#110 and the Host/Origin batch
+
+Verified at `0922dab` (PR #110): `cargo test --workspace`
+**664 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+Landed since PR #100: JS number-to-string converged onto
+kernel-js (exponent formatting matched ECMAScript); typed service
+principals (`device|service`, opaque external subject,
+self-management guard) for the hub authority model; file
+observation git-ignore exclusion pruning, external-gitdir
+watching for linked worktrees/submodules, and debounce max-wait;
+percent-decode converged onto kernel-js (ssh form copy had left
+`%XX` undecoded without a `+`); plugin manifest trim uses JS
+semantics; docs mark the unimplemented metadata/provider-switch/
+timeline-subscription/rewind RPCs as gaps. Security: the
+non-loopback bind policy is enforced on the bound address, not
+the host string, so `*.localhost` resolving off-loopback cannot
+bypass the auth-disabled refusal or the fail-closed policy.
+
+The next batch wires the Host/Origin handshake gate the docs
+always claimed: Host allowlist (typed `daemon.hostnames`, alias
+`allowedHosts`, `PASEO_HOSTNAMES`) and Origin check
+(`daemon.cors.allowedOrigins`, `PASEO_CORS_ORIGINS`) at the
+WebSocket upgrade, closing the foreign-browser owner-session
+hole in `--unsafe-disable-auth` mode; one resolved-address
+loopback predicate in kernel-host; dot-segment resolution and
+timeline `now_iso` converged onto kernel-js; `source_row` moved
+from kernel-media to kernel-store with `TimelineEntry` unified;
+file observer setup re-read, drop-joins-watcher, and
+polling-to-native retry after `git init`. Expected after that
+batch merges: **671 passed, 0 failed, 2 ignored**.
+
+Still deferred: macOS/Windows native file inventory, git-dir
+canary, health metrics, setup-timeout ladder, rename topology
+repair for a moved/recreated root in native mode, 250k inventory
+cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
+keep/delete, Discord link for templates, protocol fmt exclusion
+permanence, dead public wrappers in agents-core.
