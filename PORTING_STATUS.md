@@ -44,12 +44,15 @@ repository, not to issues in this repository.
 
 ## Open work migrated to this repository
 
-Open legacy issues were recreated in this repository; see the issue
-tracker for current numbers. In legacy numbering they were:
-providers authenticated proof (#12), plugin runtime (#24, decided:
-any-language process plugin over stdio JSON-RPC, not Node/WASM),
-connected hosts/relay (#25), kernel split/converge (#26), and skills
-controller/transaction (#27).
+Open legacy issues were recreated in this repository with this
+old-to-new mapping: providers authenticated proof legacy #12 -> #1,
+plugin runtime legacy #24 -> #2 (decided: any-language process plugin
+over stdio JSON-RPC, not Node/WASM), connected hosts/relay legacy
+#25 -> #3, kernel split/converge legacy #26 -> #4, and skills
+controller/transaction legacy #27 -> #5. Snapshot commit:
+`c632288bd43b4249c74c5cd69961610a8085f9f9` (author/committer
+quangdang46). Contributors API after snapshot: only quangdang46;
+collaborators: only quangdang46.
 
 ## Remaining toward the GOAL
 
