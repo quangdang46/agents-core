@@ -523,3 +523,38 @@ canary, health metrics, setup-timeout ladder, 250k inventory
 cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
 keep/delete, Discord link for templates, protocol fmt exclusion
 permanence, dead public wrappers in agents-core.
+
+## Hardening batch (WS bounds, subprocess, forge gate, stdio, modes)
+
+Verified at `2fac016` (PR #125): `cargo test --workspace`
+**680 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+This batch: daemon WebSocket explicit 100 MiB message/frame
+config (settled contract, replacing tungstenite 64/16 MiB
+defaults), 10s handshake timeout, connection JoinSet reaping and
+shutdown drain, accept-error backoff, and byte-budgeted outbound
+queues (64 MiB settled budget; slow consumer closes 1013,
+virtual channels close only themselves); shared bounded
+subprocess runner (stdin null, capped drained output, timeout
+with process-group kill, secret env stripped except the child's
+own CLI token) migrated across forge CLIs, workspace git, and
+plugin git; forge trust gate enforced at daemon RPC (repo shape,
+positive number, explicit host cloud-only, self-hosted via
+operator CLI default); bounded stdio line reader (100 MiB JSON-RPC
+cap, 64 KiB plugin stderr) across plugin/provider/MCP transports
+with kill-on-overflow; home 0700 on creation, `paseo.db` +
+sidecars 0600 on every open, record JSON and timeline JSONL
+0600; OpenCode HTTP CRLF validation, session-id path encoding,
+and response header/body caps checked before allocation.
+Expected after this batch merges: **694 passed, 0 failed,
+2 ignored**.
+
+Still deferred: explicit self-hosted forge host probe+pin (needs
+real `gh`/`glab`/`tea` verification), macOS/Windows native file
+inventory, git-dir canary, health metrics, setup-timeout ladder,
+250k inventory cap, plugin clone disk cap. Owner decisions
+pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
+link for templates, protocol fmt exclusion permanence, dead
+public wrappers in agents-core.
