@@ -11,11 +11,12 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 12 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 13 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
 `agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
+`agents-kernel-forge`,
 `paseo-core-protocol`).
 
 ## Verified at snapshot
@@ -124,7 +125,12 @@ duplicate atomic JSON writer onto the kernel implementation (unique
 temp names, Windows rename retry). `project_dir_name` convergence in
 `agents-core` is deferred: the core copy diverges for Windows/UNC
 cwds, so switching changes on-disk agent directory names and needs
-its own migration unit. Remaining domains split one at a time.
+its own migration unit. Forge domain split next into `crates/agents-kernel-forge`
+(`branch_slug`, `git_remote`, `forge_web`, `gitea_status`; pure
+renames, contract count identical). Converging the divergent
+duplicate git-remote/branch-slug copies in `agents-core` is a
+separate behavior-change unit. Remaining domains split one at a
+time.
 
 ## Forge GitHub writes
 
