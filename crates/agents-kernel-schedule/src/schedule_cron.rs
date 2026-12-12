@@ -6,7 +6,7 @@
 //! validates cron expression syntax only (timezone validity remains a TS seam).
 
 use crate::cron_expression::parse_cron_expression;
-use crate::js_date::{civil_from_days, js_date_to_iso};
+use agents_kernel_js::js_date::{civil_from_days, js_date_to_iso};
 
 fn start_of_next_minute_ms(after_ms: i64) -> i64 {
     // JS Date.UTC(y, m, d, h, min+1, 0, 0) on an integer-ms Date is equivalent to

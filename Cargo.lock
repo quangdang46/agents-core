@@ -103,6 +103,9 @@ dependencies = [
 [[package]]
 name = "agents-kernel-schedule"
 version = "0.1.0"
+dependencies = [
+ "agents-kernel-js",
+]
 
 [[package]]
 name = "agents-kernel-store"
