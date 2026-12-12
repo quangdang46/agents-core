@@ -186,6 +186,8 @@ impl Daemon {
             Some(Arc::new(DaemonPluginHost {
                 core: self.core.clone(),
                 server_id: self.server_id.clone(),
+                registry: registry.clone(),
+                notifications: Mutex::new(NotificationState::default()),
             })),
             Some(self.core.home().clone()),
         ));
@@ -519,11 +521,123 @@ async fn serve_connection(
     Ok(())
 }
 
+/// Plugin notification dispatcher state: per-plugin dedupe keys and
+/// send timestamps for rate limiting. The headless core has no OS
+/// notification surface; dispatch means fanning a
+/// `plugin.notification` frame out to admitted sessions holding
+/// `daemon.read`, which UI consumers render.
+#[derive(Default)]
+struct NotificationState {
+    dedupe: HashMap<(String, String), std::time::Instant>,
+    sends: HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+}
+
+const NOTIFICATION_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
+const NOTIFICATION_RATE_LIMIT: usize = 30;
+const NOTIFICATION_RATE_WINDOW: Duration = Duration::from_secs(60);
+
 /// Host services exposed to plugins. Permission checks happen in
 /// `agents-plugins` before this is called.
 struct DaemonPluginHost {
     core: AgentsCore,
     server_id: String,
+    registry: SessionRegistry,
+    notifications: Mutex<NotificationState>,
+}
+
+impl DaemonPluginHost {
+    async fn dispatch_notification(
+        &self,
+        plugin_id: &str,
+        params: &Value,
+    ) -> agents_plugins::Result<Value> {
+        let invalid = |message: &str| agents_plugins::PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: message.to_string(),
+        };
+        let title = params
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| invalid("host.notification.send requires a non-empty 'title'"))?
+            .to_string();
+        let body = params
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let level = match params.get("level").and_then(|v| v.as_str()) {
+            None | Some("info") => "info",
+            Some("warning") => "warning",
+            Some("error") => "error",
+            Some(_) => return Err(invalid("'level' must be info, warning, or error")),
+        };
+        let dedupe_key = params
+            .get("dedupeKey")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let now = std::time::Instant::now();
+        {
+            let mut state = self.notifications.lock().await;
+            state
+                .dedupe
+                .retain(|_, at| now.duration_since(*at) < NOTIFICATION_DEDUPE_WINDOW);
+            if let Some(key) = &dedupe_key {
+                if state
+                    .dedupe
+                    .contains_key(&(plugin_id.to_string(), key.clone()))
+                {
+                    return Ok(json!({ "status": "deduplicated" }));
+                }
+            }
+            let sends = state.sends.entry(plugin_id.to_string()).or_default();
+            while sends
+                .front()
+                .is_some_and(|at| now.duration_since(*at) >= NOTIFICATION_RATE_WINDOW)
+            {
+                sends.pop_front();
+            }
+            if sends.len() >= NOTIFICATION_RATE_LIMIT {
+                return Ok(json!({ "status": "rate_limited" }));
+            }
+            sends.push_back(now);
+            if let Some(key) = dedupe_key {
+                state.dedupe.insert((plugin_id.to_string(), key), now);
+            }
+        }
+        let notification_id = format!("ntf_{}", Uuid::new_v4().simple());
+        let message = json!({
+            "type": "plugin.notification",
+            "payload": {
+                "notificationId": notification_id,
+                "pluginId": plugin_id,
+                "title": title,
+                "body": body,
+                "level": level,
+            }
+        });
+        let text = serde_json::to_string(&message).unwrap_or_default();
+        let handles: Vec<ConnHandle> = {
+            let conns = self.registry.lock().await;
+            conns.values().cloned().collect()
+        };
+        let mut delivered = 0usize;
+        for handle in handles {
+            let session = handle.session.lock().await;
+            if session.authenticated && session.has_permission("daemon.read") {
+                if handle.tx.send(Outbound::Text(text.clone())).is_ok() {
+                    delivered += 1;
+                }
+            }
+        }
+        Ok(json!({
+            "status": "sent",
+            "notificationId": notification_id,
+            "delivered": delivered,
+        }))
+    }
 }
 
 #[async_trait::async_trait]
@@ -553,11 +667,7 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
                     .collect();
                 Ok(json!({ "agents": agents }))
             }
-            "host.notification.send" => Err(agents_plugins::PluginError::Rpc {
-                plugin: _plugin_id.to_string(),
-                code: -32601,
-                message: "notification dispatcher is not ported yet".to_string(),
-            }),
+            "host.notification.send" => self.dispatch_notification(_plugin_id, &params).await,
             other => Err(agents_plugins::PluginError::Rpc {
                 plugin: _plugin_id.to_string(),
                 code: -32601,
