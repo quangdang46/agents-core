@@ -105,8 +105,15 @@ advertised capability, request path validated before the
 call, caller and plugin grants both checked, daemon
 `plugin.worktree.*` RPCs are `daemon.manage`; the
 workspace-creation workflow does not route through plugin
-managers yet. Not yet: provider contributions, registry
-install.
+managers yet. Provider contributions landed later: plugins
+declare `providers` at initialize (`hasStatus`/`hasCatalog`
+capability gates), `plugin.provider.status/catalog` return
+settled objects with host-stamped ids, catalog `models`/`modes`
+arrays validated and passed through, caller and plugin grants
+both checked, daemon `plugin.provider.status/catalog` RPCs are
+`daemon.read`; session execution through a contributed
+provider is not integrated and contributed providers do not
+join the built-in registry. Not yet: registry install.
 
 ## Skills controller (issue #5)
 

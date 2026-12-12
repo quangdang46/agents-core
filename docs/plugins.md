@@ -129,6 +129,8 @@ Host → plugin:
 | `plugin.worktree.create` | `request` | one settled object |
 | `plugin.worktree.remove` | `request` | one settled object |
 | `plugin.worktree.restore` | `request` | one settled object |
+| `plugin.provider.status` | `providerId` | one settled status object |
+| `plugin.provider.catalog` | `providerId` | one settled catalog object |
 | `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; killed after 2s |
 
@@ -202,6 +204,24 @@ RPCs `plugin.worktree.create.request`,
 workspace-creation workflow does not route through plugin
 managers yet; these RPCs are the operator surface.
 
+A plugin may also contribute agent providers in the
+`initialize` result: `"providers": [{"id": "acme", "label":
+"Acme", "hasStatus": true, "hasCatalog": true,
+"requiredPermissions": ["daemon.read"]}]`. Duplicate or empty
+provider ids fail startup. Status sends
+`plugin.provider.status` with `{providerId}`; catalog sends
+`plugin.provider.catalog` and returns one settled object whose
+`models`/`modes`, when present, are arrays of provider-owned
+ids passed through unchanged. Calls are explicit errors unless
+the matching `hasStatus`/`hasCatalog` capability was
+advertised. The host stamps `pluginId`/`providerId`. Caller and
+plugin grants must both hold `requiredPermissions`. Daemon
+RPCs: `plugin.provider.status.request` and
+`plugin.provider.catalog.request` (both `daemon.read`). This
+is the operator surface: running agent sessions through a
+contributed provider is not integrated yet, and contributed
+providers do not join the built-in provider registry.
+
 Plugin → host requests (permission in parentheses):
 
 | Method | Permission | Result |
@@ -265,6 +285,8 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.worktree.create.request` | `daemon.manage` + manager permissions |
 | `plugin.worktree.remove.request` | `daemon.manage` + manager permissions |
 | `plugin.worktree.restore.request` | `daemon.manage` + manager permissions |
+| `plugin.provider.status.request` | `daemon.read` + provider permissions |
+| `plugin.provider.catalog.request` | `daemon.read` + provider permissions |
 
 ## Lifecycle
 
@@ -281,8 +303,9 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
 ## Not implemented yet
 
-Provider contributions; registry install. Usage-source,
-tunnel-provider, and worktree-manager contributions landed
-(see above). These were TypeScript
+Registry install. Usage-source, tunnel-provider,
+worktree-manager, and provider status/catalog contributions
+landed (see above); provider session execution through a
+contributed provider has not. These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.
