@@ -1,0 +1,422 @@
+//! Connected-host registry (issue #3, first slice): persistent server
+//! identity plus the `hosts.json` registration store.
+//!
+//! Credentials live in `hosts.json`, written atomically with mode 0600.
+//! Read APIs return a safe view that never includes the credential.
+//! The authenticated producer owns its source key: repeating an
+//! unchanged add returns the saved entry (including a user's disabled
+//! state); changed input requires an explicit update. The physical
+//! link, multiplexing, and routed scopes are later slices; this store
+//! is their prerequisite. See `docs/connected-hosts.md`.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const HOSTS_FILENAME: &str = "hosts.json";
+pub const SERVER_ID_FILENAME: &str = "server-id";
+pub const MAX_HOST_REGISTRATIONS: usize = 64;
+
+/// Load the persistent server identity from `<home>/server-id`,
+/// creating and persisting a fresh UUID on first use. Identity pinning
+/// by peers is meaningless if this changes every run.
+pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
+    let path = home.join(SERVER_ID_FILENAME);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let id = text.trim().to_string();
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    std::fs::create_dir_all(home)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    write_private(&path, &format!("{id}\n"))?;
+    Ok(id)
+}
+
+fn write_private(path: &Path, text: &str) -> crate::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTarget {
+    /// `direct` (WebSocket URL) today; `ssh` and `relay` are later slices.
+    pub kind: String,
+    pub url: String,
+    /// Paired credential / password for the destination. Never returned
+    /// by read APIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRegistration {
+    pub registration_id: String,
+    /// Authenticated producer identity that owns `source_key`.
+    pub producer: String,
+    pub source_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub target: HostTarget,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Pinned destination identity, learned on first connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Safe read view: no credential, ever.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostView {
+    pub registration_id: String,
+    pub producer: String,
+    pub source_key: String,
+    pub label: Option<String>,
+    pub target_kind: String,
+    pub target_url: String,
+    pub has_credential: bool,
+    pub enabled: bool,
+    pub server_id: Option<String>,
+    /// `registered` until the link slice lands; never claims connected.
+    pub status: String,
+}
+
+impl From<&HostRegistration> for HostView {
+    fn from(r: &HostRegistration) -> Self {
+        HostView {
+            registration_id: r.registration_id.clone(),
+            producer: r.producer.clone(),
+            source_key: r.source_key.clone(),
+            label: r.label.clone(),
+            target_kind: r.target.kind.clone(),
+            target_url: r.target.url.clone(),
+            has_credential: r.target.credential.is_some(),
+            enabled: r.enabled,
+            server_id: r.server_id.clone(),
+            status: if r.enabled { "registered" } else { "disabled" }.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HostsFile {
+    #[serde(default)]
+    registrations: Vec<HostRegistration>,
+}
+
+pub struct HostRegistry {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl HostRegistry {
+    pub fn new(home: &Path) -> Self {
+        HostRegistry {
+            path: home.join(HOSTS_FILENAME),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn load(&self) -> crate::Result<HostsFile> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostsFile::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, file: &HostsFile) -> crate::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_private(&self.path, &serde_json::to_string_pretty(file)?)
+    }
+
+    pub fn list(&self) -> crate::Result<Vec<HostView>> {
+        let _guard = self.lock.lock().unwrap();
+        Ok(self
+            .load()?
+            .registrations
+            .iter()
+            .map(HostView::from)
+            .collect())
+    }
+
+    /// Add a registration. Unchanged repeat by the same producer +
+    /// source key returns the saved entry; changed input without
+    /// `update` is an error.
+    pub fn add(
+        &self,
+        producer: &str,
+        source_key: &str,
+        label: Option<String>,
+        target: HostTarget,
+        update: bool,
+    ) -> crate::Result<HostView> {
+        if target.kind != "direct" {
+            return Err(crate::AgentsError::Other(format!(
+                "host target kind '{}' is not supported yet (only 'direct')",
+                target.kind
+            )));
+        }
+        if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
+            return Err(crate::AgentsError::Other(
+                "direct host target url must start with ws:// or wss://".to_string(),
+            ));
+        }
+        let _guard = self.lock.lock().unwrap();
+        let mut file = self.load()?;
+        if let Some(existing) = file
+            .registrations
+            .iter_mut()
+            .find(|r| r.producer == producer && r.source_key == source_key)
+        {
+            if existing.target == target && existing.label == label {
+                return Ok(HostView::from(&*existing));
+            }
+            if !update {
+                return Err(crate::AgentsError::Other(format!(
+                    "host '{source_key}' already registered by this producer with different input; pass update to replace it"
+                )));
+            }
+            existing.label = label;
+            existing.target = target;
+            // Connection changed: identity must be re-learned.
+            existing.server_id = None;
+            let view = HostView::from(&*existing);
+            self.save(&file)?;
+            return Ok(view);
+        }
+        if file.registrations.len() >= MAX_HOST_REGISTRATIONS {
+            return Err(crate::AgentsError::Other(format!(
+                "host registration limit ({MAX_HOST_REGISTRATIONS}) reached"
+            )));
+        }
+        let registration = HostRegistration {
+            registration_id: uuid::Uuid::new_v4().to_string(),
+            producer: producer.to_string(),
+            source_key: source_key.to_string(),
+            label,
+            target,
+            enabled: true,
+            server_id: None,
+        };
+        let view = HostView::from(&registration);
+        file.registrations.push(registration);
+        self.save(&file)?;
+        Ok(view)
+    }
+
+    pub fn update(
+        &self,
+        registration_id: &str,
+        label: Option<Option<String>>,
+        enabled: Option<bool>,
+    ) -> crate::Result<HostView> {
+        let _guard = self.lock.lock().unwrap();
+        let mut file = self.load()?;
+        let existing = file
+            .registrations
+            .iter_mut()
+            .find(|r| r.registration_id == registration_id)
+            .ok_or_else(|| {
+                crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
+            })?;
+        if let Some(label) = label {
+            existing.label = label;
+        }
+        if let Some(enabled) = enabled {
+            existing.enabled = enabled;
+        }
+        let view = HostView::from(&*existing);
+        self.save(&file)?;
+        Ok(view)
+    }
+
+    pub fn remove(&self, registration_id: &str) -> crate::Result<bool> {
+        let _guard = self.lock.lock().unwrap();
+        let mut file = self.load()?;
+        let before = file.registrations.len();
+        file.registrations
+            .retain(|r| r.registration_id != registration_id);
+        if file.registrations.len() == before {
+            return Ok(false);
+        }
+        self.save(&file)?;
+        Ok(true)
+    }
+
+    /// Pin the learned destination identity. A different identity than
+    /// the pinned one is an error until explicit replacement.
+    pub fn pin_server_id(
+        &self,
+        registration_id: &str,
+        server_id: &str,
+        replace: bool,
+    ) -> crate::Result<HostView> {
+        let _guard = self.lock.lock().unwrap();
+        let mut file = self.load()?;
+        let existing = file
+            .registrations
+            .iter_mut()
+            .find(|r| r.registration_id == registration_id)
+            .ok_or_else(|| {
+                crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
+            })?;
+        match &existing.server_id {
+            Some(pinned) if pinned != server_id && !replace => {
+                return Err(crate::AgentsError::Other(format!(
+                    "host identity changed: pinned '{pinned}', destination reports '{server_id}'; explicit replacement required"
+                )));
+            }
+            _ => existing.server_id = Some(server_id.to_string()),
+        }
+        let view = HostView::from(&*existing);
+        self.save(&file)?;
+        Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(url: &str) -> HostTarget {
+        HostTarget {
+            kind: "direct".into(),
+            url: url.into(),
+            credential: Some("test-credential".into()),
+        }
+    }
+
+    #[test]
+    fn server_id_persists() {
+        let home = tempfile::tempdir().unwrap();
+        let first = load_or_create_server_id(home.path()).unwrap();
+        let second = load_or_create_server_id(home.path()).unwrap();
+        assert_eq!(first, second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join(SERVER_ID_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn registry_add_repeat_update_remove_and_safe_view() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let view = registry
+            .add(
+                "producer-a",
+                "key-1",
+                Some("B".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert!(view.has_credential);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(
+            !json.contains("test-credential"),
+            "credential leaked: {json}"
+        );
+        // Unchanged repeat returns saved entry, disabled state retained.
+        registry
+            .update(&view.registration_id, None, Some(false))
+            .unwrap();
+        let repeat = registry
+            .add(
+                "producer-a",
+                "key-1",
+                Some("B".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(repeat.registration_id, view.registration_id);
+        assert!(!repeat.enabled);
+        // Changed input needs explicit update.
+        assert!(registry
+            .add(
+                "producer-a",
+                "key-1",
+                Some("B".into()),
+                target("ws://127.0.0.1:9999"),
+                false
+            )
+            .is_err());
+        let updated = registry
+            .add(
+                "producer-a",
+                "key-1",
+                Some("B".into()),
+                target("ws://127.0.0.1:9999"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated.target_url, "ws://127.0.0.1:9999");
+        // Another producer may reuse the source key independently.
+        registry
+            .add(
+                "producer-b",
+                "key-1",
+                None,
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(registry.list().unwrap().len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join(HOSTS_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(registry.remove(&view.registration_id).unwrap());
+        assert!(!registry.remove(&view.registration_id).unwrap());
+    }
+
+    #[test]
+    fn identity_pinning_requires_explicit_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let view = registry
+            .add("p", "k", None, target("ws://127.0.0.1:6767"), false)
+            .unwrap();
+        registry
+            .pin_server_id(&view.registration_id, "server-1", false)
+            .unwrap();
+        assert!(registry
+            .pin_server_id(&view.registration_id, "server-2", false)
+            .is_err());
+        let replaced = registry
+            .pin_server_id(&view.registration_id, "server-2", true)
+            .unwrap();
+        assert_eq!(replaced.server_id.as_deref(), Some("server-2"));
+    }
+}

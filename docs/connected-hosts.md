@@ -1,7 +1,14 @@
 # Connected hosts
 
-> **Status: not ported yet.** This document is the design contract for
-> the follow-up port. Nothing described here runs in the Rust core today.
+> **Status: registry slice landed (issue #3).** Persistent server
+> identity (`<core-home>/server-id`), the `hosts.json` registration
+> store (0600, safe read views, producer/source-key semantics,
+> identity pinning), `host.list/add/update/remove` RPCs behind
+> `server_info.features.hostRegistry`, and `agents host ls|add|remove`
+> run today. The physical link, multiplexing, routed scopes, SSH, and
+> relay below are the design contract for later slices; a registered
+> host reports status `registered`, never `connected`, until the link
+> lands.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

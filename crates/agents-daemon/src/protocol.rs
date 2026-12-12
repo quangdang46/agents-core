@@ -127,6 +127,11 @@ pub struct ServerFeatures {
     /// Skills controller RPCs (`agent.skills.*`) are available.
     #[serde(default)]
     pub skills: bool,
+    /// Host registry RPCs (`host.*`) are available. The physical link
+    /// and routed scopes are later slices; this flag does not claim
+    /// connected-host routing.
+    #[serde(default)]
+    pub host_registry: bool,
 }
 
 impl Default for ServerFeatures {
@@ -141,6 +146,7 @@ impl Default for ServerFeatures {
             daemon_credentials: true,
             plugin_runtime: true,
             skills: true,
+            host_registry: true,
         }
     }
 }

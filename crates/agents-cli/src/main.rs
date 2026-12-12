@@ -120,6 +120,30 @@ enum Commands {
     /// Plugin commands (any-language process plugins, docs/plugins.md).
     #[command(subcommand)]
     Plugin(PluginCommands),
+    /// Connected-host registry commands (docs/connected-hosts.md).
+    #[command(subcommand)]
+    Host(HostCommands),
+}
+
+#[derive(Subcommand)]
+enum HostCommands {
+    /// List registered hosts (credentials never shown).
+    Ls,
+    /// Register a direct WebSocket host.
+    Add {
+        source_key: String,
+        url: String,
+        #[arg(long)]
+        label: Option<String>,
+        /// Name of an environment variable holding the destination
+        /// credential (never pass the credential itself).
+        #[arg(long)]
+        credential_env: Option<String>,
+        #[arg(long)]
+        update: bool,
+    },
+    /// Remove a registration by id.
+    Remove { registration_id: String },
 }
 
 #[derive(Subcommand)]
@@ -555,6 +579,64 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                }
+            }
+        }
+        Commands::Host(command) => {
+            let registry = agents_core::HostRegistry::new(&home);
+            match command {
+                HostCommands::Ls => {
+                    let hosts = registry.list()?;
+                    if json_mode {
+                        print_json(true, &serde_json::json!({ "hosts": hosts }));
+                    } else if hosts.is_empty() {
+                        println!("no hosts registered");
+                    } else {
+                        for host in &hosts {
+                            println!(
+                                "{}  {}  {}  {}",
+                                host.registration_id, host.source_key, host.target_url, host.status
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                HostCommands::Add {
+                    source_key,
+                    url,
+                    label,
+                    credential_env,
+                    update,
+                } => {
+                    let credential = match &credential_env {
+                        Some(var) => Some(std::env::var(var).map_err(|_| {
+                            agents_core::AgentsError::Other(format!(
+                                "--credential-env {var}: variable is unset"
+                            ))
+                        })?),
+                        None => None,
+                    };
+                    let host = registry.add(
+                        "local",
+                        &source_key,
+                        label,
+                        agents_core::HostTarget {
+                            kind: "direct".to_string(),
+                            url,
+                            credential,
+                        },
+                        update,
+                    )?;
+                    println!(
+                        "{}  {}  {}",
+                        host.registration_id, host.source_key, host.status
+                    );
+                    Ok(())
+                }
+                HostCommands::Remove { registration_id } => {
+                    let removed = registry.remove(&registration_id)?;
+                    println!("{}", if removed { "removed" } else { "not found" });
+                    Ok(())
                 }
             }
         }

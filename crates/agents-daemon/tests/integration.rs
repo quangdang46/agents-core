@@ -1156,3 +1156,43 @@ async fn skills_rpc_status_save_and_permission_gate() {
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn host_registry_rpc_and_persistent_identity() {
+    let daemon = start_daemon_with(|config| config.server_id = String::new()).await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut owner, &daemon.home).await;
+    assert_eq!(info["features"]["hostRegistry"], true);
+    let server_id = info["serverId"].as_str().unwrap().to_string();
+    assert!(!server_id.is_empty());
+    owner
+        .send(json!({
+            "type": "host.add.request",
+            "requestId": "h1",
+            "sourceKey": "desk",
+            "label": "Desk",
+            "url": "ws://127.0.0.1:6767",
+            "credential": "test-credential"
+        }))
+        .await;
+    let added = owner.next_of_type("host.add.response").await;
+    assert_eq!(added["payload"]["host"]["status"], "registered");
+    assert_eq!(added["payload"]["host"]["hasCredential"], true);
+    assert!(
+        !added.to_string().contains("test-credential"),
+        "credential leaked in RPC response"
+    );
+    owner
+        .send(json!({ "type": "host.list.request", "requestId": "h2" }))
+        .await;
+    let list = owner.next_of_type("host.list.response").await;
+    assert_eq!(list["payload"]["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(list["payload"]["selfServerId"], server_id);
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+    // Identity persists in the core home across restarts.
+    let persisted = std::fs::read_to_string(daemon.home.path().join("server-id")).unwrap();
+    assert_eq!(persisted.trim(), server_id);
+    assert!(daemon.home.path().join("hosts.json").exists());
+}
