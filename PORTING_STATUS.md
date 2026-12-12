@@ -92,8 +92,14 @@ dirty installs error instead of resetting. Usage-source contributions landed lat
 `usageSources` at initialize, `plugin.usage.check` returns one
 settled report (host stamps pluginId/sourceId, caller and plugin
 grants both checked), daemon `plugin.usage.check` +
-streaming `usage.list_reports` RPCs. Not yet: provider/tunnel/
-worktree contributions, registry install.
+streaming `usage.list_reports` RPCs. Tunnel-provider
+contributions landed later: plugins declare `tunnelProviders`
+at initialize, host mints exposure ids and validates targets,
+`plugin.tunnel.status/open/close` return settled objects with
+host-stamped ids, caller and plugin grants both checked,
+daemon status RPC is `daemon.read` and open/close are
+`daemon.manage`. Not yet: provider/worktree contributions,
+registry install.
 
 ## Skills controller (issue #5)
 

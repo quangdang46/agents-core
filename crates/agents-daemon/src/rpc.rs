@@ -2652,6 +2652,114 @@ async fn dispatch_admitted(
                 ),
             );
         }
+        "plugin.tunnel.status.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(provider_id)) =
+                (req_str(body, "pluginId"), req_str(body, "providerId"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.tunnel.status requires 'pluginId' and 'providerId'",
+                );
+                return;
+            };
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .tunnel_status(&plugin_id, &provider_id, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.tunnel.status",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.tunnel.open.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(provider_id)) =
+                (req_str(body, "pluginId"), req_str(body, "providerId"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.tunnel.open requires 'pluginId', 'providerId' and 'target'",
+                );
+                return;
+            };
+            let target = body.get("target").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .tunnel_open(&plugin_id, &provider_id, target, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.tunnel.open",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.tunnel.close.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(provider_id), Some(exposure_id)) = (
+                req_str(body, "pluginId"),
+                req_str(body, "providerId"),
+                req_str(body, "exposureId"),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.tunnel.close requires 'pluginId', 'providerId' and 'exposureId'",
+                );
+                return;
+            };
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .tunnel_close(&plugin_id, &provider_id, &exposure_id, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.tunnel.close",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.restart.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
