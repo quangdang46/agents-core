@@ -133,7 +133,7 @@ pub use agents_kernel_workspace::sha256;
 pub use agents_kernel_collection::shallow_equal;
 pub use agents_kernel_config::skill_selection;
 pub use agents_kernel_collection::sortable_pager;
-pub use agents_kernel_media::source_row;
+pub use agents_kernel_store::source_row;
 pub use agents_kernel_host::ssh_transport;
 pub use agents_kernel_provider::stale_provider_session_error;
 pub use agents_kernel_session::subscription_replies;

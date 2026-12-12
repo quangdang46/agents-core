@@ -124,17 +124,9 @@ impl TimelineScope {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct TimelineEntry {
-    pub item: Value,
-    pub provider: Option<String>,
-    pub timestamp: Option<String>,
-    pub turn_id: Option<String>,
-    pub provider_message_id: Option<String>,
-    pub provider_prompt_text: Option<String>,
-    pub rejected: bool,
-    pub turn_metrics: Option<Value>,
-}
+/// One timeline entry as committed. Same shape as the source-row
+/// input; the alias keeps one definition for both.
+pub use crate::source_row::TimelineEntryInput as TimelineEntry;
 
 impl TimelineEntry {
     pub fn new(item: Value) -> Self {
@@ -385,7 +377,7 @@ impl SqliteTimelineBackend {
         let timestamp = now_iso();
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
-            let row = build_source_row(entry, record.next_seq, &timestamp);
+            let row = crate::source_row::build_source_row_json(entry, record.next_seq, &timestamp);
             fold_source_row(&*tx, &mut record, &row)?;
             let seq = row
                 .get("seq")
@@ -472,7 +464,8 @@ impl SqliteTimelineBackend {
         let tx = self.begin()?;
         let mut record = require_scope(&*tx, scope)?;
         let timestamp = now_iso();
-        let row = build_source_row(marker_entry, record.next_seq, &timestamp);
+        let row =
+            crate::source_row::build_source_row_json(marker_entry, record.next_seq, &timestamp);
         fold_source_row(&*tx, &mut record, &row)?;
         let seq = row
             .get("seq")
@@ -993,34 +986,6 @@ fn continues_shape(p: &RowShape, n: &RowShape) -> bool {
         n.turn_trigger == 1,
     )
 }
-fn build_source_row(entry: &TimelineEntry, seq: i64, ts: &str) -> Value {
-    let mut o = Map::new();
-    o.insert("seq".into(), json!(seq));
-    o.insert(
-        "timestamp".into(),
-        json!(entry.timestamp.clone().unwrap_or_else(|| ts.to_string())),
-    );
-    o.insert("item".into(), entry.item.clone());
-    if let Some(v) = entry.provider.as_ref().filter(|s| !s.is_empty()) {
-        o.insert("provider".into(), json!(v));
-    }
-    if let Some(v) = entry.turn_id.as_ref().filter(|s| !s.is_empty()) {
-        o.insert("turnId".into(), json!(v));
-    }
-    if let Some(v) = entry.provider_message_id.as_ref().filter(|s| !s.is_empty()) {
-        o.insert("providerMessageId".into(), json!(v));
-    }
-    if let Some(v) = &entry.provider_prompt_text {
-        o.insert("providerPromptText".into(), json!(v));
-    }
-    if entry.rejected {
-        o.insert("rejected".into(), json!(true));
-    }
-    if let Some(v) = &entry.turn_metrics {
-        o.insert("turnMetrics".into(), v.clone());
-    }
-    Value::Object(o)
-}
 fn seq_of(row: &Value, k: &str) -> Option<i64> {
     row.get(k).and_then(Value::as_i64)
 }
@@ -1238,7 +1203,13 @@ fn create_scope(
         seed.entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| build_source_row(entry, start_seq + index as i64, &timestamp))
+            .map(|(index, entry)| {
+                crate::source_row::build_source_row_json(
+                    entry,
+                    start_seq + index as i64,
+                    &timestamp,
+                )
+            })
             .collect()
     };
     let next_seq = source_rows.iter().fold(start_seq, |next, row| {

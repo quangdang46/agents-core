@@ -9,6 +9,7 @@ pub mod assistant_entry_merge;
 pub mod assistant_message;
 pub use agents_kernel_js::js_text;
 pub mod queue_store;
+pub mod source_row;
 pub mod timeline_backend;
 pub mod timeline_identity;
 pub mod timeline_projection;
