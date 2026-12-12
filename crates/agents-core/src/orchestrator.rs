@@ -1599,6 +1599,41 @@ impl AgentsCore {
             .set_workspace_title(workspace_id, title)
     }
 
+    pub async fn set_workspace_metadata(
+        &self,
+        workspace_id: &str,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_metadata(workspace_id, metadata)
+    }
+
+    /// Replace an agent's plugin-owned metadata object wholesale
+    /// (`agent.metadata.update.request`), persist, and publish the
+    /// state change so subscribers re-read the snapshot.
+    pub async fn set_agent_metadata(
+        &self,
+        id: &str,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<AgentRecord> {
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.metadata = metadata;
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        drop(registry);
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        Ok(snapshot)
+    }
+
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         // Unsubscribe barrier first: no observed-status event can
         // publish after archive resolves.

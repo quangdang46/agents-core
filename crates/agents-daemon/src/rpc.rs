@@ -329,6 +329,21 @@ fn req_str(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+/// Parse a `metadata` replace-whole-object payload: a JSON object
+/// whose serialized form fits the 64 KiB record budget (same cap
+/// as plugin settings). Anything else is malformed, not a clear.
+fn req_metadata(body: &Value) -> Option<std::collections::HashMap<String, Value>> {
+    let obj = body.get("metadata")?.as_object()?;
+    if serde_json::to_string(obj)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        > 64 * 1024
+    {
+        return None;
+    }
+    Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
 fn req_bool(body: &Value, field: &str, default: bool) -> bool {
     body.get(field).and_then(|v| v.as_bool()).unwrap_or(default)
 }
@@ -2074,6 +2089,60 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "agent_stop_failed", &e.to_string()),
             }
         }
+        "agent.metadata.update.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.metadata.update requires 'agentId'",
+                );
+                return;
+            };
+            let Some(metadata) = req_metadata(body) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.metadata.update requires 'metadata' as an object within 64 KiB",
+                );
+                return;
+            };
+            match ctx.core.set_agent_metadata(&agent_id, metadata).await {
+                Ok(record) => {
+                    let payload = match ctx.core.snapshot(&agent_id) {
+                        Some(s) => json!({ "agent": agent_json(&s) }),
+                        None => json!({ "agentId": record.id, "metadata": record.metadata }),
+                    };
+                    send(
+                        out,
+                        rpc_response("agent.metadata.update", request_id, payload),
+                    );
+                }
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
+                ),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "agent_metadata_update_failed",
+                    &e.to_string(),
+                ),
+            }
+        }
         "agent.archive.request" => {
             if !require_any(
                 session,
@@ -2190,6 +2259,55 @@ async fn dispatch_admitted(
                     json!({ "workspaces": workspaces }),
                 ),
             );
+        }
+        "workspace.metadata.update.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.metadata.update requires 'workspaceId'",
+                );
+                return;
+            };
+            let Some(metadata) = req_metadata(body) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.metadata.update requires 'metadata' as an object within 64 KiB",
+                );
+                return;
+            };
+            match ctx
+                .core
+                .set_workspace_metadata(&workspace_id, metadata)
+                .await
+            {
+                Ok(workspace) => send(
+                    out,
+                    rpc_response(
+                        "workspace.metadata.update",
+                        request_id,
+                        json!({ "workspace": workspace }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "workspace_not_found",
+                    &format!("no workspace '{id}'"),
+                ),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "workspace_metadata_update_failed",
+                    &e.to_string(),
+                ),
+            }
         }
         "workspace.title.set.request" => {
             // docs/hub.md: a hub.execute session may title a

@@ -312,6 +312,42 @@ async fn create_run_stream_and_logs_with_mock_provider() {
         .to_string();
     assert_eq!(created["payload"]["agent"]["status"], "initializing");
 
+    // agent.metadata.update: replace-whole-object, exposed back on
+    // the agent JSON; a non-object payload is malformed.
+    client
+        .send(json!({
+            "type": "agent.metadata.update.request",
+            "requestId": "r-meta",
+            "agentId": agent_id,
+            "metadata": { "plugin": { "tab": true } },
+        }))
+        .await;
+    let updated = client.next_of_type("agent.metadata.update.response").await;
+    assert_eq!(
+        updated["payload"]["agent"]["metadata"],
+        json!({ "plugin": { "tab": true } })
+    );
+    client
+        .send(json!({
+            "type": "agent.metadata.update.request",
+            "requestId": "r-meta-bad",
+            "agentId": agent_id,
+            "metadata": [1, 2],
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "invalid_request");
+    client
+        .send(json!({
+            "type": "agent.metadata.update.request",
+            "requestId": "r-meta-ghost",
+            "agentId": "no-such-agent",
+            "metadata": {},
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "agent_not_found");
+
     client
         .send(json!({
             "type": "agent.subscribe.request",
@@ -1693,6 +1729,33 @@ async fn workspace_list_and_create_rpc() {
         .await;
     let bad = client.next_of_type("rpc_error").await;
     assert_eq!(bad["error"]["code"], "workspace_not_found");
+    // workspace.metadata.update: replace-whole-object under
+    // workspace.manage; non-object and unknown id are errors.
+    client
+        .send(json!({
+            "type": "workspace.metadata.update.request",
+            "requestId": "wm1",
+            "workspaceId": wid,
+            "metadata": { "owner": "plugin-x" },
+        }))
+        .await;
+    let updated = client
+        .next_of_type("workspace.metadata.update.response")
+        .await;
+    assert_eq!(
+        updated["payload"]["workspace"]["metadata"],
+        json!({ "owner": "plugin-x" })
+    );
+    client
+        .send(json!({
+            "type": "workspace.metadata.update.request",
+            "requestId": "wm2",
+            "workspaceId": wid,
+            "metadata": "nope",
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "invalid_request");
     // WorkspaceGit status by workspaceId and by cwd (routed shape);
     // the daemon home is not a git repository.
     let workspace_id = created["payload"]["workspace"]["workspaceId"]

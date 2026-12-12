@@ -35,8 +35,8 @@ gate below).
   crate per ported module/domain"). There is no separate `rust/`
   folder or duplicate workspace; the kernel crates were moved here by
   pure path migration (issue #10), crate names unchanged.
-- `agents-store` adapts the kernel SQLite backends in
-  `crates/paseo-core-protocol` instead of re-implementing them.
+- `agents-store` adapts the timeline SQLite backends in
+  `crates/agents-timeline` instead of re-implementing them.
 - The TypeScript packages are gone. The TS implementation
   remains only in git history (last pre-deletion commit
   `7fae83ff1`); there is no TS runtime left to fall back to.
@@ -99,8 +99,8 @@ gate below).
 
 ### `crates/agents-store` — SQLite timeline + queue (phase 2)
 
-A thin adapter over the already-ported, contract-tested kernel backends
-in `crates/paseo-core-protocol` (`timeline_backend.rs`,
+A thin adapter over the already-ported, contract-tested timeline backends
+in `crates/agents-timeline` (`timeline_backend.rs`,
 `queue_store.rs`). It does **not** re-implement them: the kernel owns the
 SQL, the row shapes and the fold/migration semantics.
 

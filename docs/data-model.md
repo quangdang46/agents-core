@@ -96,7 +96,7 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `lastUserMessageAt`  | `string?` (ISO 8601)                     | Last user message timestamp                                                                                                                                                                                                                                                                                                                                                         |
 | `title`              | `string?`                                | User-visible title                                                                                                                                                                                                                                                                                                                                                                  |
 | `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `paseo.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
-| `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Persisted, default `{}`. **No RPC sets it yet** — `agent.metadata.update.request` is not implemented in the Rust daemon; records only carry what was written to disk                                                                                                                                                                                                   |
+| `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Persisted, default `{}`. Set by `agent.metadata.update.request` (`workspace.write|hub.execute`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap; exposed as `metadata` (with `labels`) on agent JSON                                                                                                                                                                                                   |
 | `lastStatus`         | `AgentStatus`                            | One of: `"initializing"`, `"idle"`, `"running"`, `"error"`, `"closed"`. `closed` means the record is resumable but has no live provider runtime; archive remains represented separately by `archivedAt`.                                                                                                                                                                            |
 | `lastModeId`         | `string?`                                | Last active mode ID                                                                                                                                                                                                                                                                                                                                                                 |
 | `config`             | `SerializableConfig?`                    | Agent session configuration (see below)                                                                                                                                                                                                                                                                                                                                             |
@@ -184,8 +184,8 @@ Terminal activity contributes to the workspace status bucket **per `workspaceId`
 ## Daemon database
 
 `$AGENTS_CORE_HOME/paseo.db` is one SQLite file that the core opens at startup
-(`crates/agents-store`, over the kernel backends in
-`crates/paseo-core-protocol`). Agent timelines and agent message queues live here. Each store is a
+(`crates/agents-store`, over the timeline backends in
+`crates/agents-timeline`). Agent timelines and agent message queues live here. Each store is a
 schema module: its own table-name prefix and an append-only list of migrations.
 
 - **Migrations.** Startup runs every module's pending migrations in one transaction, so a failed
@@ -303,7 +303,7 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
 }
 ```
 
-All fields are optional with sensible defaults.
+All fields are optional with sensible defaults. **Not implemented in the Rust daemon:** `daemon.trustedProxies`, `daemon.agentProfiles`, `worktrees.servicePorts`, and `agents.metadataGeneration` are target-contract fields with no parser or consumer yet; the daemon neither advertises `features.agentProfiles` nor acts on them.
 
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition
@@ -521,7 +521,7 @@ Array of workspace records. A workspace is a specific working directory within a
 | `archivedAt`                   | `string \| null` (ISO 8601)                                  | Soft-delete; required nullable                                                                                                                                                                |
 | `autoArchivedChangeRequestUrl` | `string \| null`                                             | Change request whose merged state triggered auto-archive. Restore replaces it with the current merged change request, when present, so repeated snapshots cannot archive the workspace again. |
 | `labels`                       | `string[]?`                                                  | Normalized display names assigned from this host's shared label catalog. Missing means unlabelled.                                                                                            |
-| `metadata`                     | `Record<string, JsonValue>`                                  | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Set internally at creation only; `workspace.metadata.update.request` is **not implemented** in the Rust daemon.                                         |
+| `metadata`                     | `Record<string, JsonValue>`                                  | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Set at creation or by `workspace.metadata.update.request` (`workspace.manage`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap                                         |
 | `pinnedAt`                     | `string \| null` (ISO 8601)                                  | Pinned-to-top-of-sidebar timestamp; null means "not pinned"                                                                                                                                   |
 | `untrustedSource`              | `{ kind: "change_request", forge, number, headRepository }?` | Provenance captured when a cross-repository change request creates the workspace. Missing means repository automation is allowed; explicit setup removes the field.                           |
 
