@@ -1,7 +1,12 @@
 # Paseo Hub relationship
 
-> **Status: not ported yet.** This document is the design contract for
-> the follow-up port. Nothing described here runs in the Rust core today.
+> **Status: relationship not ported yet.** This document is the design
+> contract for the follow-up port. No Hub enrollment, login, or wire
+> connection runs in the Rust core today. The one local slice that does
+> run is `workspace.title.set.request` (`workspace.manage|hub.execute`,
+> feature `workspaceTitleSet`): a principal already holding
+> `hub.execute` may title a workspace, exactly as the authority
+> section below requires, without any Hub relationship existing.
 
 Paseo Hub is an explicit opt-in connection from one Paseo daemon to one Hub. Running a daemon does
 not register it with a Hub. The relationship begins only when a user runs

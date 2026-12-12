@@ -154,6 +154,9 @@ pub struct ServerFeatures {
     pub workspace_git_status: bool,
     #[serde(default)]
     pub workspace_file_observation: bool,
+    /// `workspace.title.set.request` (`workspace.manage|hub.execute`).
+    #[serde(default)]
+    pub workspace_title_set: bool,
 }
 
 impl Default for ServerFeatures {
@@ -176,6 +179,7 @@ impl Default for ServerFeatures {
             host_multiplexing: true,
             workspace_git_status: true,
             workspace_file_observation: true,
+            workspace_title_set: true,
         }
     }
 }

@@ -1531,6 +1531,18 @@ impl AgentsCore {
             .collect()
     }
 
+    pub async fn set_workspace_title(
+        &self,
+        workspace_id: &str,
+        title: Option<&str>,
+    ) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_title(workspace_id, title)
+    }
+
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         // Unsubscribe barrier first: no observed-status event can
         // publish after archive resolves.

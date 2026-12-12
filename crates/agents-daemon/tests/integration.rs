@@ -1290,6 +1290,95 @@ async fn workspace_list_and_create_rpc() {
         .await;
     let list = client.next_of_type("workspace.list.response").await;
     assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    // workspace.title.set: owner (workspace.manage) titles, a
+    // hub.execute-only principal titles without workspace.manage
+    // (docs/hub.md), a read-only principal is denied, and
+    // title:null clears back to displayName.
+    let wid = created["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "workspace.title.set.request",
+            "requestId": "wt1",
+            "workspaceId": wid,
+            "title": "  Release work  ",
+        }))
+        .await;
+    let titled = client.next_of_type("workspace.title.set.response").await;
+    assert_eq!(titled["payload"]["workspace"]["title"], "Release work");
+    let (hub_token, _, _) = pair_via_rpc(&mut client, &daemon.url, json!(["hub.execute"])).await;
+    let mut hub = Client::connect(&daemon.url).await;
+    let info = hello_credential(&mut hub, &hub_token).await;
+    assert_eq!(info["features"]["workspaceTitleSet"], true);
+    hub.send(json!({
+        "type": "workspace.title.set.request",
+        "requestId": "wt2",
+        "workspaceId": wid,
+        "title": "Hub titled",
+    }))
+    .await;
+    let titled = hub.next_of_type("workspace.title.set.response").await;
+    assert_eq!(titled["payload"]["workspace"]["title"], "Hub titled");
+    hub.close().await;
+    let (ro_token, _, _) = pair_via_rpc(&mut client, &daemon.url, json!(["workspace.read"])).await;
+    let mut ro = Client::connect(&daemon.url).await;
+    hello_credential(&mut ro, &ro_token).await;
+    ro.send(json!({
+        "type": "workspace.title.set.request",
+        "requestId": "wt3",
+        "workspaceId": wid,
+        "title": "Nope",
+    }))
+    .await;
+    let denied = ro.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    ro.close().await;
+    client
+        .send(json!({
+            "type": "workspace.title.set.request",
+            "requestId": "wt4",
+            "workspaceId": wid,
+            "title": null,
+        }))
+        .await;
+    let cleared = client.next_of_type("workspace.title.set.response").await;
+    assert!(
+        cleared["payload"]["workspace"].get("title").is_none()
+            || cleared["payload"]["workspace"]["title"].is_null()
+    );
+    // Missing title field is malformed, not a silent clear.
+    client
+        .send(json!({
+            "type": "workspace.title.set.request",
+            "requestId": "wt5",
+            "workspaceId": wid,
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "invalid_request");
+    // Blank title is malformed too; only null clears.
+    client
+        .send(json!({
+            "type": "workspace.title.set.request",
+            "requestId": "wt6",
+            "workspaceId": wid,
+            "title": "   ",
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "invalid_request");
+    client
+        .send(json!({
+            "type": "workspace.title.set.request",
+            "requestId": "wt7",
+            "workspaceId": "no-such-workspace",
+            "title": "Ghost",
+        }))
+        .await;
+    let bad = client.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "workspace_not_found");
     // WorkspaceGit status by workspaceId and by cwd (routed shape);
     // the daemon home is not a git repository.
     let workspace_id = created["payload"]["workspace"]["workspaceId"]
