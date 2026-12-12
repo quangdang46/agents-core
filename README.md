@@ -97,7 +97,9 @@ embedded mode binds no public listener), `providers`, and the feature gates
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
 | `crates/agents-mcp` | MCP server over the tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
-| `crates/paseo-core-protocol` | Contract-tested pure kernels (183 modules) — the SQLite backends live here; `agents-store` adapts them |
+| `crates/agents-host-link` | Connected-host physical link manager below the daemon |
+| `crates/agents-kernel-*` | Contract-tested pure kernel domains, one crate per domain |
+| `crates/paseo-core-protocol` | Re-export shim over the kernel crates; hosts the kernel contract tests |
 | `docs/` | System docs (architecture, data model, lifecycle, boundary) — still the source of truth for behaviour |
 | `MIGRATION_POLICY.md` | Binding migration contract (test preservation, Rust port rules) |
 
@@ -129,9 +131,11 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   database cannot be opened.
 - The daemon requires auth by default (per-run local credential for same-user clients, paired credentials or a bcrypt password for remote clients; `agents daemon pair|principals|revoke`). It binds loopback by default; non-loopback fails closed without a password or live paired credential, and direct WebSocket is plaintext —
   do not expose it beyond `127.0.0.1`.
-- Relay / connected hosts / hub / tunnels, the full forge clients, and
-  the plugin runtime are not ported; see PORTING.md for what replaces
-  them or why they are out of scope.
+- Connected hosts (direct WebSocket and SSH, multiplexed virtual
+  sessions), forge clients (GitHub/GitLab/Gitea), and the any-language
+  plugin runtime are ported. Relay/hub hosting and plugin registry
+  install wait on protocol/hosting decisions the docs do not settle;
+  see PORTING_STATUS.md for the exact remaining gaps.
 
 ## License
 

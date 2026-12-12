@@ -80,7 +80,6 @@ dependencies = [
  "agents-kernel-js",
  "agents-kernel-store",
  "agents-kernel-tools",
- "serde",
  "serde_json",
 ]
 
@@ -107,7 +106,6 @@ name = "agents-kernel-cli"
 version = "0.1.0"
 dependencies = [
  "agents-kernel-js",
- "serde",
  "serde_json",
 ]
 
@@ -123,7 +121,6 @@ dependencies = [
 name = "agents-kernel-compat"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
 ]
 
@@ -133,7 +130,6 @@ version = "0.1.0"
 dependencies = [
  "agents-kernel-git",
  "agents-kernel-js",
- "serde",
  "serde_json",
 ]
 
@@ -184,7 +180,6 @@ name = "agents-kernel-host"
 version = "0.1.0"
 dependencies = [
  "agents-kernel-js",
- "serde",
  "serde_json",
 ]
 
@@ -203,7 +198,6 @@ version = "0.1.0"
 dependencies = [
  "agents-kernel-forge",
  "agents-kernel-git",
- "serde",
  "serde_json",
 ]
 
@@ -219,7 +213,6 @@ name = "agents-kernel-media"
 version = "0.1.0"
 dependencies = [
  "agents-kernel-js",
- "serde",
  "serde_json",
 ]
 
@@ -266,7 +259,6 @@ version = "0.1.0"
 dependencies = [
  "agents-kernel-js",
  "rusqlite",
- "serde",
  "serde_json",
 ]
 

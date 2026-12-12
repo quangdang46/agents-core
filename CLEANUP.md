@@ -252,3 +252,10 @@ Clean audit (verified with rg + cargo check on both workspaces):
   `agents-kernel-*` entries from root `[workspace.dependencies]`
   (verified: no member crate references them via `workspace = true`;
   cargo warned `unused workspace dependency` for each).
+- Removed unused `serde` dependencies from eight kernel crates
+  (`agents-kernel-activity`, `-cli`, `-compat`, `-config`, `-host`,
+  `-identity`, `-media`, `-store`; verified: no `serde::` or derive
+  use in their sources, only `serde_json`). Fixed stale docs that
+  still claimed forge clients / plugin runtime / connected hosts were
+  not ported (README, glossary, rpc-namespacing, architecture,
+  `forge.rs` module doc).

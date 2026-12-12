@@ -68,8 +68,8 @@ here. UI labels belong to UI consumers and are not defined in this repo.
   (setup, run, teardown) or a long-running process the core supervises
   for a workspace.
 - **Forge** — A git hosting service integration (GitHub, GitLab, Gitea,
-  Forgejo, Codeberg). The registry is ported; the clients are not. See
-  [forge-providers.md](forge-providers.md).
+  Forgejo, Codeberg). The registry and the GitHub/GitLab/Gitea clients
+  are ported. See [forge-providers.md](forge-providers.md).
 - **Change request** — The forge-neutral term for a pull request (GitHub)
   or merge request (GitLab). **MR** is GitLab's abbreviation; prefer
   "change request" in forge-neutral code and docs.
@@ -79,9 +79,9 @@ here. UI labels belong to UI consumers and are not defined in this repo.
   switch a checkout to an existing branch or ref.
 - **Repository / Remote** — Git terms, used only when talking about git
   itself. The product term for a selected root is **Project**.
-- **Plugin** — An extension that contributes behavior through the plugin
-  boundary (`crates/agents-core/src/plugins.rs`). The plugin runtime is
-  not ported yet; see [plugins.md](plugins.md).
+- **Plugin** — An extension that contributes behavior through the
+  any-language process plugin runtime (`crates/agents-plugins`, stdio
+  JSON-RPC). See [plugins.md](plugins.md).
 - **Hook** — A plugin lifecycle handler named
   `subject.operation.position` with `before` or `after`; each hook
   declares whether the core waits for it.
