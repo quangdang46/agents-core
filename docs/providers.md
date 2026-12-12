@@ -46,13 +46,12 @@ Rules that hold for every adapter:
 
 - **Stream, don't batch.** Emit timeline events as the provider produces
   them. An adapter that buffers a whole turn makes the agent look hung.
-  The core currently forwards stream events uncoalesced; the
-  contract-tested kernel coalescer (`agents-kernel-activity`) is not yet
-  wired into the live path. Wiring it is a separate slice: it needs an
-  item-shape adapter (core timeline rows use `message_id`/`call_id`, the
-  coalescer reads the TS `messageId`/`callId`), a timer host for the
-  trailing window, and ordering rules against non-timeline events and
-  turn-terminal flushes.
+  The core coalesces bursts in the live path through the contract-tested
+  kernel coalescer (`agents-kernel-activity`, hosted by
+  `agents-core::stream_coalescer`): the first chunk after an idle window
+  flushes on the leading edge, the rest of a burst collapses into one
+  trailing flush per window, and non-timeline or turn-terminal events
+  flush buffered chunks first so order is preserved.
 - **Interrupt means stop.** `interrupt` cancels the provider-side
   request, not just local waiting. A provider that keeps running after
   the core reports the turn stopped will corrupt the next turn.
