@@ -13,6 +13,7 @@ members = [
     "crates/agents-kernel-host",
     "crates/agents-kernel-fs",
     "crates/agents-kernel-forge",
+    "crates/agents-kernel-tasks",
     "crates/paseo-core-protocol",
 ]
 
@@ -28,6 +29,7 @@ agents-kernel-store = { path = "crates/agents-kernel-store" }
 agents-kernel-host = { path = "crates/agents-kernel-host" }
 agents-kernel-fs = { path = "crates/agents-kernel-fs" }
 agents-kernel-forge = { path = "crates/agents-kernel-forge" }
+agents-kernel-tasks = { path = "crates/agents-kernel-tasks" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
