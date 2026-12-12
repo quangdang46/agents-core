@@ -104,7 +104,7 @@ Do not:
 cargo build --workspace              # Build all Rust crates
 cargo test --workspace               # Run all Rust tests (incl. kernel contract tests)
 cargo test -p agents-core            # Tests for one crate only
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
 cargo clean            # Clean target/ regularly; never commit target/ (check `git status` before push)
 ./target/debug/agents ls              # List agents
 ./target/debug/agents daemon start    # Start the WebSocket daemon (port 6767)
