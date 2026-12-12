@@ -54,6 +54,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-host"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-store"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +735,7 @@ dependencies = [
 name = "paseo-core-protocol"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-host",
  "agents-kernel-store",
  "rusqlite",
  "serde",

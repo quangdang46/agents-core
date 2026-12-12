@@ -106,7 +106,7 @@ Timeline/queue modules (10 files, 100% renames) moved from
 `paseo-core-protocol` to `crates/agents-kernel-store`;
 `paseo-core-protocol` re-exports them, `agents-store` depends on the
 new crate directly. Kernel contract count identical: 413 passed
-(415 listed with 2 ignored). Remaining domains split one at a time.
+(415 listed with 2 ignored). Host/relay domain split next into `crates/agents-kernel-host` (11 modules, pure renames, counts identical). Remaining domains split one at a time.
 
 ## Forge GitHub writes
 
