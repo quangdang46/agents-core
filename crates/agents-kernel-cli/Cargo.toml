@@ -1,0 +1,16 @@
+[package]
+name = "agents-kernel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI kernel helpers: dispatch, duration/output formatting, project/provider/workspace rows, tables (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_kernel_cli"
+path = "src/lib.rs"
+
+[dependencies]
+agents-kernel-js = { path = "../agents-kernel-js" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -2,7 +2,7 @@
 //! `packages/cli/src/utils/provider-model.ts`. TS throws plain
 //! `CommandError` objects; here they are `Err(Value)` with the same shape.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 use serde_json::{json, Value};
 
 fn command_error(code: &str, message: &str, details: Option<String>) -> Value {

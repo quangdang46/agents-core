@@ -14,7 +14,7 @@ pub fn get_id(item: &Value, id_field: &Value, computed: Option<String>) -> Strin
         .and_then(|o| id_field.as_str().and_then(|k| o.get(k)))
         .cloned()
         .unwrap_or(Value::Null);
-    crate::js_text::js_value_to_string(&v)
+    agents_kernel_js::js_text::js_value_to_string(&v)
 }
 
 pub fn render_quiet_single(item: &Value, id_field: &Value, computed: Option<String>) -> String {

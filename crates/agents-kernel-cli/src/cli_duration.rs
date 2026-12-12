@@ -5,7 +5,7 @@
 //! huge inputs lose precision exactly like JS numbers. Errors carry the
 //! original (untrimmed) input.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 pub fn parse_duration(input: &str) -> Result<i64, String> {
     let trimmed = js_trim(input);
