@@ -671,11 +671,14 @@ impl AuthManager {
     /// Verify a password candidate. bcrypt is deliberately slow — call
     /// from `spawn_blocking` in async contexts, under the attempt limiter.
     pub fn verify_password(&self, candidate: &str) -> bool {
-        if candidate.len() > MAX_PASSWORD_BYTES {
-            return false;
-        }
+        // The env password is compared directly, not through
+        // bcrypt, so the 72-byte bcrypt limit does not apply to
+        // it: a longer env password must still log in.
         if let Some(env) = &self.env_password {
             return constant_time_eq(candidate.as_bytes(), env.as_bytes());
+        }
+        if candidate.len() > MAX_PASSWORD_BYTES {
+            return false;
         }
         let hash = self.read_store(|s| s.password_hash.clone()).ok().flatten();
         match hash {
@@ -999,6 +1002,16 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn env_password_over_bcrypt_limit_still_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(MAX_PASSWORD_BYTES + 28);
+        let auth = AuthManager::new(dir.path().to_path_buf(), Some(long.clone()));
+        assert!(auth.password_configured());
+        assert!(auth.verify_password(&long));
+        assert!(!auth.verify_password(&"x".repeat(MAX_PASSWORD_BYTES + 27)));
     }
 
     #[test]
