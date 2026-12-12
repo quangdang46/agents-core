@@ -9,7 +9,7 @@
 //! the `URLSearchParams` form encoder, matching `set()` semantics
 //! (first position kept, later duplicates dropped).
 
-use crate::js_text::js_len;
+use agents_kernel_js::js_text::js_len;
 
 /// Strip SGR sequences (`ESC [ [0-9;]* m`) — the TS `ANSI_PATTERN`.
 fn strip_sgr(s: &str) -> String {

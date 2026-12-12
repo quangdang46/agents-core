@@ -4,7 +4,7 @@
 //! coercion logic is ported. JS `Array.prototype.sort` default ordering is
 //! UTF-16 code-unit order, reproduced via `encode_utf16`.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 

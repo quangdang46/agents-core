@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 32 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 33 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -23,7 +23,7 @@ TypeScript tree, no `rust/` folder: 32 crates under root `crates/`
 `agents-kernel-provider`, `agents-kernel-checkout`,
 `agents-kernel-terminal`, `agents-kernel-highlight`,
 `agents-kernel-workspace`, `agents-kernel-git`,
-`agents-kernel-agent`, `agents-kernel-frame`, `agents-kernel-collection`, `agents-kernel-text`, `agents-kernel-activity`, `agents-kernel-session`, `paseo-core-protocol`).
+`agents-kernel-agent`, `agents-kernel-frame`, `agents-kernel-collection`, `agents-kernel-text`, `agents-kernel-activity`, `agents-kernel-session`, `agents-kernel-config`, `paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -290,6 +290,7 @@ imports point at host/terminal/plugin/JS leaves, contract count
 identical).
  Activity domain split next into `crates/agents-kernel-activity` (7 modules: ACP tool-call detail, activity curator, stream coalescer, timeline content, Claude hook activity, provider-switch handoff context, tool-call parsers; pure renames, JS/tools/store imports point at sibling leaves, contract count identical).
  Session/message domain split next into `crates/agents-kernel-session` (11 modules: client message id, finish notification, message defaults, notification preferences, prompt attachments, relationship retry, report tracker, sequence state, session admission, subscription replies, system prompt; pure renames, JS/tools imports point at sibling leaves, contract count identical).
+ Config/environment domain split next into `crates/agents-kernel-config` (11 modules: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection; pure renames, JS/git imports point at sibling leaves, contract count identical).
 
 ## Forge GitHub writes
 
