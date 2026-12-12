@@ -87,7 +87,7 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **596 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **597 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
 
 ## Connected hosts, registry slice (issue #3)
@@ -107,6 +107,15 @@ Timeline/queue modules (10 files, 100% renames) moved from
 `paseo-core-protocol` re-exports them, `agents-store` depends on the
 new crate directly. Kernel contract count identical: 413 passed
 (415 listed with 2 ignored). Remaining domains split one at a time.
+
+## Forge GitHub writes
+
+Issue create/comment/close, PR comment/merge (merge|squash|rebase,
+optional branch delete), checkout argv — argv-only via `gh`, mock
+tested, no real writes in tests. Daemon RPCs `forge.github.*`:
+read workspace.read, issue writes workspace.write, merge
+daemon.manage, behind `forgeGithub` feature flag. GitLab/Gitea
+clients remain follow-ups.
 
 ## Remaining toward the GOAL
 

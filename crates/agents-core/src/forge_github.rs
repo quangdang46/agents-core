@@ -1,11 +1,13 @@
-//! GitHub forge client, read-only slice.
+//! GitHub forge client.
 //!
 //! The TS `github-service.ts` is 4,647 lines (poll waves, facts, merges,
 //! checkouts). This module ports only its read-only surface, one unit at
 //! a time per MIGRATION_POLICY.md: per-host auth probe, repository view
 //! (including the fork-parent reference repository), pull-request and
-//! issue view/list, and PR checks — all through the `gh` CLI, which owns
-//! authentication. No writes, merges, or checkouts live here.
+//! issue view/list, PR checks, and writes (issue create/comment/close,
+//! PR comment/merge/checkout) — all through the `gh` CLI, which owns
+//! authentication. Writes are permission-gated by callers (daemon RPC
+//! layer); this client only builds argv, never a shell string.
 //!
 //! Trust gate (docs/forge-providers.md): callers must only point this at
 //! a known cloud host or a host `gh` is already authenticated to
@@ -96,7 +98,7 @@ pub struct GitHubCheck {
     pub link: Option<String>,
 }
 
-/// Read-only GitHub client over the `gh` CLI.
+/// GitHub client over the `gh` CLI.
 pub struct GitHubClient {
     runner: GhRunner,
 }
@@ -227,6 +229,117 @@ impl GitHubClient {
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
+
+    fn run_text(&self, args: &[String]) -> crate::Result<String> {
+        (self.runner)(args)
+    }
+
+    /// Create an issue; returns the created issue URL printed by `gh`.
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str) -> crate::Result<String> {
+        let out = self.run_text(&[
+            "issue".into(),
+            "create".into(),
+            "--repo".into(),
+            repo.into(),
+            "--title".into(),
+            title.into(),
+            "--body".into(),
+            body.into(),
+        ])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn comment_issue(&self, repo: &str, number: u64, body: &str) -> crate::Result<String> {
+        let out = self.run_text(&[
+            "issue".into(),
+            "comment".into(),
+            number.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--body".into(),
+            body.into(),
+        ])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn close_issue(&self, repo: &str, number: u64, comment: Option<&str>) -> crate::Result<()> {
+        let mut args = vec![
+            "issue".into(),
+            "close".into(),
+            number.to_string(),
+            "--repo".into(),
+            repo.into(),
+        ];
+        if let Some(comment) = comment {
+            args.push("--comment".into());
+            args.push(comment.into());
+        }
+        self.run_text(&args)?;
+        Ok(())
+    }
+
+    pub fn comment_pull_request(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> crate::Result<String> {
+        let out = self.run_text(&[
+            "pr".into(),
+            "comment".into(),
+            number.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--body".into(),
+            body.into(),
+        ])?;
+        Ok(out.trim().to_string())
+    }
+
+    /// Merge a PR. `method`: `merge` | `squash` | `rebase`.
+    pub fn merge_pull_request(
+        &self,
+        repo: &str,
+        number: u64,
+        method: &str,
+        delete_branch: bool,
+    ) -> crate::Result<()> {
+        let flag = match method {
+            "merge" => "--merge",
+            "squash" => "--squash",
+            "rebase" => "--rebase",
+            other => {
+                return Err(crate::AgentsError::Other(format!(
+                    "unknown merge method '{other}' (merge|squash|rebase)"
+                )))
+            }
+        };
+        let mut args = vec![
+            "pr".into(),
+            "merge".into(),
+            number.to_string(),
+            "--repo".into(),
+            repo.into(),
+            flag.into(),
+        ];
+        if delete_branch {
+            args.push("--delete-branch".into());
+        }
+        self.run_text(&args)?;
+        Ok(())
+    }
+
+    /// Argv for checking out a PR in a working directory. Execution
+    /// needs a cwd, so callers run this themselves; kept pure for tests.
+    pub fn checkout_pull_request_args(repo: &str, number: u64) -> Vec<String> {
+        vec![
+            "pr".into(),
+            "checkout".into(),
+            number.to_string(),
+            "--repo".into(),
+            repo.into(),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +374,12 @@ mod tests {
                 r#"{"number":8,"title":"auth issue","state":"CLOSED","url":"u"}"#.to_string()
             } else if joined.starts_with("issue list") {
                 r#"[{"number":8,"title":"auth issue","state":"CLOSED","url":"u"}]"#.to_string()
+            } else if joined.starts_with("issue create") {
+                "https://github.com/o/r/issues/10\n".to_string()
+            } else if joined.starts_with("issue comment") || joined.starts_with("pr comment") {
+                "https://github.com/o/r/issues/8#issuecomment-1\n".to_string()
+            } else if joined.starts_with("issue close") || joined.starts_with("pr merge") {
+                "".to_string()
             } else {
                 return Err(crate::AgentsError::Io(std::io::Error::new(
                     std::io::ErrorKind::Other,
@@ -270,6 +389,32 @@ mod tests {
             Ok(out)
         });
         (GitHubClient::with_runner(runner), calls)
+    }
+
+    #[test]
+    fn writes_build_argv_without_shell() {
+        let (client, calls) = mock_client();
+        let url = client
+            .create_issue("o/r", "title; rm -rf /", "body")
+            .unwrap();
+        assert_eq!(url, "https://github.com/o/r/issues/10");
+        client.comment_issue("o/r", 8, "hi").unwrap();
+        client.close_issue("o/r", 8, Some("done")).unwrap();
+        client.comment_pull_request("o/r", 9, "lgtm").unwrap();
+        client.merge_pull_request("o/r", 9, "merge", true).unwrap();
+        assert!(client
+            .merge_pull_request("o/r", 9, "octopus", false)
+            .is_err());
+        assert_eq!(
+            GitHubClient::checkout_pull_request_args("o/r", 9),
+            vec!["pr", "checkout", "9", "--repo", "o/r"]
+        );
+        let calls = calls.lock().unwrap();
+        // Title travels as one argv entry, never shell-interpolated.
+        assert!(calls[0].iter().any(|a| a == "title; rm -rf /"));
+        assert!(calls
+            .iter()
+            .any(|args| args.contains(&"--delete-branch".to_string())));
     }
 
     #[test]
