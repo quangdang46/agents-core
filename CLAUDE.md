@@ -38,6 +38,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-collection` — collection query/reducer, versioned collection, pager/cursor, fetch page, record patch, shallow equal kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-text` — base64/display/duration/error/JS-scanner/JSON/scan/text-match/YAML kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-activity` — ACP tool-call detail, activity curator, stream coalescer, timeline content, hook activity, handoff context, tool-call parser kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-session` — client message id, finish notification, message defaults, notification preferences, prompt attachments, retry/report/sequence/admission/subscription/system-prompt kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs

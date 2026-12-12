@@ -42,7 +42,7 @@ pub fn normalize_notification_preferences(raw: Option<&Value>) -> Value {
     {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let trimmed = crate::js_text::js_trim(s);
+                let trimmed = agents_kernel_js::js_text::js_trim(s);
                 if !trimmed.is_empty() && !muted.iter().any(|x| x == trimmed) {
                     muted.push(trimmed.to_string());
                 }

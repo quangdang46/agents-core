@@ -5,11 +5,14 @@
 use std::collections::BTreeSet;
 
 pub fn is_send_agent_prompt_tool(name: &str) -> bool {
-    let normalized = crate::normalize_tool_name(name);
+    let normalized = agents_kernel_tools::tool_name_normalization::normalize_tool_name(name);
     if normalized == "send_agent_prompt" {
         return true;
     }
-    if crate::get_paseo_tool_leaf_name(&normalized).as_deref() == Some("send_agent_prompt") {
+    if agents_kernel_tools::tool_name_normalization::get_paseo_tool_leaf_name(&normalized)
+        .as_deref()
+        == Some("send_agent_prompt")
+    {
         return true;
     }
     normalized == "paseo_send_agent_prompt"
