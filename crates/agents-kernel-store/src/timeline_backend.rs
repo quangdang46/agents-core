@@ -257,10 +257,6 @@ struct ScopeRecord {
 #[derive(Clone, Debug)]
 struct RowRecord {
     row: String,
-    #[allow(dead_code)]
-    seq_start: i64,
-    #[allow(dead_code)]
-    item_type: String,
 }
 
 #[derive(Clone, Debug)]
@@ -427,15 +423,9 @@ impl SqliteTimelineBackend {
     pub fn prompt_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
         let mut stmt = self.conn.prepare(
-            "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'user_message' ORDER BY seq_start",
+            "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'user_message' ORDER BY seq_start",
         )?;
-        let rows = stmt.query_map(params![record.id], |row| {
-            Ok(RowRecord {
-                seq_start: row.get(0)?,
-                item_type: row.get(1)?,
-                row: row.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(parse_row(&row?));
@@ -649,9 +639,9 @@ impl SqliteTimelineBackend {
             return Ok(None);
         };
         let row_record: RowRecord = tx.query_row(
-            "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ?1 AND seq_start = ?2",
+            "SELECT row FROM timeline_rows WHERE scope_id = ?1 AND seq_start = ?2",
             params![record.id, footer],
-            |row| Ok(RowRecord { seq_start: row.get(0)?, item_type: row.get(1)?, row: row.get(2)? }),
+            |row| Ok(RowRecord { row: row.get(0)? }),
         )?;
         let mut row = parse_row(&row_record);
         if let Some(obj) = row.as_object_mut() {
@@ -815,15 +805,10 @@ impl SqliteTimelineBackend {
     pub fn retired_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
         let mut stmt = self.conn.prepare(
-            "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NOT NULL ORDER BY retired_by, seq_start",
+            "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NOT NULL ORDER BY retired_by, seq_start",
         )?;
-        let records = stmt.query_map(params![record.id], |row| {
-            Ok(RowRecord {
-                seq_start: row.get(0)?,
-                item_type: row.get(1)?,
-                row: row.get(2)?,
-            })
-        })?;
+        let records =
+            stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
         let mut out = Vec::new();
         for r in records {
             out.push(with_text(&self.conn, record.id, parse_row(&r?))?);
@@ -923,11 +908,7 @@ fn list_children(sql: &Connection, agent_id: &str) -> Result<Vec<TimelineChild>>
 }
 
 fn read_row_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowRecord> {
-    Ok(RowRecord {
-        seq_start: row.get(0)?,
-        item_type: row.get(1)?,
-        row: row.get(2)?,
-    })
+    Ok(RowRecord { row: row.get(0)? })
 }
 
 fn read_shape(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowShape> {
@@ -1198,7 +1179,7 @@ fn with_text(sql: &Connection, scope_id: i64, row: Value) -> Result<Value> {
 }
 fn read_row(sql: &Connection, scope_id: i64, seq_start: i64) -> Result<Value> {
     let rec: RowRecord = sql.query_row(
-        "SELECT seq_start,item_type,row FROM timeline_rows WHERE scope_id=?1 AND seq_start=?2",
+        "SELECT row FROM timeline_rows WHERE scope_id=?1 AND seq_start=?2",
         params![scope_id, seq_start],
         read_row_record,
     )?;
@@ -1212,7 +1193,7 @@ fn read_active_rows(
 ) -> Result<Vec<Value>> {
     let from = from_seq.unwrap_or(i64::MIN / 4);
     let before = before_seq.unwrap_or(i64::MAX / 4);
-    let mut stmt=sql.prepare("SELECT seq_start,item_type,row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL AND seq_start>=?2 AND seq_start<?3 ORDER BY seq_start")?;
+    let mut stmt=sql.prepare("SELECT row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL AND seq_start>=?2 AND seq_start<?3 ORDER BY seq_start")?;
     let recs = stmt.query_map(params![scope_id, from, before], read_row_record)?;
     let mut out = Vec::new();
     for r in recs {
@@ -1228,14 +1209,20 @@ fn last_active_text_row(sql: &Connection, scope_id: i64) -> Result<Option<Value>
     })
 }
 fn find_identity_row(sql: &Connection, scope_id: i64, identity: &str) -> Result<Option<RowRecord>> {
-    Ok(sql.query_row("SELECT seq_start,item_type,row FROM timeline_rows WHERE scope_id=?1 AND identity=?2 AND identity_live=1", params![scope_id,identity], read_row_record).optional()?)
+    Ok(sql
+        .query_row(
+            "SELECT row FROM timeline_rows WHERE scope_id=?1 AND identity=?2 AND identity_live=1",
+            params![scope_id, identity],
+            read_row_record,
+        )
+        .optional()?)
 }
 fn find_submitted_prompt_record(
     sql: &Connection,
     scope_id: i64,
     cmid: &str,
 ) -> Result<Option<RowRecord>> {
-    Ok(sql.query_row("SELECT seq_start,item_type,row FROM timeline_rows WHERE scope_id=?1 AND client_message_id=?2 AND retired_by IS NULL ORDER BY seq_start LIMIT 1", params![scope_id,cmid], read_row_record).optional()?)
+    Ok(sql.query_row("SELECT row FROM timeline_rows WHERE scope_id=?1 AND client_message_id=?2 AND retired_by IS NULL ORDER BY seq_start LIMIT 1", params![scope_id,cmid], read_row_record).optional()?)
 }
 fn has_active_turn(sql: &Connection, scope_id: i64, turn_id: &str, seg: i64) -> Result<bool> {
     Ok(sql.query_row("SELECT 1 FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL AND seq_start>?2 AND turn_id=?3 LIMIT 1", params![scope_id,seg,turn_id], |r| r.get::<_,i64>(0)).optional()?.is_some())
