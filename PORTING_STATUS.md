@@ -374,14 +374,28 @@ atomic write, temp created owner-only and synced before
 rename). The three `encodeURIComponent` copies converged onto
 `agents-kernel-js::js_text::encode_uri_component`; the host-target
 copy had escaped `*` (`%2A`) where JS keeps it literal, so relay
-descriptions for server ids containing `*` now match JS. Dead duplicate helpers with no caller outside their own
+descriptions for server ids containing `*` now match JS. The
+thirteen JS-whitespace copies converged onto `agents-kernel-js`
+too; four had used Rust `char::is_whitespace`, which trims U+0085
+NEL where JS does not. `strip_cwd_prefix` converged onto
+kernel-fs and the timeline-turn trigger/continues helpers onto
+the canonical kernel-store port (present-null `turnId` pinned in
+contract tests). Dead duplicate helpers with no caller outside their own
 tests (`DaemonPermission`, `UnattendedPermissionPolicy`,
 `classify_mode_privilege`, `TaskGraph`, the timeline coalescer
 copy) were deleted; the contract-tested kernel versions are the
 single source (see `CLEANUP.md`). Agent-label reads now use the
 kernel label policy too: parent ids are JS-trimmed with blank
 reading as absent, and an open-tab label only detaches a child
-with the exact value `"true"`. Timeline typed items vs kernel
+with the exact value `"true"`. Cleanup continued: dead workspace
+script runtime helpers and dead `RowRecord` fields deleted (see
+`CLEANUP.md`), the daemon `agent.logs` default now uses
+`DEFAULT_FETCH_PAGE` instead of a drift-prone literal, and
+`PORTING.md` was refreshed as a historical map pointing here for
+current truth. One `default_home` implementation now honors
+`$AGENTS_CORE_HOME` for CLI, daemon, and MCP (the three copies
+read only `$HOME`, breaking Docker `AGENTS_CORE_HOME=/data` when
+the daemon ran directly). Timeline typed items vs kernel
 JSON values and the message-queue source of truth are settled
 internals, not blockers: queues and timelines live in `paseo.db`
 (`docs/data-model.md`), JSONL is fallback/migration only. GitLab/Gitea polling has no settled batch shape
@@ -412,10 +426,20 @@ archive/stop, bounded polling degradation (watch failure/cap,
 non-git, non-Linux), feature `workspaceFileObservation`.
 Deferred from `docs/file-observation.md`: macOS/Windows native
 inventory, `updateIgnore`, canary, health metrics, setup-timeout
-ladder, 250k inventory cap. Interactive
-providers (#1) are not registry defaults until proven against
-authenticated real CLIs. Terminal/PTY and browser-tab tools are
-deliberately not ported (UI concern).
+ladder, 250k inventory cap. Pi resume plumbing landed: create and
+resume share one spawn path, resume validates provider and handle
+before spawning, launches `--mode rpc --session <handle>`, and
+requires `get_state` liveness; `supports_session_persistence`
+stays honestly `false` until new-session handle capture is proven
+against a real Pi, and Pi remains outside the registry defaults.
+Interactive providers (#1) are not registry defaults until proven
+against authenticated real CLIs. Terminal/PTY and browser-tab
+tools are deliberately not ported (UI concern).
+
+Verified at `162d346` (PR #100): `cargo test --workspace`
+**649 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
 
 ## Hub local slice: workspace title (Refs #3)
 
