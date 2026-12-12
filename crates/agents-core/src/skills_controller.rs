@@ -1,0 +1,532 @@
+//! Skills controller + transaction (issue #5).
+//!
+//! Single-writer owner for skill convergence: every operation runs
+//! recovery first, then the frozen plan, inside a filesystem
+//! transaction that snapshots managed skill directories before applying
+//! and rolls back byte-for-byte on failure. Selection persists in
+//! `config.json` at `agents.skills.selection` and is only written when
+//! the converged status has no remaining operations.
+//!
+//! Transaction layout: `$HOME/skills-transaction/` with
+//! `transaction.json` (`{owner, phase, roots, entries}`) and
+//! `backup/<root-index>/<skill>/…` copies. Phases: `capturing`
+//! (snapshot in progress; a crash here changed nothing, recovery just
+//! discards) then `converging` (applying; a crash here rolls back from
+//! the snapshot). Roots are recorded as explicit paths, so backup
+//! indices never depend on install-root ordering across versions.
+
+use crate::config::{DaemonConfig, SkillsSettings};
+use crate::skills::{
+    auto_update_installed_skills, coerce_skill_selection, get_skills_status, install_skills,
+    list_managed_skill_names, resolve_skill_targets, uninstall_skills, SkillSelection,
+    SkillTargets, SkillsStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const TRANSACTION_DIR: &str = "skills-transaction";
+const TRANSACTION_OWNER: &str = "paseo-skills-transaction";
+const MAX_ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsSnapshot {
+    pub state: String,
+    pub operations: Vec<Value>,
+    pub available: Vec<String>,
+    pub installed: Vec<String>,
+    pub selection: SkillSelection,
+    pub requires_confirmation: bool,
+}
+
+fn snapshot(
+    status: &SkillsStatus,
+    selection: &SkillSelection,
+    requires_confirmation: bool,
+) -> SkillsSnapshot {
+    SkillsSnapshot {
+        state: match status.state {
+            crate::skills::SkillsState::NotInstalled => "not-installed",
+            crate::skills::SkillsState::UpToDate => "up-to-date",
+            crate::skills::SkillsState::Drift => "drift",
+        }
+        .to_string(),
+        operations: status
+            .ops
+            .iter()
+            .map(|op| {
+                let kind = match op {
+                    crate::skills::SkillOp::Add { .. } => "add",
+                    crate::skills::SkillOp::Update { .. } => "update",
+                    crate::skills::SkillOp::Delete { .. } => "delete",
+                };
+                serde_json::json!({ "type": kind, "name": op.name() })
+            })
+            .collect(),
+        available: status.available.clone(),
+        installed: status.installed.clone(),
+        selection: selection.clone(),
+        requires_confirmation,
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TransactionManifest {
+    owner: String,
+    phase: String,
+    roots: Vec<String>,
+    /// `[root_index, skill_name]` pairs that existed at capture time.
+    entries: Vec<(usize, String)>,
+    /// Every managed name scanned, so rollback also removes dirs the
+    /// transaction created.
+    managed: Vec<String>,
+}
+
+fn io(context: &str, e: std::io::Error) -> crate::AgentsError {
+    crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("{context}: {e}")))
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> crate::Result<()> {
+    std::fs::create_dir_all(dst).map_err(|e| io("create backup dir", e))?;
+    for entry in std::fs::read_dir(src).map_err(|e| io("read skill dir", e))? {
+        let entry = entry.map_err(|e| io("read skill entry", e))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| io("stat skill entry", e))?;
+        if kind.is_dir() {
+            copy_dir(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| io("copy skill file", e))?;
+        }
+        // Symlinks are not followed or copied: managed skills are plain
+        // files, and following links could escape the skill directory.
+    }
+    Ok(())
+}
+
+struct Transaction {
+    dir: PathBuf,
+    manifest: TransactionManifest,
+}
+
+impl Transaction {
+    fn roots(targets: &SkillTargets) -> Vec<String> {
+        let mut roots = targets.install_dirs.clone();
+        roots.push(targets.codex_dir.clone());
+        roots
+    }
+
+    fn begin(home: &Path, targets: &SkillTargets) -> crate::Result<Transaction> {
+        let dir = home.join(TRANSACTION_DIR);
+        if dir.exists() {
+            // A previous transaction never finished: recover it first.
+            Self::recover(home)?;
+        }
+        let roots = Self::roots(targets);
+        let managed = list_managed_skill_names(&targets.source_dir);
+        let mut manifest = TransactionManifest {
+            owner: TRANSACTION_OWNER.to_string(),
+            phase: "capturing".to_string(),
+            roots: roots.clone(),
+            entries: Vec::new(),
+            managed: managed.clone(),
+        };
+        std::fs::create_dir_all(dir.join("backup")).map_err(|e| io("create transaction", e))?;
+        let txn = Transaction {
+            dir,
+            manifest: TransactionManifest {
+                owner: manifest.owner.clone(),
+                phase: manifest.phase.clone(),
+                roots: roots.clone(),
+                entries: Vec::new(),
+                managed: managed.clone(),
+            },
+        };
+        txn.write_manifest()?;
+        for (index, root) in roots.iter().enumerate() {
+            for name in &managed {
+                let skill_dir = Path::new(root).join(name);
+                if skill_dir.is_dir() && !skill_dir.is_symlink() {
+                    copy_dir(
+                        &skill_dir,
+                        &txn.dir.join("backup").join(index.to_string()).join(name),
+                    )?;
+                    manifest.entries.push((index, name.clone()));
+                }
+            }
+        }
+        manifest.phase = "converging".to_string();
+        let txn = Transaction {
+            dir: txn.dir,
+            manifest,
+        };
+        txn.write_manifest()?;
+        Ok(txn)
+    }
+
+    fn write_manifest(&self) -> crate::Result<()> {
+        let text = serde_json::to_string_pretty(&self.manifest).unwrap_or_default();
+        std::fs::write(self.dir.join("transaction.json"), text)
+            .map_err(|e| io("write transaction manifest", e))
+    }
+
+    fn commit(self) -> crate::Result<()> {
+        std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
+    }
+
+    fn rollback(self) -> crate::Result<()> {
+        Self::restore(&self.dir, &self.manifest)?;
+        std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
+    }
+
+    fn restore(dir: &Path, manifest: &TransactionManifest) -> crate::Result<()> {
+        for (index, root) in manifest.roots.iter().enumerate() {
+            for name in &manifest.managed {
+                let skill_dir = Path::new(root).join(name);
+                if skill_dir.is_dir() && !skill_dir.is_symlink() {
+                    std::fs::remove_dir_all(&skill_dir)
+                        .map_err(|e| io("rollback remove skill", e))?;
+                } else if skill_dir.exists() || skill_dir.is_symlink() {
+                    std::fs::remove_file(&skill_dir)
+                        .map_err(|e| io("rollback remove skill file", e))?;
+                }
+                if manifest.entries.contains(&(index, name.clone())) {
+                    let backup = dir.join("backup").join(index.to_string()).join(name);
+                    if backup.is_dir() {
+                        copy_dir(&backup, &skill_dir)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recover an interrupted transaction, if any. Foreign directories
+    /// (wrong owner) are left untouched.
+    pub fn recover(home: &Path) -> crate::Result<bool> {
+        let dir = home.join(TRANSACTION_DIR);
+        let manifest_path = dir.join("transaction.json");
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            return Ok(false);
+        };
+        let Ok(manifest) = serde_json::from_str::<TransactionManifest>(&text) else {
+            return Ok(false);
+        };
+        if manifest.owner != TRANSACTION_OWNER {
+            return Ok(false);
+        }
+        if manifest.phase == "converging" {
+            Self::restore(&dir, &manifest)?;
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| io("remove recovered transaction", e))?;
+        Ok(true)
+    }
+}
+
+/// Single-writer skills owner. All methods serialize on one lock and
+/// recover interrupted transactions before operating.
+pub struct SkillsController {
+    home: PathBuf,
+    targets: SkillTargets,
+    lock: Mutex<()>,
+}
+
+impl SkillsController {
+    /// `user_home` is where install roots live (`~/.agents/skills` …);
+    /// `home` is the core home holding `config.json` and the
+    /// transaction directory. `source_dir` is the bundled skills source.
+    pub fn new(home: PathBuf, user_home: &Path, source_dir: &Path) -> Self {
+        SkillsController {
+            targets: resolve_skill_targets(user_home, source_dir),
+            home,
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn load_config(&self) -> crate::Result<DaemonConfig> {
+        let path = self.home.join("config.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save_config(&self, config: &DaemonConfig) -> crate::Result<()> {
+        std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
+        let text = serde_json::to_string_pretty(config)?;
+        let tmp = self.home.join("config.json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| io("write config", e))?;
+        std::fs::rename(&tmp, self.home.join("config.json")).map_err(|e| io("rename config", e))
+    }
+
+    pub fn selection(&self) -> crate::Result<SkillSelection> {
+        let config = self.load_config()?;
+        Ok(config
+            .agents
+            .skills
+            .as_ref()
+            .and_then(|s| s.selection.as_ref())
+            .map(coerce_skill_selection)
+            .unwrap_or_default())
+    }
+
+    fn store_selection(&self, selection: &SkillSelection) -> crate::Result<()> {
+        let mut config = self.load_config()?;
+        let skills = config
+            .agents
+            .skills
+            .get_or_insert_with(SkillsSettings::default);
+        skills.selection = Some(serde_json::to_value(selection)?);
+        self.save_config(&config)
+    }
+
+    pub fn status(&self) -> crate::Result<SkillsSnapshot> {
+        let _guard = self.lock.lock().unwrap();
+        Transaction::recover(&self.home)?;
+        let selection = self.selection()?;
+        let status = get_skills_status(&self.targets, &selection)?;
+        Ok(snapshot(&status, &selection, false))
+    }
+
+    /// Converge to `selection`. Removals need `confirm`; without it the
+    /// frozen plan is returned with `requires_confirmation` and nothing
+    /// changes. Selection persists only after a clean convergence.
+    pub fn save_selection(
+        &self,
+        selection: SkillSelection,
+        confirm: bool,
+    ) -> crate::Result<SkillsSnapshot> {
+        let _guard = self.lock.lock().unwrap();
+        Transaction::recover(&self.home)?;
+        let plan = get_skills_status(&self.targets, &selection)?;
+        if plan.ops.iter().any(|op| op.is_delete()) && !confirm {
+            return Ok(snapshot(&plan, &selection, true));
+        }
+        let mut last_error = None;
+        for _ in 0..MAX_ATTEMPTS {
+            let txn = Transaction::begin(&self.home, &self.targets)?;
+            match install_skills(&self.targets, &selection, Some(plan.clone())) {
+                Ok(status) if status.ops.is_empty() => {
+                    if let Err(e) = self.store_selection(&selection) {
+                        txn.rollback()?;
+                        return Err(e);
+                    }
+                    txn.commit()?;
+                    return Ok(snapshot(&status, &selection, false));
+                }
+                Ok(status) => {
+                    // Another writer intervened; roll back and retry
+                    // with a fresh plan.
+                    txn.rollback()?;
+                    last_error = Some(format!(
+                        "skills did not converge: {} operations remain",
+                        status.ops.len()
+                    ));
+                }
+                Err(e) => {
+                    txn.rollback()?;
+                    return Err(e);
+                }
+            }
+        }
+        Err(crate::AgentsError::Other(
+            last_error.unwrap_or_else(|| "skills did not converge".to_string()),
+        ))
+    }
+
+    /// Apply the stored selection (adds/updates/deletes).
+    pub fn reconcile(&self, confirm: bool) -> crate::Result<SkillsSnapshot> {
+        let selection = self.selection()?;
+        self.save_selection(selection, confirm)
+    }
+
+    /// Startup convergence: adds/updates only, never deletes.
+    pub fn auto_update(&self) -> crate::Result<SkillsSnapshot> {
+        let _guard = self.lock.lock().unwrap();
+        Transaction::recover(&self.home)?;
+        let selection = self.selection()?;
+        let txn = Transaction::begin(&self.home, &self.targets)?;
+        match auto_update_installed_skills(&self.targets, &selection) {
+            Ok(status) => {
+                txn.commit()?;
+                Ok(snapshot(&status, &selection, false))
+            }
+            Err(e) => {
+                txn.rollback()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Remove every managed skill; the stored selection is retained.
+    pub fn uninstall(&self) -> crate::Result<SkillsSnapshot> {
+        let _guard = self.lock.lock().unwrap();
+        Transaction::recover(&self.home)?;
+        let selection = self.selection()?;
+        let txn = Transaction::begin(&self.home, &self.targets)?;
+        match uninstall_skills(&self.targets, &selection) {
+            Ok(status) => {
+                txn.commit()?;
+                Ok(snapshot(&status, &selection, false))
+            }
+            Err(e) => {
+                txn.rollback()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Import a legacy top-level `skills.selection` into
+    /// `agents.skills.selection`. Returns whether anything was imported.
+    pub fn import_legacy_selection(&self) -> crate::Result<bool> {
+        let _guard = self.lock.lock().unwrap();
+        let mut config = self.load_config()?;
+        let Some(legacy) = config.extra.get("skills").cloned() else {
+            return Ok(false);
+        };
+        let Some(selection_value) = legacy.get("selection").cloned() else {
+            return Ok(false);
+        };
+        let selection = coerce_skill_selection(&selection_value);
+        let skills = config
+            .agents
+            .skills
+            .get_or_insert_with(SkillsSettings::default);
+        if skills.selection.is_none() {
+            skills.selection = Some(serde_json::to_value(&selection)?);
+        }
+        config.extra.remove("skills");
+        self.save_config(&config)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        SkillsController,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            let dir = source.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("# {name}\n")).unwrap();
+        }
+        let controller =
+            SkillsController::new(home.path().to_path_buf(), user.path(), source.path());
+        (home, user, source, controller)
+    }
+
+    #[test]
+    fn save_selection_installs_and_persists() {
+        let (_h, user, _s, controller) = fixture();
+        let snap = controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        assert_eq!(snap.state, "up-to-date");
+        assert_eq!(snap.installed, vec!["alpha", "beta"]);
+        assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
+        assert!(user.path().join(".claude/skills/beta/SKILL.md").exists());
+        assert_eq!(controller.selection().unwrap(), SkillSelection::All);
+    }
+
+    #[test]
+    fn removal_requires_confirmation_then_uninstalls_but_keeps_selection() {
+        let (_h, _u, _s, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let custom = SkillSelection::Custom {
+            skills: vec!["alpha".into()],
+        };
+        let plan = controller.save_selection(custom.clone(), false).unwrap();
+        assert!(plan.requires_confirmation);
+        assert_eq!(plan.installed, vec!["alpha", "beta"], "nothing changed");
+        let done = controller.save_selection(custom, true).unwrap();
+        assert_eq!(done.installed, vec!["alpha"]);
+        // Empty custom selection uninstalls everything, preference kept.
+        let empty = SkillSelection::Custom { skills: vec![] };
+        let done = controller.save_selection(empty.clone(), true).unwrap();
+        assert!(done.installed.is_empty());
+        assert_eq!(controller.selection().unwrap(), empty);
+    }
+
+    #[test]
+    fn uninstall_retains_selection() {
+        let (_h, _u, _s, controller) = fixture();
+        let custom = SkillSelection::Custom {
+            skills: vec!["alpha".into()],
+        };
+        controller.save_selection(custom.clone(), false).unwrap();
+        let snap = controller.uninstall().unwrap();
+        assert!(snap.installed.is_empty());
+        assert_eq!(controller.selection().unwrap(), custom);
+    }
+
+    #[test]
+    fn crash_recovery_rolls_back_converging_transaction() {
+        let (home, user, _s, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        // Simulate a crash mid-convergence: begin a transaction, then
+        // corrupt an installed file and delete another, without commit.
+        let targets = resolve_skill_targets(user.path(), _s.path());
+        let txn = Transaction::begin(home.path(), &targets).unwrap();
+        std::fs::write(user.path().join(".agents/skills/alpha/SKILL.md"), "corrupt").unwrap();
+        std::fs::remove_dir_all(user.path().join(".claude/skills/beta")).unwrap();
+        std::mem::forget(txn);
+        let snap = controller.status().unwrap();
+        assert_eq!(snap.state, "up-to-date");
+        assert_eq!(
+            std::fs::read_to_string(user.path().join(".agents/skills/alpha/SKILL.md")).unwrap(),
+            "# alpha\n"
+        );
+        assert!(user.path().join(".claude/skills/beta/SKILL.md").exists());
+        assert!(!home.path().join(TRANSACTION_DIR).exists());
+    }
+
+    #[test]
+    fn foreign_transaction_dir_is_left_alone() {
+        let (home, _u, _s, controller) = fixture();
+        let dir = home.path().join(TRANSACTION_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("transaction.json"),
+            r#"{"owner":"someone-else","phase":"converging","roots":[],"entries":[],"managed":[]}"#,
+        )
+        .unwrap();
+        controller.status().unwrap();
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn legacy_selection_import() {
+        let (home, _u, _s, controller) = fixture();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"version":1,"skills":{"selection":{"mode":"custom","skills":["beta"]}},"future":true}"#,
+        )
+        .unwrap();
+        assert!(controller.import_legacy_selection().unwrap());
+        assert_eq!(
+            controller.selection().unwrap(),
+            SkillSelection::Custom {
+                skills: vec!["beta".into()]
+            }
+        );
+        let text = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(text.contains("future"), "unknown fields preserved: {text}");
+        assert!(!controller.import_legacy_selection().unwrap());
+    }
+}

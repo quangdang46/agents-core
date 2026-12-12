@@ -1077,3 +1077,82 @@ for line in sys.stdin:
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn skills_rpc_status_save_and_permission_gate() {
+    let home = tempfile::tempdir().expect("temp home");
+    let user = tempfile::tempdir().expect("temp user home");
+    let source = tempfile::tempdir().expect("temp skills source");
+    for name in ["alpha", "beta"] {
+        let dir = source.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("# {name}\n")).unwrap();
+    }
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            skills_source: Some(source.path().to_path_buf()),
+            skills_user_home: Some(user.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut owner = Client::connect(&url).await;
+    let info = hello_local(&mut owner, &home).await;
+    assert_eq!(info["features"]["skills"], true);
+    owner
+        .send(json!({ "type": "agent.skills.get_status.request", "requestId": "s1" }))
+        .await;
+    let status = owner.next_of_type("agent.skills.get_status.response").await;
+    assert_eq!(status["payload"]["available"], json!(["alpha", "beta"]));
+    owner
+        .send(json!({
+            "type": "agent.skills.save_selection.request",
+            "requestId": "s2",
+            "selection": { "mode": "custom", "skills": ["alpha"] },
+            "confirm": true
+        }))
+        .await;
+    let saved = owner
+        .next_of_type("agent.skills.save_selection.response")
+        .await;
+    assert_eq!(saved["payload"]["installed"], json!(["alpha"]));
+    assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
+
+    let (token, _, _) =
+        pair_via_rpc(&mut owner, &url, json!(["daemon.read", "workspace.read"])).await;
+    let mut viewer = Client::connect(&url).await;
+    hello_credential(&mut viewer, &token).await;
+    viewer
+        .send(json!({ "type": "agent.skills.get_status.request", "requestId": "s3" }))
+        .await;
+    viewer
+        .next_of_type("agent.skills.get_status.response")
+        .await;
+    viewer
+        .send(json!({
+            "type": "agent.skills.save_selection.request",
+            "requestId": "s4",
+            "selection": { "mode": "all" },
+            "confirm": true
+        }))
+        .await;
+    let denied = viewer.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    viewer.close().await;
+    owner.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}

@@ -58,6 +58,11 @@ pub struct DaemonConfig {
     /// `None` falls back to `PASEO_PASSWORD`, then
     /// `AGENTS_DAEMON_PASSWORD`, then the persisted hash.
     pub password: Option<String>,
+    /// Skills source dir override (embedders/tests). Default:
+    /// `$AGENTS_SKILLS_SOURCE` or `<core-home>/skills-source`.
+    pub skills_source: Option<std::path::PathBuf>,
+    /// User home for skill install roots. Default: `$HOME`.
+    pub skills_user_home: Option<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -68,6 +73,8 @@ impl Default for DaemonConfig {
             server_id: Uuid::new_v4().to_string(),
             auth_required: true,
             password: None,
+            skills_source: None,
+            skills_user_home: None,
         }
     }
 }
@@ -170,6 +177,18 @@ impl Daemon {
             Some(self.core.home().clone()),
         ));
         start_configured_plugins(&self.core, &plugins).await;
+        let skills = Arc::new(skills_controller(&self.core, &self.config));
+        {
+            let skills = skills.clone();
+            tokio::task::spawn_blocking(move || match skills.auto_update() {
+                Ok(snap) => eprintln!(
+                    "daemon: skills auto-update: {} ({} installed)",
+                    snap.state,
+                    snap.installed.len()
+                ),
+                Err(e) => eprintln!("daemon: skills auto-update failed: {e}"),
+            });
+        }
         let ctx = RpcContext {
             core: self.core.clone(),
             server_id: self.config.server_id.clone(),
@@ -178,6 +197,7 @@ impl Daemon {
             auth_required: self.config.auth_required,
             registry: registry.clone(),
             plugins: plugins.clone(),
+            skills,
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
@@ -561,4 +581,25 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
             Err(e) => eprintln!("daemon: plugin '{id}' failed to start: {e}"),
         }
     }
+}
+
+/// Skills controller for this daemon. Source dir: `$AGENTS_SKILLS_SOURCE`
+/// or `$HOME/skills-source` under the core home; install roots live
+/// under the user's real home (`$HOME`), falling back to the core home.
+fn skills_controller(core: &AgentsCore, config: &DaemonConfig) -> agents_core::SkillsController {
+    let source = config
+        .skills_source
+        .clone()
+        .or_else(|| {
+            std::env::var("AGENTS_SKILLS_SOURCE")
+                .map(std::path::PathBuf::from)
+                .ok()
+        })
+        .unwrap_or_else(|| core.home().join("skills-source"));
+    let user_home = config
+        .skills_user_home
+        .clone()
+        .or_else(|| std::env::var("HOME").map(std::path::PathBuf::from).ok())
+        .unwrap_or_else(|| core.home().clone());
+    agents_core::SkillsController::new(core.home().clone(), &user_home, &source)
 }

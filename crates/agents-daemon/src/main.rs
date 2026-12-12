@@ -80,6 +80,7 @@ async fn main() -> std::io::Result<()> {
             server_id: uuid::Uuid::new_v4().to_string(),
             auth_required: !cli.unsafe_disable_auth,
             password,
+            ..Default::default()
         },
     );
     let listener = daemon.bind().await?;
