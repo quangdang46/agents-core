@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 21 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 22 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -20,7 +20,8 @@ TypeScript tree, no `rust/` folder: 21 crates under root `crates/`
 `agents-kernel-schedule`, `agents-kernel-js`,
 `agents-kernel-tools`, `agents-kernel-plugin`,
 `agents-kernel-cli`, `agents-kernel-hub`,
-`agents-kernel-provider`, `paseo-core-protocol`).
+`agents-kernel-provider`, `agents-kernel-checkout`,
+`paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -243,7 +244,12 @@ Provider domain split next into `crates/agents-kernel-provider`
 snapshot codec, usage env, stale session error; pure renames,
 JS imports point at the JS leaf, contract count identical;
 `provider_switch_handoff_context` stays because it depends on
-`activity_curator`). Remaining domains split one at a time.
+`activity_curator`). Checkout domain split next into
+`crates/agents-kernel-checkout` (4 modules: change-request
+checkout, checkout error/git utils/status projection; pure
+renames, JS-text import points at the JS leaf, contract count
+identical).
+Remaining domains split one at a time.
 
 ## Forge GitHub writes
 
