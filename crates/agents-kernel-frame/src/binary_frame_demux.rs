@@ -16,16 +16,20 @@ pub fn decode_binary_frame(bytes: &[u8]) -> Result<Option<Value>, String> {
         return Ok(Some(json!({"kind": "diff", "frame": frame})));
     }
     let decoded = match first {
-        Some(crate::host_route::HOST_ROUTE_OPCODE) => {
-            crate::host_route::decode_host_route_frame(bytes).map(|(route_id, payload)| {
-                json!({
-                    "kind": "host_route",
-                    "frame": {"routeId": route_id, "payload": payload},
-                })
-            })
+        Some(agents_kernel_host::host_route::HOST_ROUTE_OPCODE) => {
+            agents_kernel_host::host_route::decode_host_route_frame(bytes).map(
+                |(route_id, payload)| {
+                    json!({
+                        "kind": "host_route",
+                        "frame": {"routeId": route_id, "payload": payload},
+                    })
+                },
+            )
         }
-        Some(op) if crate::terminal_stream_frame::is_terminal_stream_opcode(op) => {
-            crate::terminal_stream_frame::decode_terminal_stream_frame(bytes)
+        Some(op)
+            if agents_kernel_terminal::terminal_stream_frame::is_terminal_stream_opcode(op) =>
+        {
+            agents_kernel_terminal::terminal_stream_frame::decode_terminal_stream_frame(bytes)
                 .map(|frame| json!({"kind": "terminal", "frame": frame}))
         }
         Some(
@@ -34,8 +38,8 @@ pub fn decode_binary_frame(bytes: &[u8]) -> Result<Option<Value>, String> {
             | crate::file_transfer_frame::FILE_TRANSFER_OPCODE_END,
         ) => crate::file_transfer_frame::decode_file_transfer_frame(bytes)
             .map(|frame| json!({"kind": "file_transfer", "frame": frame})),
-        Some(op) if crate::plugin_frame::is_plugin_frame_opcode(Some(op)) => {
-            crate::plugin_frame::decode_plugin_frame(bytes)
+        Some(op) if agents_kernel_plugin::plugin_frame::is_plugin_frame_opcode(Some(op)) => {
+            agents_kernel_plugin::plugin_frame::decode_plugin_frame(bytes)
                 .map(|frame| json!({"kind": "plugin", "frame": frame}))
         }
         _ => None,

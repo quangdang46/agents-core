@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 27 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 28 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -273,7 +273,11 @@ split next into `crates/agents-kernel-agent` (15 modules:
 archive, attention, configuration, deep link, hook state,
 message, metrics, state bucket, title, create-agent, lifecycle;
 pure renames, JS/tools imports point at sibling leaves, contract
-count identical). Remaining domains split one at a time.
+count identical). Remaining domains split one at a time. Frame domain split next
+into `crates/agents-kernel-frame` (4 modules: binary frame demux,
+diff batches/frame, file-transfer frame; pure renames, sibling
+imports point at host/terminal/plugin/JS leaves, contract count
+identical).
 
 ## Forge GitHub writes
 

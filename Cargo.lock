@@ -108,6 +108,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-frame"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-host",
+ "agents-kernel-js",
+ "agents-kernel-plugin",
+ "agents-kernel-terminal",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-fs"
 version = "0.1.0"
 dependencies = [
@@ -897,6 +908,7 @@ dependencies = [
  "agents-kernel-checkout",
  "agents-kernel-cli",
  "agents-kernel-forge",
+ "agents-kernel-frame",
  "agents-kernel-fs",
  "agents-kernel-git",
  "agents-kernel-highlight",

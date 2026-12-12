@@ -129,7 +129,7 @@ fn validate_runs(line: &Value) -> DResult<()> {
         length += n;
     }
     let content = get_str(line, "content");
-    if length != crate::js_text::js_len(content) as i64 {
+    if length != agents_kernel_js::js_text::js_len(content) as i64 {
         return Err(err("Runs do not cover line"));
     }
     Ok(())
