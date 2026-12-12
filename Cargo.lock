@@ -88,8 +88,15 @@ dependencies = [
 name = "agents-kernel-host"
 version = "0.1.0"
 dependencies = [
- "agents-kernel-store",
+ "agents-kernel-js",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agents-kernel-js"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 
@@ -101,6 +108,7 @@ version = "0.1.0"
 name = "agents-kernel-store"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-js",
  "rusqlite",
  "serde",
  "serde_json",
@@ -782,6 +790,7 @@ dependencies = [
  "agents-kernel-forge",
  "agents-kernel-fs",
  "agents-kernel-host",
+ "agents-kernel-js",
  "agents-kernel-schedule",
  "agents-kernel-store",
  "agents-kernel-tasks",

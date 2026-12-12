@@ -25,7 +25,7 @@ fn days_from_civil(y_in: i128, m: i128, d: i128) -> i128 {
 }
 
 /// Inverse of [`days_from_civil`]: (year, month, day).
-pub(crate) fn civil_from_days(z_in: i128) -> (i128, i128, i128) {
+pub fn civil_from_days(z_in: i128) -> (i128, i128, i128) {
     let z = z_in + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

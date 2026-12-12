@@ -16,5 +16,5 @@ pub mod service_tunnel;
 pub mod session_authorization;
 pub mod ssh_transport;
 
-/// Shared text helpers live in the store kernel crate.
-pub use agents_kernel_store::js_text;
+/// Shared JS text helpers live in the JS kernel leaf crate.
+pub use agents_kernel_js::js_text;

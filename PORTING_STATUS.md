@@ -11,13 +11,13 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 15 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 16 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
 `agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
 `agents-kernel-forge`, `agents-kernel-tasks`,
-`agents-kernel-schedule`,
+`agents-kernel-schedule`, `agents-kernel-js`,
 `paseo-core-protocol`).
 
 ## Verified at snapshot
@@ -138,9 +138,12 @@ separate behavior-change unit. Tasks domain split next into
 `crates/agents-kernel-tasks` (`task_graph`, `background_work`,
 `workflow_machine`; pure renames, contract count identical).
 Schedule leaf split next into `crates/agents-kernel-schedule`
-(`cadence`, `cron_expression`; pure renames, no dependencies;
-`schedule_cron` stays in the kernel until its `js_date` dependency
-moves). Remaining domains split one at a time.
+(`cadence`, `cron_expression`; pure renames, no dependencies).
+JS semantics leaf split next into `crates/agents-kernel-js`
+(`js_text` from the store kernel, `js_date` from the protocol
+kernel; pure renames, only `serde_json`), so `schedule_cron` can
+move into the schedule crate without pulling in the SQLite store.
+Remaining domains split one at a time.
 
 ## Forge GitHub writes
 
