@@ -112,4 +112,5 @@ Known gaps, tracked in `PORTING_STATUS.md`:
   WorkspaceGit status consumer plus a Linux inotify observer
   (polling degradation elsewhere) pushing
   `workspace.git.status.update`; macOS/Windows inventory,
-  `updateIgnore`, canary, and health metrics are still deferred.
+  canary, health metrics, and the setup-timeout ladder are
+  still deferred.

@@ -493,3 +493,33 @@ repair for a moved/recreated root in native mode, 250k inventory
 cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
 keep/delete, Discord link for templates, protocol fmt exclusion
 permanence, dead public wrappers in agents-core.
+
+## Rename topology + envelope batch
+
+Verified at `8031955` (PR #117): `cargo test --workspace`
+**671 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+This batch: runtime MCP pathname dot-segment resolution (an
+internal `/x/../mcp/agents` URL no longer evades stripping);
+host-link forwarded-frame envelope hardening (caller params
+cannot override `type`/`requestId` to retarget a forwarded call
+at a non-allowlisted RPC under the link principal's grants);
+file-observation rename topology repair (moved-out/deleted
+subtrees release watches, moved/deleted workspace or git root
+restarts the watcher on the recreated root, queue overflow and
+runtime watch failures restart instead of silently losing
+topology, late recreate recovers through bounded polling with
+native retry); daemon secrets stripped from provider/plugin/
+script child environments; MCP `run_script` stdin/output/timeout
+bounds; timeline-identity and `js_len` copies converged; long
+env passwords verify and SECURITY.md matches the Rust daemon.
+Expected after this batch merges: **680 passed, 0 failed,
+2 ignored**.
+
+Still deferred: macOS/Windows native file inventory, git-dir
+canary, health metrics, setup-timeout ladder, 250k inventory
+cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
+keep/delete, Discord link for templates, protocol fmt exclusion
+permanence, dead public wrappers in agents-core.
