@@ -11,14 +11,14 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 16 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 17 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
 `agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
 `agents-kernel-forge`, `agents-kernel-tasks`,
 `agents-kernel-schedule`, `agents-kernel-js`,
-`paseo-core-protocol`).
+`agents-kernel-tools`, `paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -143,8 +143,12 @@ JS semantics leaf split next into `crates/agents-kernel-js`
 (`js_text` from the store kernel, `js_date` from the protocol
 kernel; pure renames, only `serde_json`). `schedule_cron` then
 moved into `crates/agents-kernel-schedule` (depends only on the JS
-leaf), completing the schedule domain. Remaining domains split
-one at a time.
+leaf), completing the schedule domain. Tools/policy domain split
+next into `crates/agents-kernel-tools` (`agent_labels`,
+`paseo_tool_policy`, `tools_config`,
+`unattended_permission_policy`, `tool_name_normalization`,
+`paseo_tool_presentation_detail_sections`; pure renames, only
+`serde`/`serde_json`). Remaining domains split one at a time.
 
 ## Forge GitHub writes
 
