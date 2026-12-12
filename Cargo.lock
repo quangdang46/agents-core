@@ -196,6 +196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-media"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-plugin"
 version = "0.1.0"
 dependencies = [
@@ -966,6 +975,7 @@ dependencies = [
  "agents-kernel-host",
  "agents-kernel-hub",
  "agents-kernel-js",
+ "agents-kernel-media",
  "agents-kernel-plugin",
  "agents-kernel-provider",
  "agents-kernel-schedule",
