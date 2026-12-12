@@ -48,6 +48,7 @@ repository = "https://github.com/quangdang46/agents-core"
 [workspace.dependencies]
 agents-plugins = { path = "crates/agents-plugins" }
 agents-kernel-host = { path = "crates/agents-kernel-host" }
+agents-kernel-js = { path = "crates/agents-kernel-js" }
 agents-kernel-fs = { path = "crates/agents-kernel-fs" }
 agents-kernel-tools = { path = "crates/agents-kernel-tools" }
 agents-kernel-forge = { path = "crates/agents-kernel-forge" }

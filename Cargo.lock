@@ -351,6 +351,7 @@ name = "agents-providers"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-kernel-js",
  "agents-kernel-text",
  "agents-store",
  "async-trait",
