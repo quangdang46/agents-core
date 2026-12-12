@@ -132,7 +132,13 @@ and MCP `list_workspaces` / `create_workspace` route by `serverId`.
 Remote prompt slice landed next: daemon `agent.prompt` acknowledges
 acceptance at once (unknown agent errors before acceptance),
 allowlisted for forwarding, and MCP `send_agent_message` routes by
-`serverId`; durable finish-notification observation remains later. Reconnect/backoff +
+`serverId`. Durable finish-notification observation landed later:
+routed create/send accept `notifyAgentId`, intent persists in
+`finish-subscriptions.json` (0600, coalesced, resumed after
+restart), destination `agent.list` polling dispatches one notice
+into the caller queue on settle/missing, three failed attempts
+report status unknown, removed registration reports
+unavailability, definitely-unsent prompts withdraw intent. Reconnect/backoff +
 keepalive landed next: transient connect failures retry with capped
 exponential backoff (auth/self/changed-identity do not retry),
 per-registration connect gate, keepalive ping with inbound-frame

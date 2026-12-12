@@ -155,9 +155,11 @@ dependencies = [
  "agents-host-link",
  "agents-providers",
  "async-trait",
+ "futures-util",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

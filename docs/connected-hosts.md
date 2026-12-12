@@ -18,9 +18,7 @@
 > pinned by `host.probe` (discover ids with `list_hosts`); an
 > unknown id errors, never falls back to local. Remote
 > `send_agent_message` forwards `agent.prompt`, which acknowledges
-> acceptance at once (unknown agent errors before acceptance);
-> durable finish-notification observation on the caller daemon
-> remains a later slice. Transient connect failures retry with capped
+> acceptance at once (unknown agent errors before acceptance). Transient connect failures retry with capped
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next
@@ -41,8 +39,17 @@
 > it), wraps channel replies and fan-out in the same envelope, and
 > the host link rides one channel per effective grant set when the
 > destination advertises the flag (plain frames for older
-> destinations). Durable finish-notification observation and relay
-> below remain later slices.
+> destinations). Durable finish-notification observation landed
+> next on the caller side: routed `create_agent` /
+> `send_agent_message` accept `notifyAgentId`, intent persists in
+> `finish-subscriptions.json` (0600, coalesced per
+> caller/child/host, resumed on first tool use after restart),
+> observation polls the destination `agent.list`, and a settled or
+> confirmed-missing child dispatches one notice into the caller
+> agent's queue before the intent is consumed; three failed
+> attempts report status unknown, a removed registration reports
+> unavailability at once, and a definitely-unsent prompt withdraws
+> the intent. Relay below remains a later slice.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

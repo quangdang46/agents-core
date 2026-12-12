@@ -19,6 +19,8 @@ use agents_core::tasks::MessageSenderKind;
 use agents_core::tools::{builtin_tool_catalog, ToolCatalog};
 use agents_core::workspace::WorkspaceKind;
 use agents_core::AgentsCore;
+
+pub mod finish_subscriptions;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -66,6 +68,10 @@ pub trait ToolExecutor: Send + Sync {
 pub struct CoreToolExecutor {
     core: AgentsCore,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
+    /// Finish-subscription ids with a live observer task, so resume
+    /// after restart spawns each watch once.
+    finish_observers: std::sync::Mutex<std::collections::HashSet<String>>,
+    finish_poll_interval: std::time::Duration,
 }
 
 impl CoreToolExecutor {
@@ -73,7 +79,68 @@ impl CoreToolExecutor {
         CoreToolExecutor {
             core,
             host_links: std::sync::OnceLock::new(),
+            finish_observers: std::sync::Mutex::new(std::collections::HashSet::new()),
+            finish_poll_interval: std::time::Duration::from_secs(2),
         }
+    }
+
+    /// Override the remote finish-observation poll interval (tests).
+    pub fn with_finish_poll_interval(mut self, interval: std::time::Duration) -> Self {
+        self.finish_poll_interval = interval;
+        self
+    }
+
+    fn spawn_finish_observer(&self, subscription: finish_subscriptions::FinishSubscription) {
+        {
+            let mut started = self.finish_observers.lock().unwrap();
+            if !started.insert(subscription.id.clone()) {
+                return;
+            }
+        }
+        let Ok(host_links) = self.host_links() else {
+            return;
+        };
+        tokio::spawn(finish_subscriptions::observe_until_settled(
+            self.core.clone(),
+            host_links,
+            subscription,
+            self.finish_poll_interval,
+        ));
+    }
+
+    /// Restore durable finish-notification watches left by a previous
+    /// run. Called on first tool use; each stored intent observes
+    /// once until it dispatches and is consumed.
+    fn resume_finish_subscriptions(&self) {
+        match finish_subscriptions::load(self.core.home()) {
+            Ok(subscriptions) => {
+                for subscription in subscriptions {
+                    self.spawn_finish_observer(subscription);
+                }
+            }
+            Err(e) => eprintln!("mcp: finish subscriptions not resumed: {e}"),
+        }
+    }
+
+    /// Register durable finish intent for a remote child and start
+    /// observing it. The store commit happens before the caller is
+    /// promised a notification.
+    fn register_finish(
+        &self,
+        caller_agent_id: &str,
+        child_agent_id: &str,
+        server_id: &str,
+    ) -> Result<String, ToolCallError> {
+        let subscription = finish_subscriptions::register(
+            self.core.home(),
+            caller_agent_id,
+            child_agent_id,
+            server_id,
+        )
+        .map_err(ToolCallError)?;
+        let id = subscription.id.clone();
+        self.spawn_finish_observer(subscription);
+        Ok(id)
     }
 
     fn self_server_id(&self) -> Result<String, ToolCallError> {
@@ -96,6 +163,7 @@ impl CoreToolExecutor {
     /// Route one tool call to the host selected by `serverId`.
     /// Returns `None` when the call is local (no id, or own id).
     async fn routed_call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolCallError>> {
+        self.resume_finish_subscriptions();
         let server_id = arg(args, "serverId")?;
         match self.self_server_id() {
             Ok(self_id) if self_id == server_id => return None,
@@ -130,9 +198,9 @@ impl CoreToolExecutor {
                 // Remote prompt forwards agent.prompt, which
                 // acknowledges acceptance at once instead of blocking
                 // on agent.run until the turn settles (link timeout,
-                // unknown outcome). Durable finish-notification
-                // observation on the caller daemon remains a later
-                // slice (docs/connected-hosts.md).
+                // unknown outcome). With `notifyAgentId`, durable
+                // finish-notification intent is registered before
+                // the prompt and observed on this daemon.
                 "send_agent_message" => (
                     "agent.prompt",
                     json!({
@@ -166,11 +234,77 @@ impl CoreToolExecutor {
                     .ok_or_else(|| ToolCallError(format!("RPC '{rpc}' is not forwardable")))?;
                 let caller: std::collections::HashSet<String> =
                     [required.to_string()].into_iter().collect();
-                let payload = self
+                // Durable finish intent: for a remote prompt the
+                // child is known up front, so registration commits
+                // before the prompt is sent; a definitely-unsent
+                // prompt withdraws it, an ambiguous outcome retains
+                // it (docs/connected-hosts.md).
+                let notify_agent_id = arg(args, "notifyAgentId");
+                if notify_agent_id.is_some()
+                    && !matches!(name, "create_agent" | "send_agent_message")
+                {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' does not accept notifyAgentId"
+                    )));
+                }
+                let mut finish_subscription_id: Option<String> = None;
+                if name == "send_agent_message" {
+                    if let Some(caller_agent_id) = notify_agent_id {
+                        finish_subscription_id = Some(self.register_finish(
+                            caller_agent_id,
+                            required_arg(args, "agentId")?,
+                            server_id,
+                        )?);
+                    }
+                }
+                let payload = match self
                     .host_links()?
                     .call_by_server_id(server_id, rpc, params, &caller)
                     .await
-                    .map_err(ToolCallError)?;
+                {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        let definitely_unsent = error.contains("permission_denied")
+                            || error.contains("no connected host")
+                            || error.contains("not forwardable")
+                            || error.contains("agent not found")
+                            || error.contains("AgentNotFound");
+                        if definitely_unsent {
+                            if let Some(id) = &finish_subscription_id {
+                                let _ =
+                                    finish_subscriptions::remove(self.core.home(), id);
+                            }
+                        }
+                        return Err(ToolCallError(error));
+                    }
+                };
+                if name == "create_agent" {
+                    if let Some(caller_agent_id) = notify_agent_id {
+                        let child_agent_id = payload["agent"]["id"]
+                            .as_str()
+                            .or_else(|| payload["agentId"].as_str())
+                            .unwrap_or_default();
+                        if child_agent_id.is_empty() {
+                            return Err(ToolCallError(
+                                "destination created an agent without an id;                                  finish notification not registered"
+                                    .to_string(),
+                            ));
+                        }
+                        // Remote creation and local subscription
+                        // persistence are separate commits: a failed
+                        // local write reports failure even though the
+                        // destination already created the child.
+                        finish_subscription_id = Some(
+                            self.register_finish(caller_agent_id, child_agent_id, server_id)
+                                .map_err(|e| {
+                                    ToolCallError(format!(
+                                        "destination created child {child_agent_id} but                                          finish subscription could not be stored: {}",
+                                        e.0
+                                    ))
+                                })?,
+                        );
+                    }
+                }
                 Ok(match name {
                     // Match the local result shape where the destination
                     // payload carries the agent snapshot.
@@ -181,6 +315,9 @@ impl CoreToolExecutor {
                             .unwrap_or_default()
                             .to_string();
                         let mut out = json!({ "agentId": agent_id, "serverId": server_id });
+                        if let Some(id) = &finish_subscription_id {
+                            out["finishSubscriptionId"] = json!(id);
+                        }
                         if name == "archive_agent" {
                             out["archived"] = json!(true);
                         }
@@ -191,12 +328,18 @@ impl CoreToolExecutor {
                         out["serverId"] = json!(server_id);
                         out
                     }
-                    "send_agent_message" => json!({
-                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
-                        "sent": true,
-                        "accepted": payload["accepted"].as_bool().unwrap_or(false),
-                        "serverId": server_id,
-                    }),
+                    "send_agent_message" => {
+                        let mut out = json!({
+                            "agentId": payload["agentId"].as_str().unwrap_or_default(),
+                            "sent": true,
+                            "accepted": payload["accepted"].as_bool().unwrap_or(false),
+                            "serverId": server_id,
+                        });
+                        if let Some(id) = &finish_subscription_id {
+                            out["finishSubscriptionId"] = json!(id);
+                        }
+                        out
+                    }
                     "create_workspace" => json!({
                         "workspaceId": payload["workspace"]["workspaceId"]
                             .as_str()
@@ -538,7 +681,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "modeId": { "type": "string" },
                 "model": { "type": "string" },
                 "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
-                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" }
+                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
+                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
             }),
             &["provider", "cwd"],
         ),
@@ -553,7 +697,8 @@ pub fn tool_input_schema(name: &str) -> Value {
             json!({
                 "agentId": { "type": "string" },
                 "message": { "type": "string" },
-                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" }
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
+                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
             }),
             &["agentId", "message"],
         ),
@@ -976,5 +1121,113 @@ mod tests {
             .contains("hello-from-script"));
         assert!(run_workspace_script(&cwd, "nope; rm -rf /").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn durable_finish_intent_observes_remote_child_and_dispatches() {
+        // Fake destination: hello -> server_info, agent.list ->
+        // one settled child. The caller daemon owns the intent on
+        // disk; observation dispatches into the parent queue and
+        // consumes the stored subscription.
+        use futures_util::{SinkExt, StreamExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let _ = ws.next().await; // hello
+                    let info = json!({
+                        "type": "session",
+                        "message": { "payload": {
+                            "status": "server_info",
+                            "serverId": "dest-server",
+                            "features": { "dottedRpc": true },
+                            "permissions": ["workspace.read", "workspace.write"],
+                        }},
+                    });
+                    let _ = ws
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            info.to_string().into(),
+                        ))
+                        .await;
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
+                            let value: Value = serde_json::from_str(&text).unwrap();
+                            if value["type"] == "agent.list.request" {
+                                let response = json!({
+                                    "type": "agent.list.response",
+                                    "requestId": value["requestId"],
+                                    "payload": { "agents": [
+                                        { "id": "child-1", "status": "idle" }
+                                    ]},
+                                });
+                                let _ = ws
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        response.to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let parent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let registry = agents_core::HostRegistry::new(home.path());
+        let view = registry
+            .add(
+                "producer",
+                "dest",
+                None,
+                agents_core::HostTarget {
+                    kind: "direct".into(),
+                    url,
+                    credential: None,
+                    auth_kind: None,
+                },
+                false,
+            )
+            .unwrap();
+        registry
+            .pin_server_id(&view.registration_id, "dest-server", false)
+            .unwrap();
+
+        // Intent stored by a previous run; a fresh executor resumes it.
+        finish_subscriptions::register(home.path(), &parent.id, "child-1", "dest-server").unwrap();
+        let executor = CoreToolExecutor::new(core.clone())
+            .with_finish_poll_interval(std::time::Duration::from_millis(10));
+        executor.resume_finish_subscriptions();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let remaining = finish_subscriptions::load(home.path()).unwrap();
+            let timeline = format!("{:?}", core.fetch_timeline(&parent.id, 0, 100).await);
+            if remaining.is_empty() && timeline.contains("Remote subagent child-1") {
+                assert!(timeline.contains("dest-server"), "{timeline}");
+                assert!(timeline.contains("finished with status idle"), "{timeline}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finish notice not dispatched; remaining={remaining:?} timeline={timeline}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 }
