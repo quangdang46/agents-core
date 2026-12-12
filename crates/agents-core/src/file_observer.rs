@@ -9,16 +9,25 @@
 //! platforms degrade to bounded polling (5s doubling to 60s while
 //! unchanged, reset on change) instead of retaining watcher state.
 //!
+//! Git-ignore exclusions: the watcher prunes fully ignored
+//! directory roots (`workspace_git::workspace_ignored_roots`, Git
+//! owns ignore evaluation) so dependency/build trees cannot exhaust
+//! the watch cap. The exclusion set is refreshed on every observer
+//! wakeup — ignore-file edits and new-directory topology both wake
+//! the loop — and a changed set restarts the native watcher with
+//! the new pruning; events under a newly excluded root cannot
+//! publish because publishing is snapshot-change-only and ignored
+//! paths never change the snapshot.
+//!
 //! Deferred from the full contract, documented in
-//! `docs/file-observation.md`: macOS/Windows native inventory,
-//! `updateIgnore` barriers and git-ignore exclusion refresh, the
+//! `docs/file-observation.md`: macOS/Windows native inventory, the
 //! git-directory canary, health metrics, and the setup-timeout
 //! recovery ladder. `unsubscribe` is an awaited barrier here: once
 //! it resolves the task has ended and no event can be published,
 //! including when the root was renamed or removed.
 
 use crate::events::CoreEvent;
-use crate::workspace_git::{workspace_git_status_for, WorkspaceGitStatus};
+use crate::workspace_git::{workspace_git_status_for, workspace_ignored_roots, WorkspaceGitStatus};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -89,6 +98,45 @@ async fn refresh(workspace_id: &str, cwd: &str) -> Option<WorkspaceGitStatus> {
         .flatten()
 }
 
+async fn ignored_roots(cwd: &str) -> Vec<PathBuf> {
+    let cwd = cwd.to_string();
+    tokio::task::spawn_blocking(move || workspace_ignored_roots(&cwd))
+        .await
+        .unwrap_or_default()
+}
+
+/// Degraded polling after a watcher restart failure: same cadence
+/// and publish rule as the polling path in `observe_loop`.
+async fn break_to_polling(
+    workspace_id: &str,
+    cwd: &str,
+    bus: &crate::events::EventBus,
+    shutdown: &mut oneshot::Receiver<()>,
+    mut last: Option<WorkspaceGitStatus>,
+) {
+    let mut poll_gap = POLL_MIN;
+    loop {
+        tokio::select! {
+            _ = &mut *shutdown => break,
+            _ = tokio::time::sleep(poll_gap) => {}
+        }
+        let Some(status) = refresh(workspace_id, cwd).await else {
+            poll_gap = (poll_gap * 2).min(POLL_MAX);
+            continue;
+        };
+        if last.as_ref() == Some(&status) {
+            poll_gap = (poll_gap * 2).min(POLL_MAX);
+            continue;
+        }
+        poll_gap = POLL_MIN;
+        last = Some(status.clone());
+        bus.publish(CoreEvent::WorkspaceGitStatus {
+            workspace_id: workspace_id.to_string(),
+            status,
+        });
+    }
+}
+
 async fn observe_loop(
     workspace_id: String,
     cwd: String,
@@ -100,9 +148,19 @@ async fn observe_loop(
 
     // Native watcher where available; `None` means degraded polling.
     let (notify_tx, mut notify_rx) = mpsc::channel::<()>(1);
-    let stop = Arc::new(AtomicBool::new(false));
-    let watcher = if is_git {
-        start_native_watcher(PathBuf::from(&cwd), notify_tx, stop.clone())
+    let mut exclusions = if is_git {
+        ignored_roots(&cwd).await
+    } else {
+        Vec::new()
+    };
+    let mut stop = Arc::new(AtomicBool::new(false));
+    let mut watcher = if is_git {
+        start_native_watcher(
+            PathBuf::from(&cwd),
+            exclusions.clone(),
+            notify_tx.clone(),
+            stop.clone(),
+        )
     } else {
         None
     };
@@ -123,6 +181,36 @@ async fn observe_loop(
         };
         if !changed {
             break;
+        }
+        // Refresh git-ignore exclusions on wakeup (ignore-file edits
+        // and new directories both land here); a changed set restarts
+        // the native watcher so pruning matches current ignore rules.
+        if watcher.is_some() {
+            let current = ignored_roots(&cwd).await;
+            if current != exclusions {
+                exclusions = current;
+                stop.store(true, Ordering::SeqCst);
+                if let Some(old) = watcher.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = old.join();
+                    })
+                    .await;
+                }
+                stop = Arc::new(AtomicBool::new(false));
+                watcher = start_native_watcher(
+                    PathBuf::from(&cwd),
+                    exclusions.clone(),
+                    notify_tx.clone(),
+                    stop.clone(),
+                );
+                if watcher.is_none() {
+                    // Restart failed (cap/error): degrade to polling
+                    // for the rest of this subscription rather than
+                    // retaining a half-pruned watcher.
+                    break_to_polling(&workspace_id, &cwd, &bus, &mut shutdown, last).await;
+                    return;
+                }
+            }
         }
         let Some(status) = refresh(&workspace_id, &cwd).await else {
             // Root disappeared mid-flight: keep the last snapshot,
@@ -161,15 +249,17 @@ async fn observe_loop(
 #[cfg(target_os = "linux")]
 fn start_native_watcher(
     root: PathBuf,
+    exclusions: Vec<PathBuf>,
     notify: mpsc::Sender<()>,
     stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    linux::start(root, notify, stop)
+    linux::start(root, exclusions, notify, stop)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn start_native_watcher(
     _root: PathBuf,
+    _exclusions: Vec<PathBuf>,
     _notify: mpsc::Sender<()>,
     _stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -204,6 +294,15 @@ mod linux {
         /// watch descriptor -> directory path
         dirs: HashMap<i32, PathBuf>,
         root: PathBuf,
+        /// Fully git-ignored directory roots: never watched, events
+        /// below them never relevant.
+        exclusions: Vec<PathBuf>,
+    }
+
+    impl Watcher {
+        fn excluded(&self, path: &Path) -> bool {
+            self.exclusions.iter().any(|root| path.starts_with(root))
+        }
     }
 
     impl Watcher {
@@ -235,7 +334,7 @@ mod linux {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if !is_dir || pruned(&self.root, &path) {
+                if !is_dir || pruned(&self.root, &path) || self.excluded(&path) {
                     continue;
                 }
                 if !self.add_tree(&path) {
@@ -263,7 +362,10 @@ mod linux {
     /// Is this event relevant to the git snapshot? Working-tree
     /// events always are; git-metadata events go through the kernel
     /// classifier so lock files and object churn stay silent.
-    fn relevant(root: &Path, path: &Path) -> bool {
+    fn relevant(root: &Path, exclusions: &[PathBuf], path: &Path) -> bool {
+        if exclusions.iter().any(|excluded| path.starts_with(excluded)) {
+            return false;
+        }
         let Ok(rel) = path.strip_prefix(root) else {
             return true;
         };
@@ -281,6 +383,7 @@ mod linux {
 
     pub fn start(
         root: PathBuf,
+        exclusions: Vec<PathBuf>,
         notify: mpsc::Sender<()>,
         stop: Arc<AtomicBool>,
     ) -> Option<std::thread::JoinHandle<()>> {
@@ -292,6 +395,7 @@ mod linux {
             fd,
             dirs: HashMap::new(),
             root: root.clone(),
+            exclusions,
         };
         if !watcher.add_tree(&root) {
             unsafe { libc::close(fd) };
@@ -351,10 +455,11 @@ mod linux {
                         if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
                             && mask & libc::IN_ISDIR != 0
                             && !pruned(&watcher.root, &path)
+                            && !watcher.excluded(&path)
                         {
                             let _ = watcher.add_tree(&path);
                         }
-                        if relevant(&watcher.root, &path) {
+                        if relevant(&watcher.root, &watcher.exclusions, &path) {
                             pending_since = Some(Instant::now());
                         }
                     }
@@ -433,6 +538,53 @@ mod tests {
         std::fs::write(dir.path().join("tracked.txt"), "three\n").unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(rx.try_recv().is_err(), "no event after unsubscribe");
+    }
+
+    #[tokio::test]
+    async fn observer_ignores_git_ignored_trees_and_refreshes_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "x").unwrap();
+        git(dir.path(), &["add", ".gitignore", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let observation = observe_workspace("ws-ignore".into(), cwd, bus);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err(), "baseline must not publish");
+
+        // Writes inside the ignored tree publish nothing.
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "y").unwrap();
+        std::fs::write(dir.path().join("node_modules/new-file.js"), "z").unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(rx.try_recv().is_err(), "ignored tree must stay silent");
+
+        // A newly ignored directory created after subscribe is pruned
+        // on the exclusion refresh its creation triggers.
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\nbuild/\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1, ".gitignore edit publishes");
+        std::fs::create_dir_all(dir.path().join("build/out")).unwrap();
+        std::fs::write(dir.path().join("build/out/app.js"), "x").unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // build/ is ignored; only the still-uncommitted .gitignore
+        // change is in the snapshot, already published above.
+        assert!(
+            rx.try_recv().is_err(),
+            "newly ignored tree must stay silent"
+        );
+
+        // Tracked changes still publish after exclusion refreshes.
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 2);
+
+        observation.unsubscribe().await;
     }
 
     #[tokio::test]

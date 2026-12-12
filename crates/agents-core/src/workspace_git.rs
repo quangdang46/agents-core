@@ -5,7 +5,7 @@
 
 use crate::error::{AgentsError, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Git snapshot for one workspace directory. Field names are the wire
 /// shape (`workspace.git.status` RPC, MCP `workspace_status` tool).
@@ -41,6 +41,59 @@ fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
     } else {
         None
     }
+}
+
+fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut command = std::process::Command::new("git");
+    command.args(args).current_dir(cwd);
+    if let Some(env) = agents_kernel_checkout::checkout_git_utils::read_only_git_env().as_object() {
+        for (key, value) in env {
+            if let Some(value) = value.as_str() {
+                command.env(key, value);
+            }
+        }
+    }
+    let output = command.output().ok()?;
+    if output.status.success() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+/// Absolute roots of fully git-ignored directories under `cwd`
+/// (`node_modules/`, `target/`, …), for the file observer's
+/// exclusion set. Git owns ignore evaluation
+/// (`docs/file-observation.md`): `--directory` collapses a directory
+/// only when everything in it is ignored, so a directory containing
+/// tracked files is never excluded wholesale and tracked files stay
+/// observable. Non-git or missing directories yield no exclusions.
+pub fn workspace_ignored_roots(cwd: &str) -> Vec<PathBuf> {
+    if !Path::new(cwd).is_dir() {
+        return Vec::new();
+    }
+    let Some(raw) = git_output_bytes(
+        cwd,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let root = Path::new(cwd);
+    let mut roots: Vec<PathBuf> = raw
+        .split(|b| *b == 0)
+        .filter(|entry| entry.ends_with(b"/"))
+        .map(|entry| root.join(String::from_utf8_lossy(&entry[..entry.len() - 1]).into_owned()))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// Read the git status snapshot for `cwd`. A non-git directory reports
@@ -125,6 +178,33 @@ mod tests {
         assert_eq!(status.modified_files, 1);
         assert_eq!(status.untracked_files, 1);
         assert!(!status.clean);
+    }
+
+    #[test]
+    fn ignored_roots_collapse_only_fully_ignored_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        assert!(workspace_ignored_roots(&cwd).is_empty(), "non-git dir");
+
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n*.log\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "x").unwrap();
+        // A tracked file inside an ignored-pattern directory keeps the
+        // directory observable: it must not collapse into an exclusion.
+        std::fs::create_dir_all(dir.path().join("mixed")).unwrap();
+        std::fs::write(dir.path().join("mixed/.gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(dir.path().join("mixed/tracked.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join("mixed/scratch.tmp"), "x").unwrap();
+        std::fs::write(dir.path().join("debug.log"), "x").unwrap();
+        git(
+            dir.path(),
+            &["add", ".gitignore", "mixed/.gitignore", "mixed/tracked.txt"],
+        );
+        git(dir.path(), &["commit", "-m", "init"]);
+
+        let roots = workspace_ignored_roots(&cwd);
+        assert_eq!(roots, vec![dir.path().join("node_modules")]);
     }
 
     #[test]

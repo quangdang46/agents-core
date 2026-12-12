@@ -76,6 +76,6 @@ pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
-pub use workspace_git::{workspace_git_status, WorkspaceGitStatus};
+pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 
 pub use hosts::{load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView};
