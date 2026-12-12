@@ -234,9 +234,18 @@ fn valid_repo_part(part: &str) -> bool {
 /// Targets are deduplicated in order; repo parts are validated
 /// before interpolation so no query injection is possible.
 pub fn build_poll_query(targets: &[PollTarget]) -> crate::Result<(String, Vec<PollTarget>)> {
+    // Cap the raw input before dedup: targets arrive in a caller
+    // message, and dedup must not be quadratic in its size.
+    if targets.len() > MAX_POLL_TARGETS * 4 {
+        return Err(crate::AgentsError::Other(format!(
+            "poll wave has {} targets, cap is {MAX_POLL_TARGETS}",
+            targets.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut deduped: Vec<PollTarget> = Vec::new();
     for target in targets {
-        if !deduped.contains(target) {
+        if seen.insert(target.clone()) {
             deduped.push(target.clone());
         }
     }
