@@ -1,0 +1,964 @@
+//! Integration tests for the WebSocket daemon: real TCP listener on an
+//! ephemeral port, real WebSocket client, mock provider.
+//!
+//! Auth is required by default (issue #8): tests authenticate with the
+//! local-credential file from the temp home unless they exercise a
+//! specific admission path. All secrets here are test-only, in temp dirs.
+
+use agents_core::{AgentsCore, CoreConfig};
+use agents_daemon::auth::AuthManager;
+use agents_daemon::{Daemon, DaemonConfig};
+use agents_providers::MockClient;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+struct Client {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl Client {
+    async fn connect(url: &str) -> Self {
+        let (ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect to daemon");
+        Client { ws }
+    }
+
+    async fn connect_with_headers(url: &str, headers: &[(&str, String)]) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().expect("client request");
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
+                    name.as_bytes(),
+                )
+                .unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect to daemon with headers");
+        Client { ws }
+    }
+
+    async fn send(&mut self, value: Value) {
+        let text = serde_json::to_string(&value).unwrap();
+        self.ws
+            .send(Message::Text(text.into()))
+            .await
+            .expect("send frame");
+    }
+
+    /// Next frame as JSON; close frames become
+    /// `{"type":"__close","code":N}`.
+    async fn next(&mut self) -> Value {
+        let msg = tokio::time::timeout(TIMEOUT, self.ws.next())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("stream ended")
+            .expect("frame error");
+        match msg {
+            Message::Text(text) => serde_json::from_str(&text).expect("valid JSON frame"),
+            Message::Close(Some(frame)) => {
+                json!({ "type": "__close", "code": u16::from(frame.code) })
+            }
+            Message::Close(None) => json!({ "type": "__close", "code": Value::Null }),
+            other => panic!("expected text/close frame, got {other:?}"),
+        }
+    }
+
+    /// Read frames until one with the given `type` arrives.
+    async fn next_of_type(&mut self, msg_type: &str) -> Value {
+        loop {
+            let v = self.next().await;
+            if v.get("type").and_then(|t| t.as_str()) == Some(msg_type) {
+                return v;
+            }
+        }
+    }
+
+    async fn expect_close(&mut self, code: u16) {
+        let frame = self.next().await;
+        assert_eq!(frame["type"], "__close", "expected close, got {frame}");
+        assert_eq!(frame["code"], code, "close code in {frame}");
+    }
+
+    async fn close(&mut self) {
+        let _ = self.ws.send(Message::Close(None)).await;
+        let _ = self.ws.close(None).await;
+    }
+}
+
+struct TestDaemon {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    home: tempfile::TempDir,
+    serve: JoinHandle<()>,
+}
+
+async fn start_daemon() -> TestDaemon {
+    start_daemon_with(|_| {}).await
+}
+
+async fn start_daemon_with(configure: impl FnOnce(&mut DaemonConfig)) -> TestDaemon {
+    let home = tempfile::tempdir().expect("temp home");
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let mut config = DaemonConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        server_id: "test-server".to_string(),
+        ..Default::default()
+    };
+    configure(&mut config);
+    let daemon = Daemon::new(core, config);
+    let listener = daemon.bind().await.expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("bound addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    TestDaemon {
+        url: format!("ws://{addr}"),
+        shutdown: shutdown_tx,
+        home,
+        serve,
+    }
+}
+
+fn local_credential(home: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(home.path().join("local-credential"))
+        .expect("local-credential file")
+        .trim()
+        .to_string()
+}
+
+/// Hello with the local credential; returns the server_info payload.
+async fn hello_local(client: &mut Client, home: &tempfile::TempDir) -> Value {
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "test-client",
+            "clientType": "cli",
+            "protocolVersion": 1,
+            "auth": { "kind": "localCredential", "token": local_credential(home) },
+        }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(resp["type"], "session", "hello response: {resp}");
+    assert_eq!(resp["message"]["payload"]["status"], "server_info");
+    resp["message"]["payload"].clone()
+}
+
+/// Pair a new principal through the owner client; returns its token.
+async fn pair_via_rpc(
+    owner: &mut Client,
+    url: &str,
+    permissions: Value,
+) -> (String, String, String) {
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-pair-create",
+            "permissions": permissions,
+        }))
+        .await;
+    let created = owner
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    let code = created["payload"]["code"]
+        .as_str()
+        .expect("code")
+        .to_string();
+
+    let mut guest = Client::connect(url).await;
+    guest
+        .send(json!({
+            "type": "daemon.auth.pairing.redeem.request",
+            "requestId": "r-redeem",
+            "code": code,
+        }))
+        .await;
+    let redeemed = guest
+        .next_of_type("daemon.auth.pairing.redeem.response")
+        .await;
+    let token = redeemed["payload"]["credential"]["token"]
+        .as_str()
+        .expect("credential token")
+        .to_string();
+    let principal_id = redeemed["payload"]["principalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let credential_id = redeemed["payload"]["credentialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    guest.close().await;
+    (token, principal_id, credential_id)
+}
+
+async fn hello_credential(client: &mut Client, token: &str) -> Value {
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "paired-client",
+            "auth": { "kind": "credential", "token": token },
+        }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(
+        resp["message"]["payload"]["status"], "server_info",
+        "{resp}"
+    );
+    resp["message"]["payload"].clone()
+}
+
+#[tokio::test]
+async fn hello_returns_server_info_and_list_is_empty() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    let payload = hello_local(&mut client, &daemon.home).await;
+    assert_eq!(payload["serverId"], "test-server");
+    assert_eq!(payload["protocolVersion"], 1);
+    assert_eq!(payload["features"]["daemonPairing"], true);
+    assert_eq!(payload["features"]["daemonCredentials"], true);
+    assert_eq!(payload["features"]["daemonPasswordManagement"], true);
+    assert_eq!(payload["passwordConfigured"], false);
+    assert_eq!(payload["passwordManagedByEnv"], false);
+    assert_eq!(payload["localCredentialAuth"], true);
+    let permissions = payload["permissions"].as_array().unwrap();
+    assert!(permissions.iter().any(|p| p == "access.manage"));
+
+    client
+        .send(json!({ "type": "server.info.request", "requestId": "r-info" }))
+        .await;
+    let info = client.next_of_type("server.info.response").await;
+    assert_eq!(info["payload"]["requestId"], "r-info");
+    assert_eq!(info["payload"]["status"], "server_info");
+
+    client
+        .send(json!({ "type": "agent.list.request", "requestId": "r-list" }))
+        .await;
+    let list = client.next_of_type("agent.list.response").await;
+    assert_eq!(list["payload"]["requestId"], "r-list");
+    assert_eq!(list["payload"]["agents"], json!([]));
+
+    // Unknown RPC -> rpc_error, connection stays alive.
+    client
+        .send(json!({ "type": "bogus.thing.request", "requestId": "r-bad" }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "unknown_rpc");
+    assert_eq!(err["requestId"], "r-bad");
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn create_run_stream_and_logs_with_mock_provider() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "r-create",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+            "title": "integration agent",
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    assert_eq!(created["payload"]["agent"]["status"], "initializing");
+
+    client
+        .send(json!({
+            "type": "agent.subscribe.request",
+            "requestId": "r-sub",
+            "agentId": agent_id,
+        }))
+        .await;
+    let sub = client.next_of_type("agent.subscribe.response").await;
+    assert_eq!(sub["payload"]["subscribed"], true);
+
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "r-run",
+            "agentId": agent_id,
+            "prompt": "hello world",
+        }))
+        .await;
+    let mut saw_stream = false;
+    let mut run_resp = None;
+    for _ in 0..50 {
+        let v = client.next().await;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("agent.stream.update") => {
+                assert_eq!(v["payload"]["agentId"], agent_id);
+                saw_stream = true;
+            }
+            Some("agent.run.response") => {
+                run_resp = Some(v);
+                break;
+            }
+            Some("agent.update") => {}
+            other => panic!("unexpected frame: {other:?} in {v}"),
+        }
+    }
+    assert!(saw_stream, "expected at least one agent.stream.update");
+    let run_resp = run_resp.expect("agent.run.response");
+    assert_eq!(run_resp["payload"]["requestId"], "r-run");
+    assert!(
+        run_resp["payload"]["finalText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hello world"),
+        "mock echoes the prompt: {}",
+        run_resp["payload"]
+    );
+
+    client
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "r-logs",
+            "agentId": agent_id,
+        }))
+        .await;
+    let logs = client.next_of_type("agent.logs.response").await;
+    let items = logs["payload"]["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "timeline has the turn");
+    assert!(items.iter().any(|i| i.to_string().contains("hello world")));
+
+    client
+        .send(json!({
+            "type": "agent.stop.request",
+            "requestId": "r-stop",
+            "agentId": agent_id,
+        }))
+        .await;
+    let stopped = client.next_of_type("agent.stop.response").await;
+    assert_eq!(stopped["payload"]["interrupted"], false);
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn ping_and_rpc_before_hello_close_4002() {
+    let daemon = start_daemon().await;
+
+    // Ping is not exempt pre-admission.
+    let mut client = Client::connect(&daemon.url).await;
+    client.send(json!({ "type": "ping" })).await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "unauthorized");
+    client.expect_close(4002).await;
+
+    // Same for an RPC, wrapped or not.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "session",
+            "message": { "type": "agent.list.request", "requestId": "r-wrapped" },
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "unauthorized");
+    client.expect_close(4002).await;
+
+    // After admission, ping/pong and the session envelope work.
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    client.send(json!({ "type": "ping" })).await;
+    let pong = client.next_of_type("pong").await;
+    assert_eq!(pong["type"], "pong");
+    client
+        .send(json!({
+            "type": "session",
+            "message": { "type": "agent.list.request", "requestId": "r-wrapped" },
+        }))
+        .await;
+    let list = client.next_of_type("agent.list.response").await;
+    assert_eq!(list["payload"]["agents"], json!([]));
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn unauthenticated_hello_rejected_no_session_data() {
+    let daemon = start_daemon().await;
+
+    // No auth, no capability: close 4401 only, no server_info.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({ "type": "hello", "clientId": "anon" }))
+        .await;
+    client.expect_close(4401).await;
+
+    // Evolvable capability: full hello.rejected.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "anon",
+            "capabilities": ["evolvable_hello_rejection"],
+        }))
+        .await;
+    let rejected = client.next_of_type("hello.rejected").await;
+    assert_eq!(rejected["reason"], "credential_required");
+    let accepts = rejected["accepts"].as_array().unwrap();
+    assert!(accepts.iter().any(|a| a == "localCredential"));
+    assert!(accepts.iter().any(|a| a == "credential"));
+    assert!(!accepts.iter().any(|a| a == "password"));
+    client.expect_close(4401).await;
+
+    // Wrong local credential with legacy capability: downgraded frame
+    // (no password configured -> incompatible_protocol, empty accepts).
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "capabilities": ["hello_rejection"],
+            "auth": { "kind": "localCredential", "token": "wrong-token" },
+        }))
+        .await;
+    let rejected = client.next_of_type("hello.rejected").await;
+    assert_eq!(rejected["reason"], "incompatible_protocol");
+    assert_eq!(rejected["accepts"], json!([]));
+    assert!(rejected.get("message").is_none());
+    client.expect_close(4401).await;
+
+    // Unknown auth kind is an invalid hello.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({ "type": "hello", "auth": { "kind": "pairing", "code": "x" } }))
+        .await;
+    client.expect_close(4002).await;
+
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn password_hello_and_backoff() {
+    let daemon = start_daemon_with(|config| {
+        config.password = Some("test-password-123".to_string());
+    })
+    .await;
+
+    // No auth: password_required, accepts includes password.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "capabilities": { "evolvable_hello_rejection": true },
+        }))
+        .await;
+    let rejected = client.next_of_type("hello.rejected").await;
+    assert_eq!(rejected["reason"], "password_required");
+    assert!(rejected["accepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "password"));
+    client.expect_close(4401).await;
+
+    // Wrong password: incorrect_password. Three free failures, then the
+    // next attempt is delayed by backoff (>= ~500ms).
+    for attempt in 0..3 {
+        let mut client = Client::connect(&daemon.url).await;
+        client
+            .send(json!({
+                "type": "hello",
+                "capabilities": ["evolvable_hello_rejection"],
+                "auth": { "kind": "password", "password": "wrong" },
+            }))
+            .await;
+        let rejected = client.next_of_type("hello.rejected").await;
+        assert_eq!(
+            rejected["reason"], "incorrect_password",
+            "attempt {attempt}"
+        );
+        client.expect_close(4401).await;
+    }
+    let started = Instant::now();
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "password", "password": "test-password-123" },
+        }))
+        .await;
+    let resp = client.next().await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "backoff delay applied: {:?}",
+        started.elapsed()
+    );
+    let payload = &resp["message"]["payload"];
+    assert_eq!(payload["status"], "server_info");
+    assert_eq!(payload["passwordConfigured"], true);
+    assert_eq!(payload["passwordManagedByEnv"], true);
+    assert_eq!(payload["localCredentialAuth"], false);
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn pairing_issues_working_credential_and_enforces_permissions() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    let (token, principal_id, _credential_id) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+
+    let mut viewer = Client::connect(&daemon.url).await;
+    let payload = hello_credential(&mut viewer, &token).await;
+    assert_eq!(payload["principalId"], principal_id);
+    assert_eq!(
+        payload["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+
+    // Viewer can list and ping...
+    viewer
+        .send(json!({ "type": "agent.list.request", "requestId": "r1" }))
+        .await;
+    viewer.next_of_type("agent.list.response").await;
+    viewer.send(json!({ "type": "ping" })).await;
+    viewer.next_of_type("pong").await;
+
+    // ...but cannot run agents or create pairings.
+    viewer
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "r2",
+            "agentId": "whatever",
+            "prompt": "hi",
+        }))
+        .await;
+    let err = viewer.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+    viewer
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r3",
+        }))
+        .await;
+    let err = viewer.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+    viewer
+        .send(json!({
+            "type": "daemon.auth.principal.list.request",
+            "requestId": "r4",
+        }))
+        .await;
+    let err = viewer.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+
+    // Principal list for the owner shows the principal, no hashes.
+    owner
+        .send(json!({
+            "type": "daemon.auth.principal.list.request",
+            "requestId": "r5",
+        }))
+        .await;
+    let list = owner
+        .next_of_type("daemon.auth.principal.list.response")
+        .await;
+    let principals = list["payload"]["principals"].as_array().unwrap();
+    assert_eq!(principals.len(), 1);
+    assert_eq!(principals[0]["id"], principal_id);
+    assert!(!list.to_string().contains("tokenHash"));
+    assert!(!list.to_string().contains("codeHash"));
+
+    viewer.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn pairing_code_single_use_expiry_and_subset() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    // Create + redeem once, then reuse fails.
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-create",
+            "permissions": ["workspace.read"],
+        }))
+        .await;
+    let created = owner
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    let code = created["payload"]["code"].as_str().unwrap().to_string();
+    for attempt in 0..2 {
+        let mut guest = Client::connect(&daemon.url).await;
+        guest
+            .send(json!({
+                "type": "daemon.auth.pairing.redeem.request",
+                "requestId": "r-redeem",
+                "code": code,
+            }))
+            .await;
+        if attempt == 0 {
+            guest
+                .next_of_type("daemon.auth.pairing.redeem.response")
+                .await;
+        } else {
+            let err = guest.next_of_type("rpc_error").await;
+            assert_eq!(err["error"]["code"], "invitation_used");
+        }
+        guest.close().await;
+    }
+
+    // Expired invitation (created directly in the store, as the CLI
+    // would while the daemon runs — also proves reload-from-disk).
+    let auth = AuthManager::new(daemon.home.path().to_path_buf(), None);
+    let expired = auth
+        .create_invitation(&agents_daemon::auth::owner_permissions(), None, -1, None)
+        .unwrap();
+    let mut guest = Client::connect(&daemon.url).await;
+    guest
+        .send(json!({
+            "type": "daemon.auth.pairing.redeem.request",
+            "requestId": "r-expired",
+            "code": expired.code,
+        }))
+        .await;
+    let err = guest.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invitation_expired");
+    guest.close().await;
+
+    // Issuer cannot grant beyond its own authority: attenuate the owner
+    // session to access.manage only, then try to grant workspace.write.
+    let mut attenuated = Client::connect(&daemon.url).await;
+    attenuated
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "localCredential", "token": local_credential(&daemon.home) },
+            "sessionPermissions": ["access.manage"],
+        }))
+        .await;
+    attenuated.next().await;
+    attenuated
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-widen",
+            "permissions": ["workspace.write"],
+        }))
+        .await;
+    let err = attenuated.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+
+    attenuated.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn revoked_credential_evicts_and_is_rejected() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let (token, _principal_id, credential_id) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+
+    let mut paired = Client::connect(&daemon.url).await;
+    hello_credential(&mut paired, &token).await;
+
+    owner
+        .send(json!({
+            "type": "daemon.auth.credential.revoke.request",
+            "requestId": "r-revoke",
+            "credentialId": credential_id,
+        }))
+        .await;
+    let revoked = owner
+        .next_of_type("daemon.auth.credential.revoke.response")
+        .await;
+    assert_eq!(revoked["payload"]["revoked"], true);
+
+    // Live session evicted.
+    paired.expect_close(4401).await;
+
+    // And the credential no longer admits.
+    let mut retry = Client::connect(&daemon.url).await;
+    retry
+        .send(json!({
+            "type": "hello",
+            "capabilities": ["evolvable_hello_rejection"],
+            "auth": { "kind": "credential", "token": token },
+        }))
+        .await;
+    let rejected = retry.next_of_type("hello.rejected").await;
+    assert_eq!(rejected["reason"], "invalid_credential");
+    retry.expect_close(4401).await;
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn session_permissions_attenuate_never_widen() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "localCredential", "token": local_credential(&daemon.home) },
+            "sessionPermissions": ["daemon.read", "workspace.read"],
+        }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(
+        resp["message"]["payload"]["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+    client
+        .send(json!({ "type": "agent.list.request", "requestId": "r1" }))
+        .await;
+    client.next_of_type("agent.list.response").await;
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "r2",
+            "provider": "mock",
+            "cwd": ".",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied");
+    client.close().await;
+
+    // Invalid permission strings reject the hello (4002), never dropped.
+    let mut client = Client::connect(&daemon.url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "localCredential", "token": local_credential(&daemon.home) },
+            "sessionPermissions": ["bogus.perm"],
+        }))
+        .await;
+    client.expect_close(4002).await;
+
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn password_set_evicts_others_and_remove_broadcasts() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let (token, _, _) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+    let mut viewer = Client::connect(&daemon.url).await;
+    hello_credential(&mut viewer, &token).await;
+
+    // Set a password: other sessions evicted, TS response shape.
+    owner
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-set",
+            "password": "new-test-password",
+        }))
+        .await;
+    let resp = owner
+        .next_of_type("daemon.auth.password.set.response")
+        .await;
+    assert_eq!(resp["payload"]["requestId"], "r-set");
+    assert_eq!(resp["payload"]["passwordConfigured"], true);
+    assert_eq!(resp["payload"]["disconnectedSessionCount"], 1);
+    viewer.expect_close(4401).await;
+
+    // Password hello now works (bcrypt verify).
+    let mut by_password = Client::connect(&daemon.url).await;
+    by_password
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "password", "password": "new-test-password" },
+        }))
+        .await;
+    let resp = by_password.next().await;
+    assert_eq!(resp["message"]["payload"]["passwordConfigured"], true);
+    assert_eq!(resp["message"]["payload"]["passwordManagedByEnv"], false);
+
+    // Changing without currentPassword from a password session refuses.
+    by_password
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-set2",
+            "password": "another-password",
+        }))
+        .await;
+    let err = by_password.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "current_password_required");
+    by_password
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-set3",
+            "password": "another-password",
+            "currentPassword": "wrong",
+        }))
+        .await;
+    let err = by_password.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "incorrect_password");
+    by_password.close().await;
+
+    // Remove from the local-credential session: broadcast server_info,
+    // nobody disconnected.
+    owner
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-remove",
+            "password": null,
+        }))
+        .await;
+    let mut saw_broadcast = false;
+    loop {
+        let frame = owner.next().await;
+        match frame["type"].as_str() {
+            Some("session") => {
+                assert_eq!(
+                    frame["message"]["payload"]["passwordConfigured"], false,
+                    "broadcast server_info: {frame}"
+                );
+                saw_broadcast = true;
+            }
+            Some("daemon.auth.password.set.response") => {
+                assert_eq!(frame["payload"]["passwordConfigured"], false);
+                assert_eq!(frame["payload"]["disconnectedSessionCount"], 0);
+                break;
+            }
+            other => panic!("unexpected frame {other:?}: {frame}"),
+        }
+    }
+    assert!(saw_broadcast, "fresh server_info broadcast on remove");
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn bearer_header_and_subprotocol_admit() {
+    let daemon = start_daemon().await;
+    let token = local_credential(&daemon.home);
+
+    // Authorization: Bearer <local credential>, hello without auth.
+    let mut client =
+        Client::connect_with_headers(&daemon.url, &[("authorization", format!("Bearer {token}"))])
+            .await;
+    client
+        .send(json!({ "type": "hello", "clientId": "bearer" }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(resp["message"]["payload"]["status"], "server_info");
+    assert_eq!(resp["message"]["payload"]["localCredentialAuth"], true);
+    client.close().await;
+
+    // paseo.bearer.<token> subprotocol.
+    let mut client = Client::connect_with_headers(
+        &daemon.url,
+        &[("sec-websocket-protocol", format!("paseo.bearer.{token}"))],
+    )
+    .await;
+    client
+        .send(json!({ "type": "hello", "clientId": "bearer2" }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(resp["message"]["payload"]["status"], "server_info");
+    client.close().await;
+
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn non_loopback_bind_policy() {
+    async fn try_bind(configure: impl FnOnce(&mut DaemonConfig)) -> std::io::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut config = DaemonConfig {
+            host: "0.0.0.0".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        configure(&mut config);
+        let daemon = Daemon::new(core, config);
+        daemon.bind().await.map(|_| ())
+    }
+
+    // Auth disabled + non-loopback: refused.
+    assert!(try_bind(|c| c.auth_required = false).await.is_err());
+    // Auth enabled but nothing a remote client could authenticate with.
+    assert!(try_bind(|_| {}).await.is_err());
+    // Password configured: allowed.
+    assert!(try_bind(|c| c.password = Some("test-password".into()))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn local_credential_file_mode_and_removed_on_shutdown() {
+    let daemon = start_daemon().await;
+    let path = daemon.home.path().join("local-credential");
+    assert!(path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+    assert!(!path.exists(), "local-credential removed on shutdown");
+}
+
+#[tokio::test]
+async fn unsafe_disable_auth_admits_owner_on_loopback() {
+    let daemon = start_daemon_with(|config| config.auth_required = false).await;
+    let mut client = Client::connect(&daemon.url).await;
+    // No hello needed in the unsafe legacy mode.
+    client
+        .send(json!({ "type": "agent.list.request", "requestId": "r1" }))
+        .await;
+    let list = client.next_of_type("agent.list.response").await;
+    assert_eq!(list["payload"]["agents"], json!([]));
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}

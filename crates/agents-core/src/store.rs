@@ -1,0 +1,531 @@
+//! SQLite timeline + queue wiring (feature `sqlite`).
+//!
+//! The default durable backend is SQLite (`$HOME/paseo.db`, the same file
+//! the TS daemon uses — see `docs/data-model.md`), provided by the
+//! `agents-store` crate, which adapts the contract-tested kernel backends
+//! in `crates/paseo-core-protocol`. Homes that already have JSONL
+//! timelines (`$HOME/timeline/*.jsonl`) get them imported once, when
+//! `paseo.db` is first created.
+//!
+//! What this module does — and does not do:
+//!
+//! * It opens the database, runs the one-time JSONL migration, and converts
+//!   between `agents-core` types (`TimelineItem`, `QueuedMessage`) and the
+//!   store's JSON-row types. The `SqliteTimeline` adapter below is the
+//!   orchestrator's write path: raw stream entries go through it, and the
+//!   kernel folds assistant continuations and tool-call updates on append
+//!   — exactly once. Never pass an already-folded projection row to
+//!   `SqliteTimeline::append_item`: the kernel would fold the folded text
+//!   again (see `crate::orchestrator::append_timeline_item`).
+//! * It does **not** own the JSONL fallback: the orchestrator writes to
+//!   the JSONL store (`crate::timeline::TimelineStore`) only while
+//!   `paseo.db` cannot be opened for a process. Rows written there are not
+//!   auto-migrated later — migration runs only when `paseo.db` is first
+//!   created — so a failed SQLite open is visible as a missing database,
+//!   not silent divergence; import them explicitly with
+//!   [`migrate_home_to_sqlite`].
+//! * The `AgentsCore::start` hook is deliberately non-fatal: if SQLite
+//!   cannot be opened, startup continues on JSONL and the migration can
+//!   be retried later via [`ensure_sqlite_store`].
+
+use std::path::{Path, PathBuf};
+
+use agents_store::migrate::agents_core_item_to_kernel_item;
+use agents_store::{
+    EnqueueStoreInput, MigrationReport, PersistedQueuedMessage, QueuedMessageState,
+    QueuedMessageUrgency, SqliteStore, TimelineEntry, TimelineError, TimelineHead, TimelineSeed,
+};
+use serde_json::{json, Value};
+
+use crate::error::{AgentsError, Result};
+use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, QueuedMessage};
+use crate::timeline::TimelineItem;
+
+pub use agents_store::MessageQueueStore as SqliteMessageQueueStore;
+pub use agents_store::TimelineStore as SqliteTimelineStore;
+
+/// `$HOME/paseo.db`.
+pub fn paseo_db_path(home: &Path) -> PathBuf {
+    agents_store::paseo_db_path(home)
+}
+
+fn store_error(error: agents_store::StoreError) -> AgentsError {
+    AgentsError::storage(error.to_string())
+}
+
+fn is_unknown_timeline(error: &agents_store::StoreError) -> bool {
+    matches!(
+        error,
+        agents_store::StoreError::Timeline(TimelineError::UnknownTimeline(_))
+    )
+}
+
+/// Open the home's `paseo.db` (creating it, with both modules' schemas,
+/// when missing). Does not migrate JSONL — see [`ensure_sqlite_store`].
+pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
+    SqliteStore::open(&paseo_db_path(home)).map_err(store_error)
+}
+
+/// What [`ensure_sqlite_store`] did.
+pub struct EnsuredStore {
+    pub store: SqliteStore,
+    /// True when `paseo.db` did not exist before this call.
+    pub created: bool,
+    /// JSONL migration reports. Non-empty only when `created` and
+    /// `$HOME/timeline/*.jsonl` files existed.
+    pub migrated: Vec<MigrationReport>,
+}
+
+/// Open the home's `paseo.db`; when the file is newly created, import any
+/// existing `$HOME/timeline/*.jsonl` files into it, preserving sequence.
+/// Re-running against an existing database migrates nothing (re-migration
+/// is available via [`migrate_home_to_sqlite`]).
+pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
+    let db_path = paseo_db_path(home);
+    let created = !db_path.exists();
+    let store = SqliteStore::open(&db_path).map_err(store_error)?;
+    let migrated = if created {
+        agents_store::migrate::migrate_jsonl_timeline_dir(home, &store).map_err(store_error)?
+    } else {
+        Vec::new()
+    };
+    Ok(EnsuredStore {
+        store,
+        created,
+        migrated,
+    })
+}
+
+/// Re-import every `$HOME/timeline/*.jsonl` file into the store,
+/// replacing each agent's SQLite timeline scope with the file's rows.
+/// Idempotent: running it twice yields the same scopes.
+pub fn migrate_home_to_sqlite(home: &Path, store: &SqliteStore) -> Result<Vec<MigrationReport>> {
+    agents_store::migrate::migrate_jsonl_timeline_dir(home, store).map_err(store_error)
+}
+
+/// Convert a `TimelineItem` to a kernel append entry (opaque JSON item +
+/// turn/timestamp metadata). The item JSON keeps its snake_case fields
+/// and gains the kernel's camelCase aliases (`clientMessageId`,
+/// `messageId`, `callId`).
+pub fn timeline_item_to_entry(item: &TimelineItem) -> Result<TimelineEntry> {
+    let value = serde_json::to_value(item)?;
+    let timestamp = value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let turn_id = value
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(TimelineEntry {
+        item: agents_core_item_to_kernel_item(&value),
+        provider: None,
+        timestamp,
+        turn_id,
+        provider_message_id: None,
+        provider_prompt_text: None,
+        rejected: false,
+        turn_metrics: None,
+    })
+}
+
+/// Convert a kernel timeline row back to a `TimelineItem`. Accepts both
+/// projected rows (`seqStart`/`seqEnd`/`timestamp`/`turnId`/`item`) and
+/// append source rows (`seq`/`timestamp`/`turnId`/`item`).
+///
+/// The kernel's fold rebuilds merged items from scratch with camelCase
+/// ids only (`merge_assistant_entries`: a folded assistant row carries
+/// `messageId`, not `message_id`), so the snake_case ids are restored
+/// here — the reverse of `agents_core_item_to_kernel_item` — before
+/// deserializing.
+pub fn timeline_row_to_item(row: &Value) -> Result<TimelineItem> {
+    let mut item = row
+        .get("item")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| AgentsError::storage("timeline row has no item object"))?;
+    if !item.contains_key("message_id") {
+        if let Some(id) = item
+            .get("messageId")
+            .or_else(|| item.get("clientMessageId"))
+            .cloned()
+        {
+            item.insert("message_id".into(), id);
+        }
+    }
+    if !item.contains_key("call_id") {
+        if let Some(id) = item.get("callId").cloned() {
+            item.insert("call_id".into(), id);
+        }
+    }
+    let seq = row
+        .get("seqStart")
+        .or_else(|| row.get("seq"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    item.insert("seq".into(), seq);
+    if let Some(timestamp) = row.get("timestamp") {
+        item.insert("timestamp".into(), timestamp.clone());
+    }
+    if let Some(turn_id) = row.get("turnId") {
+        item.insert("turnId".into(), turn_id.clone());
+    }
+    serde_json::from_value(Value::Object(item)).map_err(AgentsError::from)
+}
+
+/// Fingerprint for queue duplicate detection: the kernel compares
+/// fingerprints, so it must cover id + text — the same rule as the
+/// in-memory queue (same id + same text is an idempotent retry, same id
+/// with different text conflicts).
+fn queue_fingerprint(message: &QueuedMessage) -> String {
+    serde_json::to_string(&(message.message_id.clone(), message.text.clone()))
+        .unwrap_or_else(|_| message.message_id.clone())
+}
+
+/// Convert an in-memory queued message to a kernel enqueue input.
+/// `enqueued_at` is an RFC 3339 timestamp (the in-memory queue does not
+/// store one, so callers stamp `Utc::now()`).
+pub fn queued_message_to_enqueue_input(
+    message: &QueuedMessage,
+    recipient_id: &str,
+    enqueued_at: &str,
+) -> EnqueueStoreInput {
+    let urgency = match message.behavior {
+        ActiveTurnBehavior::Steer => Some(QueuedMessageUrgency::Steer),
+        ActiveTurnBehavior::Interrupt => Some(QueuedMessageUrgency::Interrupt),
+        ActiveTurnBehavior::Queue => None,
+    };
+    EnqueueStoreInput {
+        id: message.message_id.clone(),
+        recipient_id: recipient_id.to_string(),
+        enqueued_at: enqueued_at.to_string(),
+        text: message.text.clone(),
+        attachments: json!([]),
+        source: Some(json!({
+            "sender": serde_json::to_value(message.sender).unwrap_or(Value::Null),
+            "behavior": serde_json::to_value(message.behavior).unwrap_or(Value::Null),
+        })),
+        session_mode: None,
+        provider_switch: message
+            .provider_switch
+            .as_ref()
+            .map(|target| Value::String(target.clone())),
+        unarchive: false,
+        clear_pending_permissions: false,
+        urgency,
+        held: false,
+        fingerprint: Some(queue_fingerprint(message)),
+        insert_before_id: None,
+    }
+}
+
+/// Convert a persisted queued message back to the in-memory shape.
+pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMessage> {
+    let source = message.source.clone().unwrap_or(Value::Null);
+    let sender = source
+        .get("sender")
+        .and_then(Value::as_str)
+        .unwrap_or("human");
+    let sender = match sender {
+        "agent" => MessageSenderKind::Agent,
+        "system" => MessageSenderKind::System,
+        _ => MessageSenderKind::Human,
+    };
+    let behavior = source
+        .get("behavior")
+        .and_then(Value::as_str)
+        .unwrap_or("queue");
+    let behavior = match behavior {
+        "steer" => ActiveTurnBehavior::Steer,
+        "interrupt" => ActiveTurnBehavior::Interrupt,
+        _ => ActiveTurnBehavior::Queue,
+    };
+    let provider_switch = match &message.provider_switch {
+        Some(Value::String(target)) => Some(target.clone()),
+        Some(value) => value
+            .get("targetProvider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        None => None,
+    };
+    Ok(QueuedMessage {
+        message_id: message.id.clone(),
+        text: message.text.clone(),
+        sender,
+        behavior,
+        seq: u64::try_from(message.seq).unwrap_or(0),
+        provider_switch,
+        dispatching: message.state == QueuedMessageState::Dispatching,
+    })
+}
+
+/// `TimelineItem`-typed adapter over a `SqliteStore`: the orchestrator's
+/// durable write path (issue #7). Append-only writes of raw stream
+/// entries — the kernel folds assistant continuations and tool-call
+/// updates on append; do not pass already-folded projection rows here
+/// (see the module docs).
+pub struct SqliteTimeline {
+    store: SqliteStore,
+}
+
+impl SqliteTimeline {
+    pub fn open(home: &Path) -> Result<Self> {
+        Ok(SqliteTimeline {
+            store: open_sqlite_store(home)?,
+        })
+    }
+
+    pub fn from_store(store: SqliteStore) -> Self {
+        SqliteTimeline { store }
+    }
+
+    pub fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    /// Append one raw entry, returning the stored source row with its
+    /// assigned source sequence. Creates the timeline scope on first
+    /// append, like the JSONL store creates its file.
+    ///
+    /// The returned item is the *source* row, not the folded projected
+    /// row: when the entry folds into an existing row, the returned item
+    /// still carries the raw entry's text and the new source `seq` (the
+    /// folded row keeps its `seqStart`). Read the projected row back with
+    /// [`SqliteTimeline::load_items`] or [`SqliteTimeline::fetch_page`].
+    pub fn append_item(&self, agent_id: &str, item: &TimelineItem) -> Result<TimelineItem> {
+        let entry = timeline_item_to_entry(item)?;
+        let appended = match self.store.append(agent_id, std::slice::from_ref(&entry)) {
+            Ok(appended) => appended,
+            Err(e) if is_unknown_timeline(&e) => {
+                self.store
+                    .create_timeline(agent_id, TimelineSeed::default())
+                    .map_err(store_error)?;
+                self.store
+                    .append(agent_id, std::slice::from_ref(&entry))
+                    .map_err(store_error)?
+            }
+            Err(e) => return Err(store_error(e)),
+        };
+        let row = appended
+            .rows
+            .into_iter()
+            .next()
+            .ok_or_else(|| AgentsError::storage("sqlite append returned no row"))?;
+        timeline_row_to_item(&row)
+    }
+
+    /// All active rows for the agent, oldest first. A timeline that was
+    /// never created reads as empty, like a missing JSONL file.
+    pub fn load_items(&self, agent_id: &str) -> Result<Vec<TimelineItem>> {
+        let rows = match self.store.read_rows(agent_id) {
+            Ok(rows) => rows,
+            Err(e) if is_unknown_timeline(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(store_error(e)),
+        };
+        rows.iter().map(timeline_row_to_item).collect()
+    }
+
+    /// Authoritative catch-up page: rows after `after_seq`, oldest first.
+    pub fn fetch_page(
+        &self,
+        agent_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TimelineItem>> {
+        let Some(head) = self.store.head(agent_id).map_err(store_error)? else {
+            return Ok(Vec::new());
+        };
+        let options = if after_seq == 0 {
+            json!({"direction": "tail", "limit": limit})
+        } else {
+            json!({
+                "direction": "after",
+                "cursor": {
+                    "epoch": head.epoch,
+                    "seq": after_seq,
+                    "retirementCount": head.retirement_count,
+                },
+                "limit": limit,
+            })
+        };
+        let page = self.store.fetch(agent_id, options).map_err(store_error)?;
+        let mut items = Vec::new();
+        if let Some(rows) = page.get("rows").and_then(Value::as_array) {
+            for row in rows {
+                items.push(timeline_row_to_item(row)?);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn head(&self, agent_id: &str) -> Result<Option<TimelineHead>> {
+        self.store.head(agent_id).map_err(store_error)
+    }
+
+    /// Retire rows from `seq` on (rewind). Returns the new head.
+    pub fn retire_from(&self, agent_id: &str, seq: u64) -> Result<TimelineHead> {
+        let retired = self
+            .store
+            .retire(agent_id, i64::try_from(seq).unwrap_or(i64::MAX), &[])
+            .map_err(store_error)?;
+        Ok(retired.head)
+    }
+
+    /// Delete the agent's timeline scope and all its rows. A scope that
+    /// was never created is a no-op.
+    pub fn delete_timeline(&self, agent_id: &str) -> Result<()> {
+        self.store.delete_timeline(agent_id).map_err(store_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::TimelineKind;
+    use chrono::Utc;
+
+    fn assistant(message_id: &str, text: &str, turn: &str) -> TimelineItem {
+        TimelineItem::new(
+            Some(turn.into()),
+            TimelineKind::AssistantMessage {
+                message_id: message_id.into(),
+                text: text.into(),
+            },
+        )
+    }
+
+    #[test]
+    fn item_entry_row_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let stored = timeline
+            .append_item("a1", &assistant("m1", "hello", "t1"))
+            .unwrap();
+        assert_eq!(stored.seq, 1);
+        assert_eq!(stored.assistant_text(), Some("hello"));
+        assert_eq!(stored.turn_id.as_deref(), Some("t1"));
+        let loaded = timeline.load_items("a1").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].seq, 1);
+        let page = timeline.fetch_page("a1", 0, 10).unwrap();
+        assert_eq!(page.len(), 1);
+        let head = timeline.head("a1").unwrap().unwrap();
+        assert_eq!(head.seq, 1);
+        let head = timeline.retire_from("a1", 1).unwrap();
+        assert_eq!(head.retirement_count, 1);
+        assert!(timeline.load_items("a1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn append_returns_source_seq_for_folded_chunks() {
+        // The orchestrator's mirror relies on this: each appended entry
+        // consumes one source sequence even when it folds. Two assistant
+        // chunks with the same message id return source seqs 2 and 3,
+        // while the projected row keeps seqStart 2 with the merged text.
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let first = timeline
+            .append_item("a1", &assistant("m1", "Hel", "t1"))
+            .unwrap();
+        assert_eq!(first.seq, 1);
+        let second = timeline
+            .append_item("a1", &assistant("m1", "lo", "t1"))
+            .unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.assistant_text(), Some("lo"));
+        let rows = timeline.load_items("a1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seq, 1);
+        assert_eq!(rows[0].assistant_text(), Some("Hello"));
+        let head = timeline.head("a1").unwrap().unwrap();
+        assert_eq!(head.seq, 2);
+        assert_eq!(head.size, 1);
+    }
+
+    #[test]
+    fn ensure_migrates_jsonl_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        // Write a real agents-core JSONL file.
+        let mut lines = String::new();
+        for (seq, kind) in [
+            (
+                1,
+                TimelineKind::UserMessage {
+                    message_id: "m1".into(),
+                    text: "do it".into(),
+                },
+            ),
+            (
+                2,
+                TimelineKind::AssistantMessage {
+                    message_id: "a1".into(),
+                    text: "done".into(),
+                },
+            ),
+        ] {
+            let mut item = TimelineItem::new(Some("t1".into()), kind);
+            item.seq = seq;
+            lines.push_str(&serde_json::to_string(&item).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(timeline_dir.join("agent-7.jsonl"), lines).unwrap();
+
+        let ensured = ensure_sqlite_store(home).unwrap();
+        assert!(ensured.created);
+        assert_eq!(ensured.migrated.len(), 1);
+        assert_eq!(ensured.migrated[0].agent_id, "agent-7");
+        assert_eq!(ensured.migrated[0].rows_imported, 2);
+        assert_eq!(ensured.migrated[0].next_seq, 3);
+
+        let timeline = SqliteTimeline::from_store(ensured.store);
+        let items = timeline.load_items("agent-7").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].seq, 1);
+        assert_eq!(items[1].seq, 2);
+        assert_eq!(items[1].assistant_text(), Some("done"));
+        // Appending continues the migrated sequence.
+        let stored = timeline
+            .append_item("agent-7", &assistant("a2", "more", "t2"))
+            .unwrap();
+        assert_eq!(stored.seq, 3);
+
+        // Second ensure: database exists, no re-migration.
+        let ensured = ensure_sqlite_store(home).unwrap();
+        assert!(!ensured.created);
+        assert!(ensured.migrated.is_empty());
+        let timeline = SqliteTimeline::from_store(ensured.store);
+        assert_eq!(timeline.load_items("agent-7").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn queued_message_conversion_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_sqlite_store(dir.path()).unwrap();
+        let message = QueuedMessage {
+            message_id: "qm1".into(),
+            text: "steer me".into(),
+            sender: MessageSenderKind::Agent,
+            behavior: ActiveTurnBehavior::Steer,
+            seq: 0,
+            provider_switch: Some("codex".into()),
+            dispatching: false,
+        };
+        let input = queued_message_to_enqueue_input(&message, "agent-1", &Utc::now().to_rfc3339());
+        let persisted = match store.enqueue(input).unwrap() {
+            agents_store::EnqueueStoreResult::Inserted(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(persisted.seq, 1);
+        let back = persisted_to_queued(&persisted).unwrap();
+        assert_eq!(back.message_id, "qm1");
+        assert_eq!(back.text, "steer me");
+        assert_eq!(back.sender, MessageSenderKind::Agent);
+        assert_eq!(back.behavior, ActiveTurnBehavior::Steer);
+        assert_eq!(back.provider_switch.as_deref(), Some("codex"));
+        assert_eq!(back.seq, 1);
+        assert!(!back.dispatching);
+    }
+}

@@ -1,0 +1,6 @@
+.git
+target
+**/target
+*.md
+docs
+plugin-examples

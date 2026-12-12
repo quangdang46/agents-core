@@ -1,0 +1,33 @@
+[package]
+name = "agents-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebSocket daemon for agents-core: session layer and dotted-namespace RPCs over the headless core"
+
+[lib]
+name = "agents_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agents-daemon"
+path = "src/main.rs"
+
+[dependencies]
+agents-core.workspace = true
+agents-providers.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+bcrypt.workspace = true
+paseo-core-protocol = { path = "../paseo-core-protocol" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite.workspace = true

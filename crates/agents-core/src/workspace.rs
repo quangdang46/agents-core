@@ -1,0 +1,412 @@
+//! Projects, workspaces, and git worktrees.
+//!
+//! Ports `docs/data-model.md` §4–§5 (project registry, workspace registry)
+//! and the placement rules in `docs/paseo-core-boundary.md`: a workspace is
+//! a specific working directory within a project; `workspaceId` is an opaque
+//! id and must never be parsed back into a path; `cwd` is the exact
+//! execution directory, `worktreeRoot` the backing checkout root.
+
+use crate::error::{AgentsError, Result};
+use crate::ids::{new_project_id, new_workspace_id};
+use crate::registry::write_json_atomic;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Project kind: git observation about `rootPath`, never a membership key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    Git,
+    NonGit,
+}
+
+/// One project record (`$HOME/projects/projects.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+    pub root_path: String,
+    pub kind: ProjectKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_icon_revision: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+impl Project {
+    pub fn new(root_path: String) -> Self {
+        let now = Utc::now();
+        let display_name = PathBuf::from(&root_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root_path.clone());
+        Project {
+            project_id: new_project_id(),
+            project_key: None,
+            root_path,
+            kind: ProjectKind::NonGit,
+            display_name,
+            custom_name: None,
+            custom_icon_revision: None,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.custom_name.as_deref().unwrap_or(&self.display_name)
+    }
+}
+
+/// How a workspace's directory is backed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    LocalCheckout,
+    Worktree,
+    Directory,
+}
+
+/// One workspace record (`$HOME/projects/workspaces.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub workspace_id: String,
+    pub project_id: String,
+    pub cwd: String,
+    pub kind: WorkspaceKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub is_paseo_owned_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_repo_root: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub metadata: HashMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+}
+
+impl Workspace {
+    pub fn new(project_id: String, cwd: String, kind: WorkspaceKind) -> Self {
+        let now = Utc::now();
+        let display_name = PathBuf::from(&cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.clone());
+        Workspace {
+            workspace_id: new_workspace_id(),
+            project_id,
+            cwd,
+            kind,
+            display_name,
+            title: None,
+            branch: None,
+            worktree_root: None,
+            base_branch: None,
+            is_paseo_owned_worktree: false,
+            main_repo_root: None,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            labels: None,
+            metadata: HashMap::new(),
+            pinned_at: None,
+            background: None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.display_name)
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+}
+
+/// JSON registries for projects and workspaces.
+#[derive(Debug)]
+pub struct WorkspaceRegistry {
+    home: PathBuf,
+    pub projects: Vec<Project>,
+    pub workspaces: Vec<Workspace>,
+}
+
+impl WorkspaceRegistry {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        WorkspaceRegistry {
+            home: home.into(),
+            projects: Vec::new(),
+            workspaces: Vec::new(),
+        }
+    }
+
+    fn projects_path(&self) -> PathBuf {
+        self.home.join("projects").join("projects.json")
+    }
+
+    fn workspaces_path(&self) -> PathBuf {
+        self.home.join("projects").join("workspaces.json")
+    }
+
+    pub fn load(&mut self) -> Result<()> {
+        self.projects = load_json_file(&self.projects_path())?;
+        self.workspaces = load_json_file(&self.workspaces_path())?;
+        Ok(())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write_json_atomic(&self.projects_path(), &self.projects)?;
+        write_json_atomic(&self.workspaces_path(), &self.workspaces)?;
+        Ok(())
+    }
+
+    /// Find an active project by exact root (idempotent open), or create one.
+    pub fn find_or_create_project(&mut self, root_path: &str) -> Result<Project> {
+        if let Some(p) = self
+            .projects
+            .iter()
+            .find(|p| p.root_path == root_path && p.archived_at.is_none())
+        {
+            return Ok(p.clone());
+        }
+        let project = Project::new(root_path.to_string());
+        self.projects.push(project.clone());
+        self.save()?;
+        Ok(project)
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.project_id == project_id)
+    }
+
+    pub fn create_workspace(
+        &mut self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+    ) -> Result<Workspace> {
+        if self.get_project(project_id).is_none() {
+            return Err(AgentsError::ProjectNotFound(project_id.to_string()));
+        }
+        let ws = Workspace::new(project_id.to_string(), cwd, kind);
+        self.workspaces.push(ws.clone());
+        self.save()?;
+        Ok(ws)
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> Option<&Workspace> {
+        self.workspaces
+            .iter()
+            .find(|w| w.workspace_id == workspace_id)
+    }
+
+    pub fn list_workspaces(&self, include_archived: bool) -> Vec<&Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| include_archived || !w.is_archived())
+            .collect()
+    }
+
+    /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
+    /// history must not infer workspace lifecycle from agent state.
+    pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        ws.archived_at = Some(Utc::now());
+        ws.updated_at = Utc::now();
+        let out = ws.clone();
+        self.save()?;
+        Ok(out)
+    }
+}
+
+fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git helpers (ports of small pure units)
+// ---------------------------------------------------------------------------
+
+/// Parsed git remote: `git@github.com:owner/repo.git` or an https URL.
+/// Port of `git_remote` (`crates/paseo-core-protocol/src/git_remote.rs`
+/// and `packages/server/src/server/workspace-git-metadata.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRemote {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
+    let url = url.trim().trim_end_matches(".git");
+    // scp-like: git@github.com:owner/repo
+    if let Some(rest) = url.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        let (owner, repo) = path.split_once('/')?;
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        return Some(GitRemote {
+            host: host.to_string(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        });
+    }
+    // https://host/owner/repo (or ssh://git@host/owner/repo)
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    let without_user = without_scheme
+        .split('@')
+        .next_back()
+        .unwrap_or(without_scheme);
+    let mut parts = without_user.split('/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if host.is_empty() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(GitRemote {
+        host: host.to_string(),
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+    })
+}
+
+/// Validate a git branch slug. Port of `branch_slug` validation.
+pub fn is_valid_branch_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 100 {
+        return false;
+    }
+    if slug.starts_with(['-', '.', '/']) || slug.ends_with(['.', '/', '-']) {
+        return false;
+    }
+    if slug.contains("..") || slug.contains("//") || slug.contains("@{") {
+        return false;
+    }
+    slug.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+}
+
+/// Slugify free text into a branch-safe slug (lowercase, `-` separators).
+pub fn slugify_branch(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // trims leading separators
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out.truncate(100);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_remote_parses_both_shapes() {
+        assert_eq!(
+            parse_git_remote("git@github.com:quangdang46/agents-core.git"),
+            Some(GitRemote {
+                host: "github.com".into(),
+                owner: "quangdang46".into(),
+                repo: "agents-core".into(),
+            })
+        );
+        assert_eq!(
+            parse_git_remote("https://github.com/quangdang46/agents-core"),
+            Some(GitRemote {
+                host: "github.com".into(),
+                owner: "quangdang46".into(),
+                repo: "agents-core".into(),
+            })
+        );
+        assert_eq!(parse_git_remote("not-a-remote"), None);
+        assert_eq!(parse_git_remote("https://github.com/only-owner"), None);
+    }
+
+    #[test]
+    fn branch_slug_rules() {
+        assert!(is_valid_branch_slug("feature/add-login"));
+        assert!(is_valid_branch_slug("fix-1"));
+        assert!(!is_valid_branch_slug(""));
+        assert!(!is_valid_branch_slug("a..b"));
+        assert!(!is_valid_branch_slug("-lead"));
+        assert!(!is_valid_branch_slug("trail."));
+        assert_eq!(
+            slugify_branch("Fix the Failing Test!"),
+            "fix-the-failing-test"
+        );
+        assert_eq!(slugify_branch("  spaced   out  "), "spaced-out");
+    }
+
+    #[test]
+    fn registry_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = WorkspaceRegistry::new(dir.path());
+        let project = reg.find_or_create_project("/tmp/work").unwrap();
+        let again = reg.find_or_create_project("/tmp/work").unwrap();
+        assert_eq!(project.project_id, again.project_id); // idempotent
+        let ws = reg
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work".into(),
+                WorkspaceKind::LocalCheckout,
+            )
+            .unwrap();
+        assert!(ws.workspace_id.starts_with("wks_"));
+        let mut reg2 = WorkspaceRegistry::new(dir.path());
+        reg2.load().unwrap();
+        assert_eq!(reg2.workspaces.len(), 1);
+        reg2.archive_workspace(&ws.workspace_id).unwrap();
+        assert_eq!(reg2.list_workspaces(false).len(), 0);
+        assert_eq!(reg2.list_workspaces(true).len(), 1);
+    }
+}

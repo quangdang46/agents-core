@@ -1,0 +1,96 @@
+# Glossary
+
+Authoritative terminology for the core. Don't invent synonyms; use what's
+here. UI labels belong to UI consumers and are not defined in this repo.
+
+- **Project** — A stable, exact selected-root record. Its host-local
+  `projectId` is an opaque `prj_<16 hex>` value. Its persisted `projectKey`
+  is an opaque equivalence key that may group the logical project across
+  hosts. A normalized Git remote is the current key producer, but consumers
+  must not parse or rederive it. Git facts can update mutable kind and
+  grouping metadata but never the ID, root, or default display name.
+  Forbidden: "Repo", "Repository" as the product term.
+- **Workspace** — One concrete `cwd` on one daemon, with git state; belongs
+  to exactly one project. Its `id` is opaque workspace identity; its `cwd`
+  is the filesystem directory. Don't confuse with **Branch** (one branch
+  can back many workspaces via worktrees). Forbidden: "Folder", "Directory"
+  as the product term.
+- **Workspace kind** — `"directory" | "local_checkout" | "worktree"`. The
+  git-derived, persisted property of a workspace, used across its lifetime
+  (archive safety, grouping). Derived from the cwd's git reality, not
+  stored from a user choice. Don't confuse with **Isolation** (the
+  create-time intent).
+- **Isolation** — Create-time choice for a new workspace: work in the
+  project's own directory, cut a dedicated git worktree, or work in a git
+  worktree already on disk. A transient setup input, not a workspace
+  property. On the wire it is the create request's `source.kind`
+  (`directory | worktree`).
+- **Archive workspace** — Removes one workspace from active use and
+  archives everything it owns. The daemon leaves ordinary directories
+  intact and removes a core-owned worktree only when no active workspace
+  still references it.
+- **Agent** / **Agent session** — One managed coding-agent conversation:
+  a provider, a workspace, a timeline, and a lifecycle state
+  (`initializing`, `idle`, `running`, `error`, `closed`). Forbidden:
+  "Task", "Job", "Run" for the agent itself (a run is one turn).
+- **Subagent** — An agent with a parent agent. Paseo subagents are full
+  managed agents; provider-managed children are tracked inside the
+  parent's timeline. See [agent-lifecycle.md](agent-lifecycle.md).
+- **Daemon** — The local core server process (`crates/agents-daemon`);
+  identified by `serverId`. Serves the WebSocket protocol on loopback by
+  default.
+- **Host** — A client-side connection profile pointing at a daemon. A
+  consumer concept; the core itself is one daemon with one home.
+- **Core home** — The state directory (`~/.agents-core` by default,
+  `--home` / `$AGENTS_CORE_HOME`): `config.json`, agent records,
+  registries, `schedules/`, `paseo.db`. See [data-model.md](data-model.md).
+- **Provider** — An adapter that runs one kind of coding agent behind the
+  core's `AgentClient`/`AgentSession` traits (`crates/agents-providers`).
+  Providers handle their own authentication.
+- **Profile** — A named provider configuration that extends a built-in
+  provider or ACP with its own command, environment, and models. See
+  [custom-providers.md](custom-providers.md).
+- **Model** — A provider-offered model id, selected per agent. The core
+  passes it through; the provider owns the catalog.
+- **Mode** — A provider-offered session mode (for example a permission or
+  planning mode), selected per agent and owned by the provider.
+- **Timeline** — One agent's ordered history: prompts, assistant text,
+  tool calls, and system rows, stored in `paseo.db`. See
+  [timeline-sync.md](timeline-sync.md).
+- **Steer** — Sending a message into a running turn instead of queueing
+  it for the next one.
+- **Fork** — Creating a new agent that continues from an existing agent's
+  conversation at a chosen point.
+- **Attachment** — A file or image supplied with a prompt.
+- **Schedule** — A persisted cron-like trigger that starts or messages an
+  agent. A **heartbeat** is a schedule that messages an existing agent.
+- **Workspace script** / **Service** — A command declared for a workspace
+  (setup, run, teardown) or a long-running process the core supervises
+  for a workspace.
+- **Forge** — A git hosting service integration (GitHub, GitLab, Gitea,
+  Forgejo, Codeberg). The registry is ported; the clients are not. See
+  [forge-providers.md](forge-providers.md).
+- **Change request** — The forge-neutral term for a pull request (GitHub)
+  or merge request (GitLab). **MR** is GitLab's abbreviation; prefer
+  "change request" in forge-neutral code and docs.
+- **Worktree** — A git worktree: an additional checkout of a repository
+  on its own branch. One branch can back many workspaces via worktrees.
+- **Branch off / Check out** — Create a new branch from a starting ref /
+  switch a checkout to an existing branch or ref.
+- **Repository / Remote** — Git terms, used only when talking about git
+  itself. The product term for a selected root is **Project**.
+- **Plugin** — An extension that contributes behavior through the plugin
+  boundary (`crates/agents-core/src/plugins.rs`). The plugin runtime is
+  not ported yet; see [plugins.md](plugins.md).
+- **Hook** — A plugin lifecycle handler named
+  `subject.operation.position` with `before` or `after`; each hook
+  declares whether the core waits for it.
+- **Usage source** / **Usage report** — A plugin-registered source of
+  provider usage data, and one settled report from it. **Check usage**
+  is the action that refreshes a report.
+- **Relay** — The untrusted transport that carries a daemon session
+  between a client and a daemon that cannot reach each other directly.
+  Not ported yet; see [relay-endpoint-security.md](relay-endpoint-security.md).
+- **Hub** — The hosted service a daemon can register with for remote
+  access and organization-scoped authority. Not ported yet; see
+  [hub.md](hub.md).

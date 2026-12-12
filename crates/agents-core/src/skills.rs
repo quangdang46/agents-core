@@ -1,0 +1,1179 @@
+//! Orchestration skills: selection coercion and skill-sync boundary types.
+//!
+//! Port of `packages/server/src/server/orchestration-skills/`:
+//! * `internal/selection-store.ts` — `SkillSelection` (`{ mode: "all" }` or
+//!   `{ mode: "custom", skills: [...] }`), `coerceSkillNames`,
+//!   `coerceSkillSelection`.
+//! * `internal/sync.ts` — `SkillSyncOptions` / `SkillSyncResult`, the
+//!   managed-files manifest (`.paseo-managed-files.json`), and the
+//!   stay-inside-the-skill-directory path guard.
+//!
+//! The sync engine below ports sync.ts (copy changed files, prune stale
+//! managed files preserving user edits, sha256 manifest, symlink/path
+//! guards). Also ported is the pure,
+//! offline-testable surface: selection coercion (with the exact sort
+//! order the TS contract test pins down) and manifest parsing/validation.
+//!
+//! Sort-order note: TS `coerceSkillNames` ends with `[...new Set(names)].sort()`,
+//! and `Array.prototype.sort` without a comparator orders strings by UTF-16
+//! code unit. Rust's `str` ordering is by UTF-8 byte, which differs for
+//! non-BMP characters (e.g. `"😀"` sorts before `"�"` in UTF-16 order but
+//! after it in byte order). [`sort_utf16`] reproduces the TS order exactly;
+//! the contract inputs in
+//! `packages/server/src/server/orchestration-skills/internal/selection-store.rust-contract.test.ts`
+//! (including `["�", "😀", "z"]`) are covered by the tests below.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// File name of the managed-files manifest inside each install directory.
+pub const MANAGED_FILES_MANIFEST: &str = ".paseo-managed-files.json";
+
+/// Which orchestration skills are active for new agents.
+///
+/// TS: `AgentSkillSelection` (`@agentcore/protocol/messages`), re-exported as
+/// `SkillSelection` in `selection-store.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum SkillSelection {
+    All,
+    Custom { skills: Vec<String> },
+}
+
+impl Default for SkillSelection {
+    fn default() -> Self {
+        SkillSelection::All
+    }
+}
+
+/// Compare two strings the way JS `Array.prototype.sort()` does: by UTF-16
+/// code unit, lexicographically.
+pub fn compare_utf16(left: &str, right: &str) -> std::cmp::Ordering {
+    left.encode_utf16().cmp(right.encode_utf16())
+}
+
+/// Sort names in JS `sort()` order (UTF-16 code units).
+pub fn sort_utf16(names: &mut [String]) {
+    names.sort_by(|a, b| compare_utf16(a, b));
+}
+
+fn is_record(value: &Value) -> bool {
+    value.is_object()
+}
+
+/// Coerce an unknown value to a sorted, de-duplicated list of skill names.
+///
+/// TS `coerceSkillNames`: only arrays count; only string entries count;
+/// entries are trimmed; empty entries are dropped; duplicates are removed;
+/// the result is sorted (JS UTF-16 order).
+pub fn coerce_skill_names(value: &Value) -> Vec<String> {
+    let Some(array) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in array {
+        let Some(text) = entry.as_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_string();
+        if !names.contains(&owned) {
+            names.push(owned);
+        }
+    }
+    sort_utf16(&mut names);
+    names
+}
+
+/// Coerce an unknown value to a [`SkillSelection`].
+///
+/// TS `coerceSkillSelection`: non-records, unknown modes, and records
+/// without a usable mode all fall back to `{ mode: "all" }`; `custom`
+/// keeps only the coerced skill list.
+pub fn coerce_skill_selection(value: &Value) -> SkillSelection {
+    if !is_record(value) {
+        return SkillSelection::default();
+    }
+    match value.get("mode").and_then(|m| m.as_str()) {
+        Some("all") => SkillSelection::All,
+        Some("custom") => SkillSelection::Custom {
+            skills: value
+                .get("skills")
+                .map(coerce_skill_names)
+                .unwrap_or_default(),
+        },
+        _ => SkillSelection::default(),
+    }
+}
+
+/// The managed-files manifest written into each skill install directory.
+///
+/// TS `ManagedFilesManifest` in `sync.ts`: `{ version: 1, files: { rel: sha256 } }`.
+/// The `files` map keys are paths relative to the skill directory; values are
+/// hex sha256 digests of the installed file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedFilesManifest {
+    pub version: u32,
+    /// Sorted map (BTreeMap) so rendering is deterministic, matching the
+    /// TS `JSON.stringify` output for a manifest built in sorted order.
+    pub files: BTreeMap<String, String>,
+}
+
+/// Parse and validate a managed-files manifest. Returns `None` for missing,
+/// unparsable, or wrong-version content — the TS reader treats all of those
+/// as "no manifest" (`readManagedFilesManifest` returns `null`).
+pub fn parse_managed_files_manifest(raw: &str) -> Option<ManagedFilesManifest> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    if !parsed.is_object() {
+        return None;
+    }
+    if parsed.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return None;
+    }
+    let files = parsed.get("files")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (key, value) in files {
+        let Some(digest) = value.as_str() else {
+            return None;
+        };
+        out.insert(key.clone(), digest.to_string());
+    }
+    Some(ManagedFilesManifest {
+        version: 1,
+        files: out,
+    })
+}
+
+/// Render a manifest in the canonical TS form (2-space JSON + trailing newline).
+pub fn render_managed_files_manifest(manifest: &ManagedFilesManifest) -> String {
+    let mut rendered = serde_json::to_string_pretty(manifest).unwrap_or_default();
+    rendered.push('\n');
+    rendered
+}
+
+/// True when `rel` is a relative path that stays inside the skill directory.
+///
+/// TS `assertManagedPathsStayInsideSkill`: rejects absolute paths and any
+/// path that is `..` or starts with `../` after normalization.
+pub fn managed_path_is_inside(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    depth > 0
+}
+
+/// Options for a skill sync run (TS `SkillSyncOptions` in `sync.ts`).
+#[derive(Debug, Clone)]
+pub struct SkillSyncOptions {
+    pub source_dir: String,
+    pub install_dirs: Vec<String>,
+    pub codex_dir: String,
+    pub skill_names: Vec<String>,
+}
+
+/// Result of a skill sync run (TS `SkillSyncResult` in `sync.ts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillSyncResult {
+    pub changed_files: u64,
+    pub processed_skills: u64,
+}
+
+// ---- Sync engine (port of internal/sync.ts) ----
+
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+fn io_err(context: &str, e: std::io::Error) -> crate::AgentsError {
+    crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("{context}: {e}")))
+}
+fn msg_err(message: String) -> crate::AgentsError {
+    crate::AgentsError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message,
+    ))
+}
+
+/// Targets for [`remove_skill`] (TS `RemoveSkillTargets`).
+#[derive(Debug, Clone)]
+pub struct RemoveSkillTargets {
+    pub install_dirs: Vec<String>,
+    pub codex_dir: String,
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn hash_file(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| hash_bytes(&b))
+}
+
+fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
+    let src_bytes = std::fs::read(src).map_err(|e| io_err("read skill source", e))?;
+    if let Ok(dst_bytes) = std::fs::read(dst) {
+        if dst_bytes == src_bytes {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
+    }
+    std::fs::write(dst, &src_bytes).map_err(|e| io_err("write skill file", e))?;
+    Ok(true)
+}
+
+/// Recursively list files under `root`, relative paths, excluding the
+/// managed-files manifest at the root (TS `listFilesRecursive`).
+pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> crate::Result<()> {
+        for entry in std::fs::read_dir(dir).map_err(|e| io_err("read skill dir", e))? {
+            let entry = entry.map_err(|e| io_err("read skill entry", e))?;
+            let full = entry.path();
+            let rel = full
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == MANAGED_FILES_MANIFEST {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| io_err("stat skill entry", e))?;
+            if ft.is_dir() {
+                walk(root, &full, out)?;
+            } else if ft.is_file() {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn read_manifest(dst_dir: &Path) -> Option<ManagedFilesManifest> {
+    let raw = std::fs::read_to_string(dst_dir.join(MANAGED_FILES_MANIFEST)).ok()?;
+    parse_managed_files_manifest(&raw)
+}
+
+fn write_manifest_if_changed(
+    dst_dir: &Path,
+    files: &BTreeMap<String, String>,
+) -> crate::Result<bool> {
+    let manifest = ManagedFilesManifest {
+        version: 1,
+        files: files.clone(),
+    };
+    let next = render_managed_files_manifest(&manifest);
+    let path = dst_dir.join(MANAGED_FILES_MANIFEST);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(next.as_str()) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dst_dir).map_err(|e| io_err("create skill dir", e))?;
+    std::fs::write(&path, next).map_err(|e| io_err("write manifest", e))?;
+    Ok(true)
+}
+
+fn prune_empty_parent_dirs(root: &Path, rels: &[String]) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for rel in rels {
+        let mut dir = Path::new(rel).parent().map(|p| p.to_path_buf());
+        while let Some(d) = dir {
+            if d.as_os_str().is_empty() {
+                break;
+            }
+            if !dirs.contains(&d) {
+                dirs.push(d.clone());
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for rel in dirs {
+        let _ = std::fs::remove_dir(root.join(rel));
+    }
+}
+
+fn assert_managed_paths_stay_inside(root: &Path, rels: &[String]) -> crate::Result<()> {
+    for rel in rels {
+        if !managed_path_is_inside(rel) {
+            return Err(msg_err(format!(
+                "Cannot sync managed path outside skill directory: {rel}"
+            )));
+        }
+        let mut current = root.to_path_buf();
+        for segment in rel.replace('\\', "/").split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            current.push(segment);
+            match std::fs::symlink_metadata(&current) {
+                Ok(info) => {
+                    if info.file_type().is_symlink() {
+                        return Err(msg_err(format!(
+                            "Cannot sync through symbolic link: {}",
+                            current.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(io_err("stat managed path", e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory_files(src_dir: &Path, dst_dir: &Path) -> crate::Result<u64> {
+    let files = list_files_recursive(src_dir)?;
+    let src_hashes: BTreeMap<String, String> = files
+        .iter()
+        .map(|rel| {
+            (
+                rel.clone(),
+                hash_file(&src_dir.join(rel)).unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_managed_paths_stay_inside(dst_dir, &[MANAGED_FILES_MANIFEST.to_string()])?;
+    let previous = read_manifest(dst_dir);
+    let mut guard: Vec<String> = vec![MANAGED_FILES_MANIFEST.to_string()];
+    guard.extend(files.iter().cloned());
+    if let Some(prev) = &previous {
+        guard.extend(prev.files.keys().cloned());
+    }
+    assert_managed_paths_stay_inside(dst_dir, &guard)?;
+    let mut changed = 0u64;
+    for rel in &files {
+        if write_file_if_changed(&src_dir.join(rel), &dst_dir.join(rel))? {
+            changed += 1;
+        }
+    }
+    let mut deleted: Vec<String> = Vec::new();
+    if let Some(prev) = &previous {
+        for (rel, prev_hash) in &prev.files {
+            if files.contains(rel) {
+                continue;
+            }
+            let dst_path = dst_dir.join(rel);
+            if hash_file(&dst_path).as_deref() != Some(prev_hash.as_str()) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&dst_path);
+            deleted.push(rel.clone());
+            changed += 1;
+        }
+    }
+    prune_empty_parent_dirs(dst_dir, &deleted);
+    if write_manifest_if_changed(dst_dir, &src_hashes)? {
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// Remove a skill from every target (TS `removeSkill`).
+pub fn remove_skill(skill_name: &str, targets: &RemoveSkillTargets) -> crate::Result<()> {
+    let mut first_error: Option<crate::AgentsError> = None;
+    for root in targets
+        .install_dirs
+        .iter()
+        .chain(std::iter::once(&targets.codex_dir))
+    {
+        let path = Path::new(root).join(skill_name);
+        let result = if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(&path)
+        } else if path.exists() || path.is_symlink() {
+            std::fs::remove_file(&path)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            if e.kind() == std::io::ErrorKind::NotADirectory {
+                continue;
+            }
+            if first_error.is_none() {
+                first_error = Some(io_err("remove skill", e));
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn is_same_directory(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// True when the dedicated Codex copy is a legacy leftover, not an active
+/// install target (TS `isLegacyCodexCopy`).
+pub fn is_legacy_codex_copy(skill_name: &str, targets: &RemoveSkillTargets) -> bool {
+    let codex_skill_dir = Path::new(&targets.codex_dir).join(skill_name);
+    !targets
+        .install_dirs
+        .iter()
+        .any(|root| is_same_directory(&codex_skill_dir, &Path::new(root).join(skill_name)))
+}
+
+fn retire_managed_skill(dst_dir: &Path) -> crate::Result<u64> {
+    match std::fs::symlink_metadata(dst_dir) {
+        Ok(info) if info.is_dir() => {}
+        _ => return Ok(0),
+    }
+    let Some(manifest) = read_manifest(dst_dir) else {
+        return Ok(0);
+    };
+    let mut guard: Vec<String> = vec![MANAGED_FILES_MANIFEST.to_string()];
+    guard.extend(manifest.files.keys().cloned());
+    assert_managed_paths_stay_inside(dst_dir, &guard)?;
+    let mut removed: Vec<String> = Vec::new();
+    for (rel, prev_hash) in &manifest.files {
+        let file_path = dst_dir.join(rel);
+        if hash_file(&file_path).as_deref() != Some(prev_hash.as_str()) {
+            continue;
+        }
+        std::fs::remove_file(&file_path).map_err(|e| io_err("retire skill file", e))?;
+        removed.push(rel.clone());
+    }
+    prune_empty_parent_dirs(dst_dir, &removed);
+    std::fs::remove_file(dst_dir.join(MANAGED_FILES_MANIFEST))
+        .map_err(|e| io_err("retire manifest", e))?;
+    match std::fs::remove_dir(dst_dir) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+            ) => {}
+        Err(e) => return Err(io_err("retire skill dir", e)),
+    }
+    Ok(removed.len() as u64 + 1)
+}
+
+/// Sync bundled skills into every install dir (TS `syncSkills`).
+/// `on_skill_error`, when given, receives per-skill failures instead of
+/// the first failure being returned after all skills are attempted.
+pub fn sync_skills(
+    options: &SkillSyncOptions,
+    mut on_skill_error: Option<&mut dyn FnMut(&str, &crate::AgentsError)>,
+) -> crate::Result<SkillSyncResult> {
+    let mut changed_files = 0u64;
+    let mut processed_skills = 0u64;
+    let mut first_error: Option<crate::AgentsError> = None;
+    for skill_name in &options.skill_names {
+        let bundle_dir = Path::new(&options.source_dir).join(skill_name);
+        if !bundle_dir.is_dir() {
+            continue;
+        }
+        let mut skill_error: Option<crate::AgentsError> = None;
+        for install_dir in &options.install_dirs {
+            match sync_directory_files(&bundle_dir, &Path::new(install_dir).join(skill_name)) {
+                Ok(changed) => changed_files += changed,
+                Err(e) => {
+                    if skill_error.is_none() {
+                        skill_error = Some(e);
+                    }
+                }
+            }
+        }
+        if skill_error.is_none() {
+            let targets = RemoveSkillTargets {
+                install_dirs: options.install_dirs.clone(),
+                codex_dir: options.codex_dir.clone(),
+            };
+            if is_legacy_codex_copy(skill_name, &targets) {
+                match retire_managed_skill(&Path::new(&options.codex_dir).join(skill_name)) {
+                    Ok(changed) => changed_files += changed,
+                    Err(e) => skill_error = Some(e),
+                }
+            }
+        }
+        match skill_error {
+            Some(e) => {
+                if let Some(callback) = on_skill_error.as_deref_mut() {
+                    callback(skill_name, &e);
+                } else if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            None => processed_skills += 1,
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(SkillSyncResult {
+            changed_files,
+            processed_skills,
+        }),
+    }
+}
+
+// ---- Operations + paths (port of internal/operations.ts, paths.ts) ----
+
+/// Names the bundle used to ship: never selectable, always scanned so
+/// older installs get cleaned up (TS `LEGACY_SKILL_NAMES`).
+pub const LEGACY_SKILL_NAMES: [&str; 4] = [
+    "paseo-chat",
+    "paseo-epic",
+    "paseo-orchestrate",
+    "paseo-orchestrator",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillsState {
+    NotInstalled,
+    UpToDate,
+    Drift,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillOp {
+    Add { name: String },
+    Update { name: String },
+    Delete { name: String },
+}
+
+impl SkillOp {
+    pub fn name(&self) -> &str {
+        match self {
+            SkillOp::Add { name } | SkillOp::Update { name } | SkillOp::Delete { name } => name,
+        }
+    }
+    pub fn is_delete(&self) -> bool {
+        matches!(self, SkillOp::Delete { .. })
+    }
+}
+
+/// Where skills come from and where they install (TS `SkillTargets`).
+/// Install roots are ordered; append new roots at the end so transaction
+/// backup indices stay stable across upgrades.
+#[derive(Debug, Clone)]
+pub struct SkillTargets {
+    pub source_dir: String,
+    pub install_dirs: Vec<String>,
+    pub codex_dir: String,
+}
+
+/// Default targets under `home` (TS `resolveSkillTargets`): `.agents`,
+/// `.claude`, `.gemini/config` install roots plus the legacy `.codex`
+/// root. The bundled source dir is caller-resolved (packaging-dependent).
+pub fn resolve_skill_targets(home: &Path, source_dir: &Path) -> SkillTargets {
+    SkillTargets {
+        source_dir: source_dir.to_string_lossy().into_owned(),
+        install_dirs: vec![
+            home.join(".agents/skills").to_string_lossy().into_owned(),
+            home.join(".claude/skills").to_string_lossy().into_owned(),
+            home.join(".gemini/config/skills")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        codex_dir: home.join(".codex/skills").to_string_lossy().into_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillsStatus {
+    pub state: SkillsState,
+    pub ops: Vec<SkillOp>,
+    /// Every skill the bundle ships, sorted: the selectable catalog.
+    pub available: Vec<String>,
+    /// Managed skills present in at least one target, sorted.
+    pub installed: Vec<String>,
+}
+
+fn list_bundled_skills(source_dir: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(source_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn managed_skill_names(available: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = available.to_vec();
+    for legacy in LEGACY_SKILL_NAMES {
+        if !names.iter().any(|n| n == legacy) {
+            names.push(legacy.to_string());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Every name owned on disk: shipped now plus shipped before.
+pub fn list_managed_skill_names(source_dir: &str) -> Vec<String> {
+    managed_skill_names(&list_bundled_skills(source_dir))
+}
+
+type SkillFiles = std::collections::HashMap<String, String>;
+type TargetSkills = std::collections::HashMap<String, SkillFiles>;
+
+fn hash_skill_dir(skill_dir: &Path) -> Option<SkillFiles> {
+    if !skill_dir.is_dir() {
+        return None;
+    }
+    let rels = list_files_recursive(skill_dir).ok()?;
+    let mut files = SkillFiles::new();
+    for rel in rels {
+        let bytes = std::fs::read(skill_dir.join(&rel)).ok()?;
+        files.insert(rel, hash_bytes(&bytes));
+    }
+    Some(files)
+}
+
+fn hash_skills(root: &str, names: &[String]) -> TargetSkills {
+    let mut out = TargetSkills::new();
+    for name in names {
+        if let Some(files) = hash_skill_dir(&Path::new(root).join(name)) {
+            out.insert(name.clone(), files);
+        }
+    }
+    out
+}
+
+fn bundle_files_match(bundle: &SkillFiles, disk: &SkillFiles) -> bool {
+    bundle.iter().all(|(rel, sha)| disk.get(rel) == Some(sha))
+}
+
+/// Diff bundle vs install dirs for `selection` (TS `getSkillsStatus`).
+pub fn get_skills_status(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+) -> crate::Result<SkillsStatus> {
+    let available = list_bundled_skills(&targets.source_dir);
+    let names = managed_skill_names(&available);
+    let bundle = hash_skills(&targets.source_dir, &available);
+    let codex_disk = hash_skills(&targets.codex_dir, &names);
+    let disks: Vec<TargetSkills> = targets
+        .install_dirs
+        .iter()
+        .map(|root| hash_skills(root, &names))
+        .collect();
+    let desired: std::collections::HashSet<&str> = match selection {
+        SkillSelection::All => available.iter().map(String::as_str).collect(),
+        SkillSelection::Custom { skills } => available
+            .iter()
+            .map(String::as_str)
+            .filter(|name| skills.iter().any(|s| s == name))
+            .collect(),
+    };
+
+    let mut ops: Vec<SkillOp> = Vec::new();
+    for name in &names {
+        let installed_targets: Vec<&SkillFiles> =
+            disks.iter().filter_map(|disk| disk.get(name)).collect();
+        if desired.contains(name.as_str()) {
+            if let Some(bundle_files) = bundle.get(name) {
+                if installed_targets.len() < disks.len() {
+                    ops.push(SkillOp::Add { name: name.clone() });
+                } else if installed_targets
+                    .iter()
+                    .any(|files| !bundle_files_match(bundle_files, files))
+                {
+                    ops.push(SkillOp::Update { name: name.clone() });
+                }
+            }
+        } else if !installed_targets.is_empty() {
+            ops.push(SkillOp::Delete { name: name.clone() });
+        }
+    }
+    let remove_targets = RemoveSkillTargets {
+        install_dirs: targets.install_dirs.clone(),
+        codex_dir: targets.codex_dir.clone(),
+    };
+    for name in codex_disk.keys() {
+        if ops.iter().any(|op| op.name() == name) {
+            continue;
+        }
+        if !is_legacy_codex_copy(name, &remove_targets) {
+            continue;
+        }
+        if !desired.contains(name.as_str()) {
+            ops.push(SkillOp::Delete { name: name.clone() });
+        } else if read_manifest(&Path::new(&targets.codex_dir).join(name)).is_some() {
+            ops.push(SkillOp::Update { name: name.clone() });
+        }
+    }
+    ops.sort_by(|a, b| a.name().cmp(b.name()));
+
+    let installed: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            disks.iter().any(|disk| disk.contains_key(*name)) || codex_disk.contains_key(*name)
+        })
+        .cloned()
+        .collect();
+    let any_installed = disks.iter().any(|disk| !disk.is_empty()) || !codex_disk.is_empty();
+    let state = if !any_installed {
+        SkillsState::NotInstalled
+    } else if ops.is_empty() {
+        SkillsState::UpToDate
+    } else {
+        SkillsState::Drift
+    };
+    Ok(SkillsStatus {
+        state,
+        ops,
+        available,
+        installed,
+    })
+}
+
+fn apply_skills(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+    plan: SkillsStatus,
+) -> crate::Result<SkillsStatus> {
+    let writes: Vec<String> = plan
+        .ops
+        .iter()
+        .filter(|op| !op.is_delete())
+        .map(|op| op.name().to_string())
+        .collect();
+    if !writes.is_empty() {
+        sync_skills(
+            &SkillSyncOptions {
+                source_dir: targets.source_dir.clone(),
+                install_dirs: targets.install_dirs.clone(),
+                codex_dir: targets.codex_dir.clone(),
+                skill_names: writes,
+            },
+            None,
+        )?;
+    }
+    for op in &plan.ops {
+        if op.is_delete() {
+            remove_skill(
+                op.name(),
+                &RemoveSkillTargets {
+                    install_dirs: targets.install_dirs.clone(),
+                    codex_dir: targets.codex_dir.clone(),
+                },
+            )?;
+        }
+    }
+    get_skills_status(targets, selection)
+}
+
+/// Apply the full plan, or exactly `plan` when given so a confirmed plan
+/// is the applied plan (TS `installSkills`).
+pub fn install_skills(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+    plan: Option<SkillsStatus>,
+) -> crate::Result<SkillsStatus> {
+    let plan = match plan {
+        Some(plan) => plan,
+        None => get_skills_status(targets, selection)?,
+    };
+    apply_skills(targets, selection, plan)
+}
+
+fn non_destructive(mut status: SkillsStatus) -> SkillsStatus {
+    status.ops.retain(|op| !op.is_delete());
+    status
+}
+
+/// Converge adds/updates only; never delete (TS `updateSkills`).
+pub fn update_skills(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+) -> crate::Result<SkillsStatus> {
+    let status = get_skills_status(targets, selection)?;
+    apply_skills(targets, selection, non_destructive(status))
+}
+
+/// Repair drift automatically; removal stays interactive because managed
+/// directories can contain user files (TS `autoUpdateInstalledSkills`).
+pub fn auto_update_installed_skills(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+) -> crate::Result<SkillsStatus> {
+    let status = get_skills_status(targets, selection)?;
+    if status.state != SkillsState::Drift {
+        return Ok(status);
+    }
+    apply_skills(targets, selection, non_destructive(status))
+}
+
+/// Remove every managed skill, attempting all before failing
+/// (TS `uninstallSkills`).
+pub fn uninstall_skills(
+    targets: &SkillTargets,
+    selection: &SkillSelection,
+) -> crate::Result<SkillsStatus> {
+    let available = list_bundled_skills(&targets.source_dir);
+    let mut first_error: Option<crate::AgentsError> = None;
+    for name in managed_skill_names(&available) {
+        if let Err(e) = remove_skill(
+            &name,
+            &RemoveSkillTargets {
+                install_dirs: targets.install_dirs.clone(),
+                codex_dir: targets.codex_dir.clone(),
+            },
+        ) {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => get_skills_status(targets, selection),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn coerce_skill_names_filters_and_sorts_utf16() {
+        assert_eq!(
+            coerce_skill_names(&json!(["b", "a", "b", "  padded  ", "", 3, null])),
+            vec!["a", "b", "padded"]
+        );
+        assert_eq!(coerce_skill_names(&json!("nope")), Vec::<String>::new());
+        assert_eq!(coerce_skill_names(&json!(null)), Vec::<String>::new());
+        assert_eq!(coerce_skill_names(&json!([])), Vec::<String>::new());
+    }
+
+    #[test]
+    fn coerce_skill_names_matches_ts_utf16_order_for_non_bmp() {
+        // TS: ["�", "😀", "z"].sort() === ["z", "😀", "�"] (UTF-16 code units:
+        // z=0x007A, 😀=[0xD83D,0xDE00], �=0xFFFD). Byte order would give
+        // ["z", "�", "😀"] instead — this is the divergence the sort exists to avoid.
+        assert_eq!(
+            coerce_skill_names(&json!(["�", "😀", "z"])),
+            vec!["z", "😀", "�"]
+        );
+    }
+
+    #[test]
+    fn coerce_skill_selection_matches_ts_contract_inputs() {
+        // Inputs taken from selection-store.rust-contract.test.ts.
+        assert_eq!(coerce_skill_selection(&json!(null)), SkillSelection::All);
+        assert_eq!(coerce_skill_selection(&json!(42)), SkillSelection::All);
+        assert_eq!(
+            coerce_skill_selection(&json!("custom")),
+            SkillSelection::All
+        );
+        assert_eq!(coerce_skill_selection(&json!([])), SkillSelection::All);
+        assert_eq!(
+            coerce_skill_selection(&json!({ "mode": "all" })),
+            SkillSelection::All
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({
+                "mode": "custom",
+                "skills": ["b", "a", "b", "  padded  ", "", 3, null]
+            })),
+            SkillSelection::Custom {
+                skills: vec!["a".into(), "b".into(), "padded".into()]
+            }
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({ "mode": "custom" })),
+            SkillSelection::Custom { skills: vec![] }
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({ "mode": "custom", "skills": "nope" })),
+            SkillSelection::Custom { skills: vec![] }
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({ "mode": "weird", "skills": ["x"] })),
+            SkillSelection::All
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({ "skills": ["orphan"] })),
+            SkillSelection::All
+        );
+        assert_eq!(
+            coerce_skill_selection(&json!({ "mode": "custom", "skills": ["�", "😀", "z"] })),
+            SkillSelection::Custom {
+                skills: vec!["z".into(), "😀".into(), "�".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn selection_serializes_to_ts_wire_shape() {
+        assert_eq!(
+            serde_json::to_string(&SkillSelection::All).unwrap(),
+            r#"{"mode":"all"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&SkillSelection::Custom {
+                skills: vec!["a".into()]
+            })
+            .unwrap(),
+            r#"{"mode":"custom","skills":["a"]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SkillSelection>(r#"{"mode":"custom","skills":["b","a"]}"#)
+                .unwrap(),
+            SkillSelection::Custom {
+                skills: vec!["b".into(), "a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn manifest_round_trip_and_rejection() {
+        let raw = "{\n  \"version\": 1,\n  \"files\": {\n    \"SKILL.md\": \"abc123\"\n  }\n}\n";
+        let parsed = parse_managed_files_manifest(raw).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(
+            parsed.files.get("SKILL.md").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(render_managed_files_manifest(&parsed), raw);
+        assert!(parse_managed_files_manifest("not json").is_none());
+        assert!(parse_managed_files_manifest(r#"{"version":2,"files":{}}"#).is_none());
+        assert!(parse_managed_files_manifest(r#"{"version":1,"files":[]}"#).is_none());
+        assert!(parse_managed_files_manifest(r#"{"version":1}"#).is_none());
+    }
+
+    #[test]
+    fn managed_path_guard() {
+        assert!(managed_path_is_inside("SKILL.md"));
+        assert!(managed_path_is_inside("sub/dir/file.txt"));
+        assert!(managed_path_is_inside("./SKILL.md"));
+        assert!(!managed_path_is_inside(".."));
+        assert!(!managed_path_is_inside("../escape.txt"));
+        assert!(!managed_path_is_inside("sub/../../escape.txt"));
+        assert!(!managed_path_is_inside("/absolute.txt"));
+        assert!(!managed_path_is_inside(""));
+    }
+    // ---- sync engine tests, ported from sync.test.ts (12 cases) ----
+    fn write(path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    fn opts(
+        src: &std::path::Path,
+        install: &std::path::Path,
+        codex: &std::path::Path,
+        names: &[&str],
+    ) -> SkillSyncOptions {
+        SkillSyncOptions {
+            source_dir: src.to_string_lossy().into(),
+            install_dirs: vec![install.to_string_lossy().into()],
+            codex_dir: codex.to_string_lossy().into(),
+            skill_names: names.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    #[test]
+    fn sync_installs_overwrites_and_noop_resync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v1");
+        write(&src.join("alpha/references/ref.md"), "ref");
+        write(&install.join("alpha/SKILL.md"), "old");
+        let r = sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        assert_eq!(r.processed_skills, 1);
+        assert!(r.changed_files >= 2);
+        assert_eq!(
+            std::fs::read_to_string(install.join("alpha/SKILL.md")).unwrap(),
+            "v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join("alpha/references/ref.md")).unwrap(),
+            "ref"
+        );
+        let r2 = sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        assert_eq!(r2.changed_files, 0, "no-op resync");
+    }
+    #[test]
+    fn sync_prunes_stale_managed_preserves_user_files_and_untouched_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v1");
+        write(&src.join("alpha/stale.md"), "stale");
+        write(&install.join("other/SKILL.md"), "keep-me");
+        sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        std::fs::remove_file(src.join("alpha/stale.md")).unwrap();
+        write(&install.join("alpha/user.md"), "mine");
+        // user edits a managed file: it must be preserved, not pruned/overwritten silently on removal
+        sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        assert!(
+            !install.join("alpha/stale.md").exists(),
+            "stale managed pruned"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join("alpha/user.md")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join("other/SKILL.md")).unwrap(),
+            "keep-me"
+        );
+    }
+    #[test]
+    fn sync_skips_missing_bundle_and_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&install.join("gone/SKILL.md"), "still-here");
+        let r = sync_skills(&opts(&src, &install, &codex, &["gone", "missing"]), None).unwrap();
+        assert_eq!(r.processed_skills, 0);
+        assert_eq!(
+            std::fs::read_to_string(install.join("gone/SKILL.md")).unwrap(),
+            "still-here"
+        );
+    }
+    #[test]
+    fn sync_reports_per_skill_errors_via_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v1");
+        // install root is a regular file: syncing under it must fail per-skill
+        write(&install, "not-a-dir");
+        let mut errors: Vec<String> = Vec::new();
+        let r = sync_skills(
+            &opts(&src, &install, &codex, &["alpha"]),
+            Some(&mut |name: &str, _e: &crate::AgentsError| errors.push(name.to_string())),
+        )
+        .unwrap();
+        assert_eq!(r.processed_skills, 0);
+        assert_eq!(errors, vec!["alpha".to_string()]);
+    }
+    #[test]
+    fn remove_skill_all_targets_and_missing_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let (install, codex) = (dir.path().join("install"), dir.path().join("codex"));
+        write(&install.join("alpha/SKILL.md"), "x");
+        write(&codex.join("alpha/SKILL.md"), "x");
+        let targets = RemoveSkillTargets {
+            install_dirs: vec![install.to_string_lossy().into()],
+            codex_dir: codex.to_string_lossy().into(),
+        };
+        remove_skill("alpha", &targets).unwrap();
+        assert!(!install.join("alpha").exists() && !codex.join("alpha").exists());
+        remove_skill("alpha", &targets).unwrap(); // missing: no throw
+    }
+
+    #[test]
+    fn operations_status_install_update_uninstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("alpha/SKILL.md"), "v1");
+        write(&src.join("beta/SKILL.md"), "b1");
+        let targets = resolve_skill_targets(dir.path(), &src);
+        assert!(targets.install_dirs[0].ends_with(".agents/skills"));
+        assert!(targets.install_dirs[2].ends_with(".gemini/config/skills"));
+        assert!(targets.codex_dir.ends_with(".codex/skills"));
+
+        let status = get_skills_status(&targets, &SkillSelection::All).unwrap();
+        assert_eq!(status.state, SkillsState::NotInstalled);
+        assert_eq!(status.available, vec!["alpha", "beta"]);
+        assert_eq!(status.ops.len(), 2);
+
+        let status = install_skills(&targets, &SkillSelection::All, None).unwrap();
+        assert_eq!(status.state, SkillsState::UpToDate);
+        assert_eq!(status.installed, vec!["alpha", "beta"]);
+
+        // Custom selection dropping beta plans a delete; update must not
+        // apply it, install (confirmed plan) must.
+        let custom = SkillSelection::Custom {
+            skills: vec!["alpha".into()],
+        };
+        let status = get_skills_status(&targets, &custom).unwrap();
+        assert_eq!(status.state, SkillsState::Drift);
+        assert!(status
+            .ops
+            .iter()
+            .any(|op| op.is_delete() && op.name() == "beta"));
+        let status = update_skills(&targets, &custom).unwrap();
+        assert!(
+            status.installed.contains(&"beta".to_string()),
+            "update is non-destructive"
+        );
+        let status = install_skills(&targets, &custom, None).unwrap();
+        assert_eq!(status.installed, vec!["alpha"]);
+        assert_eq!(status.state, SkillsState::UpToDate);
+
+        // Drift repair: corrupt alpha, auto-update restores it.
+        let alpha = Path::new(&targets.install_dirs[0]).join("alpha/SKILL.md");
+        std::fs::write(&alpha, "corrupt").unwrap();
+        let status = auto_update_installed_skills(&targets, &custom).unwrap();
+        assert_eq!(status.state, SkillsState::UpToDate);
+        assert_eq!(std::fs::read_to_string(&alpha).unwrap(), "v1");
+
+        let status = uninstall_skills(&targets, &SkillSelection::All).unwrap();
+        assert_eq!(status.state, SkillsState::NotInstalled);
+        assert!(status.installed.is_empty());
+    }
+
+    #[test]
+    fn operations_legacy_names_scanned_for_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("alpha/SKILL.md"), "v1");
+        let targets = resolve_skill_targets(dir.path(), &src);
+        // Old install of a retired name.
+        write(
+            &Path::new(&targets.install_dirs[0]).join("paseo-chat/SKILL.md"),
+            "old",
+        );
+        let status = get_skills_status(&targets, &SkillSelection::All).unwrap();
+        assert!(status
+            .ops
+            .iter()
+            .any(|op| op.is_delete() && op.name() == "paseo-chat"));
+        assert!(list_managed_skill_names(&targets.source_dir).contains(&"paseo-chat".to_string()));
+    }
+}

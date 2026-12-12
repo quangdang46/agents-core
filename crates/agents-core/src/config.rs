@@ -1,0 +1,235 @@
+//! Configuration for the headless core.
+//!
+//! Mirrors `PaseoCoreConfig` (`packages/core/src/index.ts`) and the persisted
+//! daemon config shape in `docs/data-model.md` §2 (`$HOME/config.json`).
+//! All fields are optional with sensible defaults, except `home`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Runtime configuration for [`crate::AgentsCore`].
+///
+/// This is the Rust equivalent of `PaseoCoreConfig`. `listen` is kept for
+/// source compatibility with the TS facade; embedded mode does not bind a
+/// public daemon listener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreConfig {
+    /// Home directory used for persisted state (`agents/`, `projects/`,
+    /// `schedules/`, `config.json`, `paseo.db` in the TS daemon).
+    pub home: PathBuf,
+    /// Deprecated: embedded mode does not bind a public listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    /// Provider launch overrides, keyed by provider id.
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderOverride>,
+    /// Default true. Disable to skip connected-host federation.
+    #[serde(default = "default_true")]
+    pub connected_hosts_enabled: bool,
+    /// Default true. Disable to skip hub relationship wiring.
+    #[serde(default = "default_true")]
+    pub hub_enabled: bool,
+    /// Default true. Disable to skip tunnel manager wiring.
+    #[serde(default = "default_true")]
+    pub tunnels_enabled: bool,
+    /// Default true. Disable to skip GitHub/forge service wiring.
+    #[serde(default = "default_true")]
+    pub github_enabled: bool,
+    /// Default true. Set false to disable the terminal subsystem.
+    #[serde(default = "default_true")]
+    pub terminals_enabled: bool,
+    /// Text appended to supported provider system/developer prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl CoreConfig {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        CoreConfig {
+            home: home.into(),
+            listen: None,
+            providers: HashMap::new(),
+            connected_hosts_enabled: true,
+            hub_enabled: true,
+            tunnels_enabled: true,
+            github_enabled: true,
+            terminals_enabled: true,
+            append_system_prompt: None,
+        }
+    }
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        let home = std::env::var("AGENTS_CORE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| dirs_home().join(".agents-core"));
+        CoreConfig::new(home)
+    }
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Per-provider launch override, keyed by provider id in `config.json`
+/// (`agents.providers`). Mirrors `ProviderOverrideSchema` in the TS daemon.
+/// Custom provider ids must declare `extends` (a built-in id or `"acp"`)
+/// and a `label`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderOverride {
+    /// Built-in provider this custom provider extends, or `"acp"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends: Option<String>,
+    /// Display label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Command used to launch the provider binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra args for the provider command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment for the provider process.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    /// Models this provider offers, in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Paseo-tool policy for this provider (see `tools` module).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paseo_tools: Option<ToolPolicyConfig>,
+}
+
+/// Paseo-tool policy: which tools a provider receives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolPolicyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
+}
+
+/// Persisted daemon config (`$HOME/config.json`, version 1).
+/// Only the fields the core reads are modelled here; unknown fields are
+/// preserved on load and dropped on write by older daemons (see
+/// `docs/data-model.md` §2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfig {
+    #[serde(default = "daemon_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub daemon: DaemonSettings,
+    #[serde(default)]
+    pub agents: AgentsSettings,
+    #[serde(default)]
+    pub plugins_enabled: bool,
+}
+
+fn daemon_config_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSettings {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub git: GitLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:6767".to_string()
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        DaemonSettings {
+            listen: default_listen(),
+            git: GitLimits::default(),
+            append_system_prompt: None,
+        }
+    }
+}
+
+/// Global git process limits (see `docs/data-model.md` §2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLimits {
+    /// Max git process starts per second (default 64).
+    #[serde(default = "default_git_rate")]
+    pub max_processes_per_second: u32,
+    /// Max concurrent git processes (default 8).
+    #[serde(default = "default_git_concurrency")]
+    pub max_process_concurrency: u32,
+}
+
+fn default_git_rate() -> u32 {
+    64
+}
+fn default_git_concurrency() -> u32 {
+    8
+}
+
+impl Default for GitLimits {
+    fn default() -> Self {
+        GitLimits {
+            max_processes_per_second: default_git_rate(),
+            max_process_concurrency: default_git_concurrency(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsSettings {
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderOverride>,
+    /// `true` (default): resume running agents on startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_on_startup: Option<bool>,
+    /// Prompt sent when resuming interrupted agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prompt: Option<String>,
+    /// `true` (default): collect idle runtimes after 1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_runtime_cleanup: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_config_defaults() {
+        let cfg = CoreConfig::new("/tmp/home");
+        assert!(cfg.connected_hosts_enabled);
+        assert!(cfg.terminals_enabled);
+        assert_eq!(cfg.home, PathBuf::from("/tmp/home"));
+    }
+
+    #[test]
+    fn daemon_config_round_trip() {
+        let json = r#"{"version":1,"daemon":{"listen":"127.0.0.1:6767","git":{"maxProcessesPerSecond":64,"maxProcessConcurrency":8}},"agents":{"providers":{}},"plugins_enabled":false}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.daemon.listen, "127.0.0.1:6767");
+        assert_eq!(cfg.daemon.git.max_processes_per_second, 64);
+        let back = serde_json::to_string(&cfg).unwrap();
+        let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
+        assert_eq!(cfg2.daemon.git.max_process_concurrency, 8);
+    }
+}

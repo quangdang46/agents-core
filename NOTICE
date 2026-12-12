@@ -1,0 +1,30 @@
+agents-core
+Copyright 2026 quangdang46 for the Rust headless-core modifications
+described below.
+
+This product includes software originally developed as Paseo.
+Copyright (c) 2025-present Mohamed Boudra.
+
+Paseo-derived portions are licensed under the Apache License, Version 2.0,
+as reproduced in the LICENSE file. Third-party components incorporated
+into Paseo remain licensed under the licenses provided by their
+respective copyright holders.
+
+Modified files and major changes from Paseo, made for this derivative:
+- Removed all user-interface packages and TypeScript runtime code.
+- Ported the headless agent-orchestration core to Rust (crates/ workspace).
+- Added daemon authentication/pairing, SQLite timeline/queue storage,
+  WebSocket daemon and MCP adapters, Docker packaging, skills sync and
+  operations, and a GitHub forge read-only client.
+- Plugin runtime direction: any-language process plugins over stdio
+  JSON-RPC (decision recorded 2026-12-12; runtime implementation is
+  tracked in this repository's issues).
+
+This is a fresh snapshot repository with its own direction. Historical
+issue and pull-request numbers in PORTING.md, PORTING_STATUS.md and
+CLEANUP.md refer to the deleted legacy repository unless a document
+explicitly gives a current issue number in this repository.
+
+No endorsement by Paseo or Mohamed Boudra is claimed. Paseo names and
+trademarks belong to their respective owners; their use here is only
+for attribution and historical description.

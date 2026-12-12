@@ -1,0 +1,251 @@
+//! One `paseo.db` file holding both the timeline and the queue modules.
+//!
+//! The TS daemon opens a single SQLite file per home
+//! (`$PASEO_HOME/paseo.db`, WAL) and runs every module's migration against
+//! it. This struct is the Rust equivalent: it opens the same file twice —
+//! once per kernel backend, each running its own module migration — so a
+//! database written by the TS daemon, by the kernel crate, or by this crate
+//! is the same file with the same `schema_versions` rows. Two connections
+//! to one WAL-mode file are safe; both backends set a 5 s busy timeout.
+
+use crate::error::StoreError;
+use paseo_core_protocol::queue_store::SqliteAgentMessageQueueStore;
+use paseo_core_protocol::timeline_backend::SqliteTimelineBackend;
+use std::path::{Path, PathBuf};
+
+/// The timeline + queue stores over one `paseo.db` file.
+pub struct SqliteStore {
+    path: Option<PathBuf>,
+    timeline: SqliteTimelineBackend,
+    queue: SqliteAgentMessageQueueStore,
+}
+
+impl SqliteStore {
+    /// Open (creating if needed) the database at `path` and ensure both
+    /// modules' schemas exist. Creates the parent directory when missing.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let timeline = SqliteTimelineBackend::open(path)?;
+        let queue = SqliteAgentMessageQueueStore::open(path)?;
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            timeline,
+            queue,
+        })
+    }
+
+    /// In-memory store for tests. Note the two modules get separate
+    /// in-memory databases here (two connections cannot share `:memory:`);
+    /// anything that needs one file — reopen persistence, cross-module
+    /// reads — must use [`SqliteStore::open`] on a temp path instead.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let timeline = SqliteTimelineBackend::open_in_memory()?;
+        let queue = SqliteAgentMessageQueueStore::open_in_memory()?;
+        Ok(Self {
+            path: None,
+            timeline,
+            queue,
+        })
+    }
+
+    /// The database path, or `None` for an in-memory store.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The kernel timeline backend (full API, including subagent scopes).
+    pub fn timeline_backend(&self) -> &SqliteTimelineBackend {
+        &self.timeline
+    }
+
+    /// The kernel queue store (full API).
+    pub fn queue_store(&self) -> &SqliteAgentMessageQueueStore {
+        &self.queue
+    }
+
+    /// `(module, version, min_reader_version)` rows in `schema_versions`,
+    /// ordered by module. Expected: `[("agent_message_queues", 1, 1),
+    /// ("timeline", 2, 2)]` (see [`crate::schema::SCHEMA_VERSIONS`]).
+    pub fn schema_versions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        let mut stmt = self.timeline.connection().prepare(
+            "SELECT module, version, min_reader_version FROM schema_versions ORDER BY module",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_stamps_both_schema_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.path(), Some(path.as_path()));
+        assert_eq!(
+            store.schema_versions().unwrap(),
+            vec![
+                ("agent_message_queues".to_string(), 1, 1),
+                ("timeline".to_string(), 2, 2),
+            ]
+        );
+        // Reopening the same file is a no-op migration-wise.
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.schema_versions().unwrap(),
+            vec![
+                ("agent_message_queues".to_string(), 1, 1),
+                ("timeline".to_string(), 2, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn reopen_persists_across_instances() {
+        use crate::timeline::TimelineStore as _;
+        use paseo_core_protocol::timeline_backend::{TimelineEntry, TimelineScope};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store
+                .create_timeline(
+                    "agent-1",
+                    crate::TimelineSeed {
+                        epoch: Some("e1".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .append(
+                    "agent-1",
+                    &[TimelineEntry::with_turn(
+                        json!({"type":"user_message","text":"hi","messageId":"m1","clientMessageId":"c1"}),
+                        "t1",
+                        "2026-12-11T10:00:00.000Z",
+                    )],
+                )
+                .unwrap();
+        }
+        // Simulate a process restart: drop the store, reopen the file.
+        let store = SqliteStore::open(&path).unwrap();
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!(head.epoch, "e1");
+        assert_eq!(head.seq, 1);
+        assert_eq!(head.size, 1);
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["item"]["text"], "hi");
+        assert_eq!(
+            store
+                .timeline_backend()
+                .head(&TimelineScope::root("agent-1"))
+                .unwrap()
+                .unwrap()
+                .epoch,
+            "e1"
+        );
+    }
+
+    #[test]
+    fn combined_migrate_queue_reopen_flow() {
+        // One file: JSONL migration, queue use, timeline appends, then a
+        // "process restart" reopen proving both modules persisted.
+        use crate::migrate::migrate_jsonl_timeline_dir;
+        use crate::queue::MessageQueueStore as _;
+        use crate::timeline::TimelineStore as _;
+        use crate::{EnqueueStoreInput, EnqueueStoreResult, TimelineEntry};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        std::fs::write(
+            timeline_dir.join("agent-9.jsonl"),
+            "{\"seq\":1,\"timestamp\":\"2026-12-11T10:00:00.000Z\",\"turnId\":\"t1\",\"type\":\"user_message\",\"message_id\":\"m1\",\"text\":\"do it\"}\n\
+             {\"seq\":2,\"timestamp\":\"2026-12-11T10:00:01.000Z\",\"turnId\":\"t1\",\"type\":\"assistant_message\",\"message_id\":\"a1\",\"text\":\"done\"}\n",
+        )
+        .unwrap();
+
+        let db = home.join("paseo.db");
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            let reports = migrate_jsonl_timeline_dir(home, &store).unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].agent_id, "agent-9");
+            assert_eq!(reports[0].rows_imported, 2);
+
+            match store
+                .enqueue(EnqueueStoreInput {
+                    id: "q1".into(),
+                    recipient_id: "agent-9".into(),
+                    enqueued_at: "2026-12-11T10:00:02.000Z".into(),
+                    text: "follow-up".into(),
+                    attachments: json!([]),
+                    source: None,
+                    session_mode: None,
+                    provider_switch: None,
+                    unarchive: false,
+                    clear_pending_permissions: false,
+                    urgency: None,
+                    held: false,
+                    fingerprint: None,
+                    insert_before_id: None,
+                })
+                .unwrap()
+            {
+                EnqueueStoreResult::Inserted(m) => assert_eq!(m.seq, 1),
+                other => panic!("{other:?}"),
+            }
+            store
+                .append(
+                    "agent-9",
+                    &[TimelineEntry::with_turn(
+                        json!({"type":"user_message","text":"more","messageId":"m2","clientMessageId":"m2"}),
+                        "t2",
+                        "2026-12-11T10:00:03.000Z",
+                    )],
+                )
+                .unwrap();
+        }
+
+        let store = SqliteStore::open(&db).unwrap();
+        let rows = store.read_rows("agent-9").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["seqStart"], 3);
+        assert_eq!(rows[2]["item"]["text"], "more");
+        let queued = store.list_by_recipient("agent-9").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "follow-up");
+    }
+}

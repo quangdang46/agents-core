@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agents-core",
+    "crates/agents-providers",
+    "crates/agents-cli",
+    "crates/agents-store",
+    "crates/agents-daemon",
+    "crates/agents-mcp",
+    "crates/paseo-core-protocol",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/quangdang46/agents-core"
+
+[workspace.dependencies]
+agents-core = { path = "crates/agents-core" }
+agents-providers = { path = "crates/agents-providers" }
+agents-daemon = { path = "crates/agents-daemon" }
+async-trait = "0.1"
+futures-util = "0.3"
+tokio-tungstenite = "0.26"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+bcrypt = "0.17"
+
+[profile.release]
+lto = true
+codegen-units = 1

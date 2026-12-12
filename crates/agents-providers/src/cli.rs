@@ -1,0 +1,679 @@
+//! CLI-based providers (Claude Code, Codex, OpenCode, Pi, Copilot,
+//! Antigravity, Muse Code).
+//!
+//! Port of the provider adapters in
+//! `packages/server/src/server/agent/providers/` at the launch-config
+//! level: each provider is a `ProviderSpec` (binary, one-shot command,
+//! session-file location, modes, models). The TS adapters speak rich
+//! interactive protocols (Claude Agent SDK, Codex AppServer over JSON-RPC,
+//! ACP); the Rust v1 adapters run the provider CLIs in one-shot mode and
+//! stream their output, which covers `run` end to end. Interactive resume,
+//! AppServer/ACP sessions, and provider-native subagents are follow-ups
+//! (see `PORTING.md`).
+//!
+//! One-shot commands used (only where the CLI is known to offer them):
+//! * Claude Code: `claude --print <prompt>` (reads the prompt from argv;
+//!   `--output-format stream-json` when the caller wants JSON lines).
+//!   The `claude` spec runs through `claude.rs`: stream-json parsing for
+//!   streaming text + tool calls, and `--resume <session-id>` for
+//!   interactive resume (see that module for the protocol notes).
+//! * Codex: `codex exec <prompt>`.
+//! * OpenCode: `opencode run <prompt>`.
+//! * Pi / Copilot / Antigravity / Muse: no stable one-shot command is
+//!   modelled yet — those adapters report availability + catalog only, and
+//!   `run` returns a clear `ProviderUnavailable` error. Adding their
+//!   one-shot commands is a small, well-isolated follow-up. Copilot and
+//!   Antigravity are served over ACP instead (see `acp.rs`); Pi speaks
+//!   its own JSONL RPC (see `pi.rs`); Muse speaks MSP (see `msp.rs`).
+
+use crate::process::{find_binary, launch_env, run_one_shot};
+use agents_core::provider::{
+    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    ProviderCatalog,
+};
+use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Static launch spec for one CLI provider.
+#[derive(Debug, Clone)]
+pub struct ProviderSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Binary name on PATH.
+    pub binary: &'static str,
+    /// One-shot argv (without the prompt); the prompt is appended last.
+    /// `None` means no one-shot mode is modelled yet.
+    pub one_shot_args: Option<Vec<&'static str>>,
+    /// Where the provider keeps session files (for import/resume).
+    pub session_dir: Option<&'static str>,
+    pub modes: Vec<AgentMode>,
+    pub models: Vec<AgentModelDefinition>,
+    /// Extra env the provider needs (e.g. `TERM`).
+    pub env: HashMap<String, String>,
+}
+
+fn mode(id: &str, label: &str) -> AgentMode {
+    AgentMode {
+        id: id.to_string(),
+        label: label.to_string(),
+        description: None,
+        icon: None,
+        color_tier: None,
+        is_unattended: Some(false),
+    }
+}
+
+fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
+    AgentModelDefinition {
+        provider: provider.to_string(),
+        id: id.to_string(),
+        aliases: None,
+        is_selectable: Some(true),
+        label: label.to_string(),
+        description: None,
+        is_default: Some(false),
+        context_window_max_tokens: None,
+        thinking_options: None,
+        default_thinking_option_id: None,
+        legacy: None,
+    }
+}
+
+/// All built-in CLI provider specs.
+pub fn builtin_specs() -> Vec<ProviderSpec> {
+    vec![
+        ProviderSpec {
+            id: "claude",
+            label: "Claude Code",
+            binary: "claude",
+            one_shot_args: Some(vec!["--print"]),
+            session_dir: Some("~/.claude/projects"),
+            modes: vec![mode("default", "Default"), mode("plan", "Plan")],
+            models: vec![model("claude", "claude-opus-4-6", "Claude Opus 4.6")],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "codex",
+            label: "Codex",
+            binary: "codex",
+            one_shot_args: Some(vec!["exec"]),
+            session_dir: Some("~/.codex/sessions"),
+            modes: vec![
+                mode("default", "Default"),
+                mode("plan", "Plan"),
+                mode("full-access", "Full access"),
+            ],
+            models: vec![model("codex", "gpt-5", "GPT-5")],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "opencode",
+            label: "OpenCode",
+            binary: "opencode",
+            one_shot_args: Some(vec!["run"]),
+            session_dir: None,
+            modes: vec![
+                mode("default", "Default"),
+                mode("full-access", "Full access"),
+            ],
+            models: vec![],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "pi",
+            label: "Pi",
+            binary: "pi",
+            one_shot_args: None,
+            session_dir: None,
+            modes: vec![mode("default", "Default")],
+            models: vec![],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "copilot",
+            label: "GitHub Copilot",
+            binary: "copilot",
+            one_shot_args: None,
+            session_dir: None,
+            modes: vec![mode("default", "Default"), mode("plan", "Plan")],
+            models: vec![],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "antigravity",
+            label: "Antigravity",
+            binary: "antigravity",
+            one_shot_args: None,
+            session_dir: None,
+            modes: vec![mode("default", "Default")],
+            models: vec![],
+            env: HashMap::new(),
+        },
+        ProviderSpec {
+            id: "muse",
+            label: "Muse Code",
+            binary: "muse",
+            one_shot_args: None,
+            session_dir: None,
+            modes: vec![mode("default", "Default")],
+            models: vec![],
+            env: HashMap::new(),
+        },
+    ]
+}
+
+/// A CLI provider client built from a `ProviderSpec`.
+pub struct CliProviderClient {
+    spec: ProviderSpec,
+    capabilities: AgentCapabilityFlags,
+    binary_path: Option<PathBuf>,
+}
+
+impl CliProviderClient {
+    pub fn new(spec: ProviderSpec) -> Self {
+        let binary_path = find_binary(spec.binary);
+        CliProviderClient {
+            spec,
+            capabilities: AgentCapabilityFlags {
+                supports_session_persistence: true,
+                supports_dynamic_modes: true,
+                supports_reasoning_stream: true,
+                ..Default::default()
+            },
+            binary_path,
+        }
+    }
+
+    pub fn spec(&self) -> &ProviderSpec {
+        &self.spec
+    }
+
+    pub fn binary_path(&self) -> Option<&Path> {
+        self.binary_path.as_deref()
+    }
+}
+
+#[async_trait]
+impl AgentClient for CliProviderClient {
+    fn provider(&self) -> &str {
+        self.spec.id
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        &self.capabilities
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        let binary = self.binary_path.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.spec.id, self.spec.binary
+            ))
+        })?;
+        Ok(Arc::new(CliSession::new(
+            self.spec.clone(),
+            binary,
+            config.clone(),
+        )))
+    }
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<Arc<dyn AgentSession>> {
+        // One-shot CLIs have no interactive resume in v1; a resume degrades
+        // to a fresh session carrying the same config (the durable provider
+        // history stays in the provider's own session files). Exception:
+        // Claude keeps its provider session id from the stream-json run,
+        // and `--resume <id>` resumes it in place.
+        let binary = self.binary_path.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.spec.id, self.spec.binary
+            ))
+        })?;
+        let session = CliSession::new(self.spec.clone(), binary, overrides.clone());
+        if self.spec.id == "claude" && !handle.session_id.is_empty() {
+            session.set_resume_session_id(handle.session_id.clone());
+        }
+        Ok(Arc::new(session))
+    }
+
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        Ok(ProviderCatalog {
+            models: self.spec.models.clone(),
+            modes: self.spec.modes.clone(),
+            default_mode_id: Some("default".into()),
+            incomplete: Some(self.spec.models.is_empty()),
+        })
+    }
+
+    async fn is_available(&self) -> bool {
+        self.binary_path.is_some()
+    }
+}
+
+/// One CLI session: each turn spawns the provider binary in one-shot mode.
+pub struct CliSession {
+    spec: ProviderSpec,
+    binary: PathBuf,
+    config: AgentSessionConfig,
+    cancelled: AtomicBool,
+    mode: Mutex<String>,
+    model: Mutex<Option<String>>,
+    turn_counter: std::sync::atomic::AtomicU64,
+    /// Provider session id captured from a previous run (Claude
+    /// stream-json `session_id`); passed back as `--resume <id>`.
+    session_id: Mutex<Option<String>>,
+}
+
+impl CliSession {
+    fn new(spec: ProviderSpec, binary: PathBuf, config: AgentSessionConfig) -> Self {
+        let mode = config
+            .mode_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let model = config.model.clone();
+        CliSession {
+            spec,
+            binary,
+            config,
+            cancelled: AtomicBool::new(false),
+            mode: Mutex::new(mode),
+            model: Mutex::new(model),
+            turn_counter: std::sync::atomic::AtomicU64::new(0),
+            session_id: Mutex::new(None),
+        }
+    }
+
+    /// Record a provider session id to resume on the next run (Claude).
+    pub fn set_resume_session_id(&self, id: String) {
+        *self.session_id.lock().unwrap() = Some(id);
+    }
+
+    /// Run one Claude turn in stream-json mode: `claude --print
+    /// --output-format stream-json [--resume <id>] <prompt>`, mapping each
+    /// stream-json line to core events (assistant text, tool calls, tool
+    /// results). Captures the provider session id for resume.
+    async fn run_claude(
+        &self,
+        prompt: &str,
+        events: &UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        self.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("{}-turn-{turn_no}", self.spec.id);
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: self.spec.id.to_string(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let resume = self.session_id.lock().unwrap().clone();
+        let mut argv = crate::claude::print_args(resume.as_deref());
+        argv.push(prompt.to_string());
+        let env = launch_env(&self.spec.env);
+        let cwd = Path::new(&self.config.cwd);
+        let provider = self.spec.id.to_string();
+        let turn_id2 = turn_id.clone();
+        let events2 = events.clone();
+        let mut mapper = crate::claude::ClaudeLineMapper::new(resume);
+        let status = run_one_shot(&self.binary, &argv, cwd, &env, "", |line| {
+            for event in mapper.feed(&line, &provider, &turn_id2) {
+                let _ = events2.send(event);
+            }
+        })
+        .await;
+        if let Some(captured) = mapper.session_id().map(str::to_string) {
+            *self.session_id.lock().unwrap() = Some(captured);
+        }
+        let final_text = mapper.final_text().to_string();
+        let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
+        match status {
+            Ok(status) if status.success() => {
+                let _ = events.send(AgentStreamEvent::TurnCompleted {
+                    provider: self.spec.id.to_string(),
+                    usage: None,
+                    turn_id: Some(turn_id),
+                    metrics: None,
+                });
+                Ok(AgentRunResult {
+                    session_id,
+                    final_text,
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: false,
+                })
+            }
+            Ok(status) => {
+                let error = format!("provider exited with status {status}");
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: error.clone(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(AgentsError::provider(self.spec.id, error))
+            }
+            Err(e) => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(e)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AgentSession for CliSession {
+    fn provider(&self) -> &str {
+        self.spec.id
+    }
+
+    fn id(&self) -> Option<&str> {
+        None // one-shot CLIs mint no stable session id in v1
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        // Static capabilities; the client owns the real flags.
+        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+        CAPS.get_or_init(AgentCapabilityFlags::default)
+    }
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        // Claude runs in stream-json mode (see claude.rs): streaming text,
+        // tool calls, and a resumable provider session id.
+        if self.spec.id == "claude" {
+            return self.run_claude(prompt, events).await;
+        }
+        let args = self.spec.one_shot_args.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' has no one-shot mode yet; install its interactive CLI or use another provider",
+                self.spec.id
+            ))
+        })?;
+        self.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("{}-turn-{turn_no}", self.spec.id);
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: self.spec.id.to_string(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        argv.push(prompt.to_string());
+        let env = launch_env(&self.spec.env);
+        let cwd = Path::new(&self.config.cwd);
+        let provider = self.spec.id.to_string();
+        let turn_id2 = turn_id.clone();
+        let events2 = events.clone();
+        let mut text = String::new();
+        let status = run_one_shot(&self.binary, &argv, cwd, &env, "", |line| {
+            text.push_str(&line);
+            text.push('\n');
+            let _ = events2.send(AgentStreamEvent::Timeline {
+                item: agents_core::TimelineItem::new(
+                    Some(turn_id2.clone()),
+                    agents_core::TimelineKind::AssistantMessage {
+                        message_id: format!("{turn_id2}-msg"),
+                        text: line,
+                    },
+                ),
+                provider: provider.clone(),
+                turn_id: Some(turn_id2.clone()),
+                timestamp: None,
+                turn_metrics: None,
+            });
+        })
+        .await;
+        match status {
+            Ok(status) if status.success() => {
+                let _ = events.send(AgentStreamEvent::TurnCompleted {
+                    provider: self.spec.id.to_string(),
+                    usage: None,
+                    turn_id: Some(turn_id),
+                    metrics: None,
+                });
+                Ok(AgentRunResult {
+                    session_id: String::new(),
+                    final_text: text.trim_end().to_string(),
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: false,
+                })
+            }
+            Ok(status) => {
+                let error = format!("provider exited with status {status}");
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: error.clone(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(AgentsError::provider(self.spec.id, error))
+            }
+            Err(e) => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_turn(&self, _prompt: &str) -> Result<String> {
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!("{}-turn-{turn_no}", self.spec.id))
+    }
+
+    async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        Ok(false) // one-shot CLIs cannot steer a running turn
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        // One-shot runs are short-lived; v1 marks cancellation and lets the
+        // process finish. A process-killing interrupt is a follow-up.
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            provider: self.spec.id.to_string(),
+            session_id: None,
+            model: self.model.lock().unwrap().clone(),
+            thinking_option_id: None,
+            mode_id: Some(self.mode.lock().unwrap().clone()),
+            extra: None,
+        })
+    }
+
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        Ok(self.spec.modes.clone())
+    }
+
+    async fn get_current_mode(&self) -> Result<Option<String>> {
+        Ok(Some(self.mode.lock().unwrap().clone()))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        *self.mode.lock().unwrap() = mode_id.to_string();
+        Ok(())
+    }
+
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
+        Vec::new()
+    }
+
+    async fn respond_to_permission(
+        &self,
+        _request_id: &str,
+        _response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle> {
+        // Claude captures its provider session id from the stream-json
+        // output; resume passes it back as `--resume <id>`.
+        if self.spec.id == "claude" {
+            self.session_id
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|session_id| PersistenceHandle {
+                    provider: self.spec.id.to_string(),
+                    session_id,
+                    native_handle: None,
+                    metadata: None,
+                })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_binary_is_unavailable() {
+        let spec = ProviderSpec {
+            id: "nope",
+            label: "Nope",
+            binary: "definitely-not-a-real-binary-xyz",
+            one_shot_args: None,
+            session_dir: None,
+            modes: vec![],
+            models: vec![],
+            env: HashMap::new(),
+        };
+        let client = CliProviderClient::new(spec);
+        assert!(!client.is_available().await);
+        let config = AgentSessionConfig {
+            provider: "nope".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[test]
+    fn builtin_specs_cover_all_named_providers() {
+        let ids: Vec<&str> = builtin_specs().iter().map(|s| s.id).collect();
+        for id in [
+            "claude",
+            "codex",
+            "copilot",
+            "opencode",
+            "pi",
+            "antigravity",
+            "muse",
+        ] {
+            assert!(ids.contains(&id), "missing spec for {id}");
+        }
+    }
+
+    /// End-to-end Claude stream-json run against a fake `claude` binary
+    /// (a shell script printing canned stream-json): verifies streaming
+    /// text + tool-call events, the captured session id, and that a
+    /// resume run passes `--resume <id>`.
+    #[tokio::test]
+    async fn claude_stream_json_run_and_resume() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("agents-claude-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_log = dir.join("argv.log");
+        let content = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-42\"}}' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Hi \"}},{{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls\"}}}}]}}}}' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"sess-42\",\"result\":\"Hi there\",\"is_error\":false}}'",
+            argv_log.display()
+        );
+        let script = crate::write_mock_script(&dir, "claude", &content);
+
+        let spec = ProviderSpec {
+            id: "claude",
+            label: "Claude Code",
+            binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            one_shot_args: Some(vec!["--print"]),
+            session_dir: None,
+            modes: vec![mode("default", "Default")],
+            models: vec![],
+            env: HashMap::new(),
+        };
+        let client = CliProviderClient::new(spec);
+        assert!(client.is_available().await);
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = session.run("hello", &tx).await.unwrap();
+        assert_eq!(result.final_text, "Hi there");
+        assert_eq!(result.session_id, "sess-42");
+        drop(tx);
+        let mut saw_text = false;
+        let mut saw_tool_call = false;
+        let mut saw_completed = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.kind {
+                    agents_core::TimelineKind::AssistantMessage { text, .. } => {
+                        assert_eq!(text, "Hi ");
+                        saw_text = true;
+                    }
+                    agents_core::TimelineKind::ToolCall { name, .. } => {
+                        assert_eq!(name, "Bash");
+                        saw_tool_call = true;
+                    }
+                    _ => {}
+                },
+                AgentStreamEvent::TurnCompleted { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_text && saw_tool_call && saw_completed);
+
+        let handle = session.describe_persistence().unwrap();
+        assert_eq!(handle.session_id, "sess-42");
+        let resumed = client.resume_session(&handle, &config).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = resumed.run("again", &tx).await.unwrap();
+        assert_eq!(result.session_id, "sess-42");
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            logged.contains("--resume sess-42"),
+            "resume run must pass --resume; argv log: {logged}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

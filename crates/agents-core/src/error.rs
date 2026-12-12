@@ -1,0 +1,94 @@
+//! Typed errors for the agents-core orchestration engine.
+//!
+//! Mirrors the TS daemon's fail-explicitly rule (see
+//! `packages/server/AGENTS.md`): domain failures are typed, carry the
+//! operation that failed, and never surface as bare strings.
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AgentsError {
+    #[error("core is not started")]
+    NotStarted,
+
+    #[error("core is already started")]
+    AlreadyStarted,
+
+    #[error("agent not found: {0}")]
+    AgentNotFound(String),
+
+    #[error("agent already exists: {0}")]
+    AgentAlreadyExists(String),
+
+    #[error("workspace not found: {0}")]
+    WorkspaceNotFound(String),
+
+    #[error("project not found: {0}")]
+    ProjectNotFound(String),
+
+    #[error("schedule not found: {0}")]
+    ScheduleNotFound(String),
+
+    #[error("invalid lifecycle transition: {from} -> {to}")]
+    InvalidTransition { from: String, to: String },
+
+    #[error("invalid agent config: {0}")]
+    InvalidConfig(String),
+
+    #[error("provider error ({provider}): {message}")]
+    Provider {
+        provider: String,
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    #[error("provider unavailable: {0}")]
+    ProviderUnavailable(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("message queue is full (max {max} messages) for agent {agent_id}")]
+    QueueFull { agent_id: String, max: usize },
+
+    #[error("duplicate message id: {0}")]
+    DuplicateMessage(String),
+
+    #[error("operation timed out: {operation} after {waited_ms}ms")]
+    Timeout { operation: String, waited_ms: u64 },
+
+    #[error("turn was canceled before starting")]
+    TurnStartCanceled,
+
+    #[error("rewind was not applied: conversation unchanged")]
+    RewindNotApplied,
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, AgentsError>;
+
+impl AgentsError {
+    pub fn provider(provider: impl Into<String>, message: impl Into<String>) -> Self {
+        AgentsError::Provider {
+            provider: provider.into(),
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        AgentsError::Storage(message.into())
+    }
+}

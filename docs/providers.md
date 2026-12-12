@@ -1,0 +1,113 @@
+# Providers
+
+A provider is an adapter that runs one kind of coding agent behind the
+core's `AgentClient` / `AgentSession` traits
+(`crates/agents-core/src/provider.rs`). Adapters live in
+`crates/agents-providers`; the core never spawns a provider process
+itself and never manages provider API keys — providers handle their own
+authentication through their own CLI login.
+
+User-facing configuration (profiles, custom binaries, ACP agents) is
+[custom-providers.md](custom-providers.md). This doc is for adding or
+changing an adapter in code.
+
+## Built-in adapters
+
+| Adapter | Transport | Providers |
+| --- | --- | --- |
+| `mock.rs` | In-process fake | `mock` (tests, demos) |
+| `cli.rs` | Provider CLI subprocess | Claude Code, Codex, OpenCode, Pi, GitHub Copilot, Antigravity, Muse Code |
+| `claude.rs` | Claude Code stream-json parser + resume, used by `cli.rs` | Claude Code |
+| `acp.rs` | ACP over stdio JSON-RPC | Cursor, Kimi, Kiro, Trae, Copilot, Antigravity (`agy acp`) |
+| `codex.rs` | Codex AppServer over stdio JSON-RPC | Codex (interactive) |
+| `opencode.rs` | `opencode serve` HTTP + SSE | OpenCode |
+| `pi.rs` | Pi JSONL RPC (`pi --mode rpc`) | Pi |
+| `msp.rs` | Muse Session Protocol (`muse serve`, one host per session) | Muse Code |
+| `jsonrpc.rs` / `process.rs` | Shared newline-delimited JSON-RPC transport; spawn and binary-resolution helpers | — |
+
+`registry.rs` builds the built-in registry (`builtin_registry()`): mock,
+the CLI specs, and the ACP specs. Interactive clients that are not yet
+proven against the real CLIs stay out of `builtin_registry` until they
+are.
+
+## The contract
+
+`AgentClient` is the provider-level handle: `provider()`,
+`capabilities()`, `create_session`, `resume_session`, `fetch_catalog`
+(models and modes), `is_available`, and `shutdown`.
+
+`AgentSession` is one live conversation: `run` / `start_turn`,
+`steer_active_turn`, `interrupt`, `close`, mode and model selection,
+pending permissions and `respond_to_permission`, and
+`describe_persistence` — the handle the core stores so the session can be
+resumed after the runtime is closed or the daemon restarts.
+
+Rules that hold for every adapter:
+
+- **Stream, don't batch.** Emit timeline events as the provider produces
+  them; the core coalesces. An adapter that buffers a whole turn makes
+  the agent look hung.
+- **Interrupt means stop.** `interrupt` cancels the provider-side
+  request, not just local waiting. A provider that keeps running after
+  the core reports the turn stopped will corrupt the next turn.
+- **Capabilities are honest.** Declare only what the adapter implements
+  (steering, permissions, resume, modes). The core gates features on
+  capability flags; a flag that overclaims produces broken UI in
+  consumers, not a graceful fallback.
+- **Resume is provider-owned.** The core stores the persistence handle
+  and hands it back; restoring the conversation is the adapter's job.
+  If resume cannot restore, fail loudly instead of starting a fresh
+  conversation under the old agent's identity.
+- **Errors name the provider.** A spawn failure, a missing binary, and
+  an auth failure are different errors with different fixes. Keep them
+  distinct all the way to the caller.
+- **No UI metadata.** Icons, colors, and display grouping belong to UI
+  consumers. The catalog carries ids, labels, models, and modes only.
+
+## Adding a provider
+
+1. Prefer an existing transport. An ACP-speaking agent needs only a spec
+   entry in `acp.rs` (`builtin_acp_specs`); a CLI with a streamable
+   output format may fit `cli.rs`. Write a new module only when the
+   protocol is genuinely new.
+2. Implement `AgentClient` and `AgentSession` for the adapter. Reuse
+   `jsonrpc.rs` for stdio JSON-RPC and `process.rs` for spawning and
+   binary resolution instead of hand-rolling either.
+3. Register the adapter in `registry.rs` — in `builtin_registry()` only
+   once it is proven against the real CLI (see Testing).
+4. Add the provider to the supported-agents list wherever the repo
+   enumerates it, and document any user-facing configuration in
+   [custom-providers.md](custom-providers.md).
+
+Plugin-contributed providers are part of the plugin contract in
+[plugins.md](plugins.md); the plugin runtime is not ported yet, so today
+new providers land as adapters in this crate.
+
+## Testing
+
+```bash
+cargo test -p agents-providers
+./target/debug/agents provider ls
+./target/debug/agents run --provider <id> "Say hello"
+./target/debug/agents run --provider <id> --model <model> --mode <mode> "Say hello"
+```
+
+Unit tests cover parsing and protocol mapping against fixtures. They do
+not prove the adapter works against the real provider: before a provider
+joins `builtin_registry`, run it end to end against the installed,
+authenticated CLI — create, prompt, steer, interrupt, resume after
+close — and record that evidence in the pull request (see
+[qa.md](qa.md)). Never add auth checks to tests; providers handle their
+own auth.
+
+## Gotchas
+
+- Provider CLIs change their output formats between versions. Parse
+  defensively: unknown fields and unknown event kinds are ignored, never
+  fatal, or every provider upgrade breaks running agents.
+- A provider process that outlives its session holds the workspace and
+  the provider account. `close` and `shutdown` must reap children, on
+  error paths too.
+- Model and mode ids are provider-owned strings. Do not normalize,
+  prefix, or invent them in the core; pass through what the catalog
+  reported.

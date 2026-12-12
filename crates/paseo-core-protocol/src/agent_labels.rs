@@ -1,0 +1,111 @@
+//! Port of `packages/protocol/src/agent-labels.ts`.
+//!
+//! Label policy helpers: the parent-agent / parent-server labels mark a
+//! delegated agent, and client-scoped `paseo.open-agent-tab.<clientId>`
+//! labels (value `"true"`) mark an agent with an open tab. Label maps and
+//! agent sources cross as opaque JSON (`AgentLabelSource` is structural in
+//! TS); a JSON `null` reads the value as absent, matching the crate's other
+//! units. Non-string label values are ignored, exactly like the TS
+//! `typeof === "string"` checks, and trims mirror JS
+//! `String.prototype.trim()` (White_Space + U+FEFF; Rust
+//! `char::is_whitespace` covers White_Space).
+
+use serde_json::Value;
+
+/// `PARENT_SERVER_ID_LABEL`.
+pub const PARENT_SERVER_ID_LABEL: &str = "paseo.parent-server-id";
+
+/// `PARENT_AGENT_ID_LABEL`.
+pub const PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
+
+const OPEN_AGENT_TAB_LABEL_PREFIX: &str = "paseo.open-agent-tab.";
+
+/// `AgentAddress` from `packages/protocol/src/addresses.ts`: an agent
+/// qualified by its daemon.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentAddress {
+    #[serde(rename = "serverId")]
+    pub server_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+}
+
+/// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF),
+/// same predicate as `hostnames`.
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+fn trimmed_non_empty(s: &str) -> Option<&str> {
+    let trimmed = js_trim(s);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn label_str<'a>(labels: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    labels?.as_object()?.get(key).and_then(Value::as_str)
+}
+
+/// `getOpenAgentTabLabel`: the client-scoped open-tab label for `client_id`.
+pub fn get_open_agent_tab_label(client_id: &str) -> String {
+    format!("{OPEN_AGENT_TAB_LABEL_PREFIX}{client_id}")
+}
+
+/// `isOpenAgentTabLabel`: label starts with the open-tab prefix.
+pub fn is_open_agent_tab_label(label: &str) -> bool {
+    label.starts_with(OPEN_AGENT_TAB_LABEL_PREFIX)
+}
+
+/// `getParentAgentIdFromLabels`: the trimmed parent agent id, or `None`
+/// when the label is absent, non-string, or blank after trimming.
+pub fn get_parent_agent_id_from_labels(labels: Option<&Value>) -> Option<String> {
+    label_str(labels, PARENT_AGENT_ID_LABEL)
+        .and_then(trimmed_non_empty)
+        .map(str::to_string)
+}
+
+/// `isDelegatedAgent`: the agent source (`{ labels? }`) carries a usable
+/// parent agent label.
+pub fn is_delegated_agent(agent: &Value) -> bool {
+    let labels = agent.as_object().and_then(|source| source.get("labels"));
+    get_parent_agent_id_from_labels(labels).is_some()
+}
+
+/// `hasOpenAgentTab`: any open-tab label with the exact value `"true"`.
+pub fn has_open_agent_tab(labels: Option<&Value>) -> bool {
+    labels.and_then(Value::as_object).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|(label, value)| is_open_agent_tab_label(label) && value.as_str() == Some("true"))
+    })
+}
+
+/// `getParentAddressFromLabels`: absent/blank/non-string parent server
+/// label means the same host (`server_id`).
+pub fn get_parent_address_from_labels(
+    labels: Option<&Value>,
+    server_id: &str,
+) -> Option<AgentAddress> {
+    let agent_id = get_parent_agent_id_from_labels(labels)?;
+    let parent_server_id = label_str(labels, PARENT_SERVER_ID_LABEL)
+        .and_then(trimmed_non_empty)
+        .unwrap_or(server_id);
+    Some(AgentAddress {
+        server_id: parent_server_id.to_string(),
+        agent_id,
+    })
+}
+
+/// `parentAddressLabels`: the two parent labels for `parent`, inserted
+/// parent-agent-id first like the TS object literal.
+pub fn parent_address_labels(parent: &AgentAddress) -> Value {
+    let mut labels = serde_json::Map::new();
+    labels.insert(
+        PARENT_AGENT_ID_LABEL.to_string(),
+        Value::String(parent.agent_id.clone()),
+    );
+    labels.insert(
+        PARENT_SERVER_ID_LABEL.to_string(),
+        Value::String(parent.server_id.clone()),
+    );
+    Value::Object(labels)
+}

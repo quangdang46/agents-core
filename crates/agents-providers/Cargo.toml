@@ -1,0 +1,22 @@
+[package]
+name = "agents-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Provider adapters for agents-core: Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, Muse, generic ACP, and a mock provider for tests"
+
+[lib]
+name = "agents_providers"
+path = "src/lib.rs"
+
+[dependencies]
+agents-core.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+agents-store = { path = "../agents-store" }
+tempfile = "3"

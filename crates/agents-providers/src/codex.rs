@@ -1,0 +1,747 @@
+//! Codex AppServer provider (`codex app-server` over stdio JSON-RPC).
+//!
+//! Port of `packages/server/src/server/agent/providers/codex-app-server-agent.ts`
+//! (+ `codex/app-server-transport.ts`, `app-server-startup.ts`).
+//!
+//! The AppServer is a stable, documented-by-use protocol: the `codex`
+//! CLI exposes `app-server` as its machine interface (the same one IDE
+//! extensions drive), speaking newline-delimited JSON-RPC 2.0 over stdio
+//! with numeric request ids. The session flow is:
+//!
+//! ```text
+//! initialize { clientInfo, capabilities: { experimentalApi, mcpServerOpenaiFormElicitation } }
+//! thread/start { model?, cwd, approvalPolicy?, sandbox? } -> { thread: { id } }
+//! turn/start   { threadId, input: [{ type: "text", text }], serviceTier, cwd } -> accepted
+//!   ... notifications: item/agentMessage/delta, item/reasoning/summaryTextDelta,
+//!   turn/started, turn/completed, turn/plan/updated, thread/tokenUsage/updated ...
+//! turn/steer    { threadId, expectedTurnId, input }
+//! turn/interrupt { threadId, turnId }
+//! thread/resume { threadId }   (after thread/unarchive when archived)
+//! ```
+//!
+//! This module implements the transport plus the turn lifecycle above.
+//! Deliberately NOT ported yet (TS surface is ~6,000 lines): background
+//! terminals, subagent/child-thread tracking, thread history import
+//! (`thread/read`, `thread/list` scan), rewind (`thread/fork` /
+//! `thread/rollback` — note Codex removed `thread/rollback` in 0.156.0),
+//! collaboration modes, compaction (`thread/compact/start`), MCP startup
+//! status, rate-limit usage, and the `exec`/`fileChange` output deltas
+//! (ignored here; they are command output, not assistant text).
+//!
+//! The one-shot `codex exec` path stays in `cli.rs`; this AppServer
+//! client is the interactive one and is NOT registered in
+//! `builtin_registry` yet — it becomes the default for `codex` once it
+//! has proven itself against the real CLI (the registry currently keeps
+//! the one-shot client).
+
+use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
+use crate::process::find_binary;
+use agents_core::provider::{
+    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    ProviderCatalog,
+};
+use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio::time::{timeout, Duration};
+
+/// `codex app-server` startup timeout budget (TS uses a 14-day request
+/// timeout for the transport; turn acceptance is fast, the turn itself is
+/// awaited via notifications).
+const RECV_TICK_MS: u64 = 100;
+
+/// Build the `initialize` params (TS `buildCodexAppServerInitializeParams`).
+pub fn initialize_params() -> Value {
+    json!({
+        "clientInfo": { "name": "agents-core", "title": "agents-core", "version": "0.1.0" },
+        "capabilities": { "experimentalApi": true, "mcpServerOpenaiFormElicitation": true },
+    })
+}
+
+/// Build the `thread/start` params (TS `buildThreadStartRequest`, minimal
+/// form: model + cwd; approval policy / sandbox come from the mode preset
+/// in the full TS agent and are a follow-up here).
+pub fn thread_start_params(model: Option<&str>, cwd: &str) -> Value {
+    let mut params = json!({ "cwd": cwd });
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    params
+}
+
+/// Build the `turn/start` params (TS `buildTurnStartParams`, minimal form).
+pub fn turn_start_params(
+    thread_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    cwd: &str,
+) -> Value {
+    let mut params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }],
+        "serviceTier": "default",
+        "cwd": cwd,
+    });
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = effort {
+        params["effort"] = json!(effort);
+    }
+    params
+}
+
+/// Native turn id from a turn/start result or turn/* notification.
+/// Real AppServer nests it as `{ turn: { id, status, ... } }`; the
+/// flat `turnId` form is kept for older/mock shapes.
+pub fn native_turn_id(params: &Value) -> Option<String> {
+    params
+        .get("turn")
+        .and_then(|t| t.get("id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| params.get("turnId").and_then(|v| v.as_str()))
+        .or_else(|| params.get("turn_id").and_then(|v| v.as_str()))
+        .map(str::to_string)
+}
+
+/// Error message when a turn/completed notification reports a failed
+/// turn (`{ turn: { status: "failed", error: { message } } }`), else None.
+pub fn turn_failure(params: &Value) -> Option<String> {
+    let turn = params.get("turn")?;
+    if turn.get("status").and_then(|v| v.as_str()) != Some("failed") {
+        return None;
+    }
+    Some(
+        turn.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Codex turn failed")
+            .to_string(),
+    )
+}
+
+/// A Codex AppServer client.
+pub struct CodexClient {
+    binary: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+impl CodexClient {
+    pub fn new() -> Self {
+        CodexClient {
+            binary: find_binary("codex"),
+            args: vec!["app-server".to_string()],
+        }
+    }
+
+    /// Build a client around an explicit command (tests use a mock script).
+    pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
+        CodexClient {
+            binary: Some(binary),
+            args,
+        }
+    }
+
+    pub fn binary_path(&self) -> Option<&PathBuf> {
+        self.binary.as_ref()
+    }
+
+    async fn spawn_initialized(
+        &self,
+        config: &AgentSessionConfig,
+    ) -> Result<(
+        Arc<JsonRpcTransport>,
+        mpsc::UnboundedReceiver<JsonRpcIncoming>,
+    )> {
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(
+                "provider 'codex' CLI binary 'codex' not found on PATH".to_string(),
+            )
+        })?;
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(&binary, &self.args, &config.cwd, "codex").await?;
+        transport.request("initialize", initialize_params()).await?;
+        // Real AppServer (verified codex-cli 0.164) expects the
+        // `initialized` notification before thread/* requests.
+        transport.notify("initialized", json!({})).await?;
+        Ok((transport, incoming))
+    }
+
+    fn session(
+        &self,
+        config: &AgentSessionConfig,
+        thread_id: String,
+        transport: Arc<JsonRpcTransport>,
+        incoming: mpsc::UnboundedReceiver<JsonRpcIncoming>,
+    ) -> Arc<CodexSession> {
+        Arc::new(CodexSession {
+            thread_id: Mutex::new(thread_id),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_turn_id: Mutex::new(None),
+            native_turn_id: Mutex::new(None),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(config.model.clone()),
+            mode: Mutex::new(
+                config
+                    .mode_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+            cwd: config.cwd.clone(),
+        })
+    }
+
+    async fn create_inner(&self, config: &AgentSessionConfig) -> Result<Arc<CodexSession>> {
+        let (transport, incoming) = self.spawn_initialized(config).await?;
+        let started = transport
+            .request(
+                "thread/start",
+                thread_start_params(config.model.as_deref(), &config.cwd),
+            )
+            .await?;
+        let thread_id = started
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AgentsError::provider("codex", "AppServer thread/start gave no thread id")
+            })?
+            .to_string();
+        Ok(self.session(config, thread_id, transport, incoming))
+    }
+}
+
+#[async_trait]
+impl AgentClient for CodexClient {
+    fn provider(&self) -> &str {
+        "codex"
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_session_persistence: true,
+            supports_dynamic_modes: true,
+            supports_reasoning_stream: true,
+            ..Default::default()
+        })
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        Ok(self.create_inner(config).await?)
+    }
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<Arc<dyn AgentSession>> {
+        // Resume must not create an orphan thread first (drift found
+        // against the real CLI): spawn + initialize, then thread/resume
+        // the persisted thread directly, unarchiving first when needed.
+        let (transport, incoming) = self.spawn_initialized(overrides).await?;
+        let resumed = transport
+            .request("thread/resume", json!({ "threadId": handle.session_id }))
+            .await;
+        if resumed.is_err() {
+            let _ = transport
+                .request("thread/unarchive", json!({ "threadId": handle.session_id }))
+                .await;
+            transport
+                .request("thread/resume", json!({ "threadId": handle.session_id }))
+                .await?;
+        }
+        Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
+    }
+
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        Ok(ProviderCatalog {
+            models: vec![AgentModelDefinition {
+                provider: "codex".to_string(),
+                id: "gpt-5".to_string(),
+                aliases: None,
+                is_selectable: Some(true),
+                label: "GPT-5".to_string(),
+                description: None,
+                is_default: Some(true),
+                context_window_max_tokens: None,
+                thinking_options: None,
+                default_thinking_option_id: None,
+                legacy: None,
+            }],
+            modes: vec![
+                AgentMode {
+                    id: "default".into(),
+                    label: "Default".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "plan".into(),
+                    label: "Plan".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "full-access".into(),
+                    label: "Full access".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+            ],
+            default_mode_id: Some("default".into()),
+            incomplete: Some(false),
+        })
+    }
+
+    async fn is_available(&self) -> bool {
+        self.binary.is_some()
+    }
+}
+
+/// One Codex AppServer session (one thread).
+pub struct CodexSession {
+    thread_id: Mutex<String>,
+    transport: Arc<JsonRpcTransport>,
+    incoming: Mutex<Option<mpsc::UnboundedReceiver<JsonRpcIncoming>>>,
+    cancelled: AtomicBool,
+    closed: AtomicBool,
+    active_turn_id: Mutex<Option<String>>,
+    native_turn_id: Mutex<Option<String>>,
+    turn_counter: AtomicU64,
+    model: Mutex<Option<String>>,
+    mode: Mutex<String>,
+    cwd: String,
+}
+
+impl CodexSession {
+    fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
+        AgentStreamEvent::Timeline {
+            item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
+            provider: "codex".to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: None,
+            turn_metrics: None,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentSession for CodexSession {
+    fn provider(&self) -> &str {
+        "codex"
+    }
+
+    fn id(&self) -> Option<&str> {
+        // Borrowed id would need the lock held; persistence carries it.
+        None
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+        CAPS.get_or_init(AgentCapabilityFlags::default)
+    }
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider("codex", "session is closed"));
+        }
+        self.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("codex-turn-{turn_no}");
+        *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
+        *self.native_turn_id.lock().unwrap() = None;
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: "codex".to_string(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider("codex", "AppServer session already has a running turn")
+        })?;
+        let thread_id = self.thread_id.lock().unwrap().clone();
+        let model = self.model.lock().unwrap().clone();
+        // Turn acceptance: the turn then runs async; completion arrives as
+        // a `turn/completed` notification.
+        let started = self
+            .transport
+            .request(
+                "turn/start",
+                turn_start_params(&thread_id, prompt, model.as_deref(), None, &self.cwd),
+            )
+            .await?;
+        if let Some(native) = native_turn_id(&started) {
+            *self.native_turn_id.lock().unwrap() = Some(native);
+        }
+        let mut final_text = String::new();
+        let mut outcome: Result<()> = Ok(());
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                let native = self.native_turn_id.lock().unwrap().clone();
+                if let Some(native) = native {
+                    let _ = self
+                        .transport
+                        .request(
+                            "turn/interrupt",
+                            json!({ "threadId": thread_id, "turnId": native }),
+                        )
+                        .await;
+                }
+                outcome = Err(AgentsError::provider("codex", "turn interrupted"));
+                break;
+            }
+            match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
+                Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
+                    match method.as_str() {
+                        "item/agentMessage/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+                                final_text.push_str(delta);
+                                let item_id = params
+                                    .get("itemId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let _ = events.send(self.timeline_event(
+                                    &turn_id,
+                                    agents_core::TimelineKind::AssistantMessage {
+                                        message_id: if item_id.is_empty() {
+                                            format!("{turn_id}-msg")
+                                        } else {
+                                            item_id
+                                        },
+                                        text: delta.to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                        "item/reasoning/summaryTextDelta" => {
+                            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+                                let _ = events.send(self.timeline_event(
+                                    &turn_id,
+                                    agents_core::TimelineKind::Reasoning {
+                                        text: delta.to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                        "turn/started" => {
+                            if let Some(native) = native_turn_id(&params) {
+                                *self.native_turn_id.lock().unwrap() = Some(native);
+                            }
+                        }
+                        "turn/completed" => {
+                            if let Some(message) = turn_failure(&params) {
+                                outcome = Err(AgentsError::provider("codex", message));
+                            }
+                            break;
+                        }
+                        // turn/plan/updated, turn/diff/updated,
+                        // thread/tokenUsage/updated, thread/compacted,
+                        // mcpServer/startupStatus/updated,
+                        // item/commandExecution/outputDelta,
+                        // item/fileChange/outputDelta: not mapped in v1.
+                        _ => {}
+                    }
+                }
+                Ok(Some(JsonRpcIncoming::Request { id, method, .. })) => {
+                    // The AppServer asks the client things (e.g. approval
+                    // requests) on some flows; v1 declines what it cannot
+                    // answer instead of hanging the turn.
+                    let _ = method;
+                    let _ = self
+                        .transport
+                        .respond_error(&id, -32601, "method not supported by agents-core")
+                        .await;
+                }
+                Ok(None) => {
+                    outcome = Err(AgentsError::provider(
+                        "codex",
+                        "AppServer process ended mid-turn",
+                    ));
+                    break;
+                }
+                Err(_) => {} // tick: re-check the cancel flag
+            }
+        }
+        *self.incoming.lock().unwrap() = Some(incoming);
+        *self.active_turn_id.lock().unwrap() = None;
+        *self.native_turn_id.lock().unwrap() = None;
+        match outcome {
+            Ok(()) => {
+                let _ = events.send(AgentStreamEvent::TurnCompleted {
+                    provider: "codex".to_string(),
+                    usage: None,
+                    turn_id: Some(turn_id),
+                    metrics: None,
+                });
+                Ok(AgentRunResult {
+                    session_id: thread_id,
+                    final_text,
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: false,
+                })
+            }
+            Err(e) => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: "codex".to_string(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_turn(&self, _prompt: &str) -> Result<String> {
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!("codex-turn-{turn_no}"))
+    }
+
+    async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool> {
+        let active = self.active_turn_id.lock().unwrap().clone();
+        let native = self.native_turn_id.lock().unwrap().clone();
+        match (active, native) {
+            (Some(active), Some(native)) if active == expected_turn_id => {
+                let thread_id = self.thread_id.lock().unwrap().clone();
+                self.transport
+                    .request(
+                        "turn/steer",
+                        json!({
+                            "threadId": thread_id,
+                            "expectedTurnId": native,
+                            "input": [{ "type": "text", "text": prompt }],
+                        }),
+                    )
+                    .await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            provider: "codex".to_string(),
+            session_id: Some(self.thread_id.lock().unwrap().clone()),
+            model: self.model.lock().unwrap().clone(),
+            thinking_option_id: None,
+            mode_id: Some(self.mode.lock().unwrap().clone()),
+            extra: None,
+        })
+    }
+
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        Ok(vec![
+            AgentMode {
+                id: "default".into(),
+                label: "Default".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+            AgentMode {
+                id: "plan".into(),
+                label: "Plan".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+            AgentMode {
+                id: "full-access".into(),
+                label: "Full access".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+        ])
+    }
+
+    async fn get_current_mode(&self) -> Result<Option<String>> {
+        Ok(Some(self.mode.lock().unwrap().clone()))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        *self.mode.lock().unwrap() = mode_id.to_string();
+        Ok(())
+    }
+
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
+        Vec::new()
+    }
+
+    async fn respond_to_permission(
+        &self,
+        _request_id: &str,
+        _response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle> {
+        Some(PersistenceHandle {
+            provider: "codex".to_string(),
+            session_id: self.thread_id.lock().unwrap().clone(),
+            native_handle: None,
+            metadata: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_builders_match_ts_shapes() {
+        let init = initialize_params();
+        assert_eq!(init["clientInfo"]["name"], "agents-core");
+        assert_eq!(init["capabilities"]["experimentalApi"], true);
+        let thread = thread_start_params(Some("gpt-5"), "/work");
+        assert_eq!(thread["model"], "gpt-5");
+        assert_eq!(thread["cwd"], "/work");
+        let turn = turn_start_params("thread-1", "hi", None, Some("high"), "/work");
+        assert_eq!(turn["threadId"], "thread-1");
+        assert_eq!(turn["input"][0]["text"], "hi");
+        assert_eq!(turn["effort"], "high");
+        assert_eq!(turn["serviceTier"], "default");
+    }
+
+    #[test]
+    fn native_turn_id_and_failure_match_real_shapes() {
+        // Shapes verified against codex-cli 0.164 app-server.
+        assert_eq!(
+            native_turn_id(&json!({"turn": {"id": "t1", "status": "inProgress"}})).as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            native_turn_id(&json!({"turnId": "t2"})).as_deref(),
+            Some("t2")
+        );
+        assert_eq!(native_turn_id(&json!({})), None);
+        assert_eq!(
+            turn_failure(&json!({"turn": {"id": "t1", "status": "completed"}})),
+            None
+        );
+        assert_eq!(
+            turn_failure(&json!({"turn": {"id": "t1", "status": "failed",
+                "error": {"message": "not logged in"}}}))
+            .as_deref(),
+            Some("not logged in")
+        );
+    }
+
+    /// Full AppServer loop against a mock `codex` (shell script speaking
+    /// the AppServer protocol): initialize → thread/start → turn/start
+    /// with streamed deltas → turn/completed.
+    #[tokio::test]
+    async fn app_server_run_against_mock() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"userAgent\":\"codex-test/1.0\"}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"i1","delta":"Hello ","threadId":"thread-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
+      ;;
+    *'"method":"turn/interrupt"'*|*'"method":"thread/resume"'*|*'"method":"thread/unarchive"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-codex-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-codex.sh", MOCK_SCRIPT);
+
+        let client = CodexClient::with_command(script.clone(), vec![]);
+        assert!(client.is_available().await);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            model: Some("gpt-5".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "Hello ");
+        assert_eq!(result.session_id, "thread-1");
+        drop(tx);
+        let mut saw_text = false;
+        let mut saw_completed = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentStreamEvent::Timeline { item, .. } => {
+                    if let agents_core::TimelineKind::AssistantMessage { text, .. } = item.kind {
+                        assert_eq!(text, "Hello ");
+                        saw_text = true;
+                    }
+                }
+                AgentStreamEvent::TurnCompleted { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_text && saw_completed);
+        // No active turn now: steering must report false.
+        assert!(!session
+            .steer_active_turn("more", "codex-turn-1")
+            .await
+            .unwrap());
+        let handle = session.describe_persistence().unwrap();
+        assert_eq!(handle.session_id, "thread-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

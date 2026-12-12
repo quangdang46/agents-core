@@ -1,0 +1,426 @@
+//! Mock provider: an in-process fake agent for tests and demos.
+//!
+//! Port of `packages/server/src/server/agent/providers/mock-load-test-agent.ts`
+//! (the TS in-process fake). The mock session echoes the prompt back as
+//! assistant text, then completes the turn. It implements the full
+//! `AgentSession` contract — interrupt, steer, permissions, close — so the
+//! core's lifecycle, queue, and event-ordering tests run against a real
+//! provider implementation instead of a stub.
+
+use agents_core::provider::{
+    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    ProviderCatalog,
+};
+use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
+use async_trait::async_trait;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// The mock provider client (`provider = "mock"`).
+pub struct MockClient {
+    capabilities: AgentCapabilityFlags,
+}
+
+impl Default for MockClient {
+    fn default() -> Self {
+        MockClient::new()
+    }
+}
+
+impl MockClient {
+    pub fn new() -> Self {
+        MockClient {
+            capabilities: AgentCapabilityFlags {
+                supports_dynamic_modes: true,
+                supports_rewind_conversation: Some(true),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentClient for MockClient {
+    fn provider(&self) -> &str {
+        agents_core::provider::PROVIDER_MOCK
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        &self.capabilities
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        Ok(Arc::new(MockSession::new(config)))
+    }
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let mut config = overrides.clone();
+        config.cwd = handle
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("cwd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&overrides.cwd)
+            .to_string();
+        Ok(Arc::new(MockSession::resumed(config, handle)))
+    }
+
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        Ok(ProviderCatalog {
+            models: vec![AgentModelDefinition {
+                provider: "mock".into(),
+                id: "mock-1".into(),
+                aliases: None,
+                is_selectable: Some(true),
+                label: "Mock 1".into(),
+                description: Some("In-process fake model for tests".into()),
+                is_default: Some(true),
+                context_window_max_tokens: Some(200_000),
+                thinking_options: None,
+                default_thinking_option_id: None,
+                legacy: None,
+            }],
+            modes: vec![
+                AgentMode {
+                    id: "default".into(),
+                    label: "Default".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "plan".into(),
+                    label: "Plan".into(),
+                    description: Some("Read-only planning mode".into()),
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+            ],
+            default_mode_id: Some("default".into()),
+            incomplete: None,
+        })
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+}
+
+struct MockState {
+    turn_counter: AtomicU64,
+    cancelled: AtomicBool,
+    closed: AtomicBool,
+    mode: Mutex<String>,
+    model: Mutex<Option<String>>,
+    pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
+    /// Scripted replies: if set, the session returns these instead of
+    /// echoing the prompt (one per turn, in order).
+    scripted: Mutex<Vec<String>>,
+}
+
+/// A mock session. `run` emits `turn_started`, the reply as one or more
+/// assistant timeline chunks, then `turn_completed`.
+pub struct MockSession {
+    provider: String,
+    id: Option<String>,
+    cwd: String,
+    capabilities: AgentCapabilityFlags,
+    state: MockState,
+}
+
+impl MockSession {
+    pub fn new(config: &AgentSessionConfig) -> Self {
+        MockSession {
+            provider: config.provider.clone(),
+            id: Some(format!("mock-session-{}", uuid::Uuid::new_v4())),
+            cwd: config.cwd.clone(),
+            capabilities: AgentCapabilityFlags {
+                supports_dynamic_modes: true,
+                ..Default::default()
+            },
+            state: MockState {
+                turn_counter: AtomicU64::new(0),
+                cancelled: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                mode: Mutex::new(
+                    config
+                        .mode_id
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string()),
+                ),
+                model: Mutex::new(config.model.clone()),
+                pending_permissions: Mutex::new(Vec::new()),
+                scripted: Mutex::new(Vec::new()),
+            },
+        }
+    }
+
+    fn resumed(config: AgentSessionConfig, handle: &PersistenceHandle) -> Self {
+        let mut session = MockSession::new(&config);
+        session.id = Some(handle.session_id.clone());
+        session
+    }
+
+    /// Script the next turns' replies (consumed in order).
+    pub fn script_replies(&self, replies: Vec<String>) {
+        *self.state.scripted.lock().unwrap() = replies;
+    }
+
+    fn next_reply(&self, prompt: &str) -> String {
+        let mut scripted = self.state.scripted.lock().unwrap();
+        if !scripted.is_empty() {
+            return scripted.remove(0);
+        }
+        format!("Mock reply to: {prompt}")
+    }
+}
+
+#[async_trait]
+impl AgentSession for MockSession {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        &self.capabilities
+    }
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        if self.state.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider("mock", "session is closed"));
+        }
+        self.state.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("mock-turn-{turn_no}");
+        let session_id = self.id.clone().unwrap_or_default();
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: self.provider.clone(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let reply = self.next_reply(prompt);
+        // Emit the reply in two chunks so stream coalescing has something
+        // to fold (mirrors a real provider's chunked stream).
+        let (first, second) = reply.split_at(reply.len() / 2);
+        for chunk in [first, second] {
+            if self.state.cancelled.load(Ordering::SeqCst) {
+                let _ = events.send(AgentStreamEvent::TurnCanceled {
+                    provider: self.provider.clone(),
+                    reason: "interrupted".into(),
+                    turn_id: Some(turn_id.clone()),
+                });
+                return Ok(AgentRunResult {
+                    session_id,
+                    final_text: String::new(),
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: true,
+                });
+            }
+            let _ = events.send(AgentStreamEvent::Timeline {
+                item: agents_core::TimelineItem::new(
+                    Some(turn_id.clone()),
+                    agents_core::TimelineKind::AssistantMessage {
+                        message_id: format!("mock-msg-{turn_no}"),
+                        text: chunk.to_string(),
+                    },
+                ),
+                provider: self.provider.clone(),
+                turn_id: Some(turn_id.clone()),
+                timestamp: None,
+                turn_metrics: None,
+            });
+            // Let an interrupt land between chunks.
+            tokio::task::yield_now().await;
+        }
+        if self.state.cancelled.load(Ordering::SeqCst) {
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider.clone(),
+                reason: "interrupted".into(),
+                turn_id: Some(turn_id.clone()),
+            });
+            return Ok(AgentRunResult {
+                session_id,
+                final_text: String::new(),
+                usage: None,
+                timeline: Vec::new(),
+                canceled: true,
+            });
+        }
+        let _ = events.send(AgentStreamEvent::TurnCompleted {
+            provider: self.provider.clone(),
+            usage: Some(agents_core::AgentUsage {
+                input_tokens: Some(prompt.len() as u64),
+                output_tokens: Some(reply.len() as u64),
+                ..Default::default()
+            }),
+            turn_id: Some(turn_id.clone()),
+            metrics: None,
+        });
+        Ok(AgentRunResult {
+            session_id,
+            final_text: reply,
+            usage: None,
+            timeline: Vec::new(),
+            canceled: false,
+        })
+    }
+
+    async fn start_turn(&self, prompt: &str) -> Result<String> {
+        let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = prompt;
+        Ok(format!("mock-turn-{turn_no}"))
+    }
+
+    async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        // The mock can always steer: the steered text is answered by the
+        // next run's reply prefix in a real integration; here we report
+        // acceptance and let the orchestrator withdraw the queued message.
+        Ok(true)
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.state.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            provider: self.provider.clone(),
+            session_id: self.id.clone(),
+            model: self.state.model.lock().unwrap().clone(),
+            thinking_option_id: None,
+            mode_id: Some(self.state.mode.lock().unwrap().clone()),
+            extra: None,
+        })
+    }
+
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        Ok(self
+            .fetch_catalog_for_modes()
+            .await
+            .map(|c| c.modes)
+            .unwrap_or_default())
+    }
+
+    async fn get_current_mode(&self) -> Result<Option<String>> {
+        Ok(Some(self.state.mode.lock().unwrap().clone()))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        *self.state.mode.lock().unwrap() = mode_id.to_string();
+        Ok(())
+    }
+
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        *self.state.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
+        self.state.pending_permissions.lock().unwrap().clone()
+    }
+
+    async fn respond_to_permission(
+        &self,
+        request_id: &str,
+        _response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        self.state
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .retain(|r| r.id != request_id);
+        Ok(None)
+    }
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle> {
+        Some(PersistenceHandle {
+            provider: self.provider.clone(),
+            session_id: self.id.clone().unwrap_or_default(),
+            native_handle: None,
+            metadata: {
+                let mut m = std::collections::HashMap::new();
+                m.insert(
+                    "cwd".to_string(),
+                    serde_json::Value::String(self.cwd.clone()),
+                );
+                Some(m)
+            },
+        })
+    }
+
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+impl MockSession {
+    async fn fetch_catalog_for_modes(&self) -> Result<ProviderCatalog> {
+        MockClient::new().fetch_catalog().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[tokio::test]
+    async fn mock_run_emits_ordered_events() {
+        let client = MockClient::new();
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let result = session.run("hello", &tx).await.unwrap();
+        assert!(!result.canceled);
+        assert!(result.final_text.contains("hello"));
+        // Drain the channel: turn_started, 2 timeline chunks, turn_completed.
+        let mut kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            kinds.push(match ev {
+                AgentStreamEvent::TurnStarted { .. } => "turn_started",
+                AgentStreamEvent::Timeline { .. } => "timeline",
+                AgentStreamEvent::TurnCompleted { .. } => "turn_completed",
+                _ => "?",
+            });
+        }
+        assert_eq!(
+            kinds,
+            vec!["turn_started", "timeline", "timeline", "turn_completed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_catalog() {
+        let client = MockClient::new();
+        assert!(client.is_available().await);
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.default_mode_id.as_deref(), Some("default"));
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "agents-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless agent orchestration core: agent lifecycle, sessions, tasks, events, workspaces, tools, schedules"
+
+[lib]
+name = "agents_core"
+path = "src/lib.rs"
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:agents-store"]
+
+[dependencies]
+agents-store = { path = "../agents-store", optional = true }
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

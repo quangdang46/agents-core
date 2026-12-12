@@ -1,0 +1,432 @@
+//! WebSocket server: accept loop, per-connection tasks, event fan-out.
+//!
+//! Transport adapter only. The daemon owns no agent state — it translates
+//! between WebSocket frames and `AgentsCore` (see `rpc.rs`) and fans core
+//! events out to subscribed sockets (see below).
+//!
+//! Auth (issue #8): required by default — a deliberate break from the TS
+//! daemon's unprotected loopback default. `--unsafe-disable-auth` is an
+//! explicit opt-in and loopback-only. Non-loopback binds fail closed
+//! unless auth is enabled *and* a password is configured or a live
+//! credential principal exists (the local credential alone does not
+//! count: it only proves same-user filesystem access). The local
+//! credential file is written on bind and removed on shutdown.
+//!
+//! WebSocket framing uses `tokio-tungstenite` (RFC 6455). The crate was
+//! chosen over a hand-rolled transport because crates.io is reachable
+//! from this environment and a maintained implementation handles masking,
+//! fragmentation, and control frames correctly; a hand-rolled fallback
+//! would be strictly worse. See the PORTING.md daemon draft for the
+//! decision record.
+//!
+//! Shutdown: `serve` returns when the shutdown receiver fires (SIGTERM /
+//! SIGINT in `main.rs`). Accepting stops, live sockets are closed, the
+//! local credential is removed, and the core is stopped. In-flight agent
+//! turns are interrupted by the core's `stop()` closing live sessions.
+
+use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
+use crate::protocol::agent_json;
+use crate::rpc::{
+    close_code, handle_inbound, ConnHandle, Outbound, RpcContext, SessionRegistry, SessionState,
+};
+use agents_core::events::CoreEvent;
+use agents_core::AgentsCore;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+use uuid::Uuid;
+
+/// How long a connection may take to complete admission (hello).
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Daemon configuration (CLI flags / env).
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub host: String,
+    pub port: u16,
+    pub server_id: String,
+    /// Require admission auth. Default true; disabling is the explicit
+    /// unsafe opt-in (`--unsafe-disable-auth`) and loopback-only.
+    pub auth_required: bool,
+    /// Password supplied via `--password-env` (managed-by-env semantics).
+    /// `None` falls back to `PASEO_PASSWORD`, then
+    /// `AGENTS_DAEMON_PASSWORD`, then the persisted hash.
+    pub password: Option<String>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 6767,
+            server_id: Uuid::new_v4().to_string(),
+            auth_required: true,
+            password: None,
+        }
+    }
+}
+
+/// The daemon: a `TcpListener` plus an `AgentsCore`, serving WebSocket
+/// clients until shutdown.
+pub struct Daemon {
+    core: AgentsCore,
+    config: DaemonConfig,
+    auth: Arc<AuthManager>,
+}
+
+impl Daemon {
+    pub fn new(core: AgentsCore, config: DaemonConfig) -> Self {
+        let home = core.home().clone();
+        let auth = Arc::new(match &config.password {
+            Some(password) => AuthManager::new(home, Some(password.clone())),
+            None => AuthManager::from_env(home),
+        });
+        Daemon { core, config, auth }
+    }
+
+    pub fn server_id(&self) -> &str {
+        &self.config.server_id
+    }
+
+    pub fn core(&self) -> &AgentsCore {
+        &self.core
+    }
+
+    pub fn auth(&self) -> &Arc<AuthManager> {
+        &self.auth
+    }
+
+    /// This run's local credential (after `bind`), for embedders/tests.
+    /// Never log it.
+    pub fn local_credential(&self) -> Option<String> {
+        self.auth.local_credential()
+    }
+
+    /// Bind the listener, enforcing the bind policy and writing the
+    /// local-credential file. The caller picks the port (`0` = ephemeral,
+    /// used by tests); `listener.local_addr()` reports the bound port.
+    pub async fn bind(&self) -> std::io::Result<TcpListener> {
+        if !is_loopback_host(&self.config.host) {
+            if !self.config.auth_required {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing non-loopback bind {} with auth disabled: \
+                         --unsafe-disable-auth is loopback-only",
+                        self.config.host
+                    ),
+                ));
+            }
+            if !self.auth.password_configured() && !self.auth.has_live_credential() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing non-loopback bind {}: no password configured and no \
+                         live credential principal exists, so no remote client could \
+                         authenticate. Set PASEO_PASSWORD or pair a device first \
+                         (`agents daemon pair`).",
+                        self.config.host
+                    ),
+                ));
+            }
+            eprintln!(
+                "agents-daemon: WARNING binding non-loopback {} over plaintext ws:// — \
+                 credentials and agent traffic are not encrypted on this socket. \
+                 Put it behind TLS/a tunnel or use the relay for remote access.",
+                self.config.host
+            );
+        }
+        let listener = TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
+        // Fresh local credential every run, mode 0600 (see auth.rs).
+        self.auth
+            .write_local_credential()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(listener)
+    }
+
+    /// Serve `listener` until `shutdown` fires, then close sockets,
+    /// remove the local credential, and stop the core.
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> std::io::Result<()> {
+        if self.auth.local_credential().is_none() {
+            // Embedder supplied its own listener without bind().
+            let _ = self.auth.write_local_credential();
+        }
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let ctx = RpcContext {
+            core: self.core.clone(),
+            server_id: self.config.server_id.clone(),
+            hostname: hostname(),
+            auth: self.auth.clone(),
+            auth_required: self.config.auth_required,
+            registry: registry.clone(),
+        };
+
+        // One fan-out task: core events -> admitted, subscribed sockets.
+        let fanout_core = self.core.clone();
+        let fanout_registry = registry.clone();
+        let fanout = tokio::spawn(async move {
+            fanout_loop(fanout_core, fanout_registry).await;
+        });
+
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept() => {
+                    let (stream, addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("daemon: accept error: {e}");
+                            continue;
+                        }
+                    };
+                    let ctx = ctx.clone();
+                    let registry = registry.clone();
+                    conns.spawn(async move {
+                        if let Err(e) = serve_connection(stream, addr, ctx, registry).await {
+                            eprintln!("daemon: connection {addr} ended with error: {e}");
+                        }
+                    });
+                }
+            }
+        }
+
+        // Shutdown: stop accepting, close every live socket, remove the
+        // local credential, then stop the core. Connection tasks end when
+        // their senders drop.
+        {
+            let mut conns = registry.lock().await;
+            conns.clear();
+        }
+        conns.abort_all();
+        fanout.abort();
+        let _ = fanout.await;
+        self.auth.remove_local_credential();
+        let _ = self.core.stop().await;
+        Ok(())
+    }
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string())
+}
+
+/// Forward core events to admitted, subscribed connections. Every event
+/// type is gated the same way (authenticated + `workspace.read` or
+/// `hub.execute` + subscription match); unauthenticated sockets receive
+/// nothing. A lagged broadcast receiver skips to the newest event rather
+/// than blocking the core.
+async fn fanout_loop(core: AgentsCore, registry: SessionRegistry) {
+    let mut rx = core.subscribe();
+    loop {
+        let event = match rx.recv().await {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
+        let message: Value = match &event {
+            CoreEvent::AgentStream { agent_id, event } => json!({
+                "type": "agent.stream.update",
+                "payload": { "agentId": agent_id, "event": event },
+            }),
+            CoreEvent::AgentState { agent_id } => {
+                let Some(snapshot) = core.snapshot(agent_id) else {
+                    continue;
+                };
+                json!({
+                    "type": "agent.update",
+                    "payload": { "agentId": agent_id, "agent": agent_json(&snapshot) },
+                })
+            }
+            CoreEvent::AgentRemoved { agent_id } => {
+                json!({ "type": "agent.removed", "payload": { "agentId": agent_id } })
+            }
+            CoreEvent::TimelineRetirement { agent_id } => {
+                json!({ "type": "agent.timeline.retired", "payload": { "agentId": agent_id } })
+            }
+            CoreEvent::Attention { agent_id, reason } => {
+                json!({ "type": "agent.attention", "payload": { "agentId": agent_id, "reason": reason } })
+            }
+            CoreEvent::ProviderSubagent { agent_id, event } => {
+                json!({ "type": "agent.provider_subagent", "payload": { "agentId": agent_id, "event": event } })
+            }
+            CoreEvent::BackgroundWork { agent_id, items } => {
+                json!({ "type": "agent.background_work", "payload": { "agentId": agent_id, "items": items } })
+            }
+        };
+        let text = serde_json::to_string(&message).unwrap_or_default();
+        let agent_id = event.agent_id().to_string();
+        let handles: Vec<ConnHandle> = {
+            let conns = registry.lock().await;
+            conns.values().cloned().collect()
+        };
+        for handle in handles {
+            let session = handle.session.lock().await;
+            if session.may_receive_events(&agent_id) {
+                let _ = handle.tx.send(Outbound::Text(text.clone()));
+            }
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
+    ctx: RpcContext,
+    registry: SessionRegistry,
+) -> std::io::Result<()> {
+    // COMPAT(bearerAuth): added in v0.1 (Rust daemon), remove after
+    // bearer-header clients migrate to hello.auth. Older direct clients
+    // present `Authorization: Bearer <token>` or a
+    // `paseo.bearer.<token>` WebSocket subprotocol at upgrade; the value
+    // is tried at hello as local credential, then credential token, then
+    // password (see rpc.rs). It is never logged.
+    let mut bearer: Option<String> = None;
+    let ws = tokio_tungstenite::accept_hdr_async(
+        stream,
+        |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+         mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            let headers = request.headers();
+            if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                if let Some(token) = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                {
+                    bearer = Some(token.trim().to_string());
+                }
+            }
+            if let Some(protocols) = headers
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok())
+            {
+                for offered in protocols.split(',').map(str::trim) {
+                    if let Some(token) = offered.strip_prefix("paseo.bearer.") {
+                        if bearer.is_none() {
+                            bearer = Some(token.to_string());
+                        }
+                        if let Ok(value) =
+                            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered)
+                        {
+                            response
+                                .headers_mut()
+                                .insert("sec-websocket-protocol", value);
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(response)
+        },
+    )
+    .await
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let (mut sink, mut source) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let conn_id = Uuid::new_v4();
+    let mut initial = SessionState {
+        conn_id: Some(conn_id),
+        pending_bearer: bearer,
+        ..Default::default()
+    };
+    if !ctx.auth_required {
+        // Unsafe opt-in (loopback-only, enforced at bind): the session
+        // starts admitted as owner, matching the legacy no-auth daemon.
+        initial.authenticated = true;
+        initial.permissions = owner_permissions().into_iter().collect();
+    }
+    let session = Arc::new(Mutex::new(initial));
+    {
+        let mut conns = registry.lock().await;
+        conns.insert(
+            conn_id,
+            ConnHandle {
+                tx: tx.clone(),
+                session: session.clone(),
+            },
+        );
+    }
+
+    // Writer task: outbound queue -> socket. A Close unit sends the
+    // close frame (after any queued text, FIFO) and ends the task.
+    let mut writer = tokio::spawn(async move {
+        while let Some(outbound) = rx.recv().await {
+            match outbound {
+                Outbound::Text(text) => {
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Outbound::Close(code, reason) => {
+                    let frame = CloseFrame {
+                        code: code.into(),
+                        reason: reason.into(),
+                    };
+                    let _ = sink.send(Message::Close(Some(frame))).await;
+                    break;
+                }
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    // Reader loop: inbound frames -> RPC dispatch, with a hello deadline
+    // until admission completes.
+    let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    loop {
+        let admitted = session.lock().await.authenticated;
+        let msg = tokio::select! {
+            msg = source.next() => msg,
+            _ = tokio::time::sleep_until(hello_deadline), if !admitted => {
+                let _ = tx.send(Outbound::Close(
+                    close_code::HELLO_TIMEOUT,
+                    "hello timeout".to_string(),
+                ));
+                break;
+            }
+        };
+        let msg = match msg {
+            Some(Ok(m)) => m,
+            Some(Err(_)) => break,
+            None => break,
+        };
+        match msg {
+            Message::Text(text) => {
+                handle_inbound(&ctx, &session, &tx, &text).await;
+                if session.lock().await.closed {
+                    break;
+                }
+            }
+            // Binary frames (terminal stream / file transfer in the TS
+            // daemon) have no Rust consumer yet; ignore rather than
+            // dropping the socket so a client sending one stays connected.
+            Message::Binary(_) => {}
+            // Ping/Pong are handled by tungstenite (auto pong); Close
+            // ends the stream.
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    drop(tx);
+    // Let the writer flush queued text + the close frame before aborting.
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
+    registry.lock().await.remove(&conn_id);
+    let _ = addr;
+    Ok(())
+}

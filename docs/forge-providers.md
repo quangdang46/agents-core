@@ -1,0 +1,181 @@
+# Adding a Git Forge
+
+> **Status:** the forge registry is ported
+> (`crates/agents-core/src/forge.rs`: forge-id parsing, host
+> normalization, cloud hosts, `ForgeRegistry`). The GitHub read-only client slice is ported
+> (`crates/agents-core/src/forge_github.rs`, issue #18); GitLab/Gitea
+> clients and GitHub writes/merges/checkouts are not ported yet. This document is the
+> contract for that follow-up work.
+
+The forge layer is a registry/manifest system. A forge is a runtime
+concern: shared protocol messages carry neutral/open facts, the core
+adapter owns behavior, and UI consumers own presentation.
+
+The maintainer litmus test:
+
+> Adding a new forge means adding a new module that implements an
+> interface, plus one entry in the centralized registry/manifest.
+
+## Registrations
+
+For forge `acme`, the expected end state is:
+
+1. **Manifest entry** — optional, only when the forge should be
+   presented by shared manifest data: label, nouns, sign-in CLI, cloud
+   hosts.
+2. **Core adapter** — a module implementing the forge service trait,
+   any adapter-owned fact types/guards/constants beside it, and one
+   registry entry in `crates/agents-core/src/forge.rs`.
+3. **Client presentation** — icons, brand color, URL grammar, and pane
+   contributions belong to UI consumers, registered in their own
+   registries. Nothing presentation-shaped enters this repo.
+
+There should be no protocol typed-union arm, no central icon/color/url/
+facts map, and no central union of known forge facts.
+
+## Protocol
+
+`forgeSpecific` on change-request status is an open envelope: an object
+with a `forge` string tag and arbitrary additional fields.
+
+The `forgeSpecific.forge` field is a **facts-family tag**, not the
+workspace brand id. Gitea, Forgejo, and Codeberg can all emit
+`forgeSpecific.forge === "gitea"` when they share the same facts shape,
+while top-level `status.forge` keeps the brand id (`"gitea"`,
+`"forgejo"`, `"codeberg"`).
+
+The protocol does not validate per-forge fact fields. Consumers that
+understand a facts family validate at runtime with their own guard.
+Unknown or schema-mismatched facts render neutrally instead of failing
+the whole message parse. This is the version-skew win: an old client can
+receive facts from a newer forge and still show the change request in a
+neutral state. See [protocol-compatibility.md](protocol-compatibility.md).
+
+Check results keep a stable normalized `status` for aggregation and an
+optional open `traits` list for composable forge-neutral refinements
+such as `manual`, `action_required`, and `warning`. Consumers ignore
+unknown traits and fall back to `status`; `rawStatus` preserves
+provider-native detail. Do not add provider vocabulary to the normalized
+status union. Producers and consumers share the trait constants from one
+definition — use those instead of string literals so classification and
+emission cannot drift apart.
+
+Shipped GitHub compatibility stays separate: `status.github` remains
+accepted for released peers, mirrored from the GitHub facts under a
+`COMPAT(forgeSpecific)` tag. Do not add a compatibility shim unless a
+released peer can actually produce the state.
+
+## Core adapter
+
+Shared core code only promises the open envelope: a `forge` tag plus
+arbitrary fields. Adapter-owned modules define the typed fact shapes
+and guards. An adapter can keep strong internal types for construction
+and command guards, but shared code must not grow a central list of
+forge fact arms.
+
+Register the adapter with a service factory, `matches_host` from the
+manifest cloud hosts, and a host probe when self-hosted/Enterprise
+detection is supported.
+
+Current change-request lookup matches the branch and repository for
+both open and terminal requests. Prefer an open request, then a
+terminal request at the local HEAD, then the most recently updated
+terminal request. When the forge identifies the checkout's branch as the
+origin repository's default branch, only open requests are eligible. A
+reused feature branch can show its previous request until a new one
+opens. Auto-archive separately requires an observed open-to-merged
+transition and a fresh exact match between checkout HEAD and the
+change-request head, along with the existing workspace safety checks.
+Keep checkout HEAD in adapter cache and poll identities so checkout
+changes refresh the facts used by archive eligibility.
+
+Cloud hosts in the manifest are a bounded public-host list, not a
+self-host allowlist. Self-hosted detection is a trust gate: the core
+only talks to a forge host that is either a known cloud host or one the
+forge CLI is already authenticated to. Adapter probes must not make
+anonymous HTTP requests to remote-derived hosts, and adapters must not
+route credentials to an unauthenticated host.
+
+### Web links: `forgeWeb`
+
+The daemon publishes `forgeWeb` on the workspace descriptor and on
+checkout status. Clients build every forge URL from it instead of
+parsing `origin` themselves.
+
+- `host` is the browsable host: an `ssh -G` alias such as
+  `github.com-work` and a cloud SSH host such as `ssh.github.com`
+  resolve to the cloud host; self-hosted hosts pass through.
+- `referenceRepository` is the repository that owns issue and
+  change-request numbers: the parent when `origin` is a fork. `#123`
+  links there; `owner/repo#123` keeps the repository you wrote.
+- Branch and file links stay on the `origin` repository. A feature
+  branch usually exists only on the fork.
+
+An adapter opts into `referenceRepository` with an optional
+reference-repository lookup. GitHub reads `parent` from `gh repo view`,
+GitLab reads `forked_from_project` from `glab api`, and the Gitea family
+reads `parent` from `tea api`. The lookup always names the `origin`
+repository explicitly, so it does not depend on the CLI's
+default-repository choice, and it rejects on any CLI failure. A
+successful answer is cached for as long as the remote stays the same.
+The first snapshot publishes `{ host }` immediately and the reference
+repository follows in a later update, so a slow or signed-out forge CLI
+never holds back checkout state. A failed lookup (signed out, network
+down) leaves links on `origin` and is retried by the next refresh once
+a minute has passed.
+
+## Checklist
+
+To add `acme`:
+
+1. Add the manifest entry if the shared manifest should know its label,
+   nouns, sign-in CLI, or cloud hosts.
+2. Add the adapter module implementing the forge service trait.
+3. Add adapter-owned fact types beside it if it reports native facts.
+4. Add one registry entry.
+5. If the forge's CI/data model does not fit an existing required
+   service field, widen the shared trait (plus the wire types and their
+   guards) instead of faking a value — e.g. Gitea Actions runs carry no
+   check-run id, so the check-details options made `checkRunId`
+   optional with `workflowRunId` as the alternative address. Widening a
+   shared field is not forge-local: verify every consumer rather than
+   assuming the change only reaches the new adapter.
+6. Run targeted tests: manifest/registry/resolver, the adapter tests,
+   and the protocol shapes the adapter emits. Verify against the real
+   forge CLI before the adapter joins the default registry.
+
+## Gotchas
+
+- GitHub is a normal registry entry plus released compatibility shims.
+  Keep all real shims tagged with `COMPAT(name)`.
+- Gitea-family facts use `forgeSpecific.forge === "gitea"` even when the
+  top-level brand is Forgejo or Codeberg.
+- Gitea's legacy Actions task endpoint cannot filter by commit, may
+  enforce a page size below the requested limit, and omits
+  rerun-attempt numbers. Walk a bounded number of pages using
+  `total_count` and filter locally. Preserve ambiguous same-run tasks:
+  display names are not stable job identities, so name-based
+  deduplication can hide a real failure.
+- A blocked Gitea Actions task is not necessarily manual: only add the
+  `action_required` trait when the matching run metadata reports
+  `need_approval`.
+- Brand icons and colors are client presentation; they cannot come from
+  protocol manifest data.
+- Source URL grammars are client-side because blob/tree path syntax is
+  forge-specific. If a forge has no grammar, clients omit the "Open on
+  …" source link rather than constructing a wrong URL.
+- Pasted issue/change-request URL recognition is client-side and
+  registry driven. Do not add a central forge switch or guess a
+  self-hosted Gitea-family brand from URL shape.
+- GitLab pipeline status constants belong to the GitLab adapter, not
+  the protocol.
+- GitLab `manual` jobs need `allow_failure` to distinguish optional
+  gray jobs (`manual`) from blocking jobs (`manual` plus
+  `action_required`). A failed allowed-failure job carries the
+  `warning` trait, and `canceling` remains active until GitLab reports
+  a terminal status.
+- GitHub change-request polling owns one account-wide GraphQL budget.
+  Coordinate retained targets per host, batch their reads, and stop
+  until GitHub's reset time when the reserve is exhausted. Never add a
+  per-target GitHub request to the poll path. Resolve fork requests
+  through their parent repository without abandoning the shared batch.

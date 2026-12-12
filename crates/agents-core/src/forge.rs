@@ -1,0 +1,310 @@
+//! Forge integrations — adapter registry boundary.
+//!
+//! Port of `packages/server/src/services/forge-registry.ts`
+//! (`ForgeRegistry`, `ForgeAdapterRegistration`, `parseForgeId`,
+//! `matchesCloudHost`, `defaultForgeRegistry`) and the forge-definition
+//! cloud hosts from `packages/protocol/src/forge-manifest.ts`.
+//!
+//! Only the registry is ported. The forge *clients* are NOT ported:
+//! `github-service.ts` alone is 4,647 lines and shells out to the `gh`
+//! CLI for auth, PR/issue reads, check runs, checkouts and merges
+//! (see `packages/server/src/services/forge-cli-command.ts`); GitLab and
+//! Gitea are the same shape over `glab` / the Gitea API. Porting a client
+//! means porting its whole command surface plus live-CLI tests, which is
+//! a follow-up of its own (issue #3), not a small module. The pure pieces
+//! the clients depend on are already in this workspace: git remote parsing
+//! lives in [`crate::workspace`].
+//!
+//! The registry is generic over the service type `S` so the boundary can
+//! be tested without any forge client: register adapters, resolve them by
+//! id or host, probe hosts.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Normalize a forge id the way TS `parseForgeId` does: trim, lowercase,
+/// then require `^[a-z0-9][a-z0-9._-]*$`. Returns `None` for invalid ids.
+pub fn parse_forge_id(forge: &str) -> Option<String> {
+    let normalized = forge.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut chars = normalized.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return None;
+    }
+    if !normalized
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Normalize a hostname for comparison (TS `normalizeHost` in
+/// `@agentcore/protocol/git-remote`): lowercase, trim, strip a trailing dot.
+pub fn normalize_host(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    lower.strip_suffix('.').unwrap_or(&lower).to_string()
+}
+
+/// Cloud hosts a forge is known by, from the forge manifest
+/// (`packages/protocol/src/forge-manifest.ts`). Forges with no cloud hosts
+/// (Forgejo) are recognized only by runtime probe.
+pub fn cloud_hosts_for(forge_id: &str) -> &'static [&'static str] {
+    match forge_id {
+        "github" => &["github.com"],
+        "gitlab" => &["gitlab.com"],
+        "codeberg" => &["codeberg.org"],
+        _ => &[],
+    }
+}
+
+/// How a forge adapter is registered. Mirrors TS `ForgeAdapterRegistration`.
+/// `create_service` builds the adapter's service object; `matches_host`
+/// answers synchronously from the manifest's cloud hosts; `probe_host` is
+/// the async fallback for self-hosted instances (GHES, self-hosted GitLab,
+/// Gitea/Forgejo) and is only used when no adapter claims the host.
+pub struct ForgeAdapterRegistration<S> {
+    pub create_service: Arc<dyn Fn() -> S + Send + Sync>,
+    /// Explicit host matcher. Defaults to the manifest cloud hosts when
+    /// `None` and the forge has any.
+    pub matches_host: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub probe_host: Option<Arc<dyn Fn(String) -> futures_probe::ProbeFuture + Send + Sync>>,
+}
+
+/// Boxed future type for async host probes, so the registry needs no
+/// async runtime trait dependency.
+pub mod futures_probe {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    pub type ProbeFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+}
+
+/// Open composition boundary for forge adapters (TS `ForgeRegistry`).
+pub struct ForgeRegistry<S> {
+    adapters: HashMap<String, ForgeAdapterRegistration<S>>,
+    warned_ambiguous_hosts: std::collections::HashSet<String>,
+}
+
+impl<S> Default for ForgeRegistry<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> ForgeRegistry<S> {
+    pub fn new() -> Self {
+        ForgeRegistry {
+            adapters: HashMap::new(),
+            warned_ambiguous_hosts: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Register an adapter. Errors on an invalid id or a duplicate id.
+    /// Returns an unregister closure equivalent (call [`ForgeRegistry::unregister`]).
+    pub fn register(
+        &mut self,
+        forge: &str,
+        registration: ForgeAdapterRegistration<S>,
+    ) -> Result<(), String> {
+        let normalized =
+            parse_forge_id(forge).ok_or_else(|| format!("Invalid forge adapter id: {forge}"))?;
+        if self.adapters.contains_key(&normalized) {
+            return Err(format!("Forge adapter already registered: {normalized}"));
+        }
+        self.adapters.insert(normalized, registration);
+        Ok(())
+    }
+
+    pub fn unregister(&mut self, forge: &str) {
+        if let Some(normalized) = parse_forge_id(forge) {
+            self.adapters.remove(&normalized);
+        }
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.adapters.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn has(&self, forge: &str) -> bool {
+        parse_forge_id(forge)
+            .map(|id| self.adapters.contains_key(&id))
+            .unwrap_or(false)
+    }
+
+    /// Build the adapter's service object, or `None` for an unknown forge.
+    pub fn create(&self, forge: &str) -> Option<S>
+    where
+        S: Clone,
+    {
+        let id = parse_forge_id(forge)?;
+        self.adapters.get(&id).map(|r| (r.create_service)())
+    }
+
+    /// True when the adapter claims `host`, either via its explicit matcher
+    /// or via the manifest cloud hosts for its forge id.
+    pub fn matches_host(&self, forge: &str, host: &str) -> bool {
+        let Some(id) = parse_forge_id(forge) else {
+            return false;
+        };
+        let Some(reg) = self.adapters.get(&id) else {
+            return false;
+        };
+        if let Some(matches) = &reg.matches_host {
+            return matches(host);
+        }
+        let normalized = normalize_host(host);
+        cloud_hosts_for(&id)
+            .iter()
+            .any(|h| normalize_host(h) == normalized)
+    }
+
+    /// Resolve which registered forge owns `host`: an exact matcher hit
+    /// wins; genuine ambiguity (two adapters claiming one host) degrades
+    /// to `None` rather than erroring, mirroring the TS resolver.
+    /// Returns the forge id, or `None` when no adapter claims the host.
+    pub fn resolve_host(&self, host: &str) -> Option<String> {
+        let mut matches: Vec<String> = self
+            .adapters
+            .keys()
+            .filter(|id| self.matches_host(id, host))
+            .cloned()
+            .collect();
+        matches.sort();
+        match matches.len() {
+            1 => matches.into_iter().next(),
+            _ => None,
+        }
+    }
+
+    /// Async host probe across adapters that registered one, in id order.
+    /// Returns the first forge whose probe accepts the host.
+    pub async fn probe_host(&self, host: &str) -> Option<String> {
+        let mut ids: Vec<String> = self.adapters.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let Some(reg) = self.adapters.get(&id) else {
+                continue;
+            };
+            if let Some(probe) = &reg.probe_host {
+                if probe(host.to_string()).await {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Warn-once helper for ambiguous hosts (TS `#warnAmbiguous`).
+    /// Returns true the first time a given (verb, host) pair is seen.
+    pub fn note_ambiguous(&mut self, verb: &str, host: &str) -> bool {
+        self.warned_ambiguous_hosts.insert(format!("{verb}:{host}"))
+    }
+}
+
+/// A minimal service handle used by the registry tests below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DummyForgeService {
+    pub forge: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy(forge: &'static str) -> ForgeAdapterRegistration<DummyForgeService> {
+        ForgeAdapterRegistration {
+            create_service: Arc::new(move || DummyForgeService { forge }),
+            matches_host: None,
+            probe_host: None,
+        }
+    }
+
+    #[test]
+    fn parse_forge_id_rules() {
+        assert_eq!(parse_forge_id("github"), Some("github".into()));
+        assert_eq!(parse_forge_id("  GitHub "), Some("github".into()));
+        assert_eq!(parse_forge_id("forgejo"), Some("forgejo".into()));
+        assert_eq!(parse_forge_id("my.forge-2_x"), Some("my.forge-2_x".into()));
+        assert_eq!(parse_forge_id(""), None);
+        assert_eq!(parse_forge_id("-github"), None);
+        assert_eq!(parse_forge_id(".github"), None);
+        assert_eq!(parse_forge_id("git hub"), None);
+        assert_eq!(parse_forge_id("git/hub"), None);
+    }
+
+    #[test]
+    fn registry_register_create_and_host_matching() {
+        let mut registry = ForgeRegistry::new();
+        registry.register("github", dummy("github")).unwrap();
+        registry.register("gitlab", dummy("gitlab")).unwrap();
+        registry.register("codeberg", dummy("codeberg")).unwrap();
+
+        assert!(registry.register("github", dummy("github")).is_err());
+        assert!(registry.register("not a forge!", dummy("x")).is_err());
+        assert_eq!(registry.ids(), vec!["codeberg", "github", "gitlab"]);
+        assert!(registry.has("GitHub"));
+        assert!(!registry.has("gitea"));
+
+        assert_eq!(
+            registry.create("github"),
+            Some(DummyForgeService { forge: "github" })
+        );
+        assert_eq!(registry.create("nope"), None);
+
+        assert!(registry.matches_host("github", "github.com"));
+        assert!(registry.matches_host("github", "GitHub.COM."));
+        assert!(!registry.matches_host("github", "gitlab.com"));
+        assert!(registry.matches_host("gitlab", "gitlab.com"));
+        assert!(registry.matches_host("codeberg", "codeberg.org"));
+        assert_eq!(
+            registry.resolve_host("github.com").as_deref(),
+            Some("github")
+        );
+        assert_eq!(registry.resolve_host("example.com"), None);
+    }
+
+    #[test]
+    fn ambiguous_host_degrades_to_none() {
+        let mut registry = ForgeRegistry::new();
+        let both = |forge: &'static str| ForgeAdapterRegistration {
+            create_service: Arc::new(move || DummyForgeService { forge }),
+            matches_host: Some(Arc::new(|_| true)),
+            probe_host: None,
+        };
+        registry.register("github", both("github")).unwrap();
+        registry.register("gitlab", both("gitlab")).unwrap();
+        assert_eq!(registry.resolve_host("anything.example"), None);
+        assert!(registry.note_ambiguous("matches", "anything.example"));
+        assert!(!registry.note_ambiguous("matches", "anything.example"));
+    }
+
+    #[tokio::test]
+    async fn probe_host_finds_self_hosted_forge() {
+        let mut registry = ForgeRegistry::new();
+        registry
+            .register(
+                "gitea",
+                ForgeAdapterRegistration {
+                    create_service: Arc::new(|| DummyForgeService { forge: "gitea" }),
+                    matches_host: None,
+                    probe_host: Some(Arc::new(|host: String| {
+                        Box::pin(async move { host == "git.example.com" })
+                            as futures_probe::ProbeFuture
+                    })),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.probe_host("git.example.com").await.as_deref(),
+            Some("gitea")
+        );
+        assert_eq!(registry.probe_host("other.example.com").await, None);
+    }
+}

@@ -1,0 +1,119 @@
+# CLAUDE.md
+
+agents-core is a headless Rust core for monitoring and controlling local AI coding agents. There is no UI in this repo — any UI is a consumer of this core, never part of it.
+
+**Supported agents:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Antigravity, and Muse Code.
+
+## Repository map
+
+This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
+
+- `crates/agents-core` — Orchestration library: agent lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules
+- `crates/agents-providers` — Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP
+- `crates/agents-cli` — Thin headless CLI (`agents run/ls/logs/wait`, `agents daemon start`)
+- `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
+- `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
+- `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
+- `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
+
+## Docs
+
+`docs/` is the source of truth for system-level and process-level knowledge. **"The docs", "check the docs", or "check the X docs" always mean this directory — not the web.** Look here before fetching anything online; the docs capture gotchas and conventions you cannot derive from the code or external sources.
+
+At the start of non-trivial work, list `docs/` and skim anything relevant to the task.
+
+| Doc                                                                  | What's in it                                                                                                                   |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| [docs/product.md](docs/product.md)                                   | What Paseo is, who it's for, where it's going                                                                                  |
+| [docs/architecture.md](docs/architecture.md)                         | Crate map, daemon RPCs, storage, what is not ported                                                |
+| [docs/agent-lifecycle.md](docs/agent-lifecycle.md)                   | Agent states, parent/child relationships, archive semantics, tabs vs archive, subagents track                                  |
+| [docs/data-model.md](docs/data-model.md)                             | Persisted state: agent records, config, SQLite timeline/queue                                                         |
+| [docs/glossary.md](docs/glossary.md)                                 | Authoritative core terminology, no synonyms                                                                         |
+| [docs/providers.md](docs/providers.md)                               | Adding a new agent provider end-to-end                                                                                         |
+| [docs/forge-providers.md](docs/forge-providers.md)                   | Adding a git forge: registry/manifest, drop-in checklist, self-host/GHES, the two facts tiers                                  |
+| [docs/custom-providers.md](docs/custom-providers.md)                 | Custom provider config: Z.AI, Alibaba/Qwen, ACP agents, profiles, custom binaries                                              |
+| [docs/plugins.md](docs/plugins.md)                                   | Local plugin manifest, directory source config, RPCs, native surfaces, and attachment sources                                  |
+| [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes              |
+| [docs/development.md](docs/development.md)                           | Cargo build/run/test, scratch home, scoped cargo fmt                                                     |
+| [docs/docker.md](docs/docker.md) | Headless Docker image, /data volume, daemon auth in containers |
+| [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                                           |
+| [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                                 |
+| [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                                          |
+| [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                                   |
+| [docs/timeline-sync.md](docs/timeline-sync.md)                       | Owned agent history, rewind retirements, live stream vs authoritative fetch, paged catch-up, client replica                    |
+| [docs/file-observation.md](docs/file-observation.md)                 | Recursive watcher ownership, Linux constraints, teardown invariants, and Parcel comparison                                     |
+| [docs/testing.md](docs/testing.md)                                   | TDD workflow, determinism, real dependencies over mocks, test organization                                                     |
+| [docs/qa.md](docs/qa.md)                                             | QA evidence bar per surface: library, CLI, daemon, MCP                                      |
+| [SECURITY.md](SECURITY.md)                                           | Relay threat model, E2E encryption, DNS rebinding, agent auth                                                                  |
+
+### Writing docs
+
+- **Integrate, don't append.** Find the doc that owns the subject and rewrite the part that is now wrong. The standard failure is finishing a task and adding a paragraph to the bottom of the closest-looking doc; ten tasks later the doc is a pile of paragraphs in discovery order. `docs/custom-providers.md` is what that looks like.
+- **Don't document logic.** Prose that restates code drifts from the code and loses. Write down what the code can't tell you: why something is shaped the way it is, the gotcha that cost an afternoon, conventions nothing enforces, constraints that span packages or versions. If a reader could get it in two minutes by opening the file, cut it.
+- **One fact, one doc.** Every other mention is a link. If you are about to write the same paragraph in two docs, one of them is a link.
+- **One subject per doc.** If the subject doesn't fit in a sentence, split the doc. A section per provider, vendor, or platform is a table plus one worked example.
+- **Delete.** Obsolete sections go. Prefer a `crates/agents-core/src/orchestrator.rs:120` reference over a pasted block.
+- **New doc?** Add a row to the table above and link it from the docs that should send readers there.
+- Code-level facts belong in comments next to the code, not here.
+
+### Doc voice
+
+Plain and short. Second person. State the rule, then the reason when the reason isn't obvious. Match the doc you're editing.
+
+Do not:
+
+- Write a sentence to land a point. "It's not X, it's Y", "That's not a Z, that's a W", and every other setup-and-punchline shape.
+- Add a clause that only asserts importance: "and that matters", "which is what keeps it working", "this is critical".
+- Use "honest", "robust", "seamless", "powerful", "simply", "just", "delightful".
+- Restate something you already said, in different words, for emphasis.
+- Hedge with "generally", "typically", or "you may want to" when the answer is "do this".
+- Clear your throat: "It's worth noting that", "In order to", "This section covers".
+
+## Quick start
+
+```bash
+cargo build --workspace              # Build all Rust crates
+cargo test --workspace               # Run all Rust tests (incl. kernel contract tests)
+cargo test -p agents-core            # Tests for one crate only
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp   # Scoped fmt; do not reformat crates/paseo-core-protocol in a move/layout change
+cargo clean            # Clean target/ regularly; never commit target/ (check `git status` before push)
+./target/debug/agents ls              # List agents
+./target/debug/agents daemon start    # Start the WebSocket daemon (port 6767)
+./target/debug/agents-mcp             # MCP server on stdio
+```
+
+State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default (issue #8): same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env, bcrypt at rest). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
+
+See [PORTING.md](PORTING.md) for the module map and [docs/development.md](docs/development.md) for setup and debugging.
+
+## Release branches
+
+Merge normal PRs into `main`. Each release builds from `origin/main` or a release tag.
+
+## Critical rules
+
+- **NEVER restart the main agents daemon on port 6767 without permission** — it manages all running agents. If you're an agent, restarting it kills your own process.
+- **NEVER assume a timeout means the service needs restarting** — timeouts can be transient.
+- **NEVER add auth checks to tests** — agent providers handle their own auth.
+- **Never re-run a test suite that another agent already ran and reported green** — trust the result. For full suite verification, push to CI and check GitHub Actions instead.
+- Add tests to existing suites and reuse their CI jobs instead of creating feature-specific ones.
+- **Run `cargo fmt` (scoped to the crates you touched) and `cargo test --workspace` before committing.** Do not manually fix formatting — let the formatter handle it. Clean `target/` regularly (`cargo clean` after build/test cycles and before push); never commit `target/` or any build output — check `git status` before every push. All Rust crates live in root `crates/` (MIGRATION_POLICY.md); do not recreate a separate `rust/` folder.
+- **The protocol stays backward-compatible. Features don't have to.** Read [docs/protocol-compatibility.md](docs/protocol-compatibility.md) before touching the wire protocol. The short version:
+  - **Protocol contract (always):** an old client parses messages from a new daemon, and a new daemon parses messages from an old client. New fields are optional; never narrow, never remove, never require. Wire schemas stay pure — no `.transform()`, `.catch()`, or `.preprocess()`.
+  - **Feature contract (per-feature):** gate the capability once on `server_info.features.*`, then run the feature or tell the user to update the host. No fallback paths, no defensive branches.
+  - **Every shim is tagged.** `// COMPAT(name): added in vX, remove after <date>` at the site that has to be deleted. `rg "COMPAT\("` is the cleanup backlog; untagged back-compat is permanent by accident.
+  - **New RPCs use dotted namespaces with direction suffixes.** Follow [docs/rpc-namespacing.md](docs/rpc-namespacing.md): `domain.provider.operation.request` pairs with `domain.provider.operation.response`. Existing flat RPC names will migrate over time; don't add new ones.
+
+## No UI in this repo
+
+There is no app, desktop, web, or mobile UI here — the Expo/Electron/website
+code was deleted (see PORTING.md). Do not add UI code, platform gates,
+or DOM/native APIs to this repo. UI consumers live in their own repos and
+talk to this core over the WebSocket daemon or MCP server.
+
+## Debugging
+
+The daemon logs to stderr. Agent timelines live in the core home
+(`~/.agents-core` by default): `agents/<id>.json` for records,
+`timeline/<id>.jsonl` (legacy) or `paseo.db` (SQLite) for timelines.
+`./target/debug/agents logs <agent-id>` prints one agent's timeline.

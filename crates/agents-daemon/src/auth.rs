@@ -1,0 +1,1120 @@
+//! Daemon authentication and authorization (issue #8).
+//!
+//! Model (see `docs/permissions.md`, `SECURITY.md`): a *principal* is the
+//! durable identity the daemon authorizes, with explicit semantic
+//! permissions. A *credential* proves a device/service represents a
+//! principal. A *pairing invitation* is an expiring, single-use exchange
+//! that creates a principal + credential with issuer-selected permissions.
+//! Sessions may attenuate (`hello.sessionPermissions`), never widen.
+//! Missing authority denies.
+//!
+//! Admission paths, in the TS hello shape:
+//! `{kind:"password",password}` | `{kind:"localCredential",token}` |
+//! `{kind:"credential",token:"cred_<id>.<secret>"}`. Pairing is *not* a
+//! hello kind (an unknown union variant would break old-daemon hello
+//! parsing); a pre-auth connection redeems via
+//! `daemon.auth.pairing.redeem.request`, then hellos with the credential.
+//!
+//! Secrets at rest: only hashes. Credential/invitation secrets are stored
+//! as SHA-256 digests and compared in constant time after lookup by id.
+//! The optional shared password is bcrypt (cost 12, max 72 UTF-8 bytes),
+//! matching the TS daemon. The local credential is a random 32-byte
+//! base64url token written to `$HOME/local-credential` (mode `0600`) on
+//! every run and removed on shutdown; a same-user process can read it, so
+//! it protects against network clients and other OS users only.
+//!
+//! The persistent store (`$HOME/daemon-auth.json`, mode `0600`, atomic
+//! rename) is reloaded from disk on every operation so CLI
+//! pair/revoke/principals work while the daemon runs. It never contains
+//! a plaintext token, code, or password.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+// ---------------------------------------------------------------------------
+// Permissions (kernel is the source of truth for the permission list)
+// ---------------------------------------------------------------------------
+
+pub const PERM_DAEMON_READ: &str = "daemon.read";
+pub const PERM_DAEMON_MANAGE: &str = "daemon.manage";
+pub const PERM_TUNNEL_MANAGE: &str = "tunnel.manage";
+pub const PERM_ACCESS_MANAGE: &str = "access.manage";
+pub const PERM_WORKSPACE_READ: &str = "workspace.read";
+pub const PERM_WORKSPACE_WRITE: &str = "workspace.write";
+pub const PERM_WORKSPACE_MANAGE: &str = "workspace.manage";
+pub const PERM_AUTOMATION_MANAGE: &str = "automation.manage";
+pub const PERM_HUB_EXECUTE: &str = "hub.execute";
+
+/// All daemon permissions (owner grant set).
+pub fn owner_permissions() -> Vec<String> {
+    paseo_core_protocol::session_authorization::daemon_permissions()
+}
+
+/// UI presets expanded into explicit permissions; never persisted as roles.
+pub fn expand_preset(name: &str) -> Option<Vec<String>> {
+    let perms: &[&str] = match name {
+        "owner" => return Some(owner_permissions()),
+        "operator" => &[
+            PERM_DAEMON_READ,
+            PERM_WORKSPACE_READ,
+            PERM_WORKSPACE_WRITE,
+            PERM_WORKSPACE_MANAGE,
+            PERM_AUTOMATION_MANAGE,
+        ],
+        "viewer" => &[PERM_DAEMON_READ, PERM_WORKSPACE_READ],
+        _ => return None,
+    };
+    Some(perms.iter().map(|s| s.to_string()).collect())
+}
+
+/// Validate permission strings. Invalid strings are an error, never
+/// silently dropped.
+pub fn validate_permissions(perms: &[String]) -> Result<Vec<String>, AuthError> {
+    let values: Vec<serde_json::Value> = perms
+        .iter()
+        .map(|p| serde_json::Value::String(p.clone()))
+        .collect();
+    paseo_core_protocol::session_authorization::parse_daemon_permissions(&values)
+        .map_err(|_| AuthError::InvalidPermission)
+}
+
+/// Default grant for a pairing invitation whose issuer did not select
+/// permissions over RPC: the viewer preset. (The local CLI defaults to
+/// owner instead: filesystem access to the daemon home is already
+/// owner-equivalent trust.)
+pub fn default_pairing_permissions() -> Vec<String> {
+    expand_preset("viewer").expect("viewer preset exists")
+}
+
+pub const DEFAULT_INVITATION_TTL_SECS: i64 = 600;
+pub const MAX_INVITATION_TTL_SECS: i64 = 3600;
+pub const BCRYPT_COST: u32 = 12;
+pub const MAX_PASSWORD_BYTES: usize = 72;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum AuthError {
+    InvalidCredential,
+    InvitationExpired,
+    InvitationUsed,
+    InvalidPermission,
+    /// Requested grants exceed the issuer's own authority.
+    PermissionDenied,
+    ManagedByEnv,
+    InvalidPassword,
+    NotFound,
+    Io(std::io::Error),
+}
+
+impl AuthError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            AuthError::InvalidCredential => "invalid_credential",
+            AuthError::InvitationExpired => "invitation_expired",
+            AuthError::InvitationUsed => "invitation_used",
+            AuthError::InvalidPermission => "invalid_permission",
+            AuthError::PermissionDenied => "permission_denied",
+            AuthError::ManagedByEnv => "managed_by_env",
+            AuthError::InvalidPassword => "invalid_password",
+            AuthError::NotFound => "not_found",
+            AuthError::Io(_) => "auth_store_error",
+        }
+    }
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            AuthError::InvalidCredential => "invalid credential",
+            AuthError::InvitationExpired => "pairing invitation expired",
+            AuthError::InvitationUsed => "pairing invitation already used",
+            AuthError::InvalidPermission => "invalid daemon permission",
+            AuthError::PermissionDenied => "cannot grant permissions the issuer does not hold",
+            AuthError::ManagedByEnv => "password is managed by environment",
+            AuthError::InvalidPassword => "password must be non-empty and at most 72 UTF-8 bytes",
+            AuthError::NotFound => "not found",
+            AuthError::Io(e) => return write!(f, "auth store error: {e}"),
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+impl From<std::io::Error> for AuthError {
+    fn from(e: std::io::Error) -> Self {
+        AuthError::Io(e)
+    }
+}
+
+pub type AuthResult<T> = Result<T, AuthError>;
+
+// ---------------------------------------------------------------------------
+// Crypto helpers
+// ---------------------------------------------------------------------------
+
+/// Constant-time byte equality. Length mismatch still walks the longer
+/// input so timing does not reveal the expected length class.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = (a.len() != b.len()) as u8;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// base64url without padding (RFC 4648 §5), as used by the TS daemon.
+pub fn base64url_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Random 32-byte base64url token (local credential shape).
+pub fn generate_token() -> std::io::Result<String> {
+    Ok(base64url_encode(&random_bytes(32)?))
+}
+
+fn generate_id(prefix: &str) -> std::io::Result<String> {
+    Ok(format!("{prefix}_{}", base64url_encode(&random_bytes(9)?)))
+}
+
+/// SHA-256 of a secret, base64url — the only form stored at rest.
+fn hash_secret(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
+    base64url_encode(&digest)
+}
+
+fn secret_matches(secret: &str, stored_hash: &str) -> bool {
+    constant_time_eq(hash_secret(secret).as_bytes(), stored_hash.as_bytes())
+}
+
+/// Split `<id>.<secret>` tokens. The id is a lookup key, not a secret.
+fn split_token(token: &str) -> Option<(&str, &str)> {
+    let (id, secret) = token.split_once('.')?;
+    if id.is_empty() || secret.is_empty() {
+        return None;
+    }
+    Some((id, secret))
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Write `contents` to `path` atomically with mode `0600` (unix):
+/// temp file in the same directory, then rename over the target.
+fn write_file_0600_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent store
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStore {
+    #[serde(default = "default_store_version")]
+    version: u32,
+    #[serde(default)]
+    principals: Vec<Principal>,
+    #[serde(default)]
+    credentials: Vec<Credential>,
+    #[serde(default)]
+    invitations: Vec<Invitation>,
+    /// bcrypt hash; `None` when no password is persisted (env-managed
+    /// passwords are never written here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_hash: Option<String>,
+}
+
+fn default_store_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Principal {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    permissions: Vec<String>,
+    created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Credential {
+    id: String,
+    principal_id: String,
+    /// SHA-256 (base64url) of the secret half of the token. Never the token.
+    token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Invitation {
+    id: String,
+    /// SHA-256 (base64url) of the secret half of the pairing code.
+    code_hash: String,
+    permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_by_principal_id: Option<String>,
+}
+
+/// Public view of a principal + its credentials. No hashes, ever.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalView {
+    pub id: String,
+    pub label: Option<String>,
+    pub permissions: Vec<String>,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+    pub credentials: Vec<CredentialView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialView {
+    pub id: String,
+    pub label: Option<String>,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+/// A successfully authenticated identity, before session attenuation.
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    pub principal_id: Option<String>,
+    pub credential_id: Option<String>,
+    pub permissions: Vec<String>,
+    /// `password` | `localCredential` | `credential`
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedInvitation {
+    /// Shown once to the issuer; only its hash is stored.
+    pub code: String,
+    pub invitation_id: String,
+    pub permissions: Vec<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RedeemedInvitation {
+    /// Shown once to the redeeming client; only its hash is stored.
+    pub token: String,
+    pub principal_id: String,
+    pub credential_id: String,
+    pub permissions: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Attempt limiter (port of the TS verify limiter semantics)
+// ---------------------------------------------------------------------------
+
+/// Limits expensive verifications (password bcrypt, pairing redeem):
+/// at most 2 concurrent, queue of 16 (beyond that the caller throttles —
+/// hello closes 1013 with no `hello.rejected`), 3 free failures, then
+/// backoff 500ms doubling to 5s, resetting after 60s without a failure.
+pub struct AttemptLimiter {
+    semaphore: Arc<Semaphore>,
+    waiting: AtomicUsize,
+    state: Mutex<LimiterState>,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    consecutive_failures: u32,
+    last_failure: Option<Instant>,
+}
+
+pub const MAX_CONCURRENT_VERIFIES: usize = 2;
+pub const MAX_QUEUED_VERIFIES: usize = 16;
+pub const FREE_FAILURES: u32 = 3;
+
+/// Backoff delay before the next attempt given the failure history.
+fn backoff_delay(failures: u32, since_last_failure: Option<Duration>) -> Duration {
+    if failures < FREE_FAILURES {
+        return Duration::ZERO;
+    }
+    if let Some(elapsed) = since_last_failure {
+        if elapsed >= Duration::from_secs(60) {
+            return Duration::ZERO;
+        }
+    }
+    let shift = (failures - FREE_FAILURES).min(4);
+    Duration::from_millis(500u64 << shift).min(Duration::from_secs(5))
+}
+
+impl AttemptLimiter {
+    pub fn new() -> Self {
+        AttemptLimiter {
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
+            waiting: AtomicUsize::new(0),
+            state: Mutex::new(LimiterState::default()),
+        }
+    }
+
+    /// Acquire a verify slot, sleeping out any failure backoff first.
+    /// `Err(())` means throttled (queue full).
+    pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
+        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            return Err(());
+        }
+        let permit = self.semaphore.acquire().await.map_err(|_| ())?;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let delay = {
+            let mut state = self.state.lock().expect("limiter lock");
+            let since = state.last_failure.map(|t| t.elapsed());
+            if since.map(|d| d >= Duration::from_secs(60)).unwrap_or(false) {
+                state.consecutive_failures = 0;
+                state.last_failure = None;
+            }
+            backoff_delay(state.consecutive_failures, since)
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(permit)
+    }
+
+    pub fn record_failure(&self) {
+        let mut state = self.state.lock().expect("limiter lock");
+        if state
+            .last_failure
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(false)
+        {
+            state.consecutive_failures = 0;
+        }
+        state.consecutive_failures += 1;
+        state.last_failure = Some(Instant::now());
+    }
+
+    pub fn record_success(&self) {
+        let mut state = self.state.lock().expect("limiter lock");
+        state.consecutive_failures = 0;
+        state.last_failure = None;
+    }
+}
+
+impl Default for AttemptLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AuthManager
+// ---------------------------------------------------------------------------
+
+/// Owns the auth store under the daemon home plus this run's local
+/// credential. Cheap to share (`Arc`); the store is reloaded per operation.
+pub struct AuthManager {
+    home: PathBuf,
+    /// Password supplied by environment / `--password-env`. When set, the
+    /// password is managed by env: never persisted, and the password-set
+    /// RPC refuses with `managed_by_env`.
+    env_password: Option<String>,
+    local_credential: Mutex<Option<String>>,
+    /// Serializes load-modify-save within this process. Cross-process
+    /// (CLI vs daemon) writes are atomic renames; last writer wins.
+    store_lock: Mutex<()>,
+    pub limiter: AttemptLimiter,
+}
+
+impl AuthManager {
+    pub fn new(home: PathBuf, env_password: Option<String>) -> Self {
+        AuthManager {
+            home,
+            env_password: env_password.filter(|p| !p.is_empty()),
+            local_credential: Mutex::new(None),
+            store_lock: Mutex::new(()),
+            limiter: AttemptLimiter::new(),
+        }
+    }
+
+    /// Env password resolution: `PASEO_PASSWORD` wins over the
+    /// `AGENTS_DAEMON_PASSWORD` alias (TS compatibility first).
+    pub fn from_env(home: PathBuf) -> Self {
+        let password = std::env::var("PASEO_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                std::env::var("AGENTS_DAEMON_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+            });
+        Self::new(home, password)
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn store_path(&self) -> PathBuf {
+        self.home.join("daemon-auth.json")
+    }
+
+    pub fn local_credential_path(&self) -> PathBuf {
+        self.home.join("local-credential")
+    }
+
+    fn load_store(&self) -> AuthResult<AuthStore> {
+        match std::fs::read_to_string(self.store_path()) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                AuthError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("daemon-auth.json is corrupt: {e}"),
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthStore {
+                version: 1,
+                ..Default::default()
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save_store(&self, store: &AuthStore) -> AuthResult<()> {
+        let text = serde_json::to_string_pretty(store).expect("store serializes");
+        write_file_0600_atomic(&self.store_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    /// Load-modify-save under the store lock; reloads from disk first so
+    /// CLI changes made while the daemon runs are honored.
+    fn with_store<T>(
+        &self,
+        f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
+    ) -> AuthResult<T> {
+        let _guard = self.store_lock.lock().expect("store lock");
+        let mut store = self.load_store()?;
+        let (value, dirty) = f(&mut store)?;
+        if dirty {
+            self.save_store(&store)?;
+        }
+        Ok(value)
+    }
+
+    fn read_store<T>(&self, f: impl FnOnce(&AuthStore) -> T) -> AuthResult<T> {
+        let _guard = self.store_lock.lock().expect("store lock");
+        let store = self.load_store()?;
+        Ok(f(&store))
+    }
+
+    // -- local credential ---------------------------------------------------
+
+    /// Generate this run's local credential and write it (mode `0600`).
+    /// Called on bind/serve; a fresh token every run, as in the TS daemon.
+    pub fn write_local_credential(&self) -> AuthResult<String> {
+        let token = generate_token()?;
+        write_file_0600_atomic(
+            &self.local_credential_path(),
+            format!("{token}\n").as_bytes(),
+        )?;
+        *self.local_credential.lock().expect("local credential lock") = Some(token.clone());
+        Ok(token)
+    }
+
+    /// Remove the local-credential file on shutdown — only if it still
+    /// holds this run's token (another daemon may have replaced it).
+    pub fn remove_local_credential(&self) {
+        let ours = self
+            .local_credential
+            .lock()
+            .expect("local credential lock")
+            .take();
+        if let Some(token) = ours {
+            let path = self.local_credential_path();
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                if constant_time_eq(contents.trim().as_bytes(), token.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// This run's local credential, for embedders/tests. Never log it.
+    pub fn local_credential(&self) -> Option<String> {
+        self.local_credential
+            .lock()
+            .expect("local credential lock")
+            .clone()
+    }
+
+    pub fn authenticate_local(&self, token: &str) -> bool {
+        match self.local_credential() {
+            Some(expected) => constant_time_eq(token.as_bytes(), expected.as_bytes()),
+            None => false,
+        }
+    }
+
+    // -- password -------------------------------------------------------------
+
+    pub fn password_managed_by_env(&self) -> bool {
+        self.env_password.is_some()
+    }
+
+    pub fn password_configured(&self) -> bool {
+        if self.env_password.is_some() {
+            return true;
+        }
+        self.read_store(|s| s.password_hash.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Verify a password candidate. bcrypt is deliberately slow — call
+    /// from `spawn_blocking` in async contexts, under the attempt limiter.
+    pub fn verify_password(&self, candidate: &str) -> bool {
+        if candidate.len() > MAX_PASSWORD_BYTES {
+            return false;
+        }
+        if let Some(env) = &self.env_password {
+            return constant_time_eq(candidate.as_bytes(), env.as_bytes());
+        }
+        let hash = self.read_store(|s| s.password_hash.clone()).ok().flatten();
+        match hash {
+            Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Hash a new password for persistence (bcrypt cost 12).
+    pub fn hash_password(password: &str) -> AuthResult<String> {
+        if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+            return Err(AuthError::InvalidPassword);
+        }
+        bcrypt::hash(password, BCRYPT_COST)
+            .map_err(|e| AuthError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// Persist (or clear, with `None`) the password hash. Refuses when
+    /// the password is managed by env.
+    pub fn set_password_hash(&self, hash: Option<String>) -> AuthResult<()> {
+        if self.password_managed_by_env() {
+            return Err(AuthError::ManagedByEnv);
+        }
+        self.with_store(|store| {
+            store.password_hash = hash;
+            Ok(((), true))
+        })
+    }
+
+    // -- credentials ----------------------------------------------------------
+
+    /// Authenticate a `cred_<id>.<secret>` token: lookup by id, SHA-256
+    /// the secret, constant-time compare. Revoked credential/principal
+    /// denies.
+    pub fn authenticate_credential(&self, token: &str) -> AuthResult<Authenticated> {
+        let (id, secret) = split_token(token).ok_or(AuthError::InvalidCredential)?;
+        self.read_store(|store| {
+            let cred = store
+                .credentials
+                .iter()
+                .find(|c| c.id == id && c.revoked_at.is_none())
+                .ok_or(AuthError::InvalidCredential)?;
+            if !secret_matches(secret, &cred.token_hash) {
+                return Err(AuthError::InvalidCredential);
+            }
+            let principal = store
+                .principals
+                .iter()
+                .find(|p| p.id == cred.principal_id && p.revoked_at.is_none())
+                .ok_or(AuthError::InvalidCredential)?;
+            Ok(Authenticated {
+                principal_id: Some(principal.id.clone()),
+                credential_id: Some(cred.id.clone()),
+                permissions: principal.permissions.clone(),
+                kind: "credential",
+            })
+        })?
+    }
+
+    /// Any live (unrevoked) credential on an unrevoked principal?
+    /// Used by the non-loopback bind policy.
+    pub fn has_live_credential(&self) -> bool {
+        self.read_store(|store| {
+            store.credentials.iter().any(|c| {
+                c.revoked_at.is_none()
+                    && store
+                        .principals
+                        .iter()
+                        .any(|p| p.id == c.principal_id && p.revoked_at.is_none())
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    // -- pairing --------------------------------------------------------------
+
+    /// Create a pairing invitation. `requested` must be a subset of the
+    /// issuer's permissions (a delegating principal grants only authority
+    /// it holds); `None` selects the viewer preset. TTL is clamped to
+    /// [`MAX_INVITATION_TTL_SECS`]; a non-positive TTL creates an
+    /// already-expired invitation (callers validate user input).
+    pub fn create_invitation(
+        &self,
+        issuer_permissions: &[String],
+        requested: Option<Vec<String>>,
+        ttl_secs: i64,
+        label: Option<String>,
+    ) -> AuthResult<CreatedInvitation> {
+        let permissions =
+            validate_permissions(&requested.unwrap_or_else(default_pairing_permissions))?;
+        let issuer: HashSet<&str> = issuer_permissions.iter().map(|s| s.as_str()).collect();
+        if !permissions.iter().all(|p| issuer.contains(p.as_str())) {
+            return Err(AuthError::PermissionDenied);
+        }
+        let ttl = ttl_secs.min(MAX_INVITATION_TTL_SECS);
+        let id = generate_id("pair")?;
+        let secret = generate_token()?;
+        let now = now_secs();
+        let invitation = Invitation {
+            id: id.clone(),
+            code_hash: hash_secret(&secret),
+            permissions: permissions.clone(),
+            label,
+            created_at: now,
+            expires_at: now + ttl,
+            used_at: None,
+            used_by_principal_id: None,
+        };
+        let expires_at = invitation.expires_at;
+        self.with_store(|store| {
+            store.invitations.push(invitation);
+            Ok(((), true))
+        })?;
+        Ok(CreatedInvitation {
+            code: format!("{id}.{secret}"),
+            invitation_id: id,
+            permissions,
+            expires_at,
+        })
+    }
+
+    /// Redeem a pairing code: single-use, expiring. Creates the principal
+    /// and its first credential; the token is returned exactly once.
+    pub fn redeem_invitation(&self, code: &str) -> AuthResult<RedeemedInvitation> {
+        let (id, secret) = split_token(code).ok_or(AuthError::InvalidCredential)?;
+        let now = now_secs();
+        self.with_store(|store| {
+            let idx = store
+                .invitations
+                .iter()
+                .position(|i| i.id == id)
+                .ok_or(AuthError::InvalidCredential)?;
+            let invitation = &store.invitations[idx];
+            if !secret_matches(secret, &invitation.code_hash) {
+                return Err(AuthError::InvalidCredential);
+            }
+            if invitation.used_at.is_some() {
+                return Err(AuthError::InvitationUsed);
+            }
+            if now >= invitation.expires_at {
+                return Err(AuthError::InvitationExpired);
+            }
+            let permissions = invitation.permissions.clone();
+            let label = invitation.label.clone();
+            let principal_id = generate_id("prin")?;
+            let credential_id = generate_id("cred")?;
+            let token_secret = generate_token()?;
+            store.principals.push(Principal {
+                id: principal_id.clone(),
+                label: label.clone(),
+                permissions: permissions.clone(),
+                created_at: now,
+                revoked_at: None,
+            });
+            store.credentials.push(Credential {
+                id: credential_id.clone(),
+                principal_id: principal_id.clone(),
+                token_hash: hash_secret(&token_secret),
+                label,
+                created_at: now,
+                revoked_at: None,
+            });
+            let invitation = &mut store.invitations[idx];
+            invitation.used_at = Some(now);
+            invitation.used_by_principal_id = Some(principal_id.clone());
+            Ok((
+                RedeemedInvitation {
+                    token: format!("{credential_id}.{token_secret}"),
+                    principal_id,
+                    credential_id,
+                    permissions,
+                },
+                true,
+            ))
+        })
+    }
+
+    // -- revocation / listing ---------------------------------------------------
+
+    /// Revoke one credential. Returns false when unknown/already revoked.
+    pub fn revoke_credential(&self, credential_id: &str) -> AuthResult<bool> {
+        let now = now_secs();
+        self.with_store(|store| {
+            match store
+                .credentials
+                .iter_mut()
+                .find(|c| c.id == credential_id && c.revoked_at.is_none())
+            {
+                Some(cred) => {
+                    cred.revoked_at = Some(now);
+                    Ok((true, true))
+                }
+                None => Ok((false, false)),
+            }
+        })
+    }
+
+    /// Revoke a principal and all its credentials.
+    pub fn revoke_principal(&self, principal_id: &str) -> AuthResult<bool> {
+        let now = now_secs();
+        self.with_store(|store| {
+            let found = match store
+                .principals
+                .iter_mut()
+                .find(|p| p.id == principal_id && p.revoked_at.is_none())
+            {
+                Some(principal) => {
+                    principal.revoked_at = Some(now);
+                    true
+                }
+                None => false,
+            };
+            if found {
+                for cred in store
+                    .credentials
+                    .iter_mut()
+                    .filter(|c| c.principal_id == principal_id && c.revoked_at.is_none())
+                {
+                    cred.revoked_at = Some(now);
+                }
+            }
+            Ok((found, found))
+        })
+    }
+
+    pub fn list_principals(&self) -> AuthResult<Vec<PrincipalView>> {
+        self.read_store(|store| {
+            store
+                .principals
+                .iter()
+                .map(|p| PrincipalView {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                    permissions: p.permissions.clone(),
+                    created_at: p.created_at,
+                    revoked_at: p.revoked_at,
+                    credentials: store
+                        .credentials
+                        .iter()
+                        .filter(|c| c.principal_id == p.id)
+                        .map(|c| CredentialView {
+                            id: c.id.clone(),
+                            label: c.label.clone(),
+                            created_at: c.created_at,
+                            revoked_at: c.revoked_at,
+                        })
+                        .collect(),
+                })
+                .collect()
+        })
+    }
+}
+
+/// Is this bind host loopback-only? `localhost`, `*.localhost`, or a
+/// loopback IP literal. `0.0.0.0` / `::` / any other hostname is not.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager() -> (AuthManager, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        (AuthManager::new(home.path().to_path_buf(), None), home)
+    }
+
+    #[test]
+    fn constant_time_eq_cases() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn token_is_32_byte_base64url() {
+        let token = generate_token().unwrap();
+        assert_eq!(token.len(), 43); // 32 bytes, unpadded base64url
+        assert!(token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_ne!(token, generate_token().unwrap());
+    }
+
+    #[test]
+    fn loopback_host_classification() {
+        for host in [
+            "127.0.0.1",
+            "127.0.1.5",
+            "::1",
+            "[::1]",
+            "localhost",
+            "foo.localhost",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.5",
+            "example.com",
+            "localhost.evil.com",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn backoff_semantics() {
+        assert_eq!(backoff_delay(2, None), Duration::ZERO);
+        // 3 free failures, then 500ms doubling to the 5s cap.
+        assert_eq!(
+            backoff_delay(3, Some(Duration::ZERO)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            backoff_delay(4, Some(Duration::ZERO)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            backoff_delay(20, Some(Duration::ZERO)),
+            Duration::from_secs(5)
+        );
+        // 60s without a failure resets.
+        assert_eq!(
+            backoff_delay(20, Some(Duration::from_secs(61))),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn pairing_single_use_subset_and_store_has_no_secrets() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        // Issuer cannot grant what it does not hold.
+        let viewer = expand_preset("viewer").unwrap();
+        assert!(matches!(
+            auth.create_invitation(&viewer, Some(owner.clone()), 600, None),
+            Err(AuthError::PermissionDenied)
+        ));
+        // Invalid permission strings reject.
+        assert!(matches!(
+            auth.create_invitation(&owner, Some(vec!["bogus.perm".into()]), 600, None),
+            Err(AuthError::InvalidPermission)
+        ));
+
+        let created = auth
+            .create_invitation(&owner, Some(viewer.clone()), 600, Some("phone".into()))
+            .unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        assert_eq!(redeemed.permissions, viewer);
+        // Single use.
+        assert!(matches!(
+            auth.redeem_invitation(&created.code),
+            Err(AuthError::InvitationUsed)
+        ));
+        // Credential authenticates; wrong secret does not.
+        let who = auth.authenticate_credential(&redeemed.token).unwrap();
+        assert_eq!(
+            who.principal_id.as_deref(),
+            Some(redeemed.principal_id.as_str())
+        );
+        let forged = format!("{}.{}", redeemed.credential_id, generate_token().unwrap());
+        assert!(auth.authenticate_credential(&forged).is_err());
+
+        // Store holds hashes only: neither code secret nor token secret.
+        let text = std::fs::read_to_string(home.path().join("daemon-auth.json")).unwrap();
+        let code_secret = created.code.split_once('.').unwrap().1;
+        let token_secret = redeemed.token.split_once('.').unwrap().1;
+        assert!(!text.contains(code_secret));
+        assert!(!text.contains(token_secret));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join("daemon-auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn pairing_expiry_and_revocation() {
+        let (auth, _home) = manager();
+        let owner = owner_permissions();
+        let expired = auth.create_invitation(&owner, None, -1, None).unwrap();
+        assert!(matches!(
+            auth.redeem_invitation(&expired.code),
+            Err(AuthError::InvitationExpired)
+        ));
+
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        assert!(auth.has_live_credential());
+        assert!(auth.revoke_credential(&redeemed.credential_id).unwrap());
+        assert!(auth.authenticate_credential(&redeemed.token).is_err());
+        assert!(!auth.has_live_credential());
+
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        assert!(auth.revoke_principal(&redeemed.principal_id).unwrap());
+        assert!(auth.authenticate_credential(&redeemed.token).is_err());
+        let listed = auth.list_principals().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|p| p.credentials.len() == 1));
+    }
+
+    #[test]
+    fn local_credential_file_lifecycle() {
+        let (auth, home) = manager();
+        let token = auth.write_local_credential().unwrap();
+        let path = home.path().join("local-credential");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(auth.authenticate_local(&token));
+        assert!(!auth.authenticate_local("wrong"));
+        auth.remove_local_credential();
+        assert!(!path.exists());
+        assert!(!auth.authenticate_local(&token));
+    }
+
+    #[test]
+    fn password_bcrypt_roundtrip_and_env_managed() {
+        let (auth, _home) = manager();
+        assert!(!auth.password_configured());
+        assert!(!auth.verify_password("anything"));
+        let hash = AuthManager::hash_password("correct horse").unwrap();
+        assert!(hash.starts_with("$2"), "bcrypt hash: {hash}");
+        auth.set_password_hash(Some(hash)).unwrap();
+        assert!(auth.password_configured());
+        assert!(auth.verify_password("correct horse"));
+        assert!(!auth.verify_password("wrong"));
+        // >72 bytes rejected on set, never verifies.
+        assert!(matches!(
+            AuthManager::hash_password(&"x".repeat(73)),
+            Err(AuthError::InvalidPassword)
+        ));
+        assert!(!auth.verify_password(&"x".repeat(73)));
+        auth.set_password_hash(None).unwrap();
+        assert!(!auth.password_configured());
+
+        let home = tempfile::tempdir().unwrap();
+        let env_auth = AuthManager::new(home.path().to_path_buf(), Some("env-secret".to_string()));
+        assert!(env_auth.password_configured());
+        assert!(env_auth.password_managed_by_env());
+        assert!(env_auth.verify_password("env-secret"));
+        assert!(matches!(
+            env_auth.set_password_hash(None),
+            Err(AuthError::ManagedByEnv)
+        ));
+    }
+}

@@ -1,0 +1,599 @@
+//! MCP server adapter over the `agents-core` tool catalog.
+//!
+//! Port of `packages/server/src/server/agent/mcp-server.ts`: the TS server
+//! registers the Paseo tool catalog (`tools/paseo-tools.ts`) with the MCP
+//! SDK. This crate does the same for the Rust catalog
+//! (`agents_core::tools::builtin_tool_catalog`) over stdio JSON-RPC
+//! (newline-delimited), implementing the MCP methods a host needs:
+//! `initialize`, `tools/list`, `tools/call`, `ping`, plus
+//! `notifications/initialized` (no reply).
+//!
+//! The transport is stdio only — no HTTP/SSE in v1, matching the TS
+//! server's stdio shape. Tool execution is behind the [`ToolExecutor`]
+//! trait so tests can run against a mock executor; the production
+//! executor ([`CoreToolExecutor`]) drives `AgentsCore`.
+
+use agents_core::provider::AgentSessionConfig;
+use agents_core::schedule::{ScheduleCadence, ScheduleTarget};
+use agents_core::tasks::MessageSenderKind;
+use agents_core::tools::{builtin_tool_catalog, ToolCatalog};
+use agents_core::workspace::WorkspaceKind;
+use agents_core::AgentsCore;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub const MCP_SERVER_NAME: &str = "agents-core-mcp";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// MCP protocol versions this server accepts. The client's version is
+/// echoed back when known; otherwise the newest supported version is
+/// negotiated (MCP negotiation rule).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// A tool-call failure. `is_error` results are reported to the MCP
+/// client as a normal result with `isError: true` (the tool ran and
+/// failed); `unsupported` means the tool name is not in the catalog at all.
+#[derive(Debug, Clone)]
+pub struct ToolCallError(pub String);
+
+impl std::fmt::Display for ToolCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ToolCallError {}
+
+/// Executes one catalog tool. Implementations return the JSON result
+/// (serialized as the tool's text content plus `structuredContent`).
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError>;
+}
+
+/// Production executor: catalog tools backed by `AgentsCore`.
+pub struct CoreToolExecutor {
+    core: AgentsCore,
+}
+
+impl CoreToolExecutor {
+    pub fn new(core: AgentsCore) -> Self {
+        CoreToolExecutor { core }
+    }
+}
+
+fn arg<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
+    args.get(field).and_then(|v| v.as_str())
+}
+
+fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallError> {
+    arg(args, field).ok_or_else(|| ToolCallError(format!("'{field}' is required")))
+}
+
+#[async_trait]
+impl ToolExecutor for CoreToolExecutor {
+    async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        match name {
+            "list_agents" => {
+                let agents: Vec<Value> = self
+                    .core
+                    .list_snapshots(false, false)
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.record.id,
+                            "provider": s.record.provider,
+                            "cwd": s.record.cwd,
+                            "title": s.record.title,
+                            "status": format!("{:?}", s.record.last_status).to_lowercase(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "agents": agents }))
+            }
+            "create_agent" => {
+                let config = AgentSessionConfig {
+                    provider: required_arg(&args, "provider")?.to_string(),
+                    cwd: required_arg(&args, "cwd")?.to_string(),
+                    title: arg(&args, "title").map(str::to_string),
+                    mode_id: arg(&args, "modeId").map(str::to_string),
+                    model: arg(&args, "model").map(str::to_string),
+                    ..Default::default()
+                };
+                let record = self
+                    .core
+                    .agents()
+                    .create(config)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                if let Some(prompt) = arg(&args, "prompt") {
+                    let core = self.core.clone();
+                    let agent_id = record.id.clone();
+                    let prompt = prompt.to_string();
+                    tokio::spawn(async move {
+                        let _ = core.run_agent(&agent_id, &prompt).await;
+                    });
+                }
+                Ok(json!({ "agentId": record.id, "provider": record.provider, "cwd": record.cwd }))
+            }
+            "send_agent_message" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let message = required_arg(&args, "message")?;
+                self.core
+                    .send_message(agent_id, message, MessageSenderKind::Human, None)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "agentId": agent_id, "sent": true }))
+            }
+            "cancel_agent" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let interrupted = self
+                    .core
+                    .interrupt_agent(agent_id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "agentId": agent_id, "interrupted": interrupted }))
+            }
+            "archive_agent" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let record = self
+                    .core
+                    .archive_agent(agent_id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "agentId": record.id, "archived": true }))
+            }
+            "create_workspace" => {
+                let project_id = required_arg(&args, "projectId")?;
+                let cwd = required_arg(&args, "cwd")?;
+                let kind = match arg(&args, "kind").unwrap_or("localCheckout") {
+                    "worktree" => WorkspaceKind::Worktree,
+                    "directory" => WorkspaceKind::Directory,
+                    _ => WorkspaceKind::LocalCheckout,
+                };
+                let ws = self
+                    .core
+                    .create_workspace(project_id, cwd.to_string(), kind)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "workspaceId": ws.workspace_id }))
+            }
+            "list_workspaces" => {
+                let workspaces: Vec<Value> = self
+                    .core
+                    .list_workspaces(false)
+                    .await
+                    .iter()
+                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd }))
+                    .collect();
+                Ok(json!({ "workspaces": workspaces }))
+            }
+            "schedule_create" => {
+                let prompt = required_arg(&args, "prompt")?.to_string();
+                let cron = required_arg(&args, "cron")?.to_string();
+                let target = match arg(&args, "agentId") {
+                    Some(agent_id) => ScheduleTarget::Agent {
+                        agent_id: agent_id.to_string(),
+                    },
+                    None => ScheduleTarget::NewAgent {
+                        provider: required_arg(&args, "provider")?.to_string(),
+                        cwd: required_arg(&args, "cwd")?.to_string(),
+                        model: arg(&args, "model").map(str::to_string),
+                        mode_id: arg(&args, "modeId").map(str::to_string),
+                    },
+                };
+                let schedule = self
+                    .core
+                    .create_schedule(
+                        prompt,
+                        ScheduleCadence::Cron {
+                            expression: cron,
+                            timezone: arg(&args, "timezone").map(str::to_string),
+                        },
+                        target,
+                    )
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "scheduleId": schedule.id }))
+            }
+            "schedule_list" => {
+                let schedules: Vec<Value> = self
+                    .core
+                    .list_schedules()
+                    .await
+                    .iter()
+                    .map(|s| json!({ "id": s.id, "prompt": s.prompt, "status": s.status }))
+                    .collect();
+                Ok(json!({ "schedules": schedules }))
+            }
+            // Catalog tools with no Rust-core backing in v1. They stay
+            // listed (the catalog is the contract) and fail explicitly
+            // instead of pretending to work.
+            "workspace_status" | "run_script" | "browser_new_tab" | "browser_list_tabs" => {
+                Err(ToolCallError(format!(
+                    "tool '{name}' is not implemented by the Rust MCP server (v1)"
+                )))
+            }
+            _ => Err(ToolCallError(format!("unknown tool '{name}'"))),
+        }
+    }
+}
+
+/// Input schemas for the catalog tools, keyed by tool id. The core
+/// catalog carries no JSON schemas yet, so the adapter owns them; when
+/// `ToolDefinition.input_schema` is populated upstream, this table
+/// should defer to it.
+pub fn tool_input_schema(name: &str) -> Value {
+    let object = |properties: Value, required: &[&str]| {
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    };
+    match name {
+        "create_agent" => object(
+            json!({
+                "provider": { "type": "string" },
+                "cwd": { "type": "string" },
+                "title": { "type": "string" },
+                "modeId": { "type": "string" },
+                "model": { "type": "string" },
+                "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" }
+            }),
+            &["provider", "cwd"],
+        ),
+        "list_agents" | "list_workspaces" | "schedule_list" | "browser_list_tabs" => {
+            object(json!({}), &[])
+        }
+        "send_agent_message" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "message": { "type": "string" }
+            }),
+            &["agentId", "message"],
+        ),
+        "cancel_agent" | "archive_agent" => {
+            object(json!({ "agentId": { "type": "string" } }), &["agentId"])
+        }
+        "create_workspace" => object(
+            json!({
+                "projectId": { "type": "string" },
+                "cwd": { "type": "string" },
+                "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] }
+            }),
+            &["projectId", "cwd"],
+        ),
+        "workspace_status" => object(json!({ "cwd": { "type": "string" } }), &["cwd"]),
+        "run_script" => object(
+            json!({
+                "workspaceId": { "type": "string" },
+                "script": { "type": "string" }
+            }),
+            &["workspaceId", "script"],
+        ),
+        "schedule_create" => object(
+            json!({
+                "prompt": { "type": "string" },
+                "cron": { "type": "string" },
+                "agentId": { "type": "string" },
+                "provider": { "type": "string" },
+                "cwd": { "type": "string" },
+                "model": { "type": "string" },
+                "modeId": { "type": "string" },
+                "timezone": { "type": "string" }
+            }),
+            &["prompt", "cron"],
+        ),
+        "browser_new_tab" => object(json!({ "url": { "type": "string" } }), &["url"]),
+        _ => object(json!({}), &[]),
+    }
+}
+
+/// The MCP server: catalog + executor, speaking JSON-RPC 2.0.
+pub struct McpServer {
+    catalog: ToolCatalog,
+    executor: Arc<dyn ToolExecutor>,
+}
+
+impl McpServer {
+    pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
+        McpServer {
+            catalog: builtin_tool_catalog(),
+            executor,
+        }
+    }
+
+    pub fn with_catalog(catalog: ToolCatalog, executor: Arc<dyn ToolExecutor>) -> Self {
+        McpServer { catalog, executor }
+    }
+
+    /// `tools/list` payload: one entry per catalog tool, sorted by id.
+    pub fn list_tools(&self) -> Vec<Value> {
+        self.catalog
+            .list()
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.id,
+                    "description": t.description,
+                    "inputSchema": tool_input_schema(&t.id),
+                })
+            })
+            .collect()
+    }
+
+    /// Handle one JSON-RPC request line. Returns the response line, or
+    /// `None` for notifications (no `id`) which get no reply.
+    pub async fn handle_request(&self, line: &str) -> Option<String> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(error_response(
+                    None,
+                    -32700,
+                    "Parse error: request is not valid JSON",
+                ));
+            }
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        // Notifications (no id) never get a response.
+        if id.is_none() {
+            return None;
+        }
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        let result: Result<Value, String> = match method {
+            "initialize" => {
+                let client_version = params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&client_version) {
+                    client_version.to_string()
+                } else {
+                    LATEST_PROTOCOL_VERSION.to_string()
+                };
+                Ok(json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION },
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": self.list_tools() })),
+            "tools/call" => {
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                if self.catalog.get(&name).is_none() {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        &format!("unknown tool '{name}'"),
+                    ));
+                }
+                match self.executor.call(&name, args).await {
+                    Ok(value) => Ok(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string(&value).unwrap_or_default() }],
+                        "structuredContent": value,
+                    })),
+                    Err(e) => Ok(json!({
+                        "content": [{ "type": "text", "text": e.0 }],
+                        "isError": true,
+                    })),
+                }
+            }
+            _ => {
+                return Some(error_response(
+                    id,
+                    -32601,
+                    &format!("method not found: '{method}'"),
+                ));
+            }
+        };
+        match result {
+            Ok(value) => Some(success_response(id, value)),
+            Err(msg) => Some(error_response(id, -32603, &msg)),
+        }
+    }
+
+    /// Serve stdio: read newline-delimited JSON-RPC from stdin, write
+    /// responses to stdout. Runs until stdin closes.
+    pub async fn serve_stdio(&self) -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let stdin = tokio::io::stdin();
+        let mut reader = BufReader::new(stdin);
+        let mut stdout = tokio::io::stdout();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_request(trimmed).await {
+                stdout.write_all(response.as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn success_response(id: Option<Value>, result: Value) -> String {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+    .unwrap_or_default()
+}
+
+fn error_response(id: Option<Value>, code: i32, message: &str) -> String {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    }))
+    .unwrap_or_default()
+}
+
+/// Convenience: build a server backed by a live `AgentsCore`.
+pub fn core_mcp_server(core: AgentsCore) -> McpServer {
+    McpServer::new(Arc::new(CoreToolExecutor::new(core)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// Mock executor for unit tests: canned results per tool name.
+    struct MockExecutor {
+        results: HashMap<String, Value>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for MockExecutor {
+        async fn call(&self, name: &str, _args: Value) -> Result<Value, ToolCallError> {
+            self.results
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ToolCallError(format!("mock has no result for '{name}'")))
+        }
+    }
+
+    fn mock_server() -> McpServer {
+        let mut results = HashMap::new();
+        results.insert(
+            "list_agents".to_string(),
+            json!({ "agents": [{ "id": "agt_1", "provider": "mock", "status": "idle" }] }),
+        );
+        McpServer::new(Arc::new(MockExecutor { results }))
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_version() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(v["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_the_catalog() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        let tools = v["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        // Same tools as the TS mcp-server's catalog (via builtin_tool_catalog).
+        for expected in [
+            "create_agent",
+            "list_agents",
+            "send_agent_message",
+            "cancel_agent",
+            "archive_agent",
+            "create_workspace",
+            "list_workspaces",
+            "schedule_create",
+            "schedule_list",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        // Every tool carries a JSON input schema.
+        for t in tools {
+            assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_call_against_mock_executor() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["result"]["structuredContent"]["agents"][0]["id"], "agt_1");
+        assert!(v["result"]["isError"].is_null());
+    }
+
+    #[tokio::test]
+    async fn tools_call_unknown_tool_is_method_error() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn executor_error_becomes_is_error_result() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"send_agent_message","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn notification_gets_no_response() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        assert!(resp.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_method_not_found() {
+        let server = mock_server();
+        let resp = server
+            .handle_request(r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_parse_error() {
+        let server = mock_server();
+        let resp = server.handle_request("{not json").await.unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32700);
+    }
+}

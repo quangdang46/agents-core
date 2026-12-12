@@ -1,0 +1,48 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build image (no push)
+        run: docker build -t agents-core:ci .
+      - name: Image refuses non-loopback bind without auth
+        run: |
+          if docker run --rm agents-core:ci; then
+            echo "daemon started without PASEO_PASSWORD on 0.0.0.0 — must fail closed"
+            exit 1
+          fi
+          echo "fail-closed OK"
+      - name: Image starts with password and answers TCP
+        run: |
+          docker run -d --name agents-core-ci -p 16767:6767 -e PASEO_PASSWORD=ci-test-password agents-core:ci
+          for i in $(seq 1 30); do
+            if bash -c 'exec 3<>/dev/tcp/127.0.0.1/16767' 2>/dev/null; then echo "daemon up"; break; fi
+            sleep 2
+          done
+          docker logs agents-core-ci
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/16767'
+          docker stop agents-core-ci

@@ -1,0 +1,1468 @@
+//! The orchestration engine: `AgentsCore`.
+//!
+//! Rust equivalent of `PaseoCore` (`packages/core/src/index.ts`) over the
+//! `AgentManager` semantics in `packages/server/src/server/agent/`:
+//! create / run / stop / resume / archive agents, subscribe to events,
+//! deliver queued messages, run schedules, manage workspaces.
+//!
+//! The core is transport-agnostic: it exposes an in-process API and an
+//! event bus. Transports (WebSocket daemon, MCP server, HTTP) are adapters
+//! built on top — see `PORTING.md`.
+
+use crate::agent::{AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig};
+use crate::config::{CoreConfig, DaemonConfig};
+use crate::error::{AgentsError, Result};
+use crate::events::{CoreEvent, EventBus};
+use crate::ids::new_agent_id;
+use crate::provider::{
+    AgentClient, AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig,
+    AgentStreamEvent,
+};
+use crate::registry::{write_json_atomic, AgentRegistry};
+use crate::schedule::{Schedule, ScheduleCadence, ScheduleTarget};
+use crate::session::ManagedAgent;
+use crate::tasks::{ActiveTurnBehavior, MessageQueue, MessageSenderKind, QueuedMessage};
+use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
+use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex, RwLock};
+
+/// Registry of provider clients, keyed by provider id.
+/// The core never depends on a concrete provider; adapters register here
+/// (see the `agents-providers` crate).
+#[derive(Default)]
+pub struct ProviderRegistry {
+    clients: HashMap<String, Arc<dyn AgentClient>>,
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        ProviderRegistry::default()
+    }
+
+    pub fn register(&mut self, client: Arc<dyn AgentClient>) {
+        self.clients.insert(client.provider().to_string(), client);
+    }
+
+    pub fn get(&self, provider: &str) -> Option<Arc<dyn AgentClient>> {
+        self.clients.get(provider).cloned()
+    }
+
+    pub fn providers(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.clients.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Point-in-time view of an agent (record + live state).
+#[derive(Debug, Clone)]
+pub struct AgentSnapshot {
+    pub record: AgentRecord,
+    pub runtime_info: Option<RuntimeInfo>,
+    pub pending_permissions: usize,
+    pub children: usize,
+}
+
+/// What `agents()` returns — mirrors the TS `core.agents` facade.
+pub struct AgentsHandle {
+    core: AgentsCore,
+}
+
+impl AgentsHandle {
+    pub async fn create(&self, config: AgentSessionConfig) -> Result<AgentRecord> {
+        self.core.create_agent(config).await
+    }
+
+    pub fn get(&self, id: &str) -> Option<AgentSnapshot> {
+        self.core.snapshot(id)
+    }
+
+    pub fn list(&self) -> Vec<AgentSnapshot> {
+        self.core.list_snapshots(false, false)
+    }
+}
+
+struct Inner {
+    config: CoreConfig,
+    registry: RwLock<AgentRegistry>,
+    timelines: TimelineStore,
+    #[cfg(feature = "sqlite")]
+    sqlite_timeline: Mutex<Option<crate::store::SqliteTimeline>>,
+    projections: Mutex<HashMap<String, TimelineProjection>>,
+    machines: Mutex<HashMap<String, ManagedAgent>>,
+    sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    queues: Mutex<HashMap<String, MessageQueue>>,
+    pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
+    workspaces: Mutex<WorkspaceRegistry>,
+    schedules: Mutex<HashMap<String, Schedule>>,
+    providers: RwLock<ProviderRegistry>,
+    bus: EventBus,
+    started: AtomicBool,
+}
+
+/// Headless agent orchestration core.
+#[derive(Clone)]
+pub struct AgentsCore {
+    inner: Arc<Inner>,
+}
+
+impl AgentsCore {
+    pub fn new(config: CoreConfig) -> Self {
+        let home = config.home.clone();
+        AgentsCore {
+            inner: Arc::new(Inner {
+                config,
+                registry: RwLock::new(AgentRegistry::new(home.clone())),
+                timelines: TimelineStore::new(home.clone()),
+                #[cfg(feature = "sqlite")]
+                sqlite_timeline: Mutex::new(None),
+                projections: Mutex::new(HashMap::new()),
+                machines: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(HashMap::new()),
+                queues: Mutex::new(HashMap::new()),
+                pending_permissions: Mutex::new(HashMap::new()),
+                workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
+                schedules: Mutex::new(HashMap::new()),
+                providers: RwLock::new(ProviderRegistry::new()),
+                bus: EventBus::new(),
+                started: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &CoreConfig {
+        &self.inner.config
+    }
+
+    pub fn home(&self) -> &PathBuf {
+        &self.inner.config.home
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.inner.started.load(Ordering::SeqCst)
+    }
+
+    pub fn agents(&self) -> AgentsHandle {
+        AgentsHandle { core: self.clone() }
+    }
+
+    /// Register a provider client (claude, codex, mock, …).
+    pub async fn register_provider(&self, client: Arc<dyn AgentClient>) {
+        self.inner.providers.write().await.register(client);
+    }
+
+    pub async fn providers(&self) -> Vec<String> {
+        self.inner.providers.read().await.providers()
+    }
+
+    /// Subscribe to all core events.
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.inner.bus.subscribe()
+    }
+
+    pub fn subscribe_agent(&self, agent_id: impl Into<String>) -> crate::events::AgentSubscription {
+        self.inner.bus.subscribe_agent(agent_id)
+    }
+
+    fn require_started(&self) -> Result<()> {
+        if self.is_started() {
+            Ok(())
+        } else {
+            Err(AgentsError::NotStarted)
+        }
+    }
+
+    /// Start the core: create the home layout, load registries and
+    /// schedules, repair stale `running` records to `closed` (same policy
+    /// as the TS daemon's bootstrap recovery).
+    pub async fn start(&self) -> Result<()> {
+        if self.is_started() {
+            return Ok(());
+        }
+        let home = self.home().clone();
+        for dir in ["agents", "projects", "schedules", "timeline"] {
+            std::fs::create_dir_all(home.join(dir))?;
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            // Open paseo.db (creating it and importing any JSONL timelines
+            // once, when new) and keep the handle: it is the durable
+            // write path from here on. Non-fatal: if the database cannot
+            // be opened, the core keeps running on the JSONL fallback
+            // (see `append_timeline_item`) and the migration can be
+            // retried on the next start.
+            if let Ok(ensured) = crate::store::ensure_sqlite_store(&home) {
+                *self.inner.sqlite_timeline.lock().await =
+                    Some(crate::store::SqliteTimeline::from_store(ensured.store));
+            }
+        }
+        let loaded = self.inner.registry.write().await.load_from_disk()?;
+        let _ = loaded;
+        self.inner.workspaces.lock().await.load()?;
+        self.load_schedules().await?;
+        // Repair stale running records: a crash between saving intent and
+        // dispatching leaves them `running` with no live runtime.
+        {
+            let mut registry = self.inner.registry.write().await;
+            let mut machines = self.inner.machines.lock().await;
+            for record in registry.list(true, true) {
+                machines.insert(
+                    record.id.clone(),
+                    ManagedAgent {
+                        id: record.id.clone(),
+                        status: record.last_status,
+                        active_turn_id: None,
+                        run_generation: 0,
+                    },
+                );
+            }
+            let stale: Vec<String> = registry
+                .list(true, true)
+                .iter()
+                .filter(|r| r.last_status == AgentStatus::Running)
+                .map(|r| r.id.clone())
+                .collect();
+            for id in stale {
+                if let Some(record) = registry.get_mut(&id) {
+                    record.last_status = AgentStatus::Closed;
+                    record.touch();
+                    let snapshot = record.clone();
+                    registry.save(&snapshot)?;
+                }
+                if let Some(m) = machines.get_mut(&id) {
+                    m.status = AgentStatus::Closed;
+                }
+            }
+        }
+        self.inner.started.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Stop the core: close all live sessions, keep durable state.
+    pub async fn stop(&self) -> Result<()> {
+        if !self.is_started() {
+            return Ok(());
+        }
+        let sessions: Vec<Arc<dyn AgentSession>> = {
+            let mut map = self.inner.sessions.lock().await;
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for session in sessions {
+            let _ = session.close().await;
+        }
+        self.inner.started.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    // -- agents ------------------------------------------------------------
+
+    pub async fn create_agent(&self, config: AgentSessionConfig) -> Result<AgentRecord> {
+        self.require_started()?;
+        if self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(&config.provider)
+            .is_none()
+        {
+            return Err(AgentsError::ProviderUnavailable(format!(
+                "no provider client registered for '{}'",
+                config.provider
+            )));
+        }
+        let id = new_agent_id();
+        // Normalize the cwd to an absolute path: the on-disk layout keys
+        // agent files by cwd (`agents/{sanitized-cwd}/{id}.json`), and a
+        // relative cwd would collapse every project into one directory.
+        let cwd = normalize_cwd(&config.cwd);
+        let mut record = AgentRecord::new(id.clone(), config.provider.clone(), cwd);
+        record.workspace_id = config.workspace_id.clone();
+        record.title = config.title.clone();
+        record.last_mode_id = config.mode_id.clone();
+        record.background = config.background;
+        record.config = Some(SerializableConfig {
+            title: config.title.clone(),
+            mode_id: config.mode_id.clone(),
+            model: config.model.clone(),
+            thinking_option_id: config.thinking_option_id.clone(),
+            feature_values: None,
+            extra: None,
+            system_prompt: config.system_prompt.clone(),
+            mcp_servers: None,
+        });
+        if let Some(parent) = &config.parent_agent_id {
+            record
+                .labels
+                .insert("paseo.parent-agent-id".to_string(), parent.clone());
+        }
+        if let Some(internal) = config.internal {
+            record.internal = Some(internal);
+        }
+        let record = self.inner.registry.write().await.insert(record)?;
+        self.inner
+            .machines
+            .lock()
+            .await
+            .insert(id.clone(), ManagedAgent::new(id.clone()));
+        self.inner
+            .bus
+            .publish(CoreEvent::AgentState { agent_id: id });
+        Ok(record)
+    }
+
+    pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
+        let registry = self.inner.registry.try_read().ok()?;
+        let record = registry.get(id)?.clone();
+        let children = registry.children_of(id).len();
+        let pending = self
+            .inner
+            .pending_permissions
+            .try_lock()
+            .ok()
+            .and_then(|m| m.get(id).map(|v| v.len()))
+            .unwrap_or(0);
+        Some(AgentSnapshot {
+            runtime_info: record.runtime_info.clone(),
+            record,
+            pending_permissions: pending,
+            children,
+        })
+    }
+
+    pub fn list_snapshots(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<AgentSnapshot> {
+        let Ok(registry) = self.inner.registry.try_read() else {
+            return Vec::new();
+        };
+        registry
+            .list(include_archived, include_background)
+            .iter()
+            .map(|r| AgentSnapshot {
+                runtime_info: r.runtime_info.clone(),
+                record: (*r).clone(),
+                pending_permissions: 0,
+                children: registry.children_of(&r.id).len(),
+            })
+            .collect()
+    }
+
+    fn session_config_for(&self, record: &AgentRecord) -> AgentSessionConfig {
+        let cfg = record.config.clone().unwrap_or_default();
+        AgentSessionConfig {
+            provider: record.provider.clone(),
+            cwd: record.cwd.clone(),
+            system_prompt: cfg.system_prompt,
+            mode_id: record.last_mode_id.clone().or(cfg.mode_id),
+            model: cfg.model,
+            thinking_option_id: cfg.thinking_option_id,
+            title: record.title.clone(),
+            provider_options: cfg.feature_values,
+            mcp_servers: None,
+            internal: record.internal,
+            parent_agent_id: record.parent_agent_id().map(str::to_string),
+            workspace_id: record.workspace_id.clone(),
+            background: record.background,
+        }
+    }
+
+    /// Ensure a live provider session exists for the agent (create or
+    /// resume from its persistence handle).
+    async fn ensure_session(&self, id: &str) -> Result<Arc<dyn AgentSession>> {
+        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
+            return Ok(session);
+        }
+        let record = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let client = self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(&record.provider)
+            .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?;
+        let config = self.session_config_for(&record);
+        let session = if let Some(handle) = &record.persistence {
+            match client.resume_session(handle, &config).await {
+                Ok(session) => session,
+                Err(_) => client.create_session(&config).await?,
+            }
+        } else {
+            client.create_session(&config).await?
+        };
+        self.inner
+            .sessions
+            .lock()
+            .await
+            .insert(id.to_string(), session.clone());
+        Ok(session)
+    }
+
+    /// Run one turn on an agent, then drain any queued follow-ups.
+    pub async fn run_agent(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
+        self.require_started()?;
+        let mut result = self.run_turn(id, prompt).await?;
+        // Drain the queue: queued messages dispatch after the turn settles.
+        loop {
+            let batch = {
+                let mut queues = self.inner.queues.lock().await;
+                match queues.get_mut(id) {
+                    Some(q) => q.take_dispatch_batch(),
+                    None => None,
+                }
+            };
+            let Some(batch) = batch else { break };
+            if batch.is_empty() {
+                break;
+            }
+            let joined = batch
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            match self.run_turn(id, &joined).await {
+                Ok(r) => result = r,
+                Err(e) => {
+                    // Transient dispatch failure returns the batch to the
+                    // queue instead of deleting it.
+                    let mut queues = self.inner.queues.lock().await;
+                    if let Some(q) = queues.get_mut(id) {
+                        q.return_batch(batch);
+                        q.hold();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Execute a single turn (no queue draining).
+    async fn run_turn(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
+        let session = self.ensure_session(id).await.map_err(|e| {
+            // A failed session open lands the agent in `error` with the
+            // failure recorded, mirroring the TS manager.
+            let e2 = e;
+            e2
+        })?;
+        // Open the turn in the state machine.
+        let turn_generation = {
+            let mut machines = self.inner.machines.lock().await;
+            let machine = machines
+                .entry(id.to_string())
+                .or_insert_with(|| ManagedAgent::new(id.to_string()));
+            // A closed agent resumes through ensureAgentLoaded first.
+            if machine.status == AgentStatus::Closed {
+                machine.transition_to(AgentStatus::Initializing)?;
+            }
+            if machine.status == AgentStatus::Initializing {
+                machine.transition_to(AgentStatus::Idle)?;
+            }
+            machine.start_turn().map(|_| machine.run_generation)?
+        };
+        self.set_status(id, AgentStatus::Running, None).await?;
+        self.record_user_message(id, prompt).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentStreamEvent>();
+        let run_session = session.clone();
+        let prompt_owned = prompt.to_string();
+        let mut run_handle = tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await });
+
+        let mut final_text = String::new();
+        let mut usage = None;
+        let mut failed: Option<String> = None;
+        let mut canceled = false;
+        // Drain the event stream until the provider task finishes. Either
+        // side may become ready first, so the run result is collected
+        // separately from the channel close: breaking on channel close
+        // alone would discard the run's final text.
+        let mut run_outcome: Option<Result<AgentRunResult>> = None;
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Some(event) => {
+                            self.handle_stream_event(id, &event, &mut final_text, &mut usage).await;
+                            if let AgentStreamEvent::TurnFailed { error, .. } = &event {
+                                failed = Some(error.clone());
+                            }
+                            if let AgentStreamEvent::TurnCanceled { .. } = &event {
+                                canceled = true;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                done = &mut run_handle => {
+                    run_outcome = Some(match done {
+                        Ok(r) => r,
+                        Err(e) => Err(AgentsError::Other(format!(
+                            "provider task failed: {e}"
+                        ))),
+                    });
+                    break;
+                }
+            }
+        }
+        // Drain events the provider emitted just before returning.
+        while let Ok(event) = rx.try_recv() {
+            self.handle_stream_event(id, &event, &mut final_text, &mut usage)
+                .await;
+            if let AgentStreamEvent::TurnFailed { error, .. } = &event {
+                if failed.is_none() {
+                    failed = Some(error.clone());
+                }
+            }
+        }
+        // If the loop ended on channel close, the run task has finished;
+        // collect its result now.
+        if run_outcome.is_none() {
+            run_outcome = Some(match run_handle.await {
+                Ok(r) => r,
+                Err(e) => Err(AgentsError::Other(format!("provider task failed: {e}"))),
+            });
+        }
+        match run_outcome {
+            Some(Ok(r)) => {
+                if !r.final_text.is_empty() {
+                    final_text = r.final_text;
+                }
+                if r.usage.is_some() {
+                    usage = r.usage;
+                }
+                canceled = canceled || r.canceled;
+            }
+            Some(Err(e)) => {
+                if failed.is_none() {
+                    failed = Some(e.to_string());
+                }
+            }
+            None => {}
+        }
+
+        let success = failed.is_none() && !canceled;
+        {
+            let mut machines = self.inner.machines.lock().await;
+            if let Some(machine) = machines.get_mut(id) {
+                machine.settle_turn(turn_generation, success);
+            }
+        }
+        let status = if success {
+            AgentStatus::Idle
+        } else {
+            AgentStatus::Error
+        };
+        let attention = if success {
+            Some(AttentionReason::Finished)
+        } else {
+            Some(AttentionReason::Error)
+        };
+        self.set_status(id, status, attention).await?;
+        if let Some(err) = &failed {
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(id) {
+                record.last_error = Some(err.clone());
+                let snapshot = record.clone();
+                let _ = registry.save(&snapshot);
+            }
+        }
+        // Persist the provider's session handle for resume.
+        if let Some(handle) = session.describe_persistence() {
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(id) {
+                record.persistence = Some(handle);
+                let snapshot = record.clone();
+                let _ = registry.save(&snapshot);
+            }
+        }
+        // Finish notification to the parent (at-least-once wakeup, see
+        // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
+        self.notify_parent_finished(id, success).await;
+
+        Ok(AgentRunResult {
+            session_id: session.id().unwrap_or("").to_string(),
+            final_text,
+            usage,
+            timeline: self.timeline_snapshot(id).await,
+            canceled,
+        })
+    }
+
+    async fn handle_stream_event(
+        &self,
+        agent_id: &str,
+        event: &AgentStreamEvent,
+        final_text: &mut String,
+        usage: &mut Option<crate::provider::AgentUsage>,
+    ) {
+        match event {
+            AgentStreamEvent::Timeline { item, .. } => {
+                // Durable write through the kernel fold (exactly once);
+                // the raw event item carries seq 0, the stored row
+                // carries the assigned sequence.
+                self.append_timeline_item(agent_id, item.clone()).await;
+                if let TimelineKind::AssistantMessage { text, .. } = &item.kind {
+                    if final_text.is_empty() {
+                        *final_text = text.clone();
+                    }
+                }
+            }
+            AgentStreamEvent::TurnCompleted {
+                usage: u, metrics, ..
+            } => {
+                if u.is_some() {
+                    *usage = u.clone();
+                }
+                if let Some(metrics) = metrics {
+                    let mut registry = self.inner.registry.write().await;
+                    if let Some(record) = registry.get_mut(agent_id) {
+                        record.session_metrics = Some(metrics.clone());
+                        let snapshot = record.clone();
+                        let _ = registry.save(&snapshot);
+                    }
+                }
+            }
+            AgentStreamEvent::UsageUpdated { usage: u, .. } => {
+                *usage = Some(u.clone());
+            }
+            AgentStreamEvent::PermissionRequested { request, .. } => {
+                self.inner
+                    .pending_permissions
+                    .lock()
+                    .await
+                    .entry(agent_id.to_string())
+                    .or_default()
+                    .push(request.clone());
+            }
+            AgentStreamEvent::PermissionResolved { request_id, .. } => {
+                if let Some(list) = self
+                    .inner
+                    .pending_permissions
+                    .lock()
+                    .await
+                    .get_mut(agent_id)
+                {
+                    list.retain(|r| r.id != *request_id);
+                }
+            }
+            AgentStreamEvent::AttentionRequired { reason, .. } => {
+                let attention = match reason.as_str() {
+                    "error" => Some(AttentionReason::Error),
+                    "permission" => Some(AttentionReason::Permission),
+                    _ => Some(AttentionReason::Finished),
+                };
+                let _ = self.set_attention(agent_id, attention).await;
+            }
+            _ => {}
+        }
+        self.inner.bus.publish(CoreEvent::AgentStream {
+            agent_id: agent_id.to_string(),
+            event: event.clone(),
+        });
+    }
+
+    async fn notify_parent_finished(&self, child_id: &str, success: bool) {
+        let parent_id = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .get(child_id)
+                .and_then(|r| r.parent_agent_id().map(str::to_string))
+        };
+        let Some(parent_id) = parent_id else {
+            return;
+        };
+        // A finish notice is a queued agent message to the parent; the
+        // parent's queue delivers it on its next turn. (TS: finish
+        // subscriptions; here the queue is the delivery mechanism.)
+        let text = if success {
+            format!("Subagent {child_id} finished its work.")
+        } else {
+            format!("Subagent {child_id} failed its work.")
+        };
+        let mut queues = self.inner.queues.lock().await;
+        let queue = queues.entry(parent_id).or_insert_with(MessageQueue::new);
+        let _ = queue.admit(QueuedMessage {
+            message_id: format!("finish-{child_id}-{}", Utc::now().timestamp_millis()),
+            text,
+            sender: MessageSenderKind::Agent,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 0,
+            provider_switch: None,
+            dispatching: false,
+        });
+    }
+
+    async fn timeline_snapshot(&self, agent_id: &str) -> Vec<TimelineItem> {
+        let projections = self.inner.projections.lock().await;
+        projections
+            .get(agent_id)
+            .map(|p| p.rows().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Append one raw timeline entry to the agent's durable store, and
+    /// mirror it in the in-memory projection.
+    ///
+    /// SQLite path (default): the raw entry goes through the kernel fold
+    /// exactly once (`SqliteTimeline::append_item`) — never a folded
+    /// projection row, which would double-fold assistant text — and the
+    /// mirror is fed the same raw entry with the SQLite-assigned source
+    /// sequence (`TimelineProjection::append_stored`), so mirror and
+    /// durable rows agree on `seq`.
+    ///
+    /// JSONL fallback (only while `paseo.db` could not be opened for this
+    /// process): the projection folds in memory and the folded row is
+    /// appended to `$HOME/timeline/{agent_id}.jsonl`, as before. Rows
+    /// written here are not auto-migrated later — migration runs only
+    /// when `paseo.db` is first created — so import them explicitly with
+    /// `crate::store::migrate_home_to_sqlite`.
+    ///
+    /// A failed SQLite write is not retried into JSONL: splitting one
+    /// timeline across both stores would corrupt the sequence. The live
+    /// mirror still advances, so the run result stays correct; the
+    /// durable row is lost, matching the previous `let _ =` posture for
+    /// JSONL write failures.
+    async fn append_timeline_item(&self, agent_id: &str, item: TimelineItem) {
+        #[cfg(feature = "sqlite")]
+        {
+            let sqlite_result = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                match guard.as_ref() {
+                    Some(sqlite) => Some(sqlite.append_item(agent_id, &item)),
+                    None => None,
+                }
+            };
+            if let Some(result) = sqlite_result {
+                let mut projections = self.inner.projections.lock().await;
+                let projection = projections
+                    .entry(agent_id.to_string())
+                    .or_insert_with(TimelineProjection::new);
+                match result {
+                    Ok(stored) => {
+                        projection.append_stored(item, stored.seq);
+                    }
+                    Err(_) => {
+                        // SQLite write failed (see doc above): mirror only.
+                        projection.append(item);
+                    }
+                }
+                return;
+            }
+            // No SQLite handle for this process: JSONL fallback below.
+        }
+        let stored = {
+            let mut projections = self.inner.projections.lock().await;
+            if !projections.contains_key(agent_id) {
+                // Seed the sequence from the durable JSONL rows so a
+                // restart does not re-assign seqs 1.. over existing rows.
+                let seed = self
+                    .inner
+                    .timelines
+                    .load(agent_id)
+                    .map(|rows| rows.iter().map(|r| r.seq).max().unwrap_or(0))
+                    .unwrap_or(0);
+                projections.insert(
+                    agent_id.to_string(),
+                    TimelineProjection::with_next_seq(seed),
+                );
+            }
+            let projection = projections.get_mut(agent_id).unwrap();
+            projection.append(item).clone()
+        };
+        let _ = self.inner.timelines.append(agent_id, &stored);
+    }
+
+    /// Fetch a timeline page (authoritative catch-up). `after_seq` is a
+    /// *source*-sequence cursor: a folded row spanning the cursor is
+    /// still returned (its `seqEnd` is past the cursor), so callers
+    /// advance past the last row's end, not its start
+    /// (`docs/timeline-sync.md`).
+    pub async fn fetch_timeline(
+        &self,
+        agent_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Vec<TimelineItem> {
+        #[cfg(feature = "sqlite")]
+        {
+            // Authoritative read: SQLite holds the whole history,
+            // including rows from before this process started; the
+            // in-memory mirror only has this process's rows. `after_seq`
+            // 0 reads the tail page, like the TS `agent.logs` fetch.
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                return sqlite
+                    .fetch_page(agent_id, after_seq, limit)
+                    .unwrap_or_default();
+            }
+        }
+        // JSONL fallback (SQLite unavailable for this process): the live
+        // mirror when it exists, else a cold load of the JSONL file.
+        let projections = self.inner.projections.lock().await;
+        match projections.get(agent_id) {
+            Some(p) => p
+                .fetch_page(after_seq, limit)
+                .into_iter()
+                .cloned()
+                .collect(),
+            None => {
+                // Cold start: load the durable JSONL rows.
+                drop(projections);
+                let rows = self.inner.timelines.load(agent_id).unwrap_or_default();
+                rows.into_iter()
+                    .filter(|r| r.seq > after_seq)
+                    .take(limit)
+                    .collect()
+            }
+        }
+    }
+
+    async fn record_user_message(&self, agent_id: &str, text: &str) {
+        let item = TimelineItem::new(
+            None,
+            TimelineKind::UserMessage {
+                message_id: format!("user-{}", Utc::now().timestamp_millis()),
+                text: text.to_string(),
+            },
+        );
+        self.append_timeline_item(agent_id, item).await;
+    }
+
+    async fn set_status(
+        &self,
+        id: &str,
+        status: AgentStatus,
+        attention: Option<AttentionReason>,
+    ) -> Result<()> {
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.last_status = status;
+        record.last_activity_at = Some(Utc::now());
+        if let Some(reason) = attention {
+            // Background agents never raise attention.
+            if record.background != Some(true) {
+                record.requires_attention = Some(true);
+                record.attention_reason = Some(reason);
+                record.attention_timestamp = Some(Utc::now());
+            }
+        }
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn set_attention(&self, id: &str, attention: Option<AttentionReason>) -> Result<()> {
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        match attention {
+            Some(reason) => {
+                record.requires_attention = Some(true);
+                record.attention_reason = Some(reason);
+                record.attention_timestamp = Some(Utc::now());
+            }
+            None => {
+                record.requires_attention = Some(false);
+                record.attention_reason = None;
+            }
+        }
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        self.inner.bus.publish(CoreEvent::Attention {
+            agent_id: id.to_string(),
+            reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
+        });
+        Ok(())
+    }
+
+    /// Acknowledge attention (deliberate focus / interaction with the chat).
+    pub async fn acknowledge_attention(&self, id: &str) -> Result<()> {
+        self.set_attention(id, None).await
+    }
+
+    /// Interrupt the running turn. Idempotent.
+    pub async fn interrupt_agent(&self, id: &str) -> Result<bool> {
+        self.require_started()?;
+        let session = self.inner.sessions.lock().await.get(id).cloned();
+        if let Some(session) = session {
+            session.interrupt().await?;
+        }
+        // Hold the queue: messages admitted before the Stop wait until a
+        // direct prompt reopens it.
+        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+            q.hold();
+        }
+        let mut machines = self.inner.machines.lock().await;
+        let interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
+        if interrupted {
+            drop(machines);
+            self.set_status(id, AgentStatus::Idle, None).await?;
+        }
+        Ok(interrupted)
+    }
+
+    /// Send a message to an agent, honouring the delivery behaviour.
+    /// A direct human prompt runs immediately by itself and does not sweep
+    /// the queue; agent messages default to `steer`.
+    pub async fn send_message(
+        &self,
+        id: &str,
+        text: &str,
+        sender: MessageSenderKind,
+        behavior: Option<ActiveTurnBehavior>,
+    ) -> Result<()> {
+        self.require_started()?;
+        let behavior = behavior.unwrap_or_else(|| sender.default_behavior());
+        let status = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .map(|r| r.last_status)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let message = QueuedMessage {
+            message_id: format!(
+                "msg-{}-{}",
+                id,
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ),
+            text: text.to_string(),
+            sender,
+            behavior,
+            seq: 0,
+            provider_switch: None,
+            dispatching: false,
+        };
+        if status != AgentStatus::Running {
+            // Idle: admit and dispatch at once (a queued human message
+            // skips the quiet window and starts a turn).
+            {
+                let mut queues = self.inner.queues.lock().await;
+                queues
+                    .entry(id.to_string())
+                    .or_insert_with(MessageQueue::new)
+                    .admit(message)?;
+            }
+            let batch = {
+                let mut queues = self.inner.queues.lock().await;
+                queues.get_mut(id).and_then(|q| q.take_dispatch_batch())
+            };
+            if let Some(batch) = batch {
+                let joined = batch
+                    .iter()
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.run_agent(id, &joined).await?;
+            }
+            return Ok(());
+        }
+        // Agent is running.
+        match behavior {
+            ActiveTurnBehavior::Interrupt => {
+                self.interrupt_agent(id).await?;
+                // A direct human prompt reopens the held queue.
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.reopen();
+                }
+                self.run_agent(id, text).await?;
+                Ok(())
+            }
+            ActiveTurnBehavior::Steer => {
+                // Admit first so the message survives a failed steer.
+                {
+                    let mut queues = self.inner.queues.lock().await;
+                    queues
+                        .entry(id.to_string())
+                        .or_insert_with(MessageQueue::new)
+                        .admit(message.clone())?;
+                }
+                let steered = match self.inner.sessions.lock().await.get(id).cloned() {
+                    Some(session) => {
+                        let turn_id = self
+                            .inner
+                            .machines
+                            .lock()
+                            .await
+                            .get(id)
+                            .and_then(|m| m.active_turn_id.clone())
+                            .unwrap_or_default();
+                        session.steer_active_turn(text, &turn_id).await?
+                    }
+                    None => false,
+                };
+                if steered {
+                    // Delivered: withdraw from the queue.
+                    if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                        q.withdraw(&message.message_id);
+                    }
+                }
+                // Otherwise it stays queued until the turn settles.
+                Ok(())
+            }
+            ActiveTurnBehavior::Queue => {
+                let mut queues = self.inner.queues.lock().await;
+                queues
+                    .entry(id.to_string())
+                    .or_insert_with(MessageQueue::new)
+                    .admit(message)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Respond to a pending permission request.
+    pub async fn respond_to_permission(
+        &self,
+        id: &str,
+        request_id: &str,
+        response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        self.require_started()?;
+        let session = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let follow_up = session
+            .respond_to_permission(request_id, response.clone())
+            .await?;
+        self.inner.bus.publish(CoreEvent::AgentStream {
+            agent_id: id.to_string(),
+            event: AgentStreamEvent::PermissionResolved {
+                provider: session.provider().to_string(),
+                request_id: request_id.to_string(),
+                resolution: response,
+                turn_id: None,
+            },
+        });
+        Ok(follow_up)
+    }
+
+    /// Close the live runtime, keeping the durable record (resumable).
+    pub async fn close_agent(&self, id: &str) -> Result<()> {
+        self.require_started()?;
+        if let Some(session) = self.inner.sessions.lock().await.remove(id) {
+            session.close().await?;
+        }
+        {
+            let mut machines = self.inner.machines.lock().await;
+            if let Some(m) = machines.get_mut(id) {
+                let _ = m.transition_to(AgentStatus::Closed);
+            }
+        }
+        self.set_status(id, AgentStatus::Closed, None).await
+    }
+
+    /// Archive (soft delete) an agent, cascading to managed children.
+    /// Cross-workspace / open-tab children detach instead of archiving.
+    pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
+        self.require_started()?;
+        let (workspace_id, children) = {
+            let registry = self.inner.registry.read().await;
+            let record = registry
+                .get(id)
+                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+            let children: Vec<(String, Option<String>, bool)> = registry
+                .children_of(id)
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        c.workspace_id.clone(),
+                        c.labels
+                            .keys()
+                            .any(|k| k.starts_with("paseo.open-agent-tab.")),
+                    )
+                })
+                .collect();
+            (record.workspace_id.clone(), children)
+        };
+        for (child_id, child_ws, open_tab) in children {
+            if open_tab || child_ws != workspace_id {
+                self.detach_agent(&child_id).await?;
+            } else {
+                let _ = Box::pin(self.archive_agent(&child_id)).await;
+            }
+        }
+        if let Some(session) = self.inner.sessions.lock().await.remove(id) {
+            let _ = session.close().await;
+        }
+        {
+            let mut machines = self.inner.machines.lock().await;
+            if let Some(m) = machines.get_mut(id) {
+                m.normalize_for_archive();
+                m.status = AgentStatus::Closed;
+            }
+        }
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.archived_at = Some(Utc::now());
+        record.last_status = AgentStatus::Closed;
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        // Archiving clears the agent's message queue.
+        self.inner.queues.lock().await.remove(id);
+        Ok(snapshot)
+    }
+
+    /// Detach a subagent: remove the parent and open-tab labels. The agent
+    /// keeps its cwd/workspace and behaves like a root agent.
+    pub async fn detach_agent(&self, id: &str) -> Result<()> {
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.labels.remove("paseo.parent-agent-id");
+        record
+            .labels
+            .retain(|k, _| !k.starts_with("paseo.open-agent-tab."));
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Delete an agent entirely (record + timeline + queue).
+    pub async fn delete_agent(&self, id: &str) -> Result<AgentRecord> {
+        self.require_started()?;
+        if let Some(session) = self.inner.sessions.lock().await.remove(id) {
+            let _ = session.close().await;
+        }
+        self.inner.machines.lock().await.remove(id);
+        self.inner.queues.lock().await.remove(id);
+        self.inner.projections.lock().await.remove(id);
+        #[cfg(feature = "sqlite")]
+        {
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                let _ = sqlite.delete_timeline(id);
+            }
+        }
+        let _ = self.inner.timelines.clear(id);
+        let record = self.inner.registry.write().await.remove(id)?;
+        self.inner.bus.publish(CoreEvent::AgentRemoved {
+            agent_id: id.to_string(),
+        });
+        Ok(record)
+    }
+
+    /// Set the agent's mode (live session when attached).
+    pub async fn set_mode(&self, id: &str, mode_id: &str) -> Result<()> {
+        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
+            session.set_mode(mode_id).await?;
+        }
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.last_mode_id = Some(mode_id.to_string());
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
+        Ok(())
+    }
+
+    /// Set the agent's model (live session when attached).
+    pub async fn set_model(&self, id: &str, model_id: Option<&str>) -> Result<()> {
+        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
+            session.set_model(model_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Rewind: retire timeline rows after `message_id` (the provider
+    /// conversation rewind itself is a provider operation; the core retires
+    /// the owned rows and notifies subscribers).
+    pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
+        #[cfg(feature = "sqlite")]
+        {
+            if self.inner.sqlite_timeline.lock().await.is_some() {
+                return self.rewind_agent_sqlite(id, message_id).await;
+            }
+        }
+        self.rewind_agent_memory(id, message_id).await
+    }
+
+    /// Position of the row carrying `message_id`, if any.
+    fn message_cut(rows: &[TimelineItem], message_id: &str) -> Option<usize> {
+        rows.iter().position(|r| match &r.kind {
+            TimelineKind::UserMessage { message_id: m, .. } => m == message_id,
+            TimelineKind::AssistantMessage { message_id: m, .. } => m == message_id,
+            _ => false,
+        })
+    }
+
+    /// Rewind against SQLite: retire durably, then rebuild the live
+    /// mirror from the remaining rows. The cut is found in the mirror
+    /// when it knows the message, otherwise in the durable rows (a cold
+    /// rewind, or a message from before this process started). A failed
+    /// retire leaves the mirror untouched so the live view cannot
+    /// diverge from the durable state.
+    #[cfg(feature = "sqlite")]
+    async fn rewind_agent_sqlite(&self, id: &str, message_id: &str) -> Result<usize> {
+        let (cut_seq, removed) = {
+            let projections = self.inner.projections.lock().await;
+            let mirror_cut = projections.get(id).and_then(|p| {
+                Self::message_cut(p.rows(), message_id)
+                    .map(|pos| (p.rows()[pos].seq, p.rows().len() - pos))
+            });
+            if let Some(cut) = mirror_cut {
+                cut
+            } else {
+                drop(projections);
+                let guard = self.inner.sqlite_timeline.lock().await;
+                let Some(sqlite) = guard.as_ref() else {
+                    return Ok(0);
+                };
+                let rows = sqlite.load_items(id).unwrap_or_default();
+                let Some(pos) = Self::message_cut(&rows, message_id) else {
+                    return Ok(0);
+                };
+                (rows[pos].seq, rows.len() - pos)
+            }
+        };
+        {
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                sqlite.retire_from(id, cut_seq)?;
+            }
+        }
+        {
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                let rows = sqlite.load_items(id).unwrap_or_default();
+                let mut projections = self.inner.projections.lock().await;
+                projections.insert(id.to_string(), TimelineProjection::from_stored_rows(rows));
+            }
+        }
+        self.inner.bus.publish(CoreEvent::TimelineRetirement {
+            agent_id: id.to_string(),
+        });
+        Ok(removed)
+    }
+
+    /// Rewind without SQLite: in-memory only, as before. The JSONL file
+    /// is append-only, so a rewound row stays in the file and reappears
+    /// on the next cold load — the pre-existing JSONL limitation, kept
+    /// while SQLite is unavailable for the process.
+    async fn rewind_agent_memory(&self, id: &str, message_id: &str) -> Result<usize> {
+        let mut removed = 0;
+        {
+            let mut projections = self.inner.projections.lock().await;
+            if let Some(projection) = projections.get_mut(id) {
+                let rows = projection.rows().to_vec();
+                if let Some(pos) = Self::message_cut(&rows, message_id) {
+                    removed = rows.len() - pos;
+                    let kept: Vec<TimelineItem> = rows[..pos].to_vec();
+                    *projection = TimelineProjection::from_stored_rows(kept);
+                }
+            }
+        }
+        self.inner.bus.publish(CoreEvent::TimelineRetirement {
+            agent_id: id.to_string(),
+        });
+        Ok(removed)
+    }
+
+    // -- workspaces ----------------------------------------------------------
+
+    pub async fn create_project(&self, root_path: &str) -> Result<Project> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .find_or_create_project(root_path)
+    }
+
+    pub async fn create_workspace(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+    ) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .create_workspace(project_id, cwd, kind)
+    }
+
+    pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .list_workspaces(include_archived)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .archive_workspace(workspace_id)
+    }
+
+    // -- schedules -----------------------------------------------------------
+
+    fn schedules_path(&self) -> PathBuf {
+        self.home().join("schedules")
+    }
+
+    async fn load_schedules(&self) -> Result<()> {
+        let dir = self.schedules_path();
+        let mut map = HashMap::new();
+        if dir.exists() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(schedule) = serde_json::from_str::<Schedule>(&text) {
+                        map.insert(schedule.id.clone(), schedule);
+                    }
+                }
+            }
+        }
+        *self.inner.schedules.lock().await = map;
+        Ok(())
+    }
+
+    pub async fn create_schedule(
+        &self,
+        prompt: String,
+        cadence: ScheduleCadence,
+        target: ScheduleTarget,
+    ) -> Result<Schedule> {
+        let schedule = Schedule::new(prompt, cadence, target)?;
+        write_json_atomic(
+            &self.schedules_path().join(format!("{}.json", schedule.id)),
+            &schedule,
+        )?;
+        self.inner
+            .schedules
+            .lock()
+            .await
+            .insert(schedule.id.clone(), schedule.clone());
+        Ok(schedule)
+    }
+
+    pub async fn list_schedules(&self) -> Vec<Schedule> {
+        self.inner
+            .schedules
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn get_schedule(&self, id: &str) -> Option<Schedule> {
+        self.inner.schedules.lock().await.get(id).cloned()
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<()> {
+        let path = self.schedules_path().join(format!("{id}.json"));
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        self.inner.schedules.lock().await.remove(id);
+        Ok(())
+    }
+
+    /// Schedules due to fire at `now`.
+    pub async fn due_schedules(&self, now: DateTime<Utc>) -> Vec<Schedule> {
+        self.inner
+            .schedules
+            .lock()
+            .await
+            .values()
+            .filter(|s| {
+                let from = s.last_run_at.unwrap_or(s.created_at);
+                s.next_run_after(from).map(|n| n <= now).unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    // -- daemon config -------------------------------------------------------
+
+    pub fn load_daemon_config(&self) -> Result<DaemonConfig> {
+        let path = self.home().join("config.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
+        write_json_atomic(&self.home().join("config.json"), config)
+    }
+}
+
+/// Resolve a possibly-relative cwd to an absolute, lexically normalized
+/// path (no symlink resolution, matching the TS daemon's `path.resolve`
+/// semantics — see `docs/data-model.md`).
+fn normalize_cwd(cwd: &str) -> String {
+    let path = PathBuf::from(cwd);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component::*;
+        match component {
+            CurDir => {}
+            ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
+}

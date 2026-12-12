@@ -1,0 +1,1023 @@
+//! Muse Code provider over the Muse Session Protocol (MSP).
+//!
+//! Port of the `muse-provider` plugin:
+//! `plugins/muse-provider/server/{connection.ts, session.ts, wire.ts,
+//! recovery.ts, timeline.ts}` and the vendored protocol spec
+//! `msp.d.ts` (generated from Muse Code 1.4.1, "STABLE surface only").
+//!
+//! MSP is a stable, versioned protocol: `muse serve` speaks
+//! newline-delimited JSON-RPC 2.0 over stdio, with an `initialize`
+//! handshake whose result carries a schema fingerprint the client checks,
+//! and idempotent commands keyed by UUIDv7 `commandId`s.
+//!
+//! ```text
+//! initialize { clientInfo, capabilities: { experimentalApi, requestedCapabilities } }
+//!   -> { schema: { fingerprint: "sha256:e0e1..." } }   (mismatch: warn, continue)
+//! <notify> initialized {}
+//! session/start { workspaceRoot, modelId?, approvalMode, config: { mcpServers } }
+//!   -> { session: { sessionId, modelId }, viewCursor }
+//! session/resume { sessionId, config } -> same shape
+//! view/subscribe { sessionId, cursor }                  (live view stream)
+//! view/page { sessionId, cursor, direction: "forward", limit } -> { events, nextCursor }
+//! turn/start { commandId, sessionId, input: [{ type: "text", text }],
+//!              displayText, ifBusy: "queue" | "steer", reasoningEffort? }
+//!   -> { disposition: "started" | "steered", turnId }
+//! turn/interrupt { commandId, sessionId, turnId } -> ack
+//! approval/listPending { sessionId } -> { approvals, userInputs }
+//! approval/decide { approvalId, choiceId, commandId, requirementId, sessionId, feedback? }
+//!   ... notifications: turn/completed, view/gap, session/todoListChanged,
+//!   session/tokenUsage, session/contextUsage, userInput/requested|settled
+//! ```
+//!
+//! Commands retry (max 3 attempts, 100ms backoff) when the server
+//! reports `overloaded` / `backpressured` in `error.data.kind`.
+//!
+//! View model: the session's timeline is a paged event log keyed by a
+//! `viewCursor`. Live notifications carry the new cursor; a `view/gap`
+//! means events were missed and the client backfills with `view/page`
+//! (TS `recovery.ts`). Page events carry view items (`WireItem`) and
+//! deltas (`{ itemId, field: "text" | "output" | "summary.N", delta }`);
+//! see `wire.ts` / `timeline.ts`.
+//!
+//! NOT ported yet: live text streaming from view items (the page-event
+//! envelope shape is applied best-effort here — `apply_view_event` —
+//! and needs verification against a live `muse serve`), approval and
+//! question flows (`userInput/requested` → permission requests),
+//! usage (`session/tokenUsage`), subagents (child sessions), skills /
+//! slash commands (`session/commands`), and `session/compact`.
+
+use crate::jsonrpc::{json_rpc_error_message, JsonRpcIncoming, JsonRpcTransport};
+use crate::process::find_binary;
+use agents_core::provider::{
+    AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
+    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, ProviderCatalog,
+};
+use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio::time::{timeout, Duration};
+
+/// Schema fingerprint from the vendored MSP spec (`wire.ts`).
+/// A mismatch is a warning, not a failure (TS `connection.initialize`).
+pub const MSP_FINGERPRINT: &str =
+    "sha256:e0e163db6ccf00dbe68402ce55d6319b3edc33c421f31e9583b587b2de8a118f";
+
+/// Tick for re-checking the cancel flag while a turn runs.
+const RECV_TICK_MS: u64 = 100;
+/// Max command attempts (TS `connection.command`: initial + 2 retries).
+const COMMAND_MAX_ATTEMPTS: u32 = 3;
+
+/// Generate a UUIDv7 (RFC 9562): 48-bit unix-ms timestamp, version 7,
+/// variant 10, random rest. Randomness comes from `/dev/urandom` with a
+/// time-based fallback; no `rand` dependency is available in this workspace.
+pub fn new_uuid_v7() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut rand = [0u8; 10];
+    fill_random(&mut rand);
+    let mut bytes = [0u8; 16];
+    bytes[0..6].copy_from_slice(&ms.to_be_bytes()[2..8]);
+    bytes[6] = 0x70 | (rand[0] & 0x0f);
+    bytes[7] = rand[1];
+    bytes[8] = 0x80 | (rand[2] & 0x3f);
+    bytes[9..16].copy_from_slice(&rand[3..10]);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    // Fallback: xorshift over time + pid (unix-only path already failed).
+    let mut x = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b97f4a7c15)
+        ^ ((std::process::id() as u64) << 32);
+    for b in buf.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xff) as u8;
+    }
+}
+
+/// True when a raw JSON-RPC error is retryable (TS `connection.command`).
+pub fn is_retryable_error(error: &Value) -> bool {
+    matches!(
+        error
+            .get("data")
+            .and_then(|d| d.get("kind"))
+            .and_then(|k| k.as_str()),
+        Some("overloaded") | Some("backpressured")
+    )
+}
+
+/// Build the `initialize` params (TS `connection.initialize`).
+pub fn initialize_params() -> Value {
+    json!({
+        "clientInfo": { "name": "agents-core", "version": "0.1.0" },
+        "capabilities": {
+            "experimentalApi": true,
+            "requestedCapabilities": ["sessionMcp", "sessionListStream"],
+        },
+    })
+}
+
+/// Build the `session/start` params (TS `session.ts`).
+pub fn session_start_params(cwd: &str, model: Option<&str>) -> Value {
+    let mut params = json!({
+        "workspaceRoot": cwd,
+        "approvalMode": "onRequest",
+        "config": { "mcpServers": [] },
+    });
+    if let Some(model) = model {
+        params["modelId"] = json!(model);
+    }
+    params
+}
+
+/// A view item from the MSP view log (TS `WireItem` in `wire.ts`, subset
+/// of the fields this module reads).
+#[derive(Debug, Clone, Default)]
+pub struct MspWireItem {
+    pub item_id: String,
+    pub kind: String,
+    pub status: String,
+    pub text: String,
+    pub tool: String,
+    pub args: String,
+    pub call_id: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+impl MspWireItem {
+    pub fn from_value(value: &Value) -> Self {
+        let s = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        MspWireItem {
+            item_id: s("itemId"),
+            kind: s("kind"),
+            status: s("status"),
+            text: value
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tool: s("tool"),
+            args: s("args"),
+            call_id: value
+                .get("callId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            turn_id: value
+                .get("turnId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// MSP transport: JSON-RPC over `muse serve` stdio, plus the initialize
+/// handshake and idempotent commands.
+pub struct MspTransport {
+    inner: Arc<JsonRpcTransport>,
+    next_req: AtomicU64,
+    fingerprint_mismatch: AtomicBool,
+}
+
+impl MspTransport {
+    /// Spawn `muse serve` and start the reader task.
+    pub async fn spawn(
+        binary: &PathBuf,
+        args: &[String],
+        cwd: &str,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
+        let (inner, incoming) = JsonRpcTransport::spawn(binary, args, cwd, "muse").await?;
+        Ok((
+            Arc::new(MspTransport {
+                inner,
+                next_req: AtomicU64::new(1),
+                fingerprint_mismatch: AtomicBool::new(false),
+            }),
+            incoming,
+        ))
+    }
+
+    /// Run the `initialize` handshake and check the schema fingerprint.
+    /// A mismatch sets [`MspTransport::fingerprint_mismatch`] and the
+    /// session continues (TS only logs it).
+    pub async fn initialize(&self) -> Result<()> {
+        let result = self
+            .inner
+            .request("initialize", initialize_params())
+            .await?;
+        let fingerprint = result
+            .get("schema")
+            .and_then(|s| s.get("fingerprint"))
+            .and_then(|f| f.as_str());
+        if fingerprint != Some(MSP_FINGERPRINT) {
+            self.fingerprint_mismatch.store(true, Ordering::SeqCst);
+        }
+        self.inner.notify("initialized", json!({})).await?;
+        Ok(())
+    }
+
+    pub fn fingerprint_mismatch(&self) -> bool {
+        self.fingerprint_mismatch.load(Ordering::SeqCst)
+    }
+
+    /// A standard idempotent command: params gain a UUIDv7 `commandId`;
+    /// `overloaded` / `backpressured` errors retry up to 3 attempts.
+    pub async fn command(&self, method: &str, params: Value) -> Result<Value> {
+        let mut params = params;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("commandId".to_string(), json!(new_uuid_v7()));
+        }
+        for attempt in 0..COMMAND_MAX_ATTEMPTS {
+            match self.inner.request_raw(method, params.clone()).await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if is_retryable_error(&error) && attempt + 1 < COMMAND_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(100 * (attempt + 1) as u64)).await;
+                        continue;
+                    }
+                    return Err(AgentsError::provider(
+                        "muse",
+                        json_rpc_error_message(&error),
+                    ));
+                }
+            }
+        }
+        Err(AgentsError::provider("muse", "command retries exhausted"))
+    }
+
+    /// A plain request (used for `view/page`, which is not a command).
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = Value::String(format!(
+            "req-{}",
+            self.next_req.fetch_add(1, Ordering::SeqCst)
+        ));
+        self.inner.request_with_id(id, method, params).await
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.inner.notify(method, params).await
+    }
+}
+
+/// A Muse client.
+pub struct MspClient {
+    binary: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+impl MspClient {
+    pub fn new() -> Self {
+        MspClient {
+            binary: find_binary("muse"),
+            // TS defaults: sandbox disabled, workspace trust enabled.
+            args: vec![
+                "serve".to_string(),
+                "--disable-sandbox".to_string(),
+                "--trust-workspace".to_string(),
+            ],
+        }
+    }
+
+    /// Build a client around an explicit command (tests use a mock script).
+    pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
+        MspClient {
+            binary: Some(binary),
+            args,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentClient for MspClient {
+    fn provider(&self) -> &str {
+        "muse"
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_session_persistence: true,
+            supports_dynamic_modes: true,
+            ..Default::default()
+        })
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(
+                "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
+            )
+        })?;
+        let (transport, incoming) = MspTransport::spawn(&binary, &self.args, &config.cwd).await?;
+        transport.initialize().await?;
+        let started = transport
+            .command(
+                "session/start",
+                session_start_params(&config.cwd, config.model.as_deref()),
+            )
+            .await?;
+        let native_id = started
+            .get("session")
+            .and_then(|s| s.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AgentsError::provider("muse", "MSP session/start gave no sessionId"))?
+            .to_string();
+        let view_cursor = started
+            .get("viewCursor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        // Subscribe to the live view stream; a failure here must not fail
+        // session creation — the turn loop backfills via view/page instead.
+        if let Some(cursor) = &view_cursor {
+            let _ = transport
+                .command(
+                    "view/subscribe",
+                    json!({ "sessionId": native_id, "cursor": cursor }),
+                )
+                .await;
+        }
+        Ok(Arc::new(MspSession {
+            native_id,
+            view_cursor: Mutex::new(view_cursor),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_turn_id: Mutex::new(None),
+            native_turn_id: Mutex::new(None),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(config.model.clone()),
+            mode: Mutex::new(
+                config
+                    .mode_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(
+                "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
+            )
+        })?;
+        let (transport, incoming) =
+            MspTransport::spawn(&binary, &self.args, &overrides.cwd).await?;
+        transport.initialize().await?;
+        let resumed = transport
+            .command(
+                "session/resume",
+                json!({ "sessionId": handle.session_id, "config": { "mcpServers": [] } }),
+            )
+            .await?;
+        let native_id = resumed
+            .get("session")
+            .and_then(|s| s.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AgentsError::provider("muse", "MSP session/resume gave no sessionId"))?
+            .to_string();
+        let view_cursor = resumed
+            .get("viewCursor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        Ok(Arc::new(MspSession {
+            native_id,
+            view_cursor: Mutex::new(view_cursor),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_turn_id: Mutex::new(None),
+            native_turn_id: Mutex::new(None),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(overrides.model.clone()),
+            mode: Mutex::new(
+                overrides
+                    .mode_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+        }))
+    }
+
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        // Models come from the Muse configuration (`catalog` in the TS
+        // plugin); v1 reports an incomplete catalog.
+        Ok(ProviderCatalog {
+            models: vec![],
+            modes: vec![
+                AgentMode {
+                    id: "default".into(),
+                    label: "Default".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "ask".into(),
+                    label: "Ask".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "strict".into(),
+                    label: "Strict".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+                AgentMode {
+                    id: "full-access".into(),
+                    label: "Full access".into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                },
+            ],
+            default_mode_id: Some("default".into()),
+            incomplete: Some(true),
+        })
+    }
+
+    async fn is_available(&self) -> bool {
+        self.binary.is_some()
+    }
+}
+
+/// One Muse session.
+pub struct MspSession {
+    native_id: String,
+    view_cursor: Mutex<Option<String>>,
+    transport: Arc<MspTransport>,
+    incoming: Mutex<Option<mpsc::UnboundedReceiver<JsonRpcIncoming>>>,
+    cancelled: AtomicBool,
+    closed: AtomicBool,
+    active_turn_id: Mutex<Option<String>>,
+    native_turn_id: Mutex<Option<String>>,
+    turn_counter: AtomicU64,
+    model: Mutex<Option<String>>,
+    mode: Mutex<String>,
+}
+
+impl MspSession {
+    fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
+        AgentStreamEvent::Timeline {
+            item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
+            provider: "muse".to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: None,
+            turn_metrics: None,
+        }
+    }
+
+    /// Backfill missed view events after a `view/gap` (TS `recovery.ts`).
+    /// Returns the collected page events for the caller to apply.
+    async fn backfill(&self, after: Option<String>) -> Result<Vec<Value>> {
+        let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
+        let mut collected = Vec::new();
+        loop {
+            let page = self
+                .transport
+                .request(
+                    "view/page",
+                    json!({
+                        "sessionId": self.native_id,
+                        "cursor": cursor,
+                        "direction": "forward",
+                        "limit": 1000,
+                    }),
+                )
+                .await?;
+            if let Some(events) = page.get("events").and_then(|v| v.as_array()) {
+                collected.extend(events.iter().cloned());
+            }
+            let next = page
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if let Some(cursor) = cursor {
+            *self.view_cursor.lock().unwrap() = Some(cursor);
+        }
+        Ok(collected)
+    }
+
+    /// Apply one view-log event to the timeline (best-effort shape: the
+    /// page-event envelope carries `item` (a `WireItem`) and/or `delta`
+    /// (`{ itemId, field, delta }`); see `wire.ts` / `timeline.ts`).
+    /// Returns true when the event completed the active turn.
+    fn apply_view_event(
+        &self,
+        event: &Value,
+        turn_id: &str,
+        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        final_text: &mut String,
+    ) {
+        if let Some(item) = event.get("item") {
+            let wire = MspWireItem::from_value(item);
+            match wire.kind.as_str() {
+                "toolCall" => {
+                    let _ = events.send(self.timeline_event(
+                        turn_id,
+                        agents_core::TimelineKind::ToolCall {
+                            call_id: wire.call_id.clone().unwrap_or_else(|| wire.item_id.clone()),
+                            name: if wire.tool.is_empty() {
+                                wire.kind.clone()
+                            } else {
+                                wire.tool.clone()
+                            },
+                            input: serde_json::from_str(&wire.args).ok(),
+                            status: Some(wire.status.clone()),
+                            error: None,
+                        },
+                    ));
+                }
+                _ => {
+                    if !wire.text.is_empty() {
+                        final_text.push_str(&wire.text);
+                        let _ = events.send(self.timeline_event(
+                            turn_id,
+                            agents_core::TimelineKind::AssistantMessage {
+                                message_id: wire.item_id.clone(),
+                                text: wire.text.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(delta) = event.get("delta") {
+            let field = delta.get("field").and_then(|v| v.as_str());
+            let text = delta.get("delta").and_then(|v| v.as_str());
+            if let (Some("text"), Some(text)) = (field, text) {
+                final_text.push_str(text);
+                let message_id = delta
+                    .get("itemId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let _ = events.send(self.timeline_event(
+                    turn_id,
+                    agents_core::TimelineKind::AssistantMessage {
+                        message_id: if message_id.is_empty() {
+                            format!("{turn_id}-msg")
+                        } else {
+                            message_id
+                        },
+                        text: text.to_string(),
+                    },
+                ));
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AgentSession for MspSession {
+    fn provider(&self) -> &str {
+        "muse"
+    }
+
+    fn id(&self) -> Option<&str> {
+        None
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+        CAPS.get_or_init(AgentCapabilityFlags::default)
+    }
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider("muse", "session is closed"));
+        }
+        self.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("muse-turn-{turn_no}");
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: "muse".to_string(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider("muse", "MSP session already has a running turn")
+        })?;
+        let started = self
+            .transport
+            .command(
+                "turn/start",
+                json!({
+                    "sessionId": self.native_id,
+                    "input": [{ "type": "text", "text": prompt }],
+                    "displayText": prompt,
+                    "ifBusy": "queue",
+                }),
+            )
+            .await?;
+        let native_turn_id = started
+            .get("turnId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
+        *self.native_turn_id.lock().unwrap() = native_turn_id.clone();
+        let mut final_text = String::new();
+        let mut outcome: Result<()> = Ok(());
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                let native = self.native_turn_id.lock().unwrap().clone();
+                if let Some(native) = native {
+                    let _ = self
+                        .transport
+                        .command(
+                            "turn/interrupt",
+                            json!({ "sessionId": self.native_id, "turnId": native }),
+                        )
+                        .await;
+                }
+                outcome = Err(AgentsError::provider("muse", "turn interrupted"));
+                break;
+            }
+            match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
+                Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
+                    if let Some(cursor) = params.get("viewCursor").and_then(|v| v.as_str()) {
+                        *self.view_cursor.lock().unwrap() = Some(cursor.to_string());
+                    }
+                    match method.as_str() {
+                        "turn/completed" => {
+                            let done_for_us = params
+                                .get("turnId")
+                                .and_then(|v| v.as_str())
+                                .map(|t| Some(t) == native_turn_id.as_deref())
+                                .unwrap_or(true);
+                            if done_for_us {
+                                break;
+                            }
+                        }
+                        "view/gap" => {
+                            let after = params
+                                .get("after")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            match self.backfill(after).await {
+                                Ok(page_events) => {
+                                    for event in &page_events {
+                                        self.apply_view_event(
+                                            event,
+                                            &turn_id,
+                                            events,
+                                            &mut final_text,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    outcome = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        // session/todoListChanged, session/tokenUsage,
+                        // session/contextUsage, userInput/requested|settled:
+                        // no v1 mapping (approvals/questions are a follow-up).
+                        _ => {
+                            // A notification carrying view events applies
+                            // them to the timeline.
+                            if let Some(list) = params.get("events").and_then(|v| v.as_array()) {
+                                for event in list {
+                                    self.apply_view_event(event, &turn_id, events, &mut final_text);
+                                }
+                            } else if params.get("item").is_some() || params.get("delta").is_some()
+                            {
+                                self.apply_view_event(&params, &turn_id, events, &mut final_text);
+                            }
+                        }
+                    }
+                }
+                Ok(Some(JsonRpcIncoming::Request { id, method, .. })) => {
+                    let _ = method;
+                    let _ = self
+                        .transport
+                        .inner
+                        .respond_error(&id, -32601, "method not supported by agents-core")
+                        .await;
+                }
+                Ok(None) => {
+                    outcome = Err(AgentsError::provider("muse", "MSP process ended mid-turn"));
+                    break;
+                }
+                Err(_) => {} // tick: re-check the cancel flag
+            }
+        }
+        *self.incoming.lock().unwrap() = Some(incoming);
+        *self.active_turn_id.lock().unwrap() = None;
+        *self.native_turn_id.lock().unwrap() = None;
+        match outcome {
+            Ok(()) => {
+                let _ = events.send(AgentStreamEvent::TurnCompleted {
+                    provider: "muse".to_string(),
+                    usage: None,
+                    turn_id: Some(turn_id),
+                    metrics: None,
+                });
+                Ok(AgentRunResult {
+                    session_id: self.native_id.clone(),
+                    final_text,
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: false,
+                })
+            }
+            Err(e) => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: "muse".to_string(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_turn(&self, _prompt: &str) -> Result<String> {
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!("muse-turn-{turn_no}"))
+    }
+
+    async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool> {
+        // TS steers by starting a turn with ifBusy "steer".
+        let active = self.active_turn_id.lock().unwrap().clone();
+        match active {
+            Some(active) if active == expected_turn_id => {
+                let started = self
+                    .transport
+                    .command(
+                        "turn/start",
+                        json!({
+                            "sessionId": self.native_id,
+                            "input": [{ "type": "text", "text": prompt }],
+                            "displayText": prompt,
+                            "ifBusy": "steer",
+                        }),
+                    )
+                    .await;
+                match started {
+                    Ok(_) => Ok(true),
+                    Err(_) => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            provider: "muse".to_string(),
+            session_id: Some(self.native_id.clone()),
+            model: self.model.lock().unwrap().clone(),
+            thinking_option_id: None,
+            mode_id: Some(self.mode.lock().unwrap().clone()),
+            extra: None,
+        })
+    }
+
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        Ok(vec![
+            AgentMode {
+                id: "default".into(),
+                label: "Default".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+            AgentMode {
+                id: "ask".into(),
+                label: "Ask".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+            AgentMode {
+                id: "strict".into(),
+                label: "Strict".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+            AgentMode {
+                id: "full-access".into(),
+                label: "Full access".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            },
+        ])
+    }
+
+    async fn get_current_mode(&self) -> Result<Option<String>> {
+        Ok(Some(self.mode.lock().unwrap().clone()))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        *self.mode.lock().unwrap() = mode_id.to_string();
+        Ok(())
+    }
+
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
+        Vec::new()
+    }
+
+    async fn respond_to_permission(
+        &self,
+        _request_id: &str,
+        _response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle> {
+        Some(PersistenceHandle {
+            provider: "muse".to_string(),
+            session_id: self.native_id.clone(),
+            native_handle: None,
+            metadata: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_v7_shape_and_version() {
+        let id = new_uuid_v7();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.chars().nth(14), Some('7'));
+        assert!(matches!(id.chars().nth(19), Some('8' | '9' | 'a' | 'b')));
+        assert_ne!(new_uuid_v7(), new_uuid_v7());
+        // Timestamp prefix is within a few seconds of now. The UUID
+        // string holds the 48-bit timestamp as its first 12 hex chars
+        // (8 before the first dash, 4 after it).
+        let hex_ts: String = id
+            .chars()
+            .take(8)
+            .chain(id.chars().skip(9).take(4))
+            .collect();
+        let ms = u64::from_str_radix(&hex_ts, 16).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(now_ms - ms < 5_000);
+    }
+
+    #[test]
+    fn retryable_errors_are_overloaded_and_backpressured() {
+        assert!(is_retryable_error(
+            &json!({"code": -32000, "message": "busy", "data": {"kind": "overloaded"}})
+        ));
+        assert!(is_retryable_error(
+            &json!({"code": -32000, "message": "busy", "data": {"kind": "backpressured"}})
+        ));
+        assert!(!is_retryable_error(
+            &json!({"code": -32601, "message": "nope"})
+        ));
+    }
+
+    #[test]
+    fn session_start_params_shape() {
+        let params = session_start_params("/work", Some("m1"));
+        assert_eq!(params["workspaceRoot"], "/work");
+        assert_eq!(params["modelId"], "m1");
+        assert_eq!(params["approvalMode"], "onRequest");
+    }
+
+    /// Full MSP loop against a mock `muse` (shell script speaking MSP):
+    /// initialize (fingerprint check) → session/start → view/subscribe →
+    /// turn/start → view/gap backfill → turn/completed.
+    #[tokio::test]
+    async fn msp_run_against_mock() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let fingerprint = MSP_FINGERPRINT;
+        let mock_script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"schema\":{{\"fingerprint\":\"{fingerprint}\"}}}}}}"
+      ;;
+    *'"method":"session/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"session\":{{\"sessionId\":\"muse-sess-1\",\"modelId\":null}},\"viewCursor\":\"cur-1\"}}}}"
+      ;;
+    *'"method":"view/subscribe"'*|*'"method":"view/page"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"events\":[],\"nextCursor\":null}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"disposition\":\"started\",\"turnId\":\"turn-1\"}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"view/gap","params":{{"sessionId":"muse-sess-1","viewCursor":"cur-2","after":"cur-1"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"muse-sess-1","viewCursor":"cur-3","turnId":"turn-1"}}}}'
+      ;;
+  esac
+done
+"#
+        );
+        let dir = std::env::temp_dir().join(format!("agents-msp-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-muse.sh", &mock_script);
+
+        let client = MspClient::with_command(script.clone(), vec![]);
+        assert!(client.is_available().await);
+        let config = AgentSessionConfig {
+            provider: "muse".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.session_id, "muse-sess-1");
+        drop(tx);
+        let mut saw_completed = false;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed);
+        let handle = session.describe_persistence().unwrap();
+        assert_eq!(handle.session_id, "muse-sess-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

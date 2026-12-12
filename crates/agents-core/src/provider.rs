@@ -1,0 +1,506 @@
+//! Provider contract: `AgentClient` / `AgentSession` traits and the stream
+//! event vocabulary.
+//!
+//! Direct port of `packages/server/src/server/agent/agent-sdk-types.ts`.
+//! Providers handle their own authentication; the core never manages API
+//! keys. A provider is addressed by its string id (`"claude"`, `"codex"`,
+//! `"copilot"`, `"opencode"`, `"pi"`, `"antigravity"`, `"muse"`, or a custom
+//! / ACP id); the core never depends on a concrete provider implementation.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+use crate::agent::{AgentMetric, AgentMode, AgentSelectOption, PersistenceHandle};
+use crate::error::Result;
+
+/// A provider id. `AgentProvider = string` in TS.
+pub type AgentProvider = String;
+
+/// Built-in provider ids (see `docs/architecture.md`).
+pub const PROVIDER_CLAUDE: &str = "claude";
+pub const PROVIDER_CODEX: &str = "codex";
+pub const PROVIDER_COPILOT: &str = "copilot";
+pub const PROVIDER_OPENCODE: &str = "opencode";
+pub const PROVIDER_PI: &str = "pi";
+pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
+pub const PROVIDER_MUSE: &str = "muse";
+/// Generic ACP provider (Cursor, Kimi, Kiro, Trae, …).
+pub const PROVIDER_ACP: &str = "acp";
+/// In-process fake used by tests and `agents run --provider mock`.
+pub const PROVIDER_MOCK: &str = "mock";
+
+/// Capability flags a provider reports for a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilityFlags {
+    pub supports_streaming: bool,
+    pub supports_session_persistence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_session_listing: Option<bool>,
+    pub supports_dynamic_modes: bool,
+    pub supports_mcp_servers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_http_mcp_servers: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_native_paseo_tools: Option<bool>,
+    pub supports_reasoning_stream: bool,
+    pub supports_tool_invocations: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rewind_conversation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rewind_files: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rewind_both: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, bool>,
+}
+
+impl Default for AgentCapabilityFlags {
+    fn default() -> Self {
+        AgentCapabilityFlags {
+            supports_streaming: true,
+            supports_session_persistence: true,
+            supports_session_listing: None,
+            supports_dynamic_modes: false,
+            supports_mcp_servers: true,
+            supports_http_mcp_servers: None,
+            supports_native_paseo_tools: None,
+            supports_reasoning_stream: false,
+            supports_tool_invocations: true,
+            supports_rewind_conversation: None,
+            supports_rewind_files: None,
+            supports_rewind_both: None,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+/// MCP server configuration (discriminated union on `type`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpServerConfig {
+    Stdio {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        always_load: Option<bool>,
+    },
+    Http {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        always_load: Option<bool>,
+    },
+    Sse {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        always_load: Option<bool>,
+    },
+}
+
+/// Configuration for creating an agent session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionConfig {
+    pub provider: AgentProvider,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_option_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_options: Option<HashMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<HashMap<String, McpServerConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    /// Parent agent id for agent-scoped creation (stamped as label
+    /// `paseo.parent-agent-id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+}
+
+/// Normalized tool-call detail (see `packages/protocol/...` timeline types).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallDetail {
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Token / cost usage reported by a provider turn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_used_tokens: Option<u64>,
+}
+
+/// A permission request raised by a provider mid-turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPermissionRequest {
+    pub id: String,
+    pub provider: AgentProvider,
+    pub name: String,
+    #[serde(default = "default_perm_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<HashMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ToolCallDetail>,
+}
+
+fn default_perm_kind() -> String {
+    "tool".to_string()
+}
+
+/// Response to a permission request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "behavior", rename_all = "lowercase")]
+pub enum AgentPermissionResponse {
+    Allow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_input: Option<HashMap<String, Value>>,
+    },
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interrupt: Option<bool>,
+    },
+}
+
+/// Stream events a provider session emits.
+///
+/// Port of `AgentStreamEvent` in `agent-sdk-types.ts`. The `timeline`
+/// variant carries a [`crate::timeline::TimelineItem`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentStreamEvent {
+    ThreadStarted {
+        session_id: String,
+        provider: AgentProvider,
+    },
+    TurnStarted {
+        provider: AgentProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    TurnCompleted {
+        provider: AgentProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<AgentUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<Vec<AgentMetric>>,
+    },
+    TurnFailed {
+        provider: AgentProvider,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    TurnCanceled {
+        provider: AgentProvider,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    UsageUpdated {
+        provider: AgentProvider,
+        usage: AgentUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    SessionMetricsUpdated {
+        provider: AgentProvider,
+        metrics: Vec<AgentMetric>,
+    },
+    ModeChanged {
+        provider: AgentProvider,
+        current_mode_id: Option<String>,
+        available_modes: Vec<AgentMode>,
+    },
+    Timeline {
+        item: crate::timeline::TimelineItem,
+        provider: AgentProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_metrics: Option<Vec<AgentMetric>>,
+    },
+    PermissionRequested {
+        provider: AgentProvider,
+        request: AgentPermissionRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    PermissionResolved {
+        provider: AgentProvider,
+        request_id: String,
+        resolution: AgentPermissionResponse,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    AttentionRequired {
+        provider: AgentProvider,
+        reason: String,
+        timestamp: String,
+    },
+    ProviderSubagent {
+        provider: AgentProvider,
+        event: Value,
+    },
+    BackgroundWork {
+        provider: AgentProvider,
+        items: Option<Vec<Value>>,
+    },
+}
+
+impl AgentStreamEvent {
+    pub fn turn_id(&self) -> Option<&str> {
+        match self {
+            AgentStreamEvent::TurnStarted { turn_id, .. }
+            | AgentStreamEvent::TurnCompleted { turn_id, .. }
+            | AgentStreamEvent::TurnFailed { turn_id, .. }
+            | AgentStreamEvent::TurnCanceled { turn_id, .. }
+            | AgentStreamEvent::UsageUpdated { turn_id, .. }
+            | AgentStreamEvent::Timeline { turn_id, .. }
+            | AgentStreamEvent::PermissionRequested { turn_id, .. }
+            | AgentStreamEvent::PermissionResolved { turn_id, .. } => turn_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            AgentStreamEvent::TurnCompleted { .. }
+                | AgentStreamEvent::TurnFailed { .. }
+                | AgentStreamEvent::TurnCanceled { .. }
+        )
+    }
+}
+
+/// Result of running a full turn to completion.
+#[derive(Debug, Clone)]
+pub struct AgentRunResult {
+    pub session_id: String,
+    pub final_text: String,
+    pub usage: Option<AgentUsage>,
+    pub timeline: Vec<crate::timeline::TimelineItem>,
+    pub canceled: bool,
+}
+
+/// A live provider session.
+///
+/// Port of the `AgentSession` interface in `agent-sdk-types.ts`. The
+/// interruption contract is idempotent: `interrupt` resolves once the prior
+/// foreground turn can no longer run, and rejects only when the provider may
+/// still own the turn.
+#[async_trait]
+pub trait AgentSession: Send + Sync {
+    fn provider(&self) -> &str;
+    fn id(&self) -> Option<&str>;
+    fn capabilities(&self) -> &AgentCapabilityFlags;
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult>;
+
+    /// Start a turn and return its id. The turn runs in the background;
+    /// events arrive through the session subscription.
+    async fn start_turn(&self, prompt: &str) -> Result<String>;
+
+    /// Steer the running turn. Returns `false` when the provider cannot
+    /// steer (caller should queue instead).
+    async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool>;
+
+    async fn interrupt(&self) -> Result<()>;
+    async fn close(&self) -> Result<()>;
+
+    async fn get_runtime_info(&self) -> Result<crate::agent::RuntimeInfo>;
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>>;
+    async fn get_current_mode(&self) -> Result<Option<String>>;
+    async fn set_mode(&self, mode_id: &str) -> Result<()>;
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()>;
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest>;
+    async fn respond_to_permission(
+        &self,
+        request_id: &str,
+        response: AgentPermissionResponse,
+    ) -> Result<Option<String>>;
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle>;
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn has_pending_wakeup(&self) -> bool {
+        false
+    }
+}
+
+/// Model definition in a provider catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelDefinition {
+    pub provider: AgentProvider,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selectable: Option<bool>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_options: Option<Vec<AgentSelectOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_option_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<bool>,
+}
+
+/// Models + modes a provider offers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCatalog {
+    #[serde(default)]
+    pub models: Vec<AgentModelDefinition>,
+    #[serde(default)]
+    pub modes: Vec<AgentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<bool>,
+}
+
+/// A provider client: creates and resumes sessions, discovers catalogs.
+///
+/// Port of the `AgentClient` interface in `agent-sdk-types.ts`.
+#[async_trait]
+pub trait AgentClient: Send + Sync {
+    fn provider(&self) -> &str;
+    fn capabilities(&self) -> &AgentCapabilityFlags;
+
+    async fn create_session(
+        &self,
+        config: &AgentSessionConfig,
+    ) -> Result<std::sync::Arc<dyn AgentSession>>;
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<std::sync::Arc<dyn AgentSession>>;
+
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog>;
+
+    async fn is_available(&self) -> bool;
+
+    async fn archive_native_session(&self, _handle: &PersistenceHandle) -> Result<()> {
+        Ok(())
+    }
+
+    async fn unarchive_native_session(&self, _handle: &PersistenceHandle) -> Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_event_json_shape() {
+        let ev = AgentStreamEvent::TurnCompleted {
+            provider: "codex".into(),
+            usage: Some(AgentUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                ..Default::default()
+            }),
+            turn_id: Some("t1".into()),
+            metrics: None,
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["type"], "turn_completed");
+        assert_eq!(json["usage"]["inputTokens"], 10);
+        assert!(ev.is_terminal());
+        assert_eq!(ev.turn_id(), Some("t1"));
+    }
+
+    #[test]
+    fn mcp_config_untagged_by_type() {
+        let cfg = McpServerConfig::Stdio {
+            command: "npx".into(),
+            args: Some(vec!["-y".into(), "mcp-server".into()]),
+            env: None,
+            always_load: None,
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["type"], "stdio");
+        assert_eq!(json["command"], "npx");
+    }
+}

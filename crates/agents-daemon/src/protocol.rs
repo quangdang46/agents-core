@@ -1,0 +1,270 @@
+//! Wire protocol for the Rust WebSocket daemon.
+//!
+//! Shapes mirror the TypeScript daemon (`packages/server/src/server/
+//! websocket-server.ts`, `packages/protocol/src/messages.ts`) so an old
+//! client still parses messages from this daemon and this daemon still
+//! parses messages from an old client (see `docs/protocol-compatibility.md`):
+//!
+//! * Wire objects ignore unknown keys (serde's default) and every field a
+//!   newer peer might add is optional on read.
+//! * New fields are only ever added as optional; nothing is narrowed,
+//!   removed, or made required.
+//! * The hello handshake is the TS shape: the client sends a top-level
+//!   `hello`, the daemon answers with the `session`-wrapped
+//!   `status` / `server_info` message, exactly as the TS daemon does.
+//! * New RPCs use dotted namespaces with a `.request` / `.response`
+//!   direction suffix (`docs/rpc-namespacing.md`). Requests keep
+//!   parameters at the top level; responses carry result data under
+//!   `payload` and repeat `requestId` both at the top level and inside
+//!   `payload` (the doc shows it inside `payload`; the top-level copy
+//!   keeps old correlation code working).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Protocol version this daemon speaks. Clients advertise their own
+/// `protocolVersion` in `hello`; the daemon accepts any client version
+/// from its minimum (1) upward and reports the negotiated version in
+/// `server_info.protocolVersion` (here: the daemon's own version, since
+/// v1 is the floor and the ceiling for now).
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Daemon version string reported in `server_info`.
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Top-level inbound envelope. Unknown fields are ignored; unknown
+/// `type` values are answered with `rpc_error`, never a dropped socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundMessage {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(non_snake_case)]
+    pub requestId: Option<String>,
+    #[serde(flatten)]
+    pub rest: Value,
+}
+
+impl InboundMessage {
+    /// `requestId` arrives as `requestId` in the TS protocol; accept the
+    /// snake_case spelling too so hand-written clients keep working.
+    pub fn request_id(&self) -> Option<String> {
+        self.requestId.clone().or(self.request_id.clone())
+    }
+}
+
+/// The `hello` message a client sends after connecting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Value>,
+    /// `{kind:"password",password}` | `{kind:"localCredential",token}` |
+    /// `{kind:"credential",token}`. Pairing is deliberately not a hello
+    /// kind: an unknown union variant would break old-daemon hello
+    /// parsing. Redeem via `daemon.auth.pairing.redeem.request` first,
+    /// then hello with the issued credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<Value>,
+    /// Optional attenuation: the session's effective grants are the
+    /// intersection with the principal's. Never widens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_permissions: Option<Vec<String>>,
+}
+
+impl HelloMessage {
+    /// Did the client advertise a hello-rejection capability?
+    /// Capabilities arrive either as a string array or an object map.
+    pub fn has_capability(&self, name: &str) -> bool {
+        match &self.capabilities {
+            Some(Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(name)),
+            Some(Value::Object(map)) => map
+                .get(name)
+                .map(|v| v != &Value::Bool(false))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+}
+
+/// Capability flags advertised in `server_info.features`. Every flag is
+/// optional on read; a flag an old client does not know is ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFeatures {
+    /// Clients may subscribe per agent and receive `agent.stream.update`
+    /// messages (source-owned subscriptions, `docs/protocol-compatibility.md`).
+    pub owned_subscriptions: bool,
+    /// Dotted-namespace RPCs (`agent.list.request`, …) are available.
+    pub dotted_rpc: bool,
+    /// Live agent stream events are forwarded to subscribers.
+    pub agent_stream: bool,
+    /// This daemon is the Rust port (not the TS daemon).
+    pub rust_daemon: bool,
+    /// `daemon.auth.password.set.request` is available (TS feature flag).
+    #[serde(default)]
+    pub daemon_password_management: bool,
+    /// Pairing invitations (`daemon.auth.pairing.*`) are available.
+    #[serde(default)]
+    pub daemon_pairing: bool,
+    /// Principal/credential management (`daemon.auth.principal.*`,
+    /// `daemon.auth.credential.revoke`) is available.
+    #[serde(default)]
+    pub daemon_credentials: bool,
+}
+
+impl Default for ServerFeatures {
+    fn default() -> Self {
+        ServerFeatures {
+            owned_subscriptions: true,
+            dotted_rpc: true,
+            agent_stream: true,
+            rust_daemon: true,
+            daemon_password_management: true,
+            daemon_pairing: true,
+            daemon_credentials: true,
+        }
+    }
+}
+
+/// Per-session auth facts reported in `server_info`. All optional on read
+/// for old clients. There is no pre-auth discovery payload: clients learn
+/// what admission accepts from `hello.rejected.accepts`.
+#[derive(Debug, Clone, Default)]
+pub struct ServerInfoAuth {
+    pub password_configured: bool,
+    pub password_managed_by_env: bool,
+    /// This session authenticated with the local credential.
+    pub local_credential_auth: bool,
+    /// Effective (attenuated) grants for this session.
+    pub permissions: Vec<String>,
+    pub principal_id: Option<String>,
+}
+
+/// The `server_info` payload, sent inside
+/// `{type:"session", message:{type:"status", payload:{status:"server_info", …}}}`.
+/// Only ever sent after admission — no session data before auth.
+pub fn server_info_payload_with_auth(
+    server_id: &str,
+    hostname: &str,
+    auth: &ServerInfoAuth,
+) -> Value {
+    json!({
+        "status": "server_info",
+        "protocolVersion": PROTOCOL_VERSION,
+        "serverId": server_id,
+        "hostname": hostname,
+        "version": DAEMON_VERSION,
+        "features": ServerFeatures::default(),
+        "passwordConfigured": auth.password_configured,
+        "passwordManagedByEnv": auth.password_managed_by_env,
+        "localCredentialAuth": auth.local_credential_auth,
+        "permissions": auth.permissions,
+        "principalId": auth.principal_id,
+    })
+}
+
+/// `server_info` without auth facts (kept for embedders/tests).
+pub fn server_info_payload(server_id: &str, hostname: &str) -> Value {
+    server_info_payload_with_auth(server_id, hostname, &ServerInfoAuth::default())
+}
+
+/// Wrap a session message the way the TS daemon does:
+/// `{type:"session", message:{...}}`.
+pub fn session_wrap(message: Value) -> Value {
+    json!({ "type": "session", "message": message })
+}
+
+/// Build a `.response` message for a dotted RPC. `payload` gains the
+/// `requestId` copy required by `docs/rpc-namespacing.md`.
+pub fn rpc_response(rpc_name: &str, request_id: Option<&str>, payload: Value) -> Value {
+    let mut payload = payload;
+    if let (Some(id), Some(obj)) = (request_id, payload.as_object_mut()) {
+        obj.insert("requestId".to_string(), json!(id));
+    }
+    json!({
+        "type": format!("{rpc_name}.response"),
+        "requestId": request_id,
+        "payload": payload,
+    })
+}
+
+/// Build an `rpc_error` message. `request_id` may be `None` when the
+/// offending message carried none.
+pub fn rpc_error(request_id: Option<&str>, code: &str, message: &str) -> Value {
+    json!({
+        "type": "rpc_error",
+        "requestId": request_id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+/// Lowercase wire spelling of an agent status (TS: `"idle"`, `"running"`, …).
+pub fn status_wire(status: agents_core::AgentStatus) -> &'static str {
+    use agents_core::AgentStatus::*;
+    match status {
+        Initializing => "initializing",
+        Idle => "idle",
+        Running => "running",
+        Error => "error",
+        Closed => "closed",
+    }
+}
+
+/// Public JSON view of an agent snapshot. All fields are optional on read
+/// for old clients; new fields may be added here as optional.
+pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
+    let r = &snapshot.record;
+    json!({
+        "id": r.id,
+        "provider": r.provider,
+        "cwd": r.cwd,
+        "workspaceId": r.workspace_id,
+        "title": r.title,
+        "status": status_wire(r.last_status),
+        "createdAt": r.created_at,
+        "updatedAt": r.updated_at,
+        "lastActivityAt": r.last_activity_at,
+        "requiresAttention": r.requires_attention,
+        "attentionReason": r.attention_reason,
+        "lastError": r.last_error,
+        "archivedAt": r.archived_at,
+        "pendingPermissions": snapshot.pending_permissions,
+        "children": snapshot.children,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_info_shape() {
+        let payload = server_info_payload("srv-1", "host");
+        assert_eq!(payload["status"], "server_info");
+        assert_eq!(payload["protocolVersion"], 1);
+        assert_eq!(payload["features"]["dottedRpc"], true);
+        // Unknown fields are ignored on read (compat rule).
+        let hello: HelloMessage =
+            serde_json::from_value(json!({"clientId": "c", "futureField": 1})).unwrap();
+        assert_eq!(hello.client_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn rpc_response_carries_request_id_in_payload() {
+        let msg = rpc_response("agent.list", Some("req-1"), json!({"agents": []}));
+        assert_eq!(msg["type"], "agent.list.response");
+        assert_eq!(msg["payload"]["requestId"], "req-1");
+        assert_eq!(msg["requestId"], "req-1");
+    }
+}

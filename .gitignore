@@ -1,0 +1,52 @@
+# Rust workspace build output and napi addons
+/target/
+**/target/
+
+# Environment variables
+.env
+.env.test
+.env.local
+.env.test.local
+.env*.local
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# IDEs
+.vscode/
+.idea/
+*.sublime-*
+
+# Testing
+
+# Misc
+*.pem
+
+# Local Claude configuration
+CLAUDE.local.md
+
+# Task CLI
+.tasks/
+
+.artifacts/
+.debug.conversations/
+.debug/
+.dev/
+.tmp/
+.plans/
+
+# Local agent/tooling artifacts (do not commit)
+PLAN.md
+**/.claude/settings.local.json
+
+# Heap snapshots dumped by --heapsnapshot-near-heap-limit; keep them for debugging.
+
+# Project-local Serena configuration and memories.
+
+# Runtime-generated CLI client identity (core home state, not repo source)

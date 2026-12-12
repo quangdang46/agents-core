@@ -1,0 +1,61 @@
+# PORTING_STATUS.md — agents-core (fresh snapshot, 2026-12-12)
+
+This repository is a fresh snapshot continuing in its own direction.
+It was created from the legacy repository's `main` tree at
+`4b7f6f172` as a single initial snapshot commit, to separate the
+project history from the upstream Paseo contributors list. License
+attribution is retained in `LICENSE` and `NOTICE`: Paseo-derived code
+is Copyright (c) 2025-present Mohamed Boudra, Apache License 2.0;
+third-party components keep their licenses; no Paseo trademark
+endorsement is claimed.
+
+`main` is the only branch and the single mainline. Every PR targets
+`main`; short-lived branches are deleted after merge. No UI, no
+TypeScript tree, no `rust/` folder: 7 crates under root `crates/`
+(`agents-core`, `agents-cli`, `agents-daemon`, `agents-mcp`,
+`agents-providers`, `agents-store`, `paseo-core-protocol`).
+
+## Verified at snapshot
+
+- Baseline before snapshot: `cargo test --workspace --locked` —
+  **575 passed, 0 failed, 2 ignored** (pre-existing opt-in TS
+  cross-read fixtures). Kernel contract tests: 413 passed.
+- CI gate rule: always read CI before merging; clippy is advisory
+  (`continue-on-error`) and failing, not claimed as passing.
+- `target/` is cleaned after every build/test cycle and before every
+  push; no `target/` in the snapshot, none tracked.
+
+## Historical work (legacy repository numbers)
+
+Historical PR/issue numbers below refer to the deleted legacy
+repository, not to issues in this repository.
+
+- Legacy PR #6: Rust port, UI removal, SQLite write path.
+- Legacy PR #11: consolidate `rust/crates/*` into root `crates/`.
+- Legacy PR #9: daemon auth/pairing (required by default,
+  local-credential 0600, paired credentials, bcrypt password,
+  permission-gated RPCs, non-loopback fail-closed).
+- Legacy PR #13: Codex AppServer protocol fixes; CLI not logged in,
+  so AppServer is not a registry default.
+- Legacy PR #15/#23: skills sync engine and operations.
+- Legacy PR #17: headless Docker image + CI build.
+- Legacy PR #19/#21: GitHub forge read-only client; ETXTBSY flaky fix.
+- Legacy PR #28: status refresh. Test count reached 575/0/2.
+
+## Open work migrated to this repository
+
+Open legacy issues were recreated in this repository; see the issue
+tracker for current numbers. In legacy numbering they were:
+providers authenticated proof (#12), plugin runtime (#24, decided:
+any-language process plugin over stdio JSON-RPC, not Node/WASM),
+connected hosts/relay (#25), kernel split/converge (#26), and skills
+controller/transaction (#27).
+
+## Remaining toward the GOAL
+
+Full clean Rust headless core. Plugin runtime (any-language stdio
+JSON-RPC) first, then skills controller, connected hosts/relay one
+transport at a time, kernel split one domain at a time, forge beyond
+GitHub read-only one client at a time. Interactive providers are not
+registry defaults until proven against authenticated real CLIs.
+Terminal/PTY is deliberately not ported (UI concern).

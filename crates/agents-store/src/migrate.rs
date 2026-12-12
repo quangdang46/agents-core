@@ -1,0 +1,340 @@
+//! JSONL → SQLite migration.
+//!
+//! v1 `agents-core` stores timelines as JSONL (`$HOME/timeline/{agent_id}.jsonl`,
+//! one `TimelineItem` per line — see `crates/agents-core/src/timeline.rs`).
+//! The SQLite backend keeps the same row shape, so migration is a format
+//! move, not a data remodel: each JSONL line becomes one kernel source row
+//! with its original `seq`, and the scope's `next_seq` continues after the
+//! highest imported sequence.
+//!
+//! Rules:
+//!
+//! * lines are read in file order; a later line with the same `seq`
+//!   replaces the earlier one (the JSONL store appends folded updates as
+//!   new lines with the same `seq` — loading keeps the last per seq);
+//! * rows are imported in ascending `seq` order;
+//! * migration **replaces** the SQLite scope (`create` deletes an existing
+//!   scope first), so re-running it re-imports the JSONL file as-is;
+//! * the kernel projection re-folds assistant continuations and tool-call
+//!   updates while seeding, so folded JSONL rows stay folded.
+
+use crate::error::StoreError;
+use crate::timeline::TimelineStore as _;
+use crate::{SqliteStore, TimelineSeed};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// What one JSONL file's migration did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub agent_id: String,
+    pub source_path: PathBuf,
+    pub lines_read: usize,
+    pub rows_imported: usize,
+    pub max_seq: i64,
+    pub next_seq: i64,
+}
+
+/// Translate a flattened `agents-core` `TimelineItem` JSON object into the
+/// kernel item object: the same object plus the camelCase aliases the
+/// kernel's fold/identity logic reads — `clientMessageId` for
+/// `user_message`, `messageId` for `assistant_message`, `callId` for
+/// `tool_call`/`tool_result`. The snake_case originals are kept: the item
+/// JSON is opaque to the kernel apart from those keys, and `agents-core`
+/// deserializes it back ignoring the aliases.
+pub fn agents_core_item_to_kernel_item(item: &Value) -> Value {
+    let Some(obj) = item.as_object() else {
+        return item.clone();
+    };
+    let mut item_obj = Map::new();
+    for (key, value) in obj {
+        if matches!(key.as_str(), "seq" | "timestamp" | "turnId") {
+            continue;
+        }
+        item_obj.insert(key.clone(), value.clone());
+    }
+    match item_obj.get("type").and_then(Value::as_str) {
+        Some("user_message") => {
+            if let Some(id) = item_obj.get("message_id").cloned() {
+                item_obj.insert("clientMessageId".into(), id);
+            }
+        }
+        Some("assistant_message") => {
+            if let Some(id) = item_obj.get("message_id").cloned() {
+                item_obj.insert("messageId".into(), id);
+            }
+        }
+        Some("tool_call") | Some("tool_result") => {
+            if let Some(id) = item_obj.get("call_id").cloned() {
+                item_obj.insert("callId".into(), id);
+            }
+        }
+        _ => {}
+    }
+    Value::Object(item_obj)
+}
+
+/// Translate one `agents-core` `TimelineItem` JSON object into a kernel
+/// source row (`{"seq", "timestamp", "turnId"?, "item"}`).
+/// Returns `None` when the line has no integer `seq`.
+pub fn jsonl_item_to_kernel_row(item: &Value) -> Option<Value> {
+    let seq = item.get("seq")?.as_i64()?;
+    let obj = item.as_object()?;
+    let mut row = Map::new();
+    row.insert("seq".into(), Value::from(seq));
+    if let Some(ts) = obj.get("timestamp") {
+        row.insert("timestamp".into(), ts.clone());
+    }
+    if let Some(turn) = obj.get("turnId") {
+        row.insert("turnId".into(), turn.clone());
+    }
+    row.insert("item".into(), agents_core_item_to_kernel_item(item));
+    Some(Value::Object(row))
+}
+
+/// Read a JSONL timeline file into kernel source rows: blank lines skipped,
+/// malformed lines rejected with their line number, later lines with the
+/// same `seq` winning, rows sorted by ascending `seq`. Returns the rows
+/// plus the number of non-blank lines read (before same-`seq` folding).
+pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut by_seq: Vec<(i64, usize, Value)> = Vec::new();
+    let mut lines_read = 0;
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines_read += 1;
+        let item: Value = serde_json::from_str(line).map_err(|e| {
+            StoreError::Message(format!(
+                "invalid JSON on line {} of {}: {e}",
+                index + 1,
+                path.display()
+            ))
+        })?;
+        let Some(row) = jsonl_item_to_kernel_row(&item) else {
+            return Err(StoreError::Message(format!(
+                "line {} of {} has no integer seq: {line}",
+                index + 1,
+                path.display()
+            )));
+        };
+        let seq = row.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        match by_seq.iter().position(|(s, _, _)| *s == seq) {
+            Some(pos) => by_seq[pos] = (seq, index, row),
+            None => by_seq.push((seq, index, row)),
+        }
+    }
+    by_seq.sort_by_key(|(seq, _, _)| *seq);
+    Ok((
+        by_seq.into_iter().map(|(_, _, row)| row).collect(),
+        lines_read,
+    ))
+}
+
+/// Migrate one JSONL file into the store, replacing the agent's SQLite
+/// timeline scope with the file's rows, sequence preserved.
+pub fn migrate_jsonl_file(
+    path: &Path,
+    store: &SqliteStore,
+    agent_id: &str,
+) -> Result<MigrationReport, StoreError> {
+    let (rows, lines_read) = read_jsonl_rows(path)?;
+    let rows_imported = rows.len();
+    let max_seq = rows
+        .iter()
+        .filter_map(|r| r.get("seq").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(0);
+    let next_seq = max_seq + 1;
+    store.create_timeline(
+        agent_id,
+        TimelineSeed {
+            rows,
+            next_seq: Some(next_seq),
+            epoch: None,
+            timestamp: None,
+            ..Default::default()
+        },
+    )?;
+    Ok(MigrationReport {
+        agent_id: agent_id.to_string(),
+        source_path: path.to_path_buf(),
+        lines_read,
+        rows_imported,
+        max_seq,
+        next_seq,
+    })
+}
+
+/// Migrate every `$HOME/timeline/*.jsonl` file into the store, one report
+/// per file, in file-name order. A missing `timeline/` directory migrates
+/// nothing. The agent id is the file stem.
+pub fn migrate_jsonl_timeline_dir(
+    home: &Path,
+    store: &SqliteStore,
+) -> Result<Vec<MigrationReport>, StoreError> {
+    let dir = home.join("timeline");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut reports = Vec::new();
+    for path in paths {
+        let agent_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        reports.push(migrate_jsonl_file(&path, store, &agent_id)?);
+    }
+    Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_jsonl(dir: &Path, agent_id: &str, lines: &[&str]) -> PathBuf {
+        let path = dir.join(format!("{agent_id}.jsonl"));
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn migration_preserves_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        // agents-core JSONL shape: flattened TimelineItem, seqs 1..3, plus a
+        // folded update of seq 2 (same seq, later line wins).
+        let path = write_jsonl(
+            &timeline_dir,
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","turnId":"t1","type":"user_message","message_id":"m1","text":"hello"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:01.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"Hel"}"#,
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:02.000Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"running"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:03.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"Hello"}"#,
+            ],
+        );
+        let db = home.join("paseo.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, 4);
+        assert_eq!(report.rows_imported, 3);
+        assert_eq!(report.max_seq, 3);
+        assert_eq!(report.next_seq, 4);
+
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!(head.seq, 3);
+        assert_eq!(head.size, 3);
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["seqStart"], 1);
+        assert_eq!(rows[0]["item"]["type"], "user_message");
+        assert_eq!(rows[0]["item"]["clientMessageId"], "m1");
+        assert_eq!(rows[1]["seqStart"], 2);
+        assert_eq!(rows[1]["item"]["text"], "Hello"); // folded update won
+        assert_eq!(rows[2]["item"]["type"], "tool_call");
+        assert_eq!(rows[2]["item"]["callId"], "c1");
+
+        // Appending after migration continues the sequence.
+        let appended = store
+            .append(
+                "agent-1",
+                &[crate::TimelineEntry::with_turn(
+                    serde_json::json!({"type":"user_message","text":"again","messageId":"m2","clientMessageId":"m2"}),
+                    "t2",
+                    "2026-12-11T10:00:04.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!(appended.head.seq, 4);
+
+        // Reopening the file keeps everything (restart persistence).
+        drop(store);
+        let store = SqliteStore::open(&db).unwrap();
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3]["seqStart"], 4);
+    }
+
+    #[test]
+    fn dir_migration_skips_missing_dir_and_migrates_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(migrate_jsonl_timeline_dir(home, &store).unwrap().is_empty());
+
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        write_jsonl(
+            &timeline_dir,
+            "b-agent",
+            &[r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"boot"}"#],
+        );
+        write_jsonl(
+            &timeline_dir,
+            "a-agent",
+            &[r#"{"seq":5,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"boot"}"#],
+        );
+        let reports = migrate_jsonl_timeline_dir(home, &store).unwrap();
+        assert_eq!(reports.len(), 2);
+        // File-name order.
+        assert_eq!(reports[0].agent_id, "a-agent");
+        assert_eq!(reports[0].max_seq, 5);
+        assert_eq!(reports[0].next_seq, 6);
+        assert_eq!(reports[1].agent_id, "b-agent");
+        assert_eq!(store.head("a-agent").unwrap().unwrap().seq, 5);
+    }
+
+    #[test]
+    fn malformed_jsonl_lines_are_rejected_with_line_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.jsonl");
+        std::fs::write(
+            &path,
+            "{\"seq\":1,\"type\":\"system\",\"text\":\"ok\"}\nnot json\n",
+        )
+        .unwrap();
+        let err = read_jsonl_rows(&path).unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
+        let path = dir.path().join("y.jsonl");
+        std::fs::write(&path, "{\"type\":\"system\",\"text\":\"no seq\"}\n").unwrap();
+        let err = read_jsonl_rows(&path).unwrap_err();
+        assert!(err.to_string().contains("no integer seq"), "{err}");
+    }
+
+    #[test]
+    fn remigration_replaces_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        std::fs::write(
+            &path,
+            "{\"seq\":1,\"timestamp\":\"2026-12-11T10:00:00.000Z\",\"type\":\"system\",\"text\":\"v1\"}\n",
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        migrate_jsonl_file(&path, &store, "a").unwrap();
+        std::fs::write(
+            &path,
+            "{\"seq\":1,\"timestamp\":\"2026-12-11T10:00:00.000Z\",\"type\":\"system\",\"text\":\"v2\"}\n{\"seq\":2,\"timestamp\":\"2026-12-11T10:00:01.000Z\",\"type\":\"system\",\"text\":\"v2b\"}\n",
+        )
+        .unwrap();
+        migrate_jsonl_file(&path, &store, "a").unwrap();
+        let rows = store.read_rows("a").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["item"]["text"], "v2");
+    }
+}

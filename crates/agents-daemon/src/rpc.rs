@@ -1,0 +1,1515 @@
+//! Session-layer RPC dispatch: dotted-namespace requests over `AgentsCore`.
+//!
+//! This module owns no business logic — every operation delegates to
+//! `AgentsCore`. It only translates wire JSON into core calls and core
+//! results back into wire JSON, per `docs/rpc-namespacing.md`.
+//!
+//! Admission (issue #8, `docs/permissions.md`): a connection starts
+//! unauthenticated. Before admission the only accepted messages are
+//! `hello` (with `auth` of kind `password` / `localCredential` /
+//! `credential`) and `daemon.auth.pairing.redeem.request`; anything else
+//! closes the socket with code 4002, and the daemon sends no session
+//! data before admission. Auth failure closes 4401 (preceded by
+//! `hello.rejected` when the client can parse it), throttling closes
+//! 1013, and the server closes 4001 when hello does not arrive in time.
+//! Post-admission every RPC checks the session's effective permissions
+//! (principal grants attenuated by `hello.sessionPermissions`); denial
+//! is `rpc_error` code `permission_denied`.
+//!
+//! Permission mapping: `agent.list/logs/subscribe` need
+//! `workspace.read|hub.execute`; `agent.create/run/stop/archive` need
+//! `workspace.write|hub.execute`; `agent.delete` needs `workspace.write`;
+//! `agent.unsubscribe` needs none; `ping` and `server.info` need
+//! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
+//! `principal.list`, `principal.revoke` need `access.manage` (self-revoke
+//! of one's own credential excepted); `daemon.auth.password.set` needs
+//! both `daemon.manage` and `access.manage`.
+//!
+//! A request may also arrive wrapped as `{type:"session", message:{…}}`,
+//! the TS daemon's envelope; both shapes are accepted.
+
+use crate::auth::{
+    expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
+    DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE, PERM_DAEMON_MANAGE,
+    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
+};
+use crate::protocol::{
+    agent_json, rpc_error, rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage,
+    InboundMessage, ServerInfoAuth,
+};
+use agents_core::provider::AgentSessionConfig;
+use agents_core::AgentsCore;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
+use uuid::Uuid;
+
+/// WebSocket close codes used by the auth layer.
+pub mod close_code {
+    /// Hello did not arrive / admission did not complete in time.
+    pub const HELLO_TIMEOUT: u16 = 4001;
+    /// Invalid hello, or a non-hello message before admission.
+    pub const INVALID_HELLO: u16 = 4002;
+    /// Authentication failed / session evicted.
+    pub const AUTH_FAILED: u16 = 4401;
+    /// Verify queue full (try again later).
+    pub const THROTTLED: u16 = 1013;
+}
+
+/// One outbound unit for a connection's writer task.
+#[derive(Debug, Clone)]
+pub enum Outbound {
+    Text(String),
+    Close(u16, String),
+}
+
+pub type Out = mpsc::UnboundedSender<Outbound>;
+
+/// A live connection as seen by the registry (fan-out, eviction).
+#[derive(Clone)]
+pub struct ConnHandle {
+    pub tx: Out,
+    pub session: Arc<Mutex<SessionState>>,
+}
+
+pub type SessionRegistry = Arc<Mutex<HashMap<Uuid, ConnHandle>>>;
+
+/// Per-connection session state: hello identity, admission, subscriptions.
+#[derive(Debug, Default)]
+pub struct SessionState {
+    pub client_id: Option<String>,
+    pub client_type: Option<String>,
+    pub protocol_version: Option<u32>,
+    /// Subscribed agent ids; `None` means "all agents".
+    pub subscriptions: HashSet<Option<String>>,
+    pub conn_id: Option<Uuid>,
+    /// Admission completed (hello accepted, or auth disabled).
+    pub authenticated: bool,
+    pub principal_id: Option<String>,
+    pub credential_id: Option<String>,
+    /// `password` | `localCredential` | `credential`
+    pub auth_kind: Option<String>,
+    /// Effective grants: principal permissions ∩ sessionPermissions.
+    pub permissions: HashSet<String>,
+    /// Bearer token captured at upgrade (COMPAT, see server.rs); consumed
+    /// by a hello that carries no `auth` of its own. Never logged.
+    pub pending_bearer: Option<String>,
+    /// A close frame has been queued; the reader loop stops after the
+    /// current frame so a rejected/evicted client cannot keep trying
+    /// on the same socket. Cleared by a successful re-admission.
+    pub closed: bool,
+}
+
+impl SessionState {
+    pub fn is_subscribed(&self, agent_id: &str) -> bool {
+        self.subscriptions.contains(&None)
+            || self.subscriptions.contains(&Some(agent_id.to_string()))
+    }
+
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.permissions.contains(permission)
+    }
+
+    pub fn has_any_permission(&self, permissions: &[&str]) -> bool {
+        permissions.iter().any(|p| self.has_permission(p))
+    }
+
+    /// Fan-out eligibility: admitted, may read the workspace, subscribed.
+    /// Unauthenticated sockets receive nothing, for every event type.
+    pub fn may_receive_events(&self, agent_id: &str) -> bool {
+        self.authenticated
+            && self.has_any_permission(&[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE])
+            && self.is_subscribed(agent_id)
+    }
+
+    fn admit(&mut self, who: Authenticated, session_permissions: Option<Vec<String>>) {
+        let effective: HashSet<String> = match session_permissions {
+            // Attenuation: intersection only, widening is impossible.
+            Some(requested) => who
+                .permissions
+                .iter()
+                .filter(|p| requested.contains(p))
+                .cloned()
+                .collect(),
+            None => who.permissions.iter().cloned().collect(),
+        };
+        self.authenticated = true;
+        self.principal_id = who.principal_id;
+        self.credential_id = who.credential_id;
+        self.auth_kind = Some(who.kind.to_string());
+        self.permissions = effective;
+        self.pending_bearer = None;
+        self.closed = false;
+    }
+
+    fn evict(&mut self) {
+        self.closed = true;
+        self.authenticated = false;
+        self.permissions.clear();
+        self.subscriptions.clear();
+        self.pending_bearer = None;
+    }
+}
+
+/// Everything an RPC handler needs besides the core.
+#[derive(Clone)]
+pub struct RpcContext {
+    pub core: AgentsCore,
+    pub server_id: String,
+    pub hostname: String,
+    pub auth: Arc<AuthManager>,
+    /// Auth required by default (deliberate break from the TS daemon's
+    /// unprotected loopback default, per issue #8); disabling is an
+    /// explicit unsafe opt-in and loopback-only (see server.rs).
+    pub auth_required: bool,
+    pub registry: SessionRegistry,
+}
+
+fn send(out: &Out, value: Value) {
+    let _ = out.send(Outbound::Text(
+        serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()),
+    ));
+}
+
+fn close(out: &Out, code: u16, reason: &str) {
+    let _ = out.send(Outbound::Close(code, reason.to_string()));
+}
+
+/// Queue a close frame and mark the session closed (reader stops).
+async fn close_session(session: &Arc<Mutex<SessionState>>, out: &Out, code: u16, reason: &str) {
+    session.lock().await.closed = true;
+    close(out, code, reason);
+}
+
+fn req_str(body: &Value, field: &str) -> Option<String> {
+    body.get(field).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn req_bool(body: &Value, field: &str, default: bool) -> bool {
+    body.get(field).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn req_u64(body: &Value, field: &str, default: u64) -> u64 {
+    body.get(field).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+fn err(out: &Out, request_id: Option<&str>, code: &str, message: &str) {
+    send(out, rpc_error(request_id, code, message));
+}
+
+fn session_server_info(ctx: &RpcContext, session: &SessionState) -> Value {
+    let mut permissions: Vec<String> = session.permissions.iter().cloned().collect();
+    permissions.sort();
+    server_info_payload_with_auth(
+        &ctx.server_id,
+        &ctx.hostname,
+        &ServerInfoAuth {
+            password_configured: ctx.auth.password_configured(),
+            password_managed_by_env: ctx.auth.password_managed_by_env(),
+            local_credential_auth: session.auth_kind.as_deref() == Some("localCredential"),
+            permissions,
+            principal_id: session.principal_id.clone(),
+        },
+    )
+}
+
+async fn is_authenticated(session: &Arc<Mutex<SessionState>>) -> bool {
+    session.lock().await.authenticated
+}
+
+/// Permission gate. Sends `permission_denied` and returns false on denial.
+async fn require_any(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    any_of: &[&str],
+) -> bool {
+    let allowed = session.lock().await.has_any_permission(any_of);
+    if !allowed {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            &format!("requires one of: {}", any_of.join(", ")),
+        );
+    }
+    allowed
+}
+
+async fn require_all(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    all_of: &[&str],
+) -> bool {
+    let s = session.lock().await;
+    let allowed = all_of.iter().all(|p| s.has_permission(p));
+    drop(s);
+    if !allowed {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            &format!("requires all of: {}", all_of.join(", ")),
+        );
+    }
+    allowed
+}
+
+/// Close every live session matching `pred` (except `exclude`), clearing
+/// its authority first so frames already in flight are denied. Returns
+/// how many sessions were disconnected.
+async fn evict_sessions(
+    ctx: &RpcContext,
+    exclude: Option<Uuid>,
+    pred: impl Fn(&SessionState) -> bool,
+) -> usize {
+    let handles: Vec<(Uuid, ConnHandle)> = {
+        let registry = ctx.registry.lock().await;
+        registry
+            .iter()
+            .map(|(id, handle)| (*id, handle.clone()))
+            .collect()
+    };
+    let mut evicted = Vec::new();
+    for (id, handle) in handles {
+        if Some(id) == exclude {
+            continue;
+        }
+        let mut session = handle.session.lock().await;
+        if session.authenticated && pred(&session) {
+            session.evict();
+            drop(session);
+            close(&handle.tx, close_code::AUTH_FAILED, "session evicted");
+            evicted.push(id);
+        }
+    }
+    if !evicted.is_empty() {
+        let mut registry = ctx.registry.lock().await;
+        for id in &evicted {
+            registry.remove(id);
+        }
+    }
+    evicted.len()
+}
+
+/// Send a fresh `server_info` to every admitted session (per-session
+/// auth facts differ, so each payload is built from its own session).
+async fn broadcast_server_info(ctx: &RpcContext) {
+    let handles: Vec<ConnHandle> = {
+        let registry = ctx.registry.lock().await;
+        registry.values().cloned().collect()
+    };
+    for handle in handles {
+        let session = handle.session.lock().await;
+        if session.authenticated {
+            let payload = session_server_info(ctx, &session);
+            send(
+                &handle.tx,
+                session_wrap(json!({ "type": "status", "payload": payload })),
+            );
+        }
+    }
+}
+
+/// Handle one inbound text frame. Replies (if any) go to `out`.
+pub async fn handle_inbound(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    raw: &str,
+) {
+    let parsed: std::result::Result<InboundMessage, _> = serde_json::from_str(raw);
+    let msg = match parsed {
+        Ok(m) => m,
+        Err(e) => {
+            if is_authenticated(session).await {
+                err(
+                    out,
+                    None,
+                    "invalid_json",
+                    &format!("message is not valid JSON: {e}"),
+                );
+            } else {
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "invalid message before hello",
+                )
+                .await;
+            }
+            return;
+        }
+    };
+    dispatch(ctx, session, out, &msg).await;
+}
+
+async fn dispatch(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    msg: &InboundMessage,
+) {
+    let request_id = msg.request_id();
+    let body = &msg.rest;
+    match msg.msg_type.as_str() {
+        "hello" => handle_hello(ctx, session, out, body).await,
+        // Pairing redeem is the one RPC allowed before admission: the
+        // code is the secret. It does not admit the session; the client
+        // hellos next with the issued credential.
+        "daemon.auth.pairing.redeem.request" => {
+            handle_pairing_redeem(ctx, session, out, request_id.as_deref(), body).await
+        }
+        // TS session envelope: unwrap and dispatch the inner message.
+        "session" => match body.get("message") {
+            Some(inner) => match serde_json::from_value::<InboundMessage>(inner.clone()) {
+                Ok(inner_msg) => Box::pin(dispatch(ctx, session, out, &inner_msg)).await,
+                Err(_) => {
+                    if is_authenticated(session).await {
+                        err(
+                            out,
+                            request_id.as_deref(),
+                            "invalid_json",
+                            "session.message is malformed",
+                        );
+                    } else {
+                        close_session(
+                            session,
+                            out,
+                            close_code::INVALID_HELLO,
+                            "invalid message before hello",
+                        )
+                        .await;
+                    }
+                }
+            },
+            None => {
+                if !is_authenticated(session).await {
+                    close_session(
+                        session,
+                        out,
+                        close_code::INVALID_HELLO,
+                        "invalid message before hello",
+                    )
+                    .await;
+                }
+            }
+        },
+        other => {
+            // Pre-admission, anything else (ping included) closes 4002.
+            // Health exemption is HTTP-only; this daemon has no HTTP.
+            if !is_authenticated(session).await {
+                err(
+                    out,
+                    request_id.as_deref(),
+                    "unauthorized",
+                    "hello with valid auth is required before any other message",
+                );
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "message before hello",
+                )
+                .await;
+                return;
+            }
+            dispatch_admitted(ctx, session, out, other, request_id.as_deref(), body).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hello / admission
+// ---------------------------------------------------------------------------
+
+/// Admission kinds this daemon accepts right now, for `hello.rejected`.
+fn accepts(ctx: &RpcContext) -> Vec<&'static str> {
+    let mut accepts = Vec::new();
+    if ctx.auth.password_configured() {
+        accepts.push("password");
+    }
+    accepts.push("localCredential");
+    accepts.push("credential");
+    accepts
+}
+
+/// Refuse admission: `hello.rejected` first when the client can parse it,
+/// then close 4401. No session data is ever sent before admission.
+async fn reject_hello(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    hello: &HelloMessage,
+    reason: &str,
+) {
+    let evolvable = hello.has_capability("evolvable_hello_rejection");
+    let legacy = hello.has_capability("hello_rejection");
+    if evolvable {
+        send(
+            out,
+            json!({
+                "type": "hello.rejected",
+                "reason": reason,
+                "accepts": accepts(ctx),
+                "message": "authentication required",
+            }),
+        );
+    } else if legacy || hello.auth.is_some() {
+        // COMPAT(helloRejectionDowngrade): added in v0.1 (Rust daemon),
+        // remove after clients advertising only `hello_rejection` are
+        // gone. Those clients accept only the legacy reason/accepts
+        // vocabulary and no `message` field; a client that sent
+        // `hello.auth` without a capability gets the same downgraded
+        // frame (docs/protocol-compatibility.md).
+        let accepts = accepts(ctx);
+        let (reason, accepts): (&str, Vec<&str>) = if accepts.contains(&"password") {
+            ("password_required", vec!["password"])
+        } else {
+            ("incompatible_protocol", vec![])
+        };
+        send(
+            out,
+            json!({
+                "type": "hello.rejected",
+                "reason": reason,
+                "accepts": accepts,
+            }),
+        );
+    }
+    // Clients with neither capability nor hello.auth get only the close
+    // code, so their validator never sees an unknown envelope.
+    close_session(
+        session,
+        out,
+        close_code::AUTH_FAILED,
+        "authentication failed",
+    )
+    .await;
+}
+
+async fn admit_and_greet(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    who: Authenticated,
+    session_permissions: Option<Vec<String>>,
+) {
+    let payload = {
+        let mut s = session.lock().await;
+        s.admit(who, session_permissions);
+        session_server_info(ctx, &s)
+    };
+    send(
+        out,
+        session_wrap(json!({ "type": "status", "payload": payload })),
+    );
+}
+
+fn owner_identity(kind: &'static str) -> Authenticated {
+    Authenticated {
+        principal_id: None,
+        credential_id: None,
+        permissions: owner_permissions(),
+        kind,
+    }
+}
+
+/// Verify a password under the attempt limiter (bcrypt on a blocking
+/// thread). `Err(())` means throttled.
+async fn verify_password_limited(ctx: &RpcContext, candidate: String) -> Result<bool, ()> {
+    let _permit = ctx.auth.limiter.acquire().await?;
+    let auth = ctx.auth.clone();
+    let ok = tokio::task::spawn_blocking(move || auth.verify_password(&candidate))
+        .await
+        .unwrap_or(false);
+    if ok {
+        ctx.auth.limiter.record_success();
+    } else {
+        ctx.auth.limiter.record_failure();
+    }
+    Ok(ok)
+}
+
+async fn handle_hello(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    body: &Value,
+) {
+    let hello: HelloMessage = serde_json::from_value(body.clone()).unwrap_or_default();
+    // sessionPermissions must be valid permission strings; invalid ones
+    // reject the hello, they are never silently dropped.
+    let session_permissions = match &hello.session_permissions {
+        Some(perms) => match validate_permissions(perms) {
+            Ok(valid) => Some(valid),
+            Err(_) => {
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "invalid sessionPermissions",
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+    {
+        let mut s = session.lock().await;
+        s.client_id = hello.client_id.clone();
+        s.client_type = hello.client_type.clone();
+        s.protocol_version = hello.protocol_version;
+        if s.authenticated {
+            // Re-hello on an admitted session: fresh server_info.
+            let payload = session_server_info(ctx, &s);
+            drop(s);
+            send(
+                out,
+                session_wrap(json!({ "type": "status", "payload": payload })),
+            );
+            return;
+        }
+    }
+
+    if !ctx.auth_required {
+        // Unsafe opt-in, loopback-only (enforced at bind): admit as owner.
+        admit_and_greet(
+            ctx,
+            session,
+            out,
+            owner_identity("none"),
+            session_permissions,
+        )
+        .await;
+        return;
+    }
+
+    // Candidate: explicit hello.auth, else a bearer token captured at
+    // upgrade (COMPAT(bearerAuth) in server.rs).
+    let auth_value = match &hello.auth {
+        Some(value) => Some(value.clone()),
+        None => session
+            .lock()
+            .await
+            .pending_bearer
+            .clone()
+            .map(|token| json!({ "kind": "bearer", "token": token })),
+    };
+    let Some(auth_value) = auth_value else {
+        let reason = if ctx.auth.password_configured() {
+            "password_required"
+        } else {
+            "credential_required"
+        };
+        reject_hello(ctx, session, out, &hello, reason).await;
+        return;
+    };
+    let kind = auth_value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match kind {
+        "password" => {
+            let Some(password) = auth_value.get("password").and_then(|v| v.as_str()) else {
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "hello.auth.password is required",
+                )
+                .await;
+                return;
+            };
+            match verify_password_limited(ctx, password.to_string()).await {
+                Err(()) => {
+                    close_session(
+                        session,
+                        out,
+                        close_code::THROTTLED,
+                        "too many auth attempts",
+                    )
+                    .await
+                }
+                Ok(true) => {
+                    admit_and_greet(
+                        ctx,
+                        session,
+                        out,
+                        owner_identity("password"),
+                        session_permissions,
+                    )
+                    .await
+                }
+                Ok(false) => {
+                    let reason = if ctx.auth.password_configured() {
+                        "incorrect_password"
+                    } else {
+                        "invalid_credential"
+                    };
+                    reject_hello(ctx, session, out, &hello, reason).await;
+                }
+            }
+        }
+        "localCredential" => {
+            let Some(token) = auth_value.get("token").and_then(|v| v.as_str()) else {
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "hello.auth.token is required",
+                )
+                .await;
+                return;
+            };
+            if ctx.auth.authenticate_local(token) {
+                admit_and_greet(
+                    ctx,
+                    session,
+                    out,
+                    owner_identity("localCredential"),
+                    session_permissions,
+                )
+                .await;
+            } else {
+                reject_hello(ctx, session, out, &hello, "invalid_credential").await;
+            }
+        }
+        "credential" => {
+            let Some(token) = auth_value.get("token").and_then(|v| v.as_str()) else {
+                close_session(
+                    session,
+                    out,
+                    close_code::INVALID_HELLO,
+                    "hello.auth.token is required",
+                )
+                .await;
+                return;
+            };
+            match ctx.auth.authenticate_credential(token) {
+                Ok(who) => admit_and_greet(ctx, session, out, who, session_permissions).await,
+                Err(_) => reject_hello(ctx, session, out, &hello, "invalid_credential").await,
+            }
+        }
+        "bearer" => {
+            // COMPAT(bearerAuth): added in v0.1 (Rust daemon), remove
+            // after bearer-header clients migrate to hello.auth. The
+            // bearer value is tried as local credential, then credential
+            // token, then password.
+            let token = auth_value
+                .get("token")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if ctx.auth.authenticate_local(&token) {
+                admit_and_greet(
+                    ctx,
+                    session,
+                    out,
+                    owner_identity("localCredential"),
+                    session_permissions,
+                )
+                .await;
+            } else if let Ok(who) = ctx.auth.authenticate_credential(&token) {
+                admit_and_greet(ctx, session, out, who, session_permissions).await;
+            } else {
+                match verify_password_limited(ctx, token).await {
+                    Err(()) => {
+                        close_session(
+                            session,
+                            out,
+                            close_code::THROTTLED,
+                            "too many auth attempts",
+                        )
+                        .await
+                    }
+                    Ok(true) => {
+                        admit_and_greet(
+                            ctx,
+                            session,
+                            out,
+                            owner_identity("password"),
+                            session_permissions,
+                        )
+                        .await
+                    }
+                    Ok(false) => {
+                        reject_hello(ctx, session, out, &hello, "invalid_credential").await
+                    }
+                }
+            }
+        }
+        _ => {
+            close_session(
+                session,
+                out,
+                close_code::INVALID_HELLO,
+                "unknown hello.auth kind",
+            )
+            .await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// daemon.auth.* RPCs
+// ---------------------------------------------------------------------------
+
+async fn handle_pairing_redeem(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    let Some(code) = req_str(body, "code") else {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "daemon.auth.pairing.redeem requires 'code'",
+        );
+        return;
+    };
+    let _permit = match ctx.auth.limiter.acquire().await {
+        Ok(permit) => permit,
+        Err(()) => {
+            close_session(
+                session,
+                out,
+                close_code::THROTTLED,
+                "too many auth attempts",
+            )
+            .await;
+            return;
+        }
+    };
+    match ctx.auth.redeem_invitation(&code) {
+        Ok(redeemed) => {
+            ctx.auth.limiter.record_success();
+            // The token is returned exactly once; only its hash is stored.
+            // The session is not admitted yet — hello with the credential.
+            send(
+                out,
+                rpc_response(
+                    "daemon.auth.pairing.redeem",
+                    request_id,
+                    json!({
+                        "credential": {
+                            "token": redeemed.token,
+                            "credentialId": redeemed.credential_id,
+                            "principalId": redeemed.principal_id,
+                            "permissions": redeemed.permissions,
+                        },
+                        "principalId": redeemed.principal_id,
+                        "credentialId": redeemed.credential_id,
+                        "permissions": redeemed.permissions,
+                    }),
+                ),
+            );
+        }
+        Err(e) => {
+            ctx.auth.limiter.record_failure();
+            err(out, request_id, e.code(), &e.to_string());
+        }
+    }
+}
+
+async fn handle_pairing_create(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
+        return;
+    }
+    let requested: Option<Vec<String>> = if let Some(preset) = req_str(body, "preset") {
+        match expand_preset(&preset) {
+            Some(perms) => Some(perms),
+            None => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "preset must be owner, operator, or viewer",
+                );
+                return;
+            }
+        }
+    } else if let Some(value) = body.get("permissions") {
+        let Some(items) = value.as_array() else {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                "permissions must be an array of permission strings",
+            );
+            return;
+        };
+        let mut perms = Vec::new();
+        for item in items {
+            match item.as_str() {
+                Some(p) => perms.push(p.to_string()),
+                None => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_permission",
+                        "invalid daemon permission",
+                    );
+                    return;
+                }
+            }
+        }
+        Some(perms)
+    } else {
+        None
+    };
+    let ttl_secs = body
+        .get("ttlSecs")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_INVITATION_TTL_SECS);
+    if !(1..=MAX_INVITATION_TTL_SECS).contains(&ttl_secs) {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "ttlSecs must be between 1 and 3600",
+        );
+        return;
+    }
+    let issuer: Vec<String> = session.lock().await.permissions.iter().cloned().collect();
+    match ctx
+        .auth
+        .create_invitation(&issuer, requested, ttl_secs, req_str(body, "label"))
+    {
+        Ok(created) => send(
+            out,
+            rpc_response(
+                "daemon.auth.pairing.create",
+                request_id,
+                json!({
+                    // Shown once to the issuer; only its hash is stored.
+                    "code": created.code,
+                    "invitationId": created.invitation_id,
+                    "permissions": created.permissions,
+                    "expiresAt": created.expires_at,
+                }),
+            ),
+        ),
+        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+    }
+}
+
+async fn handle_credential_revoke(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    let Some(credential_id) = req_str(body, "credentialId") else {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "daemon.auth.credential.revoke requires 'credentialId'",
+        );
+        return;
+    };
+    // Self-revoke of one's own credential needs no access.manage.
+    let is_self = session.lock().await.credential_id.as_deref() == Some(credential_id.as_str());
+    if !is_self && !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
+        return;
+    }
+    match ctx.auth.revoke_credential(&credential_id) {
+        Ok(revoked) => {
+            // Response first, then evict live sessions on the credential
+            // (including the caller on self-revoke; the writer is FIFO).
+            send(
+                out,
+                rpc_response(
+                    "daemon.auth.credential.revoke",
+                    request_id,
+                    json!({ "revoked": revoked, "credentialId": credential_id }),
+                ),
+            );
+            if revoked {
+                evict_sessions(ctx, None, |s| {
+                    s.credential_id.as_deref() == Some(credential_id.as_str())
+                })
+                .await;
+            }
+        }
+        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+    }
+}
+
+async fn handle_principal_revoke(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
+        return;
+    }
+    let Some(principal_id) = req_str(body, "principalId") else {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "daemon.auth.principal.revoke requires 'principalId'",
+        );
+        return;
+    };
+    match ctx.auth.revoke_principal(&principal_id) {
+        Ok(revoked) => {
+            send(
+                out,
+                rpc_response(
+                    "daemon.auth.principal.revoke",
+                    request_id,
+                    json!({ "revoked": revoked, "principalId": principal_id }),
+                ),
+            );
+            if revoked {
+                evict_sessions(ctx, None, |s| {
+                    s.principal_id.as_deref() == Some(principal_id.as_str())
+                })
+                .await;
+            }
+        }
+        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+    }
+}
+
+async fn handle_principal_list(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+) {
+    if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
+        return;
+    }
+    match ctx.auth.list_principals() {
+        Ok(principals) => send(
+            out,
+            rpc_response(
+                "daemon.auth.principal.list",
+                request_id,
+                json!({ "principals": principals }),
+            ),
+        ),
+        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+    }
+}
+
+/// TS-compat `daemon.auth.password.set.request`:
+/// `{password: string|null, currentPassword?}` ->
+/// payload `{requestId, passwordConfigured, disconnectedSessionCount}`.
+async fn handle_password_set(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    if !require_all(
+        session,
+        out,
+        request_id,
+        &[PERM_DAEMON_MANAGE, PERM_ACCESS_MANAGE],
+    )
+    .await
+    {
+        return;
+    }
+    let Some(password_value) = body.get("password") else {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "daemon.auth.password.set requires 'password' (string or null)",
+        );
+        return;
+    };
+    let new_password: Option<String> = match password_value {
+        Value::Null => None,
+        Value::String(p) => Some(p.clone()),
+        _ => {
+            err(
+                out,
+                request_id,
+                "invalid_password",
+                "password must be a string or null",
+            );
+            return;
+        }
+    };
+    if ctx.auth.password_managed_by_env() {
+        err(
+            out,
+            request_id,
+            "managed_by_env",
+            "password is managed by environment and cannot be changed here",
+        );
+        return;
+    }
+    if let Some(p) = &new_password {
+        if p.is_empty() || p.len() > crate::auth::MAX_PASSWORD_BYTES {
+            err(
+                out,
+                request_id,
+                "invalid_password",
+                "password must be non-empty and at most 72 UTF-8 bytes",
+            );
+            return;
+        }
+    }
+    // Changing/removing an existing stored password requires proving the
+    // current one — except from a local-credential session, which already
+    // proved same-user filesystem access to the daemon home.
+    let (auth_kind, conn_id) = {
+        let s = session.lock().await;
+        (s.auth_kind.clone(), s.conn_id)
+    };
+    if ctx.auth.password_configured() && auth_kind.as_deref() != Some("localCredential") {
+        let Some(current) = req_str(body, "currentPassword") else {
+            err(
+                out,
+                request_id,
+                "current_password_required",
+                "currentPassword is required to change the daemon password",
+            );
+            return;
+        };
+        match verify_password_limited(ctx, current).await {
+            Err(()) => {
+                err(out, request_id, "throttled", "too many auth attempts");
+                return;
+            }
+            Ok(false) => {
+                err(out, request_id, "incorrect_password", "incorrect password");
+                return;
+            }
+            Ok(true) => {}
+        }
+    }
+    let hash = match &new_password {
+        Some(p) => {
+            let p = p.clone();
+            match tokio::task::spawn_blocking(move || AuthManager::hash_password(&p)).await {
+                Ok(Ok(hash)) => Some(hash),
+                Ok(Err(e)) => {
+                    err(out, request_id, e.code(), &e.to_string());
+                    return;
+                }
+                Err(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "auth_store_error",
+                        "password hashing failed",
+                    );
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+    if let Err(e) = ctx.auth.set_password_hash(hash) {
+        err(out, request_id, e.code(), &e.to_string());
+        return;
+    }
+    let disconnected = if new_password.is_some() {
+        // Set/change evicts every other session; they must re-admit.
+        evict_sessions(ctx, conn_id, |_| true).await
+    } else {
+        // Removal keeps sessions and broadcasts fresh server_info.
+        broadcast_server_info(ctx).await;
+        0
+    };
+    send(
+        out,
+        rpc_response(
+            "daemon.auth.password.set",
+            request_id,
+            json!({
+                "passwordConfigured": new_password.is_some(),
+                "disconnectedSessionCount": disconnected,
+            }),
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Admitted-session RPCs
+// ---------------------------------------------------------------------------
+
+async fn dispatch_admitted(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    msg_type: &str,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    match msg_type {
+        "ping" => {
+            if require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                send(out, json!({ "type": "pong" }));
+            }
+        }
+        "pong" => {}
+        "daemon.auth.pairing.create.request" => {
+            handle_pairing_create(ctx, session, out, request_id, body).await
+        }
+        "daemon.auth.credential.revoke.request" => {
+            handle_credential_revoke(ctx, session, out, request_id, body).await
+        }
+        "daemon.auth.principal.list.request" => {
+            handle_principal_list(ctx, session, out, request_id).await
+        }
+        "daemon.auth.principal.revoke.request" => {
+            handle_principal_revoke(ctx, session, out, request_id, body).await
+        }
+        "daemon.auth.password.set.request" => {
+            handle_password_set(ctx, session, out, request_id, body).await
+        }
+        "agent.list.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let include_archived = req_bool(body, "includeArchived", false);
+            let include_background = req_bool(body, "includeBackground", false);
+            let agents: Vec<Value> = ctx
+                .core
+                .list_snapshots(include_archived, include_background)
+                .iter()
+                .map(agent_json)
+                .collect();
+            send(
+                out,
+                rpc_response("agent.list", request_id, json!({ "agents": agents })),
+            );
+        }
+        "agent.create.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(provider) = req_str(body, "provider") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.create requires 'provider'",
+                );
+                return;
+            };
+            let Some(cwd) = req_str(body, "cwd") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.create requires 'cwd'",
+                );
+                return;
+            };
+            let config = AgentSessionConfig {
+                provider: provider.into(),
+                cwd,
+                title: req_str(body, "title"),
+                mode_id: req_str(body, "modeId"),
+                model: req_str(body, "model"),
+                ..Default::default()
+            };
+            match ctx.core.agents().create(config).await {
+                Ok(record) => {
+                    let agent_id = record.id.clone();
+                    if let Some(prompt) = req_str(body, "prompt") {
+                        let core = ctx.core.clone();
+                        let run_id = agent_id.clone();
+                        tokio::spawn(async move {
+                            let _ = core.run_agent(&run_id, &prompt).await;
+                        });
+                    }
+                    let snapshot = ctx.core.snapshot(&agent_id);
+                    let payload = match snapshot {
+                        Some(s) => json!({ "agent": agent_json(&s) }),
+                        None => json!({ "agentId": agent_id }),
+                    };
+                    send(out, rpc_response("agent.create", request_id, payload));
+                }
+                Err(e) => err(out, request_id, "agent_create_failed", &e.to_string()),
+            }
+        }
+        "agent.run.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.run requires 'agentId'",
+                );
+                return;
+            };
+            let Some(prompt) = req_str(body, "prompt") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.run requires 'prompt'",
+                );
+                return;
+            };
+            // The response is sent when the turn settles; stream events
+            // reach subscribers through the core event bus meanwhile.
+            // Running in a spawned task keeps this connection responsive
+            // to pings and other RPCs during a long turn.
+            let core = ctx.core.clone();
+            let out = out.clone();
+            let request_id = request_id.map(str::to_string);
+            tokio::spawn(async move {
+                match core.run_agent(&agent_id, &prompt).await {
+                    Ok(result) => send(
+                        &out,
+                        rpc_response(
+                            "agent.run",
+                            request_id.as_deref(),
+                            json!({
+                                "agentId": agent_id,
+                                "finalText": result.final_text,
+                                "canceled": result.canceled,
+                                "timelineCount": result.timeline.len(),
+                            }),
+                        ),
+                    ),
+                    Err(e) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_run_failed",
+                        &e.to_string(),
+                    ),
+                }
+            });
+        }
+        "agent.logs.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.logs requires 'agentId'",
+                );
+                return;
+            };
+            let after_seq = req_u64(body, "afterSeq", 0);
+            let limit = req_u64(body, "limit", 200).min(1000) as usize;
+            if ctx.core.snapshot(&agent_id).is_none() {
+                err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{agent_id}'"),
+                );
+                return;
+            }
+            let items = ctx.core.fetch_timeline(&agent_id, after_seq, limit).await;
+            send(
+                out,
+                rpc_response(
+                    "agent.logs",
+                    request_id,
+                    json!({ "agentId": agent_id, "items": items }),
+                ),
+            );
+        }
+        "agent.stop.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.stop requires 'agentId'",
+                );
+                return;
+            };
+            match ctx.core.interrupt_agent(&agent_id).await {
+                Ok(interrupted) => send(
+                    out,
+                    rpc_response(
+                        "agent.stop",
+                        request_id,
+                        json!({ "agentId": agent_id, "interrupted": interrupted }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "agent_stop_failed", &e.to_string()),
+            }
+        }
+        "agent.archive.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.archive requires 'agentId'",
+                );
+                return;
+            };
+            match ctx.core.archive_agent(&agent_id).await {
+                Ok(record) => {
+                    let snapshot = ctx.core.snapshot(&agent_id);
+                    let payload = match snapshot {
+                        Some(s) => json!({ "agent": agent_json(&s) }),
+                        None => json!({ "agentId": record.id }),
+                    };
+                    send(out, rpc_response("agent.archive", request_id, payload));
+                }
+                Err(e) => err(out, request_id, "agent_archive_failed", &e.to_string()),
+            }
+        }
+        "agent.delete.request" => {
+            // workspace.write only — hub.execute does not delete.
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.delete requires 'agentId'",
+                );
+                return;
+            };
+            match ctx.core.delete_agent(&agent_id).await {
+                Ok(record) => send(
+                    out,
+                    rpc_response("agent.delete", request_id, json!({ "agentId": record.id })),
+                ),
+                Err(e) => err(out, request_id, "agent_delete_failed", &e.to_string()),
+            }
+        }
+        "agent.subscribe.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let agent_id = req_str(body, "agentId");
+            {
+                let mut s = session.lock().await;
+                s.subscriptions.insert(agent_id.clone());
+            }
+            send(
+                out,
+                rpc_response(
+                    "agent.subscribe",
+                    request_id,
+                    json!({ "agentId": agent_id, "subscribed": true }),
+                ),
+            );
+        }
+        "agent.unsubscribe.request" => {
+            // No permission required beyond admission.
+            let agent_id = req_str(body, "agentId");
+            {
+                let mut s = session.lock().await;
+                s.subscriptions.remove(&agent_id);
+            }
+            send(
+                out,
+                rpc_response(
+                    "agent.unsubscribe",
+                    request_id,
+                    json!({ "agentId": agent_id, "subscribed": false }),
+                ),
+            );
+        }
+        "server.info.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let payload = {
+                let s = session.lock().await;
+                session_server_info(ctx, &s)
+            };
+            send(out, rpc_response("server.info", request_id, payload));
+        }
+        other => {
+            err(
+                out,
+                request_id,
+                "unknown_rpc",
+                &format!("unknown message type '{other}'"),
+            );
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "agents-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin headless CLI for agents-core: run / ls / logs / stop / create / wait / archive / provider ls"
+
+[[bin]]
+name = "agents"
+path = "src/main.rs"
+
+[dependencies]
+agents-core.workspace = true
+agents-daemon.workspace = true
+agents-providers.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
