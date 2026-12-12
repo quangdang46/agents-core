@@ -4,7 +4,7 @@
 //! class tag explicitly (`branch_already_checked_out`,
 //! `missing_checkout_target`, `unknown_branch`, or `None` for a plain
 //! `Error`/`unknown` value, whose message comes from
-//! `crate::js_text::js_value_to_string`).
+//! `agents_kernel_js::js_text::js_value_to_string`).
 
 use serde_json::{json, Value};
 

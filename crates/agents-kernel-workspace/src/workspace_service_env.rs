@@ -28,7 +28,7 @@ fn is_loopback_listen_host(host: Option<&str>) -> bool {
     let Some(host) = host.filter(|h| !h.is_empty()) else {
         return true;
     };
-    let normalized: String = crate::js_text::js_trim(host)
+    let normalized: String = agents_kernel_js::js_text::js_trim(host)
         .chars()
         .flat_map(|c| c.to_lowercase())
         .collect();
