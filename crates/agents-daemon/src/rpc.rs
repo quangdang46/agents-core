@@ -149,6 +149,16 @@ impl SessionState {
             && self.is_subscribed(agent_id)
     }
 
+    /// Workspace-scoped events (observed git status) go only to
+    /// authenticated `workspace.read|hub.execute` sessions subscribed
+    /// to all agents; a per-agent subscription does not widen into
+    /// workspace fan-out.
+    pub fn may_receive_workspace_events(&self) -> bool {
+        self.authenticated
+            && self.has_any_permission(&[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE])
+            && self.subscriptions.contains(&None)
+    }
+
     fn admit(&mut self, who: Authenticated, session_permissions: Option<Vec<String>>) {
         let effective: HashSet<String> = match session_permissions {
             // Attenuation: intersection only, widening is impossible.

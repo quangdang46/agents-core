@@ -152,6 +152,8 @@ pub struct ServerFeatures {
     /// `workspace.git.status.request` read-only git snapshot RPC.
     #[serde(default)]
     pub workspace_git_status: bool,
+    #[serde(default)]
+    pub workspace_file_observation: bool,
 }
 
 impl Default for ServerFeatures {
@@ -173,6 +175,7 @@ impl Default for ServerFeatures {
             connected_hosts: true,
             host_multiplexing: true,
             workspace_git_status: true,
+            workspace_file_observation: true,
         }
     }
 }

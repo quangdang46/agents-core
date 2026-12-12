@@ -1,14 +1,27 @@
 # File observation
 
-> **Status: observer not ported yet.** This document is the design
-> contract for the follow-up port. No file watcher runs in the Rust
-> core today. The WorkspaceGit status consumer has landed:
+> **Status: Linux observer slice landed; full contract not ported.**
 > `agents-core::workspace_git` reads one read-only git snapshot,
 > shared by the daemon `workspace.git.status.request` RPC
 > (`workspace.read`, feature `workspaceGitStatus`, forwardable over
 > host links) and the MCP `workspace_status` tool (local and
-> `serverId`-routed). The observer slice refreshes through that
-> snapshot; it does not shell out itself.
+> `serverId`-routed). `agents-core::file_observer` watches each
+> active workspace: Linux inotify over directories only (git
+> object/log/hook trees pruned, git-metadata paths filtered through
+> the kernel classifier so lock files stay silent), trailing
+> debounce, publish `workspace.git.status.update` only when the
+> snapshot changed, baseline not published, unsubscribe an awaited
+> barrier on archive/stop (safe after root removal). Watch failure,
+> the watch cap, non-git roots, and non-Linux platforms degrade to
+> bounded polling (5s doubling to 60s while unchanged). Feature
+> `workspaceFileObservation`.
+>
+> Still deferred from this contract: macOS/Windows native
+> inventory, `updateIgnore` barriers and git-ignore exclusion
+> refresh, the git-directory canary, health metrics, the
+> setup-timeout recovery ladder, and the 250k-entry inventory cap
+> (the Linux slice caps watches instead). Do not claim the full
+> contract ported until those land.
 
 Recursive filesystem observation goes through one observer service in the core. Create one observer service at the owning service boundary, subscribe roots through it, and close it during owner shutdown. Keep platform watchers, directory discovery, exclusion reconciliation, event batching, failure cleanup, diagnostics, and teardown inside the module. A consumer supplies a root and excluded subtrees; it must not branch on the platform or manage child watchers.
 

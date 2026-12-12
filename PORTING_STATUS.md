@@ -400,8 +400,16 @@ excluded so contract diffs stay stable. WorkspaceGit status landed as the file-o
 by daemon `workspace.git.status.request` (`workspace.read`, feature
 `workspaceGitStatus`, host-link forwardable) and MCP
 `workspace_status` (local shape unchanged, `serverId` routing
-added); the observer itself (`docs/file-observation.md`) is the
-next slice and refreshes through that snapshot. Interactive
+added). The Linux observer slice followed: inotify over
+directories only with kernel git-metadata filtering, trailing
+debounce, changed-snapshot-only `workspace.git.status.update`
+fan-out gated on authenticated `workspace.read|hub.execute`
+subscribed-all sessions, awaited unsubscribe barrier on
+archive/stop, bounded polling degradation (watch failure/cap,
+non-git, non-Linux), feature `workspaceFileObservation`.
+Deferred from `docs/file-observation.md`: macOS/Windows native
+inventory, `updateIgnore`, canary, health metrics, setup-timeout
+ladder, 250k inventory cap. Interactive
 providers (#1) are not registry defaults until proven against
 authenticated real CLIs. Terminal/PTY and browser-tab tools are
 deliberately not ported (UI concern).
