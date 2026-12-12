@@ -4,6 +4,9 @@
 //! identity, and the forge cloud-host helpers. The forge `cloudHosts`
 //! table is copied from `packages/protocol/src/forge-manifest.ts`
 //! (`forgejo` has none); keep the two in sync when a forge gains hosts.
+//! This remote-parsing view differs from the manifest/trust-gate
+//! table in `agents-core::forge` on purpose (ssh.github.com,
+//! gitea/codeberg split); do not merge them.
 //!
 //! Parity notes (no `url` crate — the WHATWG parser is hand-rolled):
 //! - The TS scp branch mirrors `/^[^@]+@([^:]+):(.+)$/u`: user part up to
