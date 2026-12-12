@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 agents-core.workspace = true
 agents-daemon.workspace = true
+agents-plugins.workspace = true
 agents-providers.workspace = true
 clap.workspace = true
 serde.workspace = true

@@ -59,7 +59,7 @@ gate below).
 | `orchestrator.rs` | `PaseoCore` facade (`packages/core/src/index.ts`) + `AgentManager` semantics: create/run/stop/resume/archive/detach/delete, queue dispatch, finish-notify parent, restart-recovery repair, rewind (timeline retire) | ported |
 | `store.rs` | SQLite opening + JSONL migration wiring (see `agents-store`) + the orchestrator's SQLite write path (issue #7) | ported (phase 2; write path swapped in issue #7) |
 | `skills.rs` | skill selection + managed-files manifest (`server/orchestration-skills/`) | ported (selection + manifest + sync engine ported (issue #14)) |
-| `plugins.rs` | plugin manifest validation + plugin-process RPC boundary types (`server/plugins/`) | ported (boundary types; runtime is a follow-up) |
+| `plugins.rs` | plugin manifest validation + legacy boundary types (`server/plugins/`) | ported; runtime is `crates/agents-plugins` (issue #2, decision B) |
 | `forge.rs` | forge registry, forge-id parsing, host normalization (`services/`) | ported (registry; clients are a follow-up) |
 
 ### `crates/agents-providers` — provider adapters
@@ -217,8 +217,7 @@ files + 2,651 legacy-TS-tree files (phase 2); full inventory in
   UI serving, file-download HTTP route. Wire schemas stay parseable.
 
 Kept as reference (see `CLEANUP.md` "kept, uncertain" resolutions):
-server-only plugin examples (32 files — the only executable spec of the
-server plugin API besides `docs/plugins.md`), `skills/` content is
+`skills/` content is
 preserved in git history at `7fae83ff1` as seed data for the skill-sync
 port, `CHANGELOG.zh-CN.md` as history.
 
@@ -228,12 +227,19 @@ port, `CHANGELOG.zh-CN.md` as history.
 | ---- | ------------------ |
 | Relay / connected hosts / hub / tunnels | Optional transports, gated (issue #2). `deploy-relay.yml` and `docker.yml` were deleted with the TS tree; relay deploy is a follow-up, not a silent drop; the Rust Docker image landed in issue #16 (Dockerfile + CI build, auth fail-closed) |
 | Forge clients (GitHub/GitLab/Gitea) | `github-service.ts` alone is 4,647 lines shelling out to `gh`; same shape for the others. Registry (`forge.rs`) + GitHub read-only slice (`forge_github.rs`, issue #18) ported; remaining clients/writes are follow-ups |
-| Plugin runtime | Compiler, supervisor, session sockets, daemon transport need the daemon's process supervision (issue #2). Boundary types are ported (`plugins.rs`) |
+| Plugin contributions | Runtime landed (issue #2, decision B: any-language stdio JSON-RPC, `crates/agents-plugins`). Provider/tunnel/worktree/usage contributions, registry/Git install, settings storage, notification dispatcher remain follow-ups on that protocol |
 | Skills sync transaction/controller | sync engine (#14) + operations/paths (#22) ported; controller/transaction + daemon wiring is the next unit |
 | Interactive provider gaps | Codex background terminals / subagent tracking / history import / rewind; OpenCode permission replies / `session/compact` / server sharing; Pi resume (transcript import); Muse approvals / usage / subagents; Antigravity quirk (agy 1.5.13–1.5.19 frames executor failure as assistant text) is documented, not normalized. New interactive clients are deliberately NOT in `builtin_registry` until proven against the real CLIs |
 | Terminal engine / PTY worker | NOT ported, by verdict: it exists to give the UI interactive shells; agents run over pipes, never a PTY; optional even in the TS daemon |
 
 ## Behaviour deltas vs the TS daemon (known, intentional)
+
+- **Plugin API break (issue #2, decision B):** plugins are any-language
+  processes speaking newline-delimited JSON-RPC 2.0 over stdio
+  (`docs/plugins.md`). The TypeScript plugin SDK, esbuild bundling, and
+  `index.server.ts` entry points are not supported; TS plugins must be
+  rewritten as standalone processes. Manifest id and directory-source
+  config carry over.
 
 - Timeline storage is SQLite (`paseo.db`) for new homes, JSONL-imported
   for existing homes; row shape and sequence semantics are identical to

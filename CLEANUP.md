@@ -199,7 +199,7 @@ now covers the kernel contract tests too.
 
 | Path | Files | Decision |
 | --- | --- | --- |
-| Server-only plugin examples (`agent-configuration`, `agent-tools`, `lifecycle-actions`, `lifecycle-logger`, `provider-acp-transformer`, `tunnel-provider`, `worktree-placement`, `worktrunk`) | 32 | KEPT as reference — the only executable spec of the server plugin API besides `docs/plugins.md`; the Rust plugin system (issue #3) ports their semantics to a new RPC boundary |
+| Server-only plugin examples (`agent-configuration`, `agent-tools`, `lifecycle-actions`, `lifecycle-logger`, `provider-acp-transformer`, `tunnel-provider`, `worktree-placement`, `worktrunk`) | 32 | KEPT as reference in phase 2; DELETED in the plugin-runtime PR (issue #2) once decision B made the TypeScript plugin API deliberately incompatible — replaced by `plugin-examples/echo-python` |
 | `CHANGELOG.zh-CN.md` | 1 | KEPT as history alongside `CHANGELOG.md` |
 | `docs/product.md` | 1 | KEPT, opening rewritten for the headless core |
 | `docs/testing.md` | 1 | KEPT; rewritten for `cargo test` in phase 3 |

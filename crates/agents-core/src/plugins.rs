@@ -7,13 +7,11 @@
 //! `PluginProcessMessage`, the discriminated unions the daemon and a
 //! plugin child process exchange).
 //!
-//! What is ported is the boundary, not the runtime: no plugin compiler
-//! (esbuild), no child-process supervisor, no settings store. The daemon
-//! half that spawns and supervises plugin processes
-//! (`server/plugins/index.ts`, `plugin-process.ts`, `runtime.ts`,
-//! `session-socket.ts`, `daemon-transport.ts`) belongs with the Rust
-//! daemon milestone (issue #2) — it needs the daemon's transport and
-//! lifecycle, and porting the wire types first keeps that work honest.
+//! The any-language process runtime lives in `crates/agents-plugins`
+//! (issue #2, decision B): a plugin is any executable speaking
+//! newline-delimited JSON-RPC 2.0 over stdio. The old TypeScript plugin
+//! API is deliberately not compatible. This module keeps manifest
+//! validation plus the legacy boundary types for reference.
 //!
 //! Validation mirrors the TS zod schemas exactly, including the strict
 //! shapes (unknown keys rejected where TS uses `.strict()`) and the
@@ -102,7 +100,31 @@ pub struct PluginManifest {
     pub requirements: Option<PluginRequirements>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Vec<Vec<String>>>,
+    /// Any-language runtime command argv, spawned directly (no shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Daemon permissions this plugin requests; granted permissions are
+    /// the intersection with the operator's config entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    /// Extra environment for the plugin process. Secret-bearing keys are
+    /// rejected by validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
 }
+
+/// Daemon permission names a plugin may request (docs/permissions.md).
+pub const KNOWN_PLUGIN_PERMISSIONS: &[&str] = &[
+    "daemon.read",
+    "daemon.manage",
+    "tunnel.manage",
+    "access.manage",
+    "workspace.read",
+    "workspace.write",
+    "workspace.manage",
+    "automation.manage",
+    "hub.execute",
+];
 
 fn trimmed_non_empty(value: &Value) -> Option<String> {
     let text = value.as_str()?;
@@ -138,6 +160,9 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         media: None,
         requirements: None,
         build: None,
+        command: None,
+        permissions: None,
+        env: None,
     };
 
     for field in ["name", "description"] {
@@ -222,6 +247,65 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         manifest.build = Some(out);
     }
 
+    if let Some(command) = obj.get("command") {
+        let argv = command
+            .as_array()
+            .ok_or_else(|| "plugin manifest: 'command' must be an array of strings".to_string())?;
+        if argv.is_empty() {
+            return Err("plugin manifest: 'command' must not be empty".to_string());
+        }
+        let mut parsed = Vec::new();
+        for part in argv {
+            let text = part
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| {
+                    "plugin manifest: 'command' entries must be non-blank strings".to_string()
+                })?;
+            parsed.push(text.to_string());
+        }
+        manifest.command = Some(parsed);
+    }
+    if let Some(permissions) = obj.get("permissions") {
+        let list = permissions.as_array().ok_or_else(|| {
+            "plugin manifest: 'permissions' must be an array of strings".to_string()
+        })?;
+        let mut parsed = Vec::new();
+        for part in list {
+            let text = part.as_str().ok_or_else(|| {
+                "plugin manifest: 'permissions' entries must be strings".to_string()
+            })?;
+            if !KNOWN_PLUGIN_PERMISSIONS.contains(&text) {
+                return Err(format!("plugin manifest: unknown permission '{text}'"));
+            }
+            if !parsed.contains(&text.to_string()) {
+                parsed.push(text.to_string());
+            }
+        }
+        manifest.permissions = Some(parsed);
+    }
+    if let Some(env) = obj.get("env") {
+        let map = env
+            .as_object()
+            .ok_or_else(|| "plugin manifest: 'env' must be an object of strings".to_string())?;
+        let mut parsed = std::collections::BTreeMap::new();
+        for (key, value) in map {
+            let upper = key.to_ascii_uppercase();
+            if ["PASSWORD", "TOKEN", "SECRET", "CREDENTIAL"]
+                .iter()
+                .any(|needle| upper.contains(needle))
+            {
+                return Err(format!(
+                    "plugin manifest: env key '{key}' looks secret-bearing and is not allowed"
+                ));
+            }
+            let text = value
+                .as_str()
+                .ok_or_else(|| "plugin manifest: 'env' values must be strings".to_string())?;
+            parsed.insert(key.clone(), text.to_string());
+        }
+        manifest.env = Some(parsed);
+    }
     Ok(manifest)
 }
 
@@ -891,6 +975,31 @@ mod tests {
             serde_json::from_str::<PluginProcessMessage>(&raw).unwrap(),
             tunnel
         );
+    }
+
+    #[test]
+    fn manifest_command_permissions_env_validation() {
+        let ok = parse_plugin_manifest(
+            r#"{"id":"echo","command":["python3","plugin.py"],"permissions":["workspace.read","workspace.read"],"env":{"MODE":"fast"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.command.as_deref(),
+            Some(&["python3".to_string(), "plugin.py".to_string()][..])
+        );
+        assert_eq!(
+            ok.permissions.as_deref(),
+            Some(&["workspace.read".to_string()][..])
+        );
+        for raw in [
+            r#"{"id":"echo","command":[]}"#,
+            r#"{"id":"echo","command":[""]}"#,
+            r#"{"id":"echo","command":"python3 plugin.py"}"#,
+            r#"{"id":"echo","permissions":["root.all"]}"#,
+            r#"{"id":"echo","env":{"API_TOKEN":"x"}}"#,
+        ] {
+            assert!(parse_plugin_manifest(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

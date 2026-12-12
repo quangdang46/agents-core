@@ -962,3 +962,118 @@ async fn unsafe_disable_auth_admits_owner_on_loopback() {
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
+
+#[tokio::test]
+async fn plugin_runtime_rpc_list_call_and_permission_gate() {
+    // Any-language plugin: Python stdlib echo, configured in config.json.
+    let home = tempfile::tempdir().expect("temp home");
+    let plugin_dir = home.path().join("echo-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("paseo-plugin.json"),
+        json!({
+            "id": "echo-plugin",
+            "command": ["python3", "plugin.py"],
+            "permissions": ["workspace.read"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "shutdown":
+        break
+    if msg.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]}],"hooks":[]}})
+    elif msg.get("method") == "plugin.tool.call":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "echo-plugin": {
+                    "source": "directory",
+                    "path": plugin_dir.display().to_string(),
+                    "enabled": true,
+                    "permissions": ["workspace.read"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+
+    let mut owner = Client::connect(&url).await;
+    let info = hello_local(&mut owner, &home).await;
+    assert_eq!(info["features"]["pluginRuntime"], true);
+    owner
+        .send(json!({ "type": "plugin.list.request", "requestId": "p1" }))
+        .await;
+    let list = owner.next_of_type("plugin.list.response").await;
+    assert_eq!(list["payload"]["plugins"][0]["id"], "echo-plugin");
+    assert_eq!(list["payload"]["plugins"][0]["status"], "running");
+    owner
+        .send(json!({
+            "type": "plugin.tool.call.request",
+            "requestId": "p2",
+            "pluginId": "echo-plugin",
+            "tool": "echo",
+            "arguments": { "hello": "world" }
+        }))
+        .await;
+    let called = owner.next_of_type("plugin.tool.call.response").await;
+    assert_eq!(called["payload"]["result"]["echo"]["hello"], "world");
+
+    // Viewer (daemon.read + workspace.read) may list but not call:
+    // tool execution requires daemon.manage.
+    let (token, _, _) =
+        pair_via_rpc(&mut owner, &url, json!(["daemon.read", "workspace.read"])).await;
+    let mut viewer = Client::connect(&url).await;
+    hello_credential(&mut viewer, &token).await;
+    viewer
+        .send(json!({
+            "type": "plugin.tool.call.request",
+            "requestId": "p3",
+            "pluginId": "echo-plugin",
+            "tool": "echo",
+            "arguments": {}
+        }))
+        .await;
+    let denied = viewer.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    viewer.close().await;
+    owner.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}

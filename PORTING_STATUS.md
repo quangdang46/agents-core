@@ -11,9 +11,10 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 7 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 8 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-mcp`,
-`agents-providers`, `agents-store`, `paseo-core-protocol`).
+`agents-plugins`, `agents-providers`, `agents-store`,
+`paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -54,11 +55,30 @@ controller/transaction legacy #27 -> #5. Snapshot commit:
 quangdang46). Contributors API after snapshot: only quangdang46;
 collaborators: only quangdang46.
 
+## Plugin runtime (issue #2, decision B)
+
+Any-language process plugins landed in `crates/agents-plugins`:
+manifest `command` argv spawned directly (no shell, no Node),
+newline-delimited JSON-RPC 2.0 over stdio, `initialize` handshake,
+tools/hooks, permission gating (manifest ∩ operator grant; caller
+session must hold tool permissions; host callbacks gated), timeouts,
+crash status + auto-restart/manual restart, bounded stderr logs,
+clean shutdown. Daemon RPCs `plugin.list/logs/tool.call/restart`
+behind `server_info.features.pluginRuntime`; CLI `agents plugin
+ls|call`; example `plugin-examples/echo-python` (Python stdlib). The
+TypeScript plugin API is deliberately incompatible (see
+`docs/plugins.md`); the 8 TS server examples were deleted. Tests:
+**584 passed, 0 failed, 2 ignored** (baseline 575/0/2); kernel
+contract 413 preserved. Not yet: provider/tunnel/worktree/usage
+contributions, registry/Git install, plugin settings, notification
+dispatcher.
+
 ## Remaining toward the GOAL
 
-Full clean Rust headless core. Plugin runtime (any-language stdio
-JSON-RPC) first, then skills controller, connected hosts/relay one
-transport at a time, kernel split one domain at a time, forge beyond
-GitHub read-only one client at a time. Interactive providers are not
-registry defaults until proven against authenticated real CLIs.
-Terminal/PTY is deliberately not ported (UI concern).
+Full clean Rust headless core. Skills controller (#5) next, then
+connected hosts/relay (#3) one transport at a time, kernel split
+(#4) one domain at a time, forge beyond GitHub read-only one client
+at a time, MCP/ACP/recovery gaps one at a time. Interactive
+providers (#1) are not registry defaults until proven against
+authenticated real CLIs. Terminal/PTY is deliberately not ported
+(UI concern).

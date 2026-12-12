@@ -7,6 +7,7 @@ members = [
     "crates/agents-store",
     "crates/agents-daemon",
     "crates/agents-mcp",
+    "crates/agents-plugins",
     "crates/paseo-core-protocol",
 ]
 
@@ -17,6 +18,7 @@ license = "Apache-2.0"
 repository = "https://github.com/quangdang46/agents-core"
 
 [workspace.dependencies]
+agents-plugins = { path = "crates/agents-plugins" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
