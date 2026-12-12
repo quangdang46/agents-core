@@ -1,4 +1,4 @@
-//! Physical host link (issue #3, second slice): one WebSocket
+//! Physical host link (issue #3): one WebSocket
 //! connection per enabled registration, hello/auth with the stored
 //! credential, capability + pinned-identity checks, and forwarded
 //! dotted RPCs with request-id correlation.
@@ -11,8 +11,8 @@
 //! enforces its own principal grants on arrival; the local check
 //! fails closed without sending a frame the destination would
 //! refuse, and it is the grant half of multiplexed virtual
-//! sessions (docs/connected-hosts.md) — channel admission on the
-//! destination remains a later slice. A routed call
+//! sessions (docs/connected-hosts.md), including destination-side
+//! channel admission. A routed call
 //! cannot select a second hop: `host.*` RPCs are not forwardable.
 //! Transient connect failures retry with capped exponential backoff;
 //! authentication, self, and changed-identity failures do not retry

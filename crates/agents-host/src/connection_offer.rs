@@ -4,53 +4,10 @@
 use serde_json::{Map, Value};
 
 fn b64url_to_utf8(input: &str) -> Result<String, String> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    }
-    // TS: replace -_->+/ , pad, atob (ignores nothing), TextDecoder fatal
-    let filtered: Vec<u8> = input.bytes().collect();
-    // atob throws on invalid chars / bad padding. We strict-validate core.
-    for &b in &filtered {
-        if val(b).is_none() {
-            return Err("Invalid base64".to_string());
-        }
-    }
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-    while i + 4 <= filtered.len() {
-        let a = val(filtered[i]).unwrap();
-        let b = val(filtered[i + 1]).unwrap();
-        let c = val(filtered[i + 2]).unwrap();
-        let d = val(filtered[i + 3]).unwrap();
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
-        i += 4;
-    }
-    let rem = filtered.len() - i;
-    if rem == 1 {
-        return Err("Invalid base64".to_string());
-    } else if rem == 2 {
-        let a = val(filtered[i]).unwrap();
-        let b = val(filtered[i + 1]).unwrap();
-        out.push(((a << 2) | (b >> 4)) as u8);
-    } else if rem == 3 {
-        let a = val(filtered[i]).unwrap();
-        let b = val(filtered[i + 1]).unwrap();
-        let c = val(filtered[i + 2]).unwrap();
-        out.push(((a << 2) | (b >> 4)) as u8);
-        out.push((((b & 15) << 4) | (c >> 2)) as u8);
-    }
+    // TS: replace -_->+/ , pad, atob (ignores nothing), TextDecoder fatal.
+    // Strict decode accepting both alphabets matches that validation.
+    let out = agents_text::base64_codec::base64url_decode_strict(input, true)
+        .ok_or_else(|| "Invalid base64".to_string())?;
     String::from_utf8(out).map_err(|_| "Invalid UTF-8".to_string())
 }
 

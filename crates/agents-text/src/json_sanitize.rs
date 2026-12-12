@@ -29,7 +29,3 @@ fn sanitize_string(s: &str) -> String {
     // JS sanitize passes strings through unchanged (numbers/strings/booleans returned as-is).
     s.to_string()
 }
-
-pub fn sanitize_for_test_only(value: &Value) -> Value {
-    ensure_valid_json(value)
-}

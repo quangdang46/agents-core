@@ -1,10 +1,9 @@
 //! `agents-store` — SQLite timeline + message-queue store for the headless
 //! Rust core.
 //!
-//! This crate is a thin adapter over the already-ported, contract-tested
-//! SQLite backends in `crates/agents-timeline` — it does **not**
-//! re-implement them. The kernel crate owns the SQL, the row shapes and
-//! the fold/migration semantics; this crate owns:
+//! This crate owns the contract-tested SQLite backends
+//! (`queue_store`, `timeline_backend`, moved here from
+//! `agents-timeline` so that crate stays pure) plus:
 //!
 //! * one database file (`paseo.db`) opened once for both modules, with both
 //!   modules' `schema_versions` rows stamped — the same file the TS daemon
@@ -28,9 +27,11 @@
 pub mod error;
 pub mod migrate;
 pub mod queue;
+pub mod queue_store;
 pub mod schema;
 pub mod store;
 pub mod timeline;
+pub mod timeline_backend;
 
 pub use error::StoreError;
 pub use migrate::{migrate_jsonl_file, migrate_jsonl_timeline_dir, MigrationReport};
@@ -46,13 +47,13 @@ pub fn paseo_db_path(home: &std::path::Path) -> std::path::PathBuf {
     home.join(PASEO_DB_FILE)
 }
 
-// Re-exported kernel types, so `agents-core` depends on this crate only.
-pub use agents_timeline::queue_store::{
+// Re-exported backend types, so `agents-core` depends on this crate only.
+pub use crate::queue_store::{
     assert_valid_recipient_id, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
     PromoteStoreResult, QueueStoreError, QueuedMessageState, QueuedMessageUrgency,
     SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
 };
-pub use agents_timeline::timeline_backend::{
+pub use crate::timeline_backend::{
     AppendResult, CommitProviderSwitchResult, RetireResult, SqliteTimelineBackend, TimelineChild,
     TimelineEntry, TimelineError, TimelineHead, TimelineScope, TimelineSeed,
 };

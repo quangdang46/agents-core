@@ -7,11 +7,11 @@
 //! [`crate::SqliteStore::timeline_backend`] directly.
 
 use crate::error::StoreError;
-use crate::SqliteStore;
-use agents_timeline::timeline_backend::{
+use crate::timeline_backend::{
     AppendResult, RetireResult, TimelineChild, TimelineEntry, TimelineHead, TimelineScope,
     TimelineSeed,
 };
+use crate::SqliteStore;
 use serde_json::Value;
 
 /// Durable, append-only timeline storage for one agent's history.

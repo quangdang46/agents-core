@@ -3,78 +3,10 @@
 
 use serde_json::{json, Map, Value};
 
-fn b64url_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i + 3 <= bytes.len() {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-        out.push(ALPHABET[n as usize & 63] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = (bytes[i] as u32) << 16;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-    } else if rem == 2 {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-    }
-    out
-}
-
-fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-    while i + 4 <= bytes.len() {
-        let a = val(bytes[i])?;
-        let b = val(bytes[i + 1])?;
-        let c = val(bytes[i + 2])?;
-        let d = val(bytes[i + 3])?;
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
-        i += 4;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        return None;
-    } else if rem == 2 {
-        let a = val(bytes[i])?;
-        let b = val(bytes[i + 1])?;
-        out.push(((a << 2) | (b >> 4)) as u8);
-    } else if rem == 3 {
-        let a = val(bytes[i])?;
-        let b = val(bytes[i + 1])?;
-        let c = val(bytes[i + 2])?;
-        out.push(((a << 2) | (b >> 4)) as u8);
-        out.push((((b & 15) << 4) | (c >> 2)) as u8);
-    }
-    Some(out)
-}
-
 pub fn encode_cursor(sort: &Value, values: &Value, id: &str) -> String {
     let payload = json!({"sort": sort, "values": values, "id": id});
     let text = serde_json::to_string(&payload).unwrap_or_default();
-    b64url_encode(text.as_bytes())
+    agents_text::base64_codec::base64url_encode(text.as_bytes())
 }
 
 pub fn decode_cursor(
@@ -84,7 +16,8 @@ pub fn decode_cursor(
     label: &str,
 ) -> Result<Value, String> {
     let invalid = format!("Invalid {label} cursor");
-    let bytes = b64url_decode(cursor).ok_or_else(|| invalid.clone())?;
+    let bytes = agents_text::base64_codec::base64url_decode_strict(cursor, false)
+        .ok_or_else(|| invalid.clone())?;
     let text = String::from_utf8_lossy(&bytes).to_string();
     let parsed: Value = serde_json::from_str(&text).map_err(|_| invalid.clone())?;
     if !parsed.is_object() {

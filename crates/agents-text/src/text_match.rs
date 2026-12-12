@@ -58,14 +58,6 @@ pub enum MatchClass {
 }
 
 impl MatchClass {
-    fn as_str(&self) -> &'static str {
-        match self {
-            MatchClass::Word => "word",
-            MatchClass::InsideWord => "inside-word",
-            MatchClass::Scattered => "scattered",
-        }
-    }
-
     fn order(&self) -> i64 {
         match self {
             MatchClass::Word => 0,
@@ -612,9 +604,4 @@ pub fn text_fields_match_class(
         }
     }
     Some(loosest)
-}
-
-/// The class string (`"word"` / `"inside-word"` / `"scattered"`).
-pub fn match_class_str(class: MatchClass) -> &'static str {
-    class.as_str()
 }
