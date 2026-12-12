@@ -255,9 +255,10 @@ impl AgentRecord {
         self.archived_at.is_some()
     }
 
-    /// Parent agent id from the `paseo.parent-agent-id` label.
+    /// Parent agent id from the `paseo.parent-agent-id` label,
+    /// JS-trimmed; a blank label reads as absent (kernel label policy).
     pub fn parent_agent_id(&self) -> Option<&str> {
-        self.labels.get("paseo.parent-agent-id").map(String::as_str)
+        agents_kernel_tools::agent_labels::get_parent_agent_id_from_label_map(&self.labels)
     }
 
     /// Is this agent a managed subagent of another agent?
