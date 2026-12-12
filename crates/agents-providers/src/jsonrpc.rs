@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -79,14 +79,28 @@ impl JsonRpcTransport {
         });
         let reader = transport.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader_io = BufReader::new(stdout);
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match agents_core::line_reader::read_line_bounded(
+                    &mut reader_io,
+                    agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                         if line.trim().is_empty() {
                             continue;
                         }
                         reader.handle_line(&line);
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        // Oversized line: kill the child rather
+                        // than buffering without bound; pending
+                        // requests fail below as on EOF.
+                        if let Some(child) = reader._child.lock().unwrap().as_mut() {
+                            let _ = child.start_kill();
+                        }
+                        break;
                     }
                     _ => break, // EOF or error: process ended
                 }

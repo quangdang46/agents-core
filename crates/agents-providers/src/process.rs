@@ -115,14 +115,26 @@ pub async fn run_one_shot(
         let _ = stdin.shutdown().await;
     }
     let stdout = child.stdout.take();
-    let mut reader_lines = String::new();
     if let Some(stdout) = stdout {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            reader_lines.push_str(&line);
-            reader_lines.push('\n');
-            on_line(line);
+        use tokio::io::BufReader;
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match agents_core::line_reader::read_line_bounded(
+                &mut reader,
+                agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+            )
+            .await
+            {
+                Ok(agents_core::line_reader::BoundedLine::Line(line)) => on_line(line),
+                Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                    let _ = child.kill().await;
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        "provider stdout line exceeded 100 MiB cap; killed",
+                    ));
+                }
+                _ => break,
+            }
         }
     }
     let status = child

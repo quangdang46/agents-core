@@ -38,6 +38,7 @@ pub mod forge_github;
 pub mod forge_gitlab;
 pub mod hosts;
 pub mod ids;
+pub mod line_reader;
 pub mod orchestrator;
 pub mod plugins;
 pub mod provider;
