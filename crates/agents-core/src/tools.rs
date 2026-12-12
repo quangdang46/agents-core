@@ -179,59 +179,6 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
     catalog
 }
 
-/// Semantic daemon permissions (see `docs/permissions.md`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DaemonPermission {
-    #[serde(rename = "agent.create")]
-    AgentCreate,
-    #[serde(rename = "agent.run")]
-    AgentRun,
-    #[serde(rename = "agent.archive")]
-    AgentArchive,
-    #[serde(rename = "workspace.create")]
-    WorkspaceCreate,
-    #[serde(rename = "workspace.archive")]
-    WorkspaceArchive,
-    #[serde(rename = "terminal.create")]
-    TerminalCreate,
-    #[serde(rename = "config.read")]
-    ConfigRead,
-    #[serde(rename = "config.write")]
-    ConfigWrite,
-    #[serde(rename = "plugin.install")]
-    PluginInstall,
-}
-
-/// A permission decision for one tool call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PermissionDecision {
-    Allow,
-    Deny,
-}
-
-/// Unattended-mode policy: which permission kinds an unattended agent may
-/// auto-approve (port of `unattended-permission-policy.ts`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UnattendedPermissionPolicy {
-    #[serde(default)]
-    pub auto_allow_read_only: bool,
-    #[serde(default)]
-    pub auto_allow: HashSet<String>,
-}
-
-impl UnattendedPermissionPolicy {
-    pub fn decide(&self, tool_id: &str, is_read_only: bool) -> Option<PermissionDecision> {
-        if self.auto_allow.contains(tool_id) {
-            return Some(PermissionDecision::Allow);
-        }
-        if is_read_only && self.auto_allow_read_only {
-            return Some(PermissionDecision::Allow);
-        }
-        None // needs a human decision
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,21 +197,5 @@ mod tests {
             ..Default::default()
         };
         assert!(catalog.filtered(&off).is_empty());
-    }
-
-    #[test]
-    fn unattended_policy_decisions() {
-        let mut policy = UnattendedPermissionPolicy::default();
-        policy.auto_allow_read_only = true;
-        assert_eq!(
-            policy.decide("list_agents", true),
-            Some(PermissionDecision::Allow)
-        );
-        assert_eq!(policy.decide("run_script", false), None);
-        policy.auto_allow.insert("run_script".into());
-        assert_eq!(
-            policy.decide("run_script", false),
-            Some(PermissionDecision::Allow)
-        );
     }
 }

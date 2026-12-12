@@ -266,3 +266,19 @@ Clean audit (verified with rg + cargo check on both workspaces):
   `serde` dep (agents-kernel-session), a duplicate
   tokio-tungstenite dev-dependency in agents-daemon, and dead
   .gitignore comment remnants.
+- Deleted dead duplicate helpers in `agents-core` with no caller
+  outside their own unit tests (verified by `git grep` across all
+  crates): `DaemonPermission` (stale incomplete permission list;
+  the single source is `agents-kernel-host`), `PermissionDecision`
+  + `UnattendedPermissionPolicy` (invented decide() policy; the
+  contract-tested TS port is
+  `agents-kernel-tools::unattended_permission_policy`),
+  `ModePrivilege` + `classify_mode_privilege` (simplified copy;
+  contract-tested rank classification is
+  `agents-kernel-agent::create_agent_mode`), `TaskNode` +
+  `TaskGraph` (contract-tested helpers are
+  `agents-kernel-tasks::task_graph`), and the timeline
+  `AgentStreamCoalescer` copy (contract-tested port is
+  `agents-kernel-activity::agent_stream_coalescer`). Their seven
+  self-only unit tests were deleted with them; the kernel contract
+  tests covering the real TS semantics are unchanged.

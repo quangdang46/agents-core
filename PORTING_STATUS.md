@@ -371,7 +371,11 @@ semantics; forge `normalize_host` delegates to
 writes — host registry, daemon auth, finish subscriptions,
 plugin settings — now delegate to the kernel-fs private
 atomic write, temp created owner-only and synced before
-rename). GitLab/Gitea polling has no settled batch shape
+rename). Dead duplicate helpers with no caller outside their own
+tests (`DaemonPermission`, `UnattendedPermissionPolicy`,
+`classify_mode_privilege`, `TaskGraph`, the timeline coalescer
+copy) were deleted; the contract-tested kernel versions are the
+single source (see `CLEANUP.md`). GitLab/Gitea polling has no settled batch shape
 or budget in `docs/forge-providers.md`, so it is not implemented;
 the facts RPCs are the read path. Plugin registry install and
 relay/hub hosting wait on protocol/hosting decisions the docs do
