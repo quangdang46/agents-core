@@ -18,7 +18,7 @@ fn truncate_notification_text(text: &str, limit: usize) -> String {
     if chars.len() <= limit {
         return text.to_string();
     }
-    let take = if limit >= 3 { limit - 3 } else { 0 };
+    let take = limit.saturating_sub(3);
     let trimmed: String = chars[..take].iter().collect();
     let trimmed_end = trimmed.trim_end().to_string();
     if !trimmed_end.is_empty() {
@@ -114,7 +114,7 @@ fn strip_heading(line: &str) -> String {
         j += 1;
     }
     let count = j - i;
-    if count >= 1 && count <= 6 && j < b.len() && b[j] == b' ' {
+    if (1..=6).contains(&count) && j < b.len() && b[j] == b' ' {
         return line[j + 1..].to_string();
     }
     line.to_string()
@@ -306,9 +306,7 @@ fn replace_backtick(text: &str) -> String {
                 j += 1;
             }
             if j < chars.len() {
-                for k in (i + 1)..j {
-                    out.push(chars[k]);
-                }
+                out.extend(&chars[(i + 1)..j]);
                 i = j + 1;
                 continue;
             }
@@ -335,9 +333,7 @@ fn replace_wrapped(text: &str, delim: &str) -> String {
                 j += 1;
             }
             if let Some(end) = found {
-                for k in (i + d.len())..end {
-                    out.push(chars[k]);
-                }
+                out.extend(&chars[(i + d.len())..end]);
                 i = end + d.len();
                 continue;
             }
@@ -371,9 +367,7 @@ fn replace_wrapped_char(text: &str, delim: char) -> String {
             }
             if let Some(end) = found {
                 if end > i + 1 {
-                    for k in (i + 1)..end {
-                        out.push(chars[k]);
-                    }
+                    out.extend(&chars[(i + 1)..end]);
                     i = end + 1;
                     continue;
                 }

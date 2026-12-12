@@ -45,7 +45,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use uuid::Uuid;
 
@@ -662,7 +662,7 @@ async fn serve_connection(
     .map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket handshake timeout")
     })?
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
     let (mut sink, mut source) = ws.split();
     let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
     let tx = channel.out;
@@ -724,26 +724,20 @@ async fn serve_connection(
                 }
             };
             let byte_len = outbound.byte_len();
-            let mut failed;
-            match outbound {
-                Outbound::Text(text) => {
-                    failed = sink.send(Message::Text(text.into())).await.is_err();
-                }
-                Outbound::Pong(payload) => {
-                    failed = sink.send(Message::Pong(payload.into())).await.is_err();
-                }
-                Outbound::Ping(payload) => {
-                    failed = sink.send(Message::Ping(payload.into())).await.is_err();
-                }
+
+            let failed = match outbound {
+                Outbound::Text(text) => sink.send(Message::Text(text.into())).await.is_err(),
+                Outbound::Pong(payload) => sink.send(Message::Pong(payload.into())).await.is_err(),
+                Outbound::Ping(payload) => sink.send(Message::Ping(payload.into())).await.is_err(),
                 Outbound::Close(code, reason) => {
                     let frame = CloseFrame {
                         code: code.into(),
                         reason: reason.into(),
                     };
                     let _ = sink.send(Message::Close(Some(frame))).await;
-                    failed = true;
+                    true
                 }
-            }
+            };
             queued.fetch_sub(
                 byte_len.min(queued.load(std::sync::atomic::Ordering::SeqCst)),
                 std::sync::atomic::Ordering::SeqCst,
@@ -957,10 +951,11 @@ impl DaemonPluginHost {
         let mut delivered = 0usize;
         for handle in handles {
             let session = handle.session.lock().await;
-            if session.authenticated && session.has_permission("daemon.read") {
-                if handle.tx.send(Outbound::Text(text.clone())).is_ok() {
-                    delivered += 1;
-                }
+            if session.authenticated
+                && session.has_permission("daemon.read")
+                && handle.tx.send(Outbound::Text(text.clone())).is_ok()
+            {
+                delivered += 1;
             }
         }
         Ok(json!({
@@ -1163,7 +1158,7 @@ mod bind_policy_tests {
             start,
             start + Duration::from_secs(600)
         ));
-        assert!(MAX_CONNECTIONS > 0);
+        assert_eq!(MAX_CONNECTIONS, 256);
     }
 
     #[test]

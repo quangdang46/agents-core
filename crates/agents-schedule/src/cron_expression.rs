@@ -86,7 +86,6 @@ fn is_integer(value: f64) -> bool {
 }
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-
 /// `Number.parseInt(s, 10)`: leading JS whitespace, an optional sign, then
 /// the longest run of ASCII digits accumulated in f64. No digits -> `NaN`.
 fn js_parse_int_10(source: &str) -> f64 {
@@ -159,7 +158,7 @@ fn parse_step_part<'a>(part: &'a str, bounds: &CronFieldBounds) -> Result<(&'a s
     let step = normalized_step.map_or(1.0, js_parse_int_10);
     if !is_integer(step)
         || step <= 0.0
-        || normalized_step.map_or(false, |source| js_number_to_string(step) != source)
+        || normalized_step.is_some_and(|source| js_number_to_string(step) != source)
     {
         return Err(format!("Invalid cron {} step", bounds.name));
     }

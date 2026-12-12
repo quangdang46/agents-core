@@ -60,10 +60,11 @@ pub fn find_submitted(history: &[Value], candidates: &[Value]) -> Vec<String> {
                 let last_text = last.get("text").and_then(Value::as_str).unwrap_or("");
                 let only_text = only.get("text").and_then(Value::as_str).unwrap_or("");
                 let only_id = only.get("id").and_then(Value::as_str).unwrap_or("");
-                if no_client_id && js_trim(last_text) == js_trim(only_text) {
-                    if !submitted.iter().any(|s| s == only_id) {
-                        submitted.push(only_id.to_string());
-                    }
+                if no_client_id
+                    && js_trim(last_text) == js_trim(only_text)
+                    && !submitted.iter().any(|s| s == only_id)
+                {
+                    submitted.push(only_id.to_string());
                 }
             }
         }

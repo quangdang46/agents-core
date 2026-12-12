@@ -90,7 +90,7 @@ fn is_unattended_mode(mode: &Value) -> bool {
 pub fn resolve_and_validate_create_agent_mode(input: &Value) -> Result<Option<String>, String> {
     let requested_mode = str_field(input, "requestedMode").map(str::to_string);
     let target_provider = str_field(input, "targetProvider").unwrap_or("").to_string();
-    let parent = get_key(input, "parent").and_then(|v| if v.is_null() { None } else { Some(v) });
+    let parent = get_key(input, "parent").filter(|&v| !v.is_null());
     let unattended = bool_field(input, "unattended") == Some(true);
     let available_modes: Option<&Vec<Value>> = arr_field(input, "availableModes");
     // undefined/missing => unknown (None); present array => Some
@@ -170,12 +170,12 @@ pub fn resolve_default_agent_create_config(input: &Value) -> Result<Value, Strin
     let available_modes: Option<&Vec<Value>> = arr_field(input, "availableModes");
     let available_mode_ids: Option<Vec<Value>> = available_modes.map(|arr| {
         arr.iter()
-            .filter_map(|m| mode_id_string(m).map(|s| Value::String(s)))
+            .filter_map(|m| mode_id_string(m).map(Value::String))
             .collect()
     });
     let target_unattended_mode: Option<String> = available_modes
         .and_then(|arr| arr.iter().find(|m| is_unattended_mode(m)))
-        .and_then(|m| mode_id_string(m));
+        .and_then(mode_id_string);
 
     let mut inner = Map::new();
     if let Some(req) = get_key(input, "requestedMode").cloned() {

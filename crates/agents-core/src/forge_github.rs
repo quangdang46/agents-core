@@ -800,8 +800,7 @@ mod tests {
                 if joined.contains("github.com") {
                     "Logged in".to_string()
                 } else {
-                    return Err(crate::AgentsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    return Err(crate::AgentsError::Io(std::io::Error::other(
                         "not logged in",
                     )));
                 }
@@ -829,10 +828,9 @@ mod tests {
             {
                 "".to_string()
             } else {
-                return Err(crate::AgentsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("unexpected gh args: {joined}"),
-                )));
+                return Err(crate::AgentsError::Io(std::io::Error::other(format!(
+                    "unexpected gh args: {joined}"
+                ))));
             };
             Ok(out)
         });

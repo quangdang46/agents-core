@@ -235,7 +235,7 @@ impl AgentsCore {
         self.load_schedules().await?;
         // Repair stale running records: a crash between saving intent and
         // dispatching leaves them `running` with no live runtime.
-        let mut recovered_running: Vec<String> = Vec::new();
+        let recovered_running: Vec<String>;
         {
             let mut registry = self.inner.registry.write().await;
             let mut machines = self.inner.machines.lock().await;
@@ -531,12 +531,9 @@ impl AgentsCore {
 
     /// Execute a single turn (no queue draining).
     async fn run_turn(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
-        let session = self.ensure_session(id).await.map_err(|e| {
-            // A failed session open lands the agent in `error` with the
-            // failure recorded, mirroring the TS manager.
-            let e2 = e;
-            e2
-        })?;
+        // A failed session open lands the agent in `error` with the
+        // failure recorded, mirroring the TS manager.
+        let session = self.ensure_session(id).await?;
         // Open the turn in the state machine.
         let turn_generation = {
             let mut machines = self.inner.machines.lock().await;
@@ -678,11 +675,10 @@ impl AgentsCore {
                 }
                 canceled = canceled || r.canceled;
             }
-            Some(Err(e)) => {
-                if failed.is_none() {
-                    failed = Some(e.to_string());
-                }
+            Some(Err(e)) if failed.is_none() => {
+                failed = Some(e.to_string());
             }
+            Some(Err(_)) => {}
             None => {}
         }
 
@@ -911,10 +907,9 @@ impl AgentsCore {
         {
             let sqlite_result = {
                 let guard = self.inner.sqlite_timeline.lock().await;
-                match guard.as_ref() {
-                    Some(sqlite) => Some(sqlite.append_item(agent_id, &item)),
-                    None => None,
-                }
+                guard
+                    .as_ref()
+                    .map(|sqlite| sqlite.append_item(agent_id, &item))
             };
             if let Some(result) = sqlite_result {
                 let mut projections = self.inner.projections.lock().await;

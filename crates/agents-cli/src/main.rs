@@ -466,7 +466,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 for row in rows {
                     let text = match &row.kind {
                         TimelineKind::UserMessage { text, .. } => format!("you: {text}"),
-                        TimelineKind::AssistantMessage { text, .. } => format!("{text}"),
+                        TimelineKind::AssistantMessage { text, .. } => text.to_string(),
                         TimelineKind::Reasoning { text } => format!("(thinking) {text}"),
                         TimelineKind::ToolCall { name, status, .. } => {
                             format!("(tool {name} {})", status.clone().unwrap_or_default())

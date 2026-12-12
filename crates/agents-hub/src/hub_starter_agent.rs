@@ -123,9 +123,7 @@ pub fn selected_starter_agent_runtime(
             Some(_) => None,
         };
     }
-    let Some(mode_id) = mode_id else {
-        return None;
-    };
+    let mode_id = mode_id?;
     let has_mode = modes
         .map(|arr| arr.iter().any(|m| str_field(m, "id") == Some(mode_id)))
         .unwrap_or(false);

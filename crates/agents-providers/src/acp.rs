@@ -744,9 +744,6 @@ mod tests {
     /// agent_message_chunk + tool_call updates → end_turn.
     #[tokio::test]
     async fn acp_session_run_against_mock_agent() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         const MOCK_SCRIPT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in

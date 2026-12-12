@@ -342,14 +342,9 @@ impl TimelineStore {
         // with the SAME seq. Loading keeps the last line per seq (the
         // folded version), mirroring the SQLite backend's fold behaviour.
         let mut by_seq: HashMap<u64, usize> = HashMap::new();
-        loop {
-            let Some(line) = read_line_capped_sync(
-                &mut reader,
-                crate::line_reader::MAX_STDIO_LINE_BYTES as u64,
-            )?
-            else {
-                break;
-            };
+        while let Some(line) =
+            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?
+        {
             if line.trim().is_empty() {
                 continue;
             }
@@ -528,6 +523,8 @@ mod tests {
 
 /// Read one line (without trailing newline) with allocation
 /// bounded by `cap + 1`; `Ok(None)` at EOF.
+// Kept beside its only caller tests below; moving it churns the file.
+#[allow(clippy::items_after_test_module)]
 pub(crate) fn read_line_capped_sync(
     reader: &mut impl std::io::BufRead,
     cap: u64,

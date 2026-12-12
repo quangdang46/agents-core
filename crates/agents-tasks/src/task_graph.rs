@@ -10,7 +10,7 @@ fn get_str(task: &Value, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub fn sort_by_priority_then_created(tasks: &mut Vec<Value>) {
+pub fn sort_by_priority_then_created(tasks: &mut [Value]) {
     tasks.sort_by(|a, b| {
         let pa = a.get("priority").and_then(|v| v.as_f64());
         let pb = b.get("priority").and_then(|v| v.as_f64());
@@ -171,7 +171,7 @@ pub fn build_sorted_children_map(
     order_map: &BTreeMap<String, i64>,
 ) -> BTreeMap<String, Vec<Value>> {
     let mut map = build_children_map(tasks);
-    for (_parent_id, children) in map.iter_mut() {
+    for children in map.values_mut() {
         children.sort_by_key(|child| {
             let id = get_str(child, "id").unwrap_or_default();
             order_map.get(&id).copied().unwrap_or(i64::MAX)

@@ -9,7 +9,7 @@ pub fn apply_launch_wrap(
 ) -> (String, Vec<String>) {
     match wrap {
         None => (command.to_string(), args.to_vec()),
-        Some(wrap) if wrap.is_empty() => (command.to_string(), args.to_vec()),
+        Some([]) => (command.to_string(), args.to_vec()),
         Some(wrap) => {
             let mut next_args: Vec<String> = wrap[1..].to_vec();
             next_args.push(command.to_string());

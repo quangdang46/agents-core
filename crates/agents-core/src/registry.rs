@@ -142,7 +142,7 @@ impl AgentRegistry {
             .filter(|a| include_archived || !a.is_archived())
             .filter(|a| include_background || a.background != Some(true))
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         out
     }
 
@@ -153,7 +153,7 @@ impl AgentRegistry {
             .filter(|a| a.workspace_id.as_deref() == Some(workspace_id))
             .filter(|a| !a.is_archived())
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         out
     }
 
@@ -165,7 +165,7 @@ impl AgentRegistry {
             .filter(|a| a.parent_agent_id() == Some(parent_id))
             .filter(|a| !a.is_archived())
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         out
     }
 

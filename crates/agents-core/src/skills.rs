@@ -34,17 +34,14 @@ pub const MANAGED_FILES_MANIFEST: &str = ".paseo-managed-files.json";
 ///
 /// TS: `AgentSkillSelection` (`@agentcore/protocol/messages`), re-exported as
 /// `SkillSelection` in `selection-store.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum SkillSelection {
+    #[default]
     All,
-    Custom { skills: Vec<String> },
-}
-
-impl Default for SkillSelection {
-    fn default() -> Self {
-        SkillSelection::All
-    }
+    Custom {
+        skills: Vec<String>,
+    },
 }
 
 /// Compare two strings the way JS `Array.prototype.sort()` does: by UTF-16
@@ -112,9 +109,7 @@ pub fn parse_managed_files_manifest(raw: &str) -> Option<ManagedFilesManifest> {
     let files = parsed.get("files")?.as_object()?;
     let mut out = BTreeMap::new();
     for (key, value) in files {
-        let Some(digest) = value.as_str() else {
-            return None;
-        };
+        let digest = value.as_str()?;
         out.insert(key.clone(), digest.to_string());
     }
     Some(ManagedFilesManifest {
@@ -497,6 +492,7 @@ fn retire_managed_skill(dst_dir: &Path) -> crate::Result<u64> {
 /// Sync bundled skills into every install dir (TS `syncSkills`).
 /// `on_skill_error`, when given, receives per-skill failures instead of
 /// the first failure being returned after all skills are attempted.
+#[allow(clippy::type_complexity)]
 pub fn sync_skills(
     options: &SkillSyncOptions,
     mut on_skill_error: Option<&mut dyn FnMut(&str, &crate::AgentsError)>,

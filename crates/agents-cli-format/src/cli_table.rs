@@ -55,10 +55,10 @@ pub fn strip_ansi(s: &str) -> String {
             // final byte
             if i < bytes.len() {
                 let c = bytes[i] as char;
-                if (c >= '0' && c <= '9')
-                    || (c >= 'A' && c <= 'O')
-                    || (c >= 'R' && c <= 'Z')
-                    || (c >= 'a' && c <= 'o')
+                if c.is_ascii_digit()
+                    || ('A'..='O').contains(&c)
+                    || ('R'..='Z').contains(&c)
+                    || ('a'..='o').contains(&c)
                     || "cf-nqry=><".contains(c)
                 {
                     i += 1;

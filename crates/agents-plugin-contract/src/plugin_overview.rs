@@ -27,7 +27,7 @@ pub fn plugin_overview_url(value: Option<&str>) -> Option<String> {
     // find authority end
     let authority_and_rest = &value[8..];
     let authority_end = authority_and_rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(authority_and_rest.len());
     let authority = &authority_and_rest[..authority_end];
     if authority.is_empty() {

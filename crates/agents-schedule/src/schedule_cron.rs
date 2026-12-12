@@ -23,7 +23,7 @@ fn read_utc_parts(ms: i64) -> (i64, i64, i64, i64, i64) {
     let hour = rem / 3_600_000;
     let minute = (rem % 3_600_000) / 60_000;
     let (y, m, d) = civil_from_days(days as i128);
-    let day_of_week = ((days + 4).rem_euclid(7)) as i64; // 1970-01-01 was Thu (4)
+    let day_of_week = (days + 4).rem_euclid(7); // 1970-01-01 was Thu (4)
     let _ = y;
     (minute, hour, d as i64, m as i64, day_of_week)
 }

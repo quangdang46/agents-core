@@ -128,7 +128,7 @@ fn fit_handoff_entries(entries: &[Value], budget: usize, already_has_older: bool
                 let marker_js_len = js_len(marker) as isize;
                 if remaining > marker_js_len + 2 {
                     let available = (remaining - marker_js_len) as usize;
-                    let head = (available + 1) / 2; // ceil(available/2)
+                    let head = available.div_ceil(2); // ceil(available/2)
                     let tail = available - head;
                     let head_part = js_slice_to(&text, head);
                     let tail_part = js_slice_suffix(&text, tail);

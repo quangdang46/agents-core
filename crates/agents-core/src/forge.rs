@@ -150,6 +150,8 @@ pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
 /// answers synchronously from the manifest's cloud hosts; `probe_host` is
 /// the async fallback for self-hosted instances (GHES, self-hosted GitLab,
 /// Gitea/Forgejo) and is only used when no adapter claims the host.
+// Registration callbacks mirror the TS registry shape.
+#[allow(clippy::type_complexity)]
 pub struct ForgeAdapterRegistration<S> {
     pub create_service: Arc<dyn Fn() -> S + Send + Sync>,
     /// Explicit host matcher. Defaults to the manifest cloud hosts when

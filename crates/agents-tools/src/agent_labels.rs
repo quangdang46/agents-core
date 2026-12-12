@@ -34,7 +34,6 @@ pub struct AgentAddress {
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF),
 /// same predicate as `hostnames`.
-
 fn trimmed_non_empty(s: &str) -> Option<&str> {
     let trimmed = js_trim(s);
     (!trimmed.is_empty()).then_some(trimmed)
@@ -112,9 +111,7 @@ pub fn parent_address_labels(parent: &AgentAddress) -> Value {
 /// Typed-map variant of [`get_parent_agent_id_from_labels`] for callers
 /// that already hold `HashMap<String, String>` labels: same JS trim,
 /// blank-after-trim reads as absent.
-pub fn get_parent_agent_id_from_label_map<'a>(
-    labels: &'a HashMap<String, String>,
-) -> Option<&'a str> {
+pub fn get_parent_agent_id_from_label_map(labels: &HashMap<String, String>) -> Option<&str> {
     labels
         .get(PARENT_AGENT_ID_LABEL)
         .and_then(|value| trimmed_non_empty(value))

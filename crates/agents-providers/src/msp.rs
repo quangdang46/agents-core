@@ -292,6 +292,8 @@ pub struct MspClient {
 }
 
 impl MspClient {
+    // new() scans PATH/env for the provider binary; Default would hide that.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         MspClient {
             binary: find_binary("muse"),
@@ -962,9 +964,6 @@ mod tests {
     /// turn/start → view/gap backfill → turn/completed.
     #[tokio::test]
     async fn msp_run_against_mock() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let fingerprint = MSP_FINGERPRINT;
         let mock_script = format!(
             r#"#!/bin/sh

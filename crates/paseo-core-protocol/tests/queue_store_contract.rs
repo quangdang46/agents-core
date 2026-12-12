@@ -227,7 +227,7 @@ fn held_urgency_and_promote() {
         PromoteStoreResult::Promoted { promoted, items } => {
             assert_eq!(promoted.len(), 2, "prefix 0..m2 promoted");
             assert_eq!(items.len(), 3);
-            assert_eq!(items[2].held, true, "m3 stays held");
+            assert!(items[2].held, "m3 stays held");
             assert_eq!(items[0].urgency, Some(QueuedMessageUrgency::Steer));
         }
         other => panic!("expected promoted, got {other:?}"),

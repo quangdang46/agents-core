@@ -7,7 +7,7 @@
 //! safety). No napi binding: stateful IO exercised by Rust contract tests.
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::Path;
 
 use agents_timeline::timeline_projection::{
@@ -317,7 +317,7 @@ impl SqliteTimelineBackend {
 
     pub fn create(&self, scope: &TimelineScope, seed: TimelineSeed) -> Result<TimelineHead> {
         let tx = self.begin()?;
-        let head = describe(&create_scope(&*tx, scope, seed)?);
+        let head = describe(&create_scope(&tx, scope, seed)?);
         tx.commit()?;
         Ok(head)
     }
@@ -345,7 +345,7 @@ impl SqliteTimelineBackend {
 
     pub fn append(&self, scope: &TimelineScope, entries: &[TimelineEntry]) -> Result<AppendResult> {
         let tx = self.begin()?;
-        let mut record = require_scope(&*tx, scope)?;
+        let mut record = require_scope(&tx, scope)?;
         let timestamp = now_iso();
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -354,7 +354,7 @@ impl SqliteTimelineBackend {
                 record.next_seq,
                 &timestamp,
             );
-            fold_source_row(&*tx, &mut record, &row)?;
+            fold_source_row(&tx, &mut record, &row)?;
             let seq = row
                 .get("seq")
                 .and_then(Value::as_i64)
@@ -365,7 +365,7 @@ impl SqliteTimelineBackend {
             }
             rows.push(row);
         }
-        save_scope_counters(&*tx, &record)?;
+        save_scope_counters(&tx, &record)?;
         let head = describe(&record);
         tx.commit()?;
         Ok(AppendResult { rows, head })
@@ -403,7 +403,7 @@ impl SqliteTimelineBackend {
 
     pub fn set_rewind(&self, scope: &TimelineScope, rewind: Option<Value>) -> Result<TimelineHead> {
         let tx = self.begin()?;
-        let mut record = require_scope(&*tx, scope)?;
+        let mut record = require_scope(&tx, scope)?;
         record.rewind = rewind.as_ref().map(json_string);
         tx.execute(
             "UPDATE timeline_scopes SET rewind = ?1 WHERE id = ?2",
@@ -420,7 +420,7 @@ impl SqliteTimelineBackend {
         provider_switch: Option<Value>,
     ) -> Result<TimelineHead> {
         let tx = self.begin()?;
-        let mut record = require_scope(&*tx, scope)?;
+        let mut record = require_scope(&tx, scope)?;
         record.provider_switch = provider_switch.as_ref().map(json_string);
         tx.execute(
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
@@ -438,14 +438,14 @@ impl SqliteTimelineBackend {
         next_intent: Option<Value>,
     ) -> Result<CommitProviderSwitchResult> {
         let tx = self.begin()?;
-        let mut record = require_scope(&*tx, scope)?;
+        let mut record = require_scope(&tx, scope)?;
         let timestamp = now_iso();
         let row = agents_timeline::source_row::build_source_row_json(
             marker_entry,
             record.next_seq,
             &timestamp,
         );
-        fold_source_row(&*tx, &mut record, &row)?;
+        fold_source_row(&tx, &mut record, &row)?;
         let seq = row
             .get("seq")
             .and_then(Value::as_i64)
@@ -460,7 +460,7 @@ impl SqliteTimelineBackend {
             }
             json_string(&intent)
         });
-        save_scope_counters(&*tx, &record)?;
+        save_scope_counters(&tx, &record)?;
         tx.execute(
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
             params![record.provider_switch, record.id],
@@ -477,9 +477,9 @@ impl SqliteTimelineBackend {
         retired_child_ids: &[String],
     ) -> Result<RetireResult> {
         let tx = self.begin()?;
-        let mut record = require_scope(&*tx, scope)?;
+        let mut record = require_scope(&tx, scope)?;
         let retirement = json!({ "seq": record.next_seq, "retireFromSeq": retire_from_seq });
-        let retired_rows = read_active_rows(&*tx, record.id, Some(retire_from_seq), None)?;
+        let retired_rows = read_active_rows(&tx, record.id, Some(retire_from_seq), None)?;
         tx.execute(
             "UPDATE timeline_rows SET retired_by = ?1, identity_live = 0 WHERE scope_id = ?2 AND retired_by IS NULL AND seq_start >= ?3",
             params![record.next_seq, record.id, retire_from_seq],
@@ -496,12 +496,12 @@ impl SqliteTimelineBackend {
                     .and_then(|i| i.get("callId"))
                     .and_then(Value::as_str)
                 {
-                    add_retired_key(&*tx, record.id, "identity", call_id)?;
+                    add_retired_key(&tx, record.id, "identity", call_id)?;
                 }
             }
             if let Some(turn_id) = row.get("turnId").and_then(Value::as_str) {
-                if !has_active_turn(&*tx, record.id, turn_id, record.active_segment_start_seq)? {
-                    add_retired_key(&*tx, record.id, "turn", turn_id)?;
+                if !has_active_turn(&tx, record.id, turn_id, record.active_segment_start_seq)? {
+                    add_retired_key(&tx, record.id, "turn", turn_id)?;
                 }
             }
         }
@@ -529,9 +529,9 @@ impl SqliteTimelineBackend {
         }
         record.retirement_count += 1;
         record.active_count -= retired_rows.len() as i64;
-        record.active_max_seq_end = active_max_seq_end(&*tx, record.id)?;
+        record.active_max_seq_end = active_max_seq_end(&tx, record.id)?;
         record.rewind = None;
-        save_scope_counters(&*tx, &record)?;
+        save_scope_counters(&tx, &record)?;
         tx.execute(
             "UPDATE timeline_scopes SET rewind = NULL WHERE id = ?1",
             params![record.id],
@@ -559,9 +559,9 @@ impl SqliteTimelineBackend {
 
     pub fn set_child(&self, scope: &TimelineScope, descriptor: Value) -> Result<()> {
         let tx = self.begin()?;
-        let record = match find_scope(&*tx, scope)? {
+        let record = match find_scope(&tx, scope)? {
             Some(record) => record,
-            None => create_scope(&*tx, scope, TimelineSeed::default())?,
+            None => create_scope(&tx, scope, TimelineSeed::default())?,
         };
         tx.execute(
             "UPDATE timeline_scopes SET descriptor = ?1 WHERE id = ?2",
@@ -579,8 +579,8 @@ impl SqliteTimelineBackend {
         provider_prompt_text: Option<&str>,
     ) -> Result<Option<Value>> {
         let tx = self.begin()?;
-        let scope_id = require_scope(&*tx, scope)?.id;
-        let Some(record) = find_submitted_prompt_record(&*tx, scope_id, client_message_id)? else {
+        let scope_id = require_scope(&tx, scope)?.id;
+        let Some(record) = find_submitted_prompt_record(&tx, scope_id, client_message_id)? else {
             tx.commit()?;
             return Ok(None);
         };
@@ -591,7 +591,7 @@ impl SqliteTimelineBackend {
                 obj.insert("providerPromptText".to_string(), json!(text));
             }
         }
-        save_row(&*tx, scope_id, &row)?;
+        save_row(&tx, scope_id, &row)?;
         tx.commit()?;
         Ok(Some(row))
     }
@@ -603,9 +603,9 @@ impl SqliteTimelineBackend {
         turn_id: Option<&str>,
     ) -> Result<Option<Value>> {
         let tx = self.begin()?;
-        let record = require_scope(&*tx, scope)?;
+        let record = require_scope(&tx, scope)?;
         let Some(footer) =
-            turn_footer_seq(&*tx, record.id, turn_id, record.active_segment_start_seq)?
+            turn_footer_seq(&tx, record.id, turn_id, record.active_segment_start_seq)?
         else {
             tx.commit()?;
             return Ok(None);
@@ -619,8 +619,8 @@ impl SqliteTimelineBackend {
         if let Some(obj) = row.as_object_mut() {
             obj.insert("turnMetrics".to_string(), metrics.clone());
         }
-        save_row(&*tx, record.id, &row)?;
-        let out = with_text(&*tx, record.id, row)?;
+        save_row(&tx, record.id, &row)?;
+        let out = with_text(&tx, record.id, row)?;
         tx.commit()?;
         Ok(Some(out))
     }

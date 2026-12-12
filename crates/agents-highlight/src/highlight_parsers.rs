@@ -8,10 +8,7 @@
 
 pub fn get_language_key_for_file(filename: &str) -> Option<&'static str> {
     // basename after last '/' or '\\'
-    let base_start = filename
-        .rfind(|c| c == '/' || c == '\\')
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let base_start = filename.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     let basename = &filename[base_start..];
     if basename.to_lowercase() == "dockerfile" {
         return Some("dockerfile");

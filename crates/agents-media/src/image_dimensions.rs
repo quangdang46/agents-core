@@ -46,7 +46,7 @@ fn read_png(bytes: &[u8]) -> Option<ImageDimensions> {
     })
 }
 fn start_of_frame_ts(m: u8) -> bool {
-    (m < 0xc0 || m > 0xcf) && m != 0xc4 && m != 0xc8 && m != 0xcc
+    !(0xc0..=0xcf).contains(&m) && m != 0xc4 && m != 0xc8 && m != 0xcc
 }
 fn read_jpeg(bytes: &[u8]) -> Option<ImageDimensions> {
     let mut offset = 2usize;
@@ -141,8 +141,8 @@ fn read_bmp(bytes: &[u8]) -> Option<ImageDimensions> {
         })
     } else {
         Some(ImageDimensions {
-            width: i32le(bytes, 18).abs() as u32,
-            height: i32le(bytes, 22).abs() as u32,
+            width: i32le(bytes, 18).unsigned_abs(),
+            height: i32le(bytes, 22).unsigned_abs(),
         })
     }
 }
@@ -191,7 +191,7 @@ pub fn read_image_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
         None
     };
     let d = dimensions?;
-    if d.width <= 0 || d.height <= 0 {
+    if d.width == 0 || d.height == 0 {
         None
     } else {
         Some(d)

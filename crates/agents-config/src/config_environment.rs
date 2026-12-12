@@ -110,7 +110,7 @@ fn strip_app_dir_segments(
     split_on_colon_or_semicolon: bool,
 ) -> Option<String> {
     let segments: Vec<&str> = if split_on_colon_or_semicolon {
-        value.split(|c| c == ':' || c == ';').collect()
+        value.split([':', ';']).collect()
     } else {
         value.split(':').collect()
     };

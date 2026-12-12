@@ -842,7 +842,7 @@ mod tests {
             config.max_frame_size,
             Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES)
         );
-        assert!(MAX_QUEUED_FRAMES > 0 && MAX_PENDING_CALLS > 0);
+        assert_eq!((MAX_QUEUED_FRAMES, MAX_PENDING_CALLS), (64, 256));
     }
 
     #[test]

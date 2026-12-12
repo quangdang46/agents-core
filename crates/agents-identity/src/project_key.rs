@@ -65,10 +65,7 @@ pub fn derive_project_grouping_display_name(
 }
 
 pub fn last_path_segment(input: &str) -> String {
-    let segs: Vec<&str> = input
-        .split(|c: char| c == '/' || c == '\\')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = input.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     segs.last()
         .map(|s| (*s).to_string())
         .unwrap_or_else(|| input.to_string())

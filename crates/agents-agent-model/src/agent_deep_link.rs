@@ -21,7 +21,6 @@ pub struct AgentDeepLinkTarget {
 const DEEP_LINK_ERROR: &str = "Agent deep links require a server ID and agent ID.";
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-
 fn normalize_target(server_id: &str, agent_id: &str) -> Result<(String, String), String> {
     let server_id = js_trim(server_id);
     let agent_id = js_trim(agent_id);
@@ -93,9 +92,7 @@ pub fn parse_agent_deep_link(input: &str) -> Option<AgentDeepLinkTarget> {
     }
 
     let rest = rest.strip_prefix("//")?;
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let after = &rest[authority_end..];
 

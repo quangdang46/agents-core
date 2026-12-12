@@ -130,6 +130,7 @@ impl Out {
         }
     }
 
+    #[allow(clippy::result_unit_err)] // Err(()) means refused/overflow; no detail to carry.
     pub fn send(&self, outbound: Outbound) -> Result<(), ()> {
         let len = match &outbound {
             Outbound::Text(text) => text.len(),
@@ -1874,7 +1875,7 @@ async fn dispatch_admitted(
                 return;
             };
             let config = AgentSessionConfig {
-                provider: provider.into(),
+                provider,
                 cwd,
                 title: req_str(body, "title"),
                 auto_archive: body.get("autoArchive").and_then(|v| v.as_bool()),

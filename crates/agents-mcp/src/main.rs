@@ -32,7 +32,7 @@ async fn main() -> std::io::Result<()> {
     }
     core.start()
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let server = core_mcp_server(core);
     server.serve_stdio().await
 }

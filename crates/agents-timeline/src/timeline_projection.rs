@@ -1099,8 +1099,8 @@ impl TimelineProjection {
         if let Some(last_span) = self.spans.last_mut() {
             let start = last_span.start;
             let mut end_seq = 0i64;
-            for index in start..cut {
-                end_seq = end_seq.max(seq_i64(&self.rows[index], "seqEnd").unwrap_or(0));
+            for row in &self.rows[start..cut] {
+                end_seq = end_seq.max(seq_i64(row, "seqEnd").unwrap_or(0));
             }
             last_span.end_seq = end_seq;
         }

@@ -54,7 +54,7 @@ pub fn is_valid_asset_path(value: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = value.split('/').collect();
-    if segments.iter().any(|s| *s == "..") {
+    if segments.contains(&"..") {
         return false;
     }
     if segments.last() == Some(&".") {

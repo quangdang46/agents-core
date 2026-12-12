@@ -60,7 +60,7 @@ fn win32_control_key_state(input: &Value) -> u32 {
     value
 }
 
-fn input_mode<'a>(options: Option<&'a Value>) -> Option<&'a Value> {
+fn input_mode(options: Option<&Value>) -> Option<&Value> {
     options.and_then(|o| o.get("inputMode"))
 }
 
@@ -117,7 +117,7 @@ fn encode_ctrl_char(char: &str, input: &Value) -> String {
     let upper: String = char.chars().flat_map(char::to_uppercase).collect();
     if utf16_len(&upper) == 1 {
         let c = upper.chars().next().unwrap();
-        if ('A'..='Z').contains(&c) {
+        if c.is_ascii_uppercase() {
             let code = (c as u32) - 64;
             return apply_alt_like_prefix(&char::from_u32(code).unwrap().to_string(), input);
         }
