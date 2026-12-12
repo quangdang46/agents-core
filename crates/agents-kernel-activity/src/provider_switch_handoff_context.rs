@@ -20,7 +20,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::activity_curator::{curate_projected_activity_entries, ActivityCuratorOptions};
-use crate::js_text::{is_js_whitespace, js_len, js_trim};
+use agents_kernel_js::js_text::{is_js_whitespace, js_len, js_trim};
 
 fn js_trim_end(s: &str) -> &str {
     s.trim_end_matches(is_js_whitespace)

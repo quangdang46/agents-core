@@ -16,7 +16,7 @@ fn string_field(value: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(Value::String(entry)) = value.get(*key) {
             // JS string() trims for the emptiness check but returns the original value.
-            if !crate::js_text::js_trim(entry).is_empty() {
+            if !agents_kernel_js::js_text::js_trim(entry).is_empty() {
                 return Some(entry.clone());
             }
         }

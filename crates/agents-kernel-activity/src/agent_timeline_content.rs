@@ -16,7 +16,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::js_text::js_len;
+use agents_kernel_js::js_text::js_len;
 
 /// `PLUGIN_TIMELINE_DATA_MAX_BYTES` from the TS module.
 pub const PLUGIN_TIMELINE_DATA_MAX_BYTES: usize = 64 * 1024;
