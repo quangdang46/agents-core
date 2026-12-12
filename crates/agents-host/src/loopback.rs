@@ -35,6 +35,34 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     ip.is_loopback()
 }
 
+/// Is the host in a `ws://`/`wss://` URL certainly loopback?
+/// Strict on purpose: exactly `localhost` or a loopback IP
+/// literal. `*.localhost` and other names are DNS answers, not
+/// facts, so they do not count where a credential would ride
+/// plaintext. Unparseable URLs are not loopback.
+pub fn url_host_is_loopback(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((inside, _)) => inside,
+            None => return false,
+        }
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => is_loopback_ip(ip),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,6 +78,30 @@ mod tests {
             "::ffff:127.0.0.2",
         ] {
             assert!(is_loopback_ip(raw.parse().unwrap()), "{raw}");
+        }
+        for url in [
+            "ws://127.0.0.1:6767/",
+            "ws://127.5.0.9/",
+            "ws://localhost:6767",
+            "wss://LOCALHOST/",
+            "ws://[::1]:6767/",
+            "ws://[::ffff:127.0.0.1]/",
+            "ws://user:pass@127.0.0.1:6767/",
+        ] {
+            assert!(url_host_is_loopback(url), "{url}");
+        }
+        for url in [
+            "ws://192.168.1.5:6767/",
+            "ws://example.com/",
+            "ws://foo.localhost:6767/",
+            "ws://127.0.0.1.evil.example/",
+            "ws://user@evil.example@127.0.0.1.evil.example/",
+            "ws://[::ffff:192.168.1.5]/",
+            "ws://0.0.0.0/",
+            "not-a-url",
+            "ws:///path",
+        ] {
+            assert!(!url_host_is_loopback(url), "{url}");
         }
         for raw in [
             "0.0.0.0",
