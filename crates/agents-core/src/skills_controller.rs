@@ -208,7 +208,8 @@ impl Transaction {
     pub fn recover(home: &Path) -> crate::Result<bool> {
         let dir = home.join(TRANSACTION_DIR);
         let manifest_path = dir.join("transaction.json");
-        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        let Ok(text) = crate::read_to_string_capped(&manifest_path, crate::MAX_STATE_FILE_BYTES)
+        else {
             return Ok(false);
         };
         let Ok(manifest) = serde_json::from_str::<TransactionManifest>(&text) else {
@@ -247,7 +248,7 @@ impl SkillsController {
 
     fn load_config(&self) -> crate::Result<DaemonConfig> {
         let path = self.home.join("config.json");
-        match std::fs::read_to_string(&path) {
+        match crate::read_to_string_capped(&path, crate::MAX_STATE_FILE_BYTES) {
             Ok(text) => Ok(serde_json::from_str(&text)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
             Err(e) => Err(e.into()),

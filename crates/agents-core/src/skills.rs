@@ -254,7 +254,11 @@ pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
 }
 
 fn read_manifest(dst_dir: &Path) -> Option<ManagedFilesManifest> {
-    let raw = std::fs::read_to_string(dst_dir.join(MANAGED_FILES_MANIFEST)).ok()?;
+    let raw = crate::read_to_string_capped(
+        &dst_dir.join(MANAGED_FILES_MANIFEST),
+        crate::MAX_MANIFEST_BYTES,
+    )
+    .ok()?;
     parse_managed_files_manifest(&raw)
 }
 
@@ -268,7 +272,11 @@ fn write_manifest_if_changed(
     };
     let next = render_managed_files_manifest(&manifest);
     let path = dst_dir.join(MANAGED_FILES_MANIFEST);
-    if std::fs::read_to_string(&path).ok().as_deref() == Some(next.as_str()) {
+    if crate::read_to_string_capped(&path, next.len() as u64)
+        .ok()
+        .as_deref()
+        == Some(next.as_str())
+    {
         return Ok(false);
     }
     std::fs::create_dir_all(dst_dir).map_err(|e| io_err("create skill dir", e))?;

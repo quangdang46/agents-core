@@ -312,7 +312,7 @@ impl WorkspaceRegistry {
 }
 
 fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<T> {
-    match std::fs::read_to_string(path) {
+    match crate::read_to_string_capped(path, crate::MAX_STATE_FILE_BYTES) {
         Ok(text) => Ok(serde_json::from_str(&text)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
