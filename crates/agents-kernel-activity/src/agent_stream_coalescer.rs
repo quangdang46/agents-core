@@ -39,7 +39,7 @@
 //!
 //! Items are modeled as opaque JSON values, matching `tool_call_merge.rs`:
 //! only `type`, `text`, `messageId`, `callId`, and `status` are read, and
-//! tool-call folding delegates to [`crate::tool_call_merge::merge_tool_call_items`].
+//! tool-call folding delegates to [`agents_kernel_store::tool_call_merge::merge_tool_call_items`].
 //! The `AgentStreamEvent` union outside timeline items does not exist here —
 //! the caller extracts `item`/`provider`/`turnId`, and a non-coalescable item
 //! type makes `handle` return `consumed: false` untouched, as TS does for
@@ -50,7 +50,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::tool_call_merge::merge_tool_call_items;
+use agents_kernel_store::tool_call_merge::merge_tool_call_items;
 
 /// Default coalescing window, `AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS` in TS.
 pub const AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS: i64 = 60;

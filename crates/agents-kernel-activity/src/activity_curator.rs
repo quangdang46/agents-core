@@ -26,7 +26,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::tool_name_normalization::{
+use agents_kernel_tools::tool_name_normalization::{
     get_paseo_tool_leaf_name, is_likely_external_tool_name, is_paseo_tool_name,
 };
 
@@ -1201,7 +1201,7 @@ fn project_for_curation(items: &[Value]) -> Vec<Value> {
             Value::Object(row)
         })
         .collect();
-    crate::timeline_projection::project_timeline_rows(&rows, "projected")
+    agents_kernel_store::timeline_projection::project_timeline_rows(&rows, "projected")
         .iter()
         .map(|entry| entry.get("item").cloned().unwrap_or(Value::Null))
         .collect()
@@ -1222,7 +1222,7 @@ pub fn curate_agent_activity(timeline: &[Value], options: &ActivityCuratorOption
 
 /// `summarizeAgentActivity`: `{updateCount, content}` with a projected-count header.
 pub fn summarize_agent_activity(timeline: &[Value], limit: Option<i64>) -> Value {
-    let selection = crate::timeline_projection::select_items_by_projected_limit(
+    let selection = agents_kernel_store::timeline_projection::select_items_by_projected_limit(
         timeline,
         "tail",
         limit.unwrap_or(0),
