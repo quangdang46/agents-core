@@ -69,6 +69,9 @@ pub enum Outbound {
     /// next outbound write, which an idle connection may not have;
     /// host-link keepalive depends on a prompt pong.
     Pong(Vec<u8>),
+    /// Server keepalive ping; the peer's pong resets the idle
+    /// deadline in the reader loop.
+    Ping(Vec<u8>),
     Close(u16, String),
 }
 
@@ -130,7 +133,7 @@ impl Out {
     pub fn send(&self, outbound: Outbound) -> Result<(), ()> {
         let len = match &outbound {
             Outbound::Text(text) => text.len(),
-            Outbound::Pong(payload) => payload.len(),
+            Outbound::Pong(payload) | Outbound::Ping(payload) => payload.len(),
             Outbound::Close(..) => 0,
         };
         let is_close = matches!(outbound, Outbound::Close(..));
@@ -160,7 +163,7 @@ impl Outbound {
     pub fn byte_len(&self) -> usize {
         match self {
             Outbound::Text(text) => text.len(),
-            Outbound::Pong(payload) => payload.len(),
+            Outbound::Pong(payload) | Outbound::Ping(payload) => payload.len(),
             Outbound::Close(..) => 0,
         }
     }
@@ -766,6 +769,7 @@ async fn handle_channel_envelope(
                             )
                         }
                         Outbound::Pong(payload) => Outbound::Pong(payload),
+                        Outbound::Ping(payload) => Outbound::Ping(payload),
                         Outbound::Close(code, reason) => Outbound::Text(
                             json!({
                                 "type": "session",

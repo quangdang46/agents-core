@@ -97,11 +97,52 @@ pub const SECRET_ENV_KEYS: &[&str] = &[
     "GITHUB_TOKEN",
 ];
 
+/// Cap for small JSON state files (hosts, auth store, agent
+/// records, plugin settings, finish subscriptions). They are
+/// written by this core and stay far below this; a larger file
+/// is corrupt or hostile and must not be slurped into memory.
+pub const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Cap for manifest files read from workspace/plugin directories
+/// (`package.json`, plugin manifest): untrusted input, small by
+/// nature.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// `read_to_string` with a hard cap enforced before allocation
+/// grows past it: reads at most `cap + 1` bytes and errors
+/// `InvalidData` when the file is larger.
+pub fn read_to_string_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {cap} byte limit", path.display()),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Remove inherited secret keys from an environment map about to
 /// be handed to a child process.
 pub fn strip_secret_env(env: &mut std::collections::HashMap<String, String>) {
     for key in SECRET_ENV_KEYS {
         env.remove(*key);
+    }
+}
+
+#[cfg(test)]
+mod capped_read_tests {
+    #[test]
+    fn capped_read_enforces_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "12345").unwrap();
+        assert_eq!(super::read_to_string_capped(&path, 5).unwrap(), "12345");
+        assert!(super::read_to_string_capped(&path, 4).is_err());
+        assert!(super::read_to_string_capped(&dir.path().join("nope"), 4).is_err());
     }
 }
 
