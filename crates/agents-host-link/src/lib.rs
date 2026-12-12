@@ -115,6 +115,31 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     }
 }
 
+/// Build the forwarded RPC frame. `type`/`requestId` are
+/// authoritative: caller params merge first and envelope fields
+/// are stripped, so params cannot retarget the frame at a
+/// non-allowlisted RPC (bypassing the permission check above) or
+/// spoof request correlation / virtual-session attenuation.
+fn build_forwarded_message(rpc: &str, request_id: &str, params: &Value) -> Value {
+    let mut message = json!({});
+    if let (Some(obj), Some(params_obj)) = (message.as_object_mut(), params.as_object()) {
+        for (key, value) in params_obj {
+            if matches!(
+                key.as_str(),
+                "type" | "requestId" | "request_id" | "sessionPermissions" | "channelId"
+            ) {
+                continue;
+            }
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(obj) = message.as_object_mut() {
+        obj.insert("type".to_string(), json!(format!("{rpc}.request")));
+        obj.insert("requestId".to_string(), json!(request_id));
+    }
+    message
+}
+
 /// Effective grants for a forwarded call: caller grants intersected
 /// with the link principal's grants. Attenuation only — neither side
 /// can widen the other. Sorted for stable reporting.
@@ -580,15 +605,7 @@ impl HostLinkManager {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         link.pending.lock().await.insert(request_id.clone(), tx);
-        let mut message = json!({
-            "type": format!("{rpc}.request"),
-            "requestId": request_id,
-        });
-        if let (Some(obj), Some(params_obj)) = (message.as_object_mut(), params.as_object()) {
-            for (key, value) in params_obj {
-                obj.insert(key.clone(), value.clone());
-            }
-        }
+        let message = build_forwarded_message(rpc, &request_id, &params);
         // Multiplexed destinations admit one virtual session per
         // effective grant set on this physical link; the channel
         // envelope carries the attenuated grants so the destination
@@ -1086,6 +1103,28 @@ pump(sock, sys.stdout.buffer)
         ];
         assert_eq!(intersect_grants(&caller, &link), vec!["workspace.read"]);
         assert!(intersect_grants(&HashSet::new(), &link).is_empty());
+    }
+
+    #[test]
+    fn forwarded_message_params_cannot_override_envelope() {
+        let message = build_forwarded_message(
+            "agent.list",
+            "req-1",
+            &json!({
+                "type": "daemon.auth.password.set.request",
+                "requestId": "spoofed",
+                "request_id": "spoofed",
+                "sessionPermissions": ["daemon.manage"],
+                "channelId": "routed:daemon.manage",
+                "limit": 5,
+            }),
+        );
+        assert_eq!(message["type"], "agent.list.request");
+        assert_eq!(message["requestId"], "req-1");
+        assert!(message.get("request_id").is_none());
+        assert!(message.get("sessionPermissions").is_none());
+        assert!(message.get("channelId").is_none());
+        assert_eq!(message["limit"], 5);
     }
 
     #[test]
