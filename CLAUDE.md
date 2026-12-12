@@ -23,6 +23,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-tasks` — task graph, background work, workflow machine (split from the kernel, issue #4)
 - `crates/agents-kernel-schedule` — cadence conversion, cron expression parsing, next-run computation (split from the kernel, issue #4)
 - `crates/agents-kernel-js` — JS text/Date semantics leaf (only `serde_json`) (split from the kernel, issue #4)
+- `crates/agents-kernel-tools` — agent labels, tool policy/config, name normalization, presentation sections (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs

@@ -125,6 +125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-tools"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-mcp"
 version = "0.1.0"
 dependencies = [
@@ -797,6 +805,7 @@ dependencies = [
  "agents-kernel-schedule",
  "agents-kernel-store",
  "agents-kernel-tasks",
+ "agents-kernel-tools",
  "rusqlite",
  "serde",
  "serde_json",
