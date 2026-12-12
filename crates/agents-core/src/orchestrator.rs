@@ -189,6 +189,13 @@ impl AgentsCore {
         }
         let home = self.home().clone();
         crate::config::ensure_core_home(&home)?;
+        // Daemon-global git process limits from persisted config
+        // (env overrides win inside the limiter resolution).
+        let git = self.load_daemon_config().unwrap_or_default().daemon.git;
+        crate::subprocess::configure_git_limits(
+            git.max_processes_per_second,
+            git.max_process_concurrency,
+        );
         for dir in ["agents", "projects", "schedules", "timeline"] {
             std::fs::create_dir_all(home.join(dir))?;
         }

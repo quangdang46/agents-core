@@ -406,9 +406,11 @@ Environment variables override `config.json`:
 | `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency`  |
 | `PASEO_GIT_CONCURRENCY`              | Legacy concurrency alias |
 
-`PASEO_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. Run `paseo reload`
-after changing `config.json`. Environment changes require a daemon restart; the launch environment
-remains authoritative during reload.
+`PASEO_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. The Rust
+daemon resolves env over `config.json` once at core start (through the shared bounded subprocess
+runner, so workspace-git, observer, forge, and plugin git all count; watcher refreshes run in the
+background lane). There is no `paseo reload` yet: config and environment changes require a daemon
+restart.
 
 `features.dictation` and `features.voiceMode` are persisted compat-only since the speech runtime was excised: the daemon config store still merges and re-saves them, and no runtime reads them.
 

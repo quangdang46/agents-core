@@ -26,6 +26,10 @@ pub struct BoundedCommand {
     /// [`crate::SECRET_ENV_KEYS`] is removed.
     pub keep_secret_keys: &'static [&'static str],
     pub env_set: Vec<(String, String)>,
+    /// Git process lane (`docs/data-model.md` git limits); only
+    /// consulted when `program == "git"`. `None` inherits the
+    /// thread-local lane set by [`with_git_priority`], else Normal.
+    pub git_priority: Option<GitPriority>,
 }
 
 impl BoundedCommand {
@@ -39,6 +43,7 @@ impl BoundedCommand {
             stderr_cap: 64 * 1024,
             keep_secret_keys: &[],
             env_set: Vec::new(),
+            git_priority: None,
         }
     }
 }
@@ -95,7 +100,154 @@ fn drain<R: Read + Send + 'static>(
     })
 }
 
+/// Git command lane, drained high → normal → background
+/// (`docs/data-model.md` "Git process limits").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitPriority {
+    High = 0,
+    Normal = 1,
+    Background = 2,
+}
+
+thread_local! {
+    static GIT_PRIORITY: std::cell::Cell<Option<GitPriority>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with git commands on this thread queued in `priority`
+/// lane (the `runWithGitCommandPriority` shape). Restores the
+/// previous lane afterwards, including on panic.
+pub fn with_git_priority<T>(priority: GitPriority, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<GitPriority>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GIT_PRIORITY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(GIT_PRIORITY.with(|c| c.replace(Some(priority))));
+    f()
+}
+
+struct GitLimiterState {
+    limits: (u32, u32), // (starts per second, concurrency)
+    running: u32,
+    starts: std::collections::VecDeque<Instant>,
+    next_ticket: u64,
+    waiters: Vec<(GitPriority, u64)>,
+}
+
+struct GitLimiter {
+    state: std::sync::Mutex<GitLimiterState>,
+    ready: std::sync::Condvar,
+}
+
+fn resolve_limits(persisted: Option<(u32, u32)>) -> (u32, u32) {
+    let policy = agents_git::git_process_policy::resolve_git_process_policy(
+        std::env::var("PASEO_GIT_MAX_PROCESSES_PER_SECOND")
+            .ok()
+            .as_deref(),
+        std::env::var("PASEO_GIT_MAX_PROCESS_CONCURRENCY")
+            .ok()
+            .as_deref(),
+        std::env::var("PASEO_GIT_CONCURRENCY").ok().as_deref(),
+        persisted.map(|(rate, _)| rate as i64),
+        persisted.map(|(_, conc)| conc as i64),
+    );
+    (
+        policy["maxProcessesPerSecond"].as_u64().unwrap_or(64) as u32,
+        policy["maxProcessConcurrency"].as_u64().unwrap_or(8) as u32,
+    )
+}
+
+fn git_limiter() -> &'static GitLimiter {
+    static LIMITER: std::sync::OnceLock<GitLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| GitLimiter {
+        state: std::sync::Mutex::new(GitLimiterState {
+            limits: resolve_limits(None),
+            running: 0,
+            starts: std::collections::VecDeque::new(),
+            next_ticket: 0,
+            waiters: Vec::new(),
+        }),
+        ready: std::sync::Condvar::new(),
+    })
+}
+
+/// Apply persisted `daemon.git` limits at core start. Environment
+/// overrides still win (launch snapshot; reload is a restart).
+pub fn configure_git_limits(max_processes_per_second: u32, max_process_concurrency: u32) {
+    let limiter = git_limiter();
+    let mut state = limiter.state.lock().unwrap();
+    state.limits = resolve_limits(Some((max_processes_per_second, max_process_concurrency)));
+    limiter.ready.notify_all();
+}
+
+struct GitPermit;
+impl Drop for GitPermit {
+    fn drop(&mut self) {
+        let limiter = git_limiter();
+        let mut state = limiter.state.lock().unwrap();
+        state.running = state.running.saturating_sub(1);
+        limiter.ready.notify_all();
+    }
+}
+
+fn acquire_git_permit(priority: GitPriority) -> GitPermit {
+    let limiter = git_limiter();
+    let mut state = limiter.state.lock().unwrap();
+    let ticket = state.next_ticket;
+    state.next_ticket += 1;
+    state.waiters.push((priority, ticket));
+    loop {
+        let now = Instant::now();
+        while state
+            .starts
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1))
+        {
+            state.starts.pop_front();
+        }
+        let (rate, concurrency) = state.limits;
+        // Lane order: no higher-priority waiter, and FIFO within
+        // the lane, may be overtaken.
+        let ahead = state
+            .waiters
+            .iter()
+            .any(|&(p, t)| (p, t) < (priority, ticket));
+        if !ahead && state.running < concurrency && (state.starts.len() as u32) < rate {
+            state.waiters.retain(|&(_, t)| t != ticket);
+            state.running += 1;
+            state.starts.push_back(now);
+            limiter.ready.notify_all();
+            return GitPermit;
+        }
+        // Wake when the oldest start leaves the one-second window
+        // even if no process exits meanwhile.
+        let wait = state
+            .starts
+            .front()
+            .map(|t| Duration::from_secs(1).saturating_sub(now.duration_since(*t)))
+            .unwrap_or(Duration::from_millis(50));
+        let (next, _) = limiter
+            .ready
+            .wait_timeout(state, wait.max(Duration::from_millis(1)))
+            .unwrap();
+        state = next;
+    }
+}
+
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
+    // Every git command through the shared runner counts against
+    // the daemon-global rate/concurrency limits, in its lane.
+    let _git_permit = if cmd.program == "git" {
+        let priority = cmd
+            .git_priority
+            .or_else(|| GIT_PRIORITY.with(|c| c.get()))
+            .unwrap_or(GitPriority::Normal);
+        Some(acquire_git_permit(priority))
+    } else {
+        None
+    };
     let mut command = Command::new(&cmd.program);
     command
         .args(&cmd.args)
@@ -242,6 +394,47 @@ mod tests {
         assert_eq!(out.stdout.len(), 1024);
         assert!(out.stdout_truncated);
         assert!(String::from_utf8_lossy(&out.stderr).contains("done"));
+    }
+
+    #[test]
+    fn git_limiter_rate_concurrency_and_lane_order() {
+        // Concurrency 1: a normal-lane waiter overtakes a queued
+        // background waiter when the running permit releases.
+        configure_git_limits(64, 1);
+        let held = acquire_git_permit(GitPriority::Normal);
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let bg_tx = tx.clone();
+        let bg = std::thread::spawn(move || {
+            let _permit = acquire_git_permit(GitPriority::Background);
+            bg_tx.send("background").unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let normal = std::thread::spawn(move || {
+            let _permit = acquire_git_permit(GitPriority::Normal);
+            tx.send("normal").unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert_eq!(rx.recv().unwrap(), "normal");
+        assert_eq!(rx.recv().unwrap(), "background");
+        bg.join().unwrap();
+        normal.join().unwrap();
+
+        // Rate 2/s: the third start waits for the window even
+        // though concurrency is free (burst allowance, then wait).
+        configure_git_limits(2, 8);
+        // Let starts from the lane phase leave the window.
+        std::thread::sleep(Duration::from_millis(1100));
+        let started = Instant::now();
+        drop(acquire_git_permit(GitPriority::Normal));
+        drop(acquire_git_permit(GitPriority::Normal));
+        drop(acquire_git_permit(GitPriority::Normal));
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "third start inside one second: {:?}",
+            started.elapsed()
+        );
+        configure_git_limits(64, 8);
     }
 
     #[test]
