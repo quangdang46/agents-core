@@ -2316,6 +2316,70 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.usage.check.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(source_id)) =
+                (req_str(body, "pluginId"), req_str(body, "sourceId"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.usage.check requires 'pluginId' and 'sourceId'",
+                );
+                return;
+            };
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .check_usage(&plugin_id, &source_id, &caller)
+                .await
+            {
+                Ok(report) => send(
+                    out,
+                    rpc_response(
+                        "plugin.usage.check",
+                        request_id,
+                        json!({ "report": report }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "usage.list_reports.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            // Finite stream (docs/rpc-namespacing.md): one
+            // `.update` per settled report, then a terminal
+            // `.response` with `error: null`. An empty successful
+            // stream is an empty list; per-source failures arrive
+            // as error entries inside their update.
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            for report in ctx.plugins.list_usage_reports(&caller).await {
+                send(
+                    out,
+                    json!({
+                        "type": "usage.list_reports.update",
+                        "requestId": request_id,
+                        "payload": { "report": report, "requestId": request_id },
+                    }),
+                );
+            }
+            send(
+                out,
+                rpc_response(
+                    "usage.list_reports",
+                    request_id,
+                    json!({ "error": Value::Null }),
+                ),
+            );
+        }
         "plugin.restart.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;

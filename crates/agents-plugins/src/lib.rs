@@ -6,7 +6,10 @@
 //! ACP, Codex AppServer, Muse MSP, and the MCP stdio server.
 //!
 //! Host → plugin requests: `initialize`, `plugin.tool.call`,
-//! `plugin.hook.invoke`, `plugin.ping`; notification `shutdown`.
+//! `plugin.hook.invoke`, `plugin.usage.check`, `plugin.ping`;
+//! notification `shutdown`. A plugin may contribute usage sources
+//! in its `initialize` result; checking one returns one settled
+//! usage report object (docs/glossary.md).
 //! Plugin → host requests: `host.daemon.info` (daemon.read),
 //! `host.agent.list` (workspace.read), `host.notification.send`
 //! (daemon.manage), `host.settings.get` (daemon.read) and
@@ -75,6 +78,21 @@ pub struct PluginToolDefinition {
     pub required_permissions: Vec<String>,
 }
 
+/// A usage source contributed by a plugin in its `initialize`
+/// result. Checking it (`plugin.usage.check`) returns one settled
+/// report object; the host stamps `pluginId`/`sourceId` on it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUsageSource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_permissions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginStatus {
@@ -95,6 +113,8 @@ pub struct PluginInfo {
     pub granted_permissions: Vec<String>,
     pub tools: Vec<PluginToolDefinition>,
     pub hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_sources: Vec<PluginUsageSource>,
     pub restart_count: u64,
     pub malformed_lines: u64,
     pub last_error: Option<String>,
@@ -493,6 +513,7 @@ struct ProcessInner {
     status: PluginStatus,
     tools: Vec<PluginToolDefinition>,
     hooks: Vec<String>,
+    usage_sources: Vec<PluginUsageSource>,
     last_error: Option<String>,
     malformed_lines: u64,
 }
@@ -540,6 +561,7 @@ impl PluginProcess {
             granted_permissions: granted,
             tools: inner.tools.clone(),
             hooks: inner.hooks.clone(),
+            usage_sources: inner.usage_sources.clone(),
             restart_count: self.restart_count.load(Ordering::SeqCst),
             malformed_lines: inner.malformed_lines,
             last_error: inner.last_error.clone(),
@@ -633,6 +655,7 @@ impl PluginManager {
                 status: PluginStatus::Stopped,
                 tools: Vec::new(),
                 hooks: Vec::new(),
+                usage_sources: Vec::new(),
                 last_error: None,
                 malformed_lines: 0,
             }),
@@ -745,7 +768,7 @@ impl PluginManager {
                     "protocolVersion": PLUGIN_PROTOCOL_VERSION,
                     "pluginId": process.id,
                     "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
+                    "capabilities": ["tools", "hooks", "usage", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                     "permissions": granted,
                     "settings": self.current_settings(process),
                 }),
@@ -785,9 +808,25 @@ impl PluginManager {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
+                let usage_sources: Vec<PluginUsageSource> = value
+                    .get("usageSources")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen_sources = HashSet::new();
+                for source in &usage_sources {
+                    if source.id.trim().is_empty() || !seen_sources.insert(source.id.clone()) {
+                        let _ = self.shutdown_process(process).await;
+                        return Err(PluginError::Manifest(format!(
+                            "plugin '{}' declared duplicate/empty usage source id '{}'",
+                            process.id, source.id
+                        )));
+                    }
+                }
                 let mut inner = process.inner.lock().await;
                 inner.tools = tools;
                 inner.hooks = hooks;
+                inner.usage_sources = usage_sources;
                 inner.status = PluginStatus::Running;
                 Ok(())
             }
@@ -976,6 +1015,108 @@ impl PluginManager {
             self.request_timeout,
         )
         .await
+    }
+
+    /// Check one contributed usage source: the caller session and
+    /// the plugin grant must both hold the source's required
+    /// permissions (attenuation only, same rule as tools). The
+    /// plugin returns one settled report object; the host stamps
+    /// `pluginId` and `sourceId` so consumers can attribute it.
+    pub async fn check_usage(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let process = self.get(plugin_id).await?;
+        self.ensure_running(&process).await?;
+        let source = {
+            let inner = process.inner.lock().await;
+            inner
+                .usage_sources
+                .iter()
+                .find(|s| s.id == source_id)
+                .cloned()
+                .ok_or_else(|| PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!("plugin '{plugin_id}' has no usage source '{source_id}'"),
+                })?
+        };
+        for permission in &source.required_permissions {
+            if !caller_permissions.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "caller lacks '{permission}' required by usage source '{source_id}'"
+                    ),
+                });
+            }
+            if !process.granted.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "plugin was not granted '{permission}' required by usage source '{source_id}'"
+                    ),
+                });
+            }
+        }
+        let report = self
+            .request(
+                &process,
+                "plugin.usage.check",
+                json!({ "sourceId": source_id }),
+                self.request_timeout,
+            )
+            .await?;
+        let mut report = match report {
+            Value::Object(map) => Value::Object(map),
+            other => {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32000,
+                    message: format!(
+                        "usage source '{source_id}' returned a non-object report: {other}"
+                    ),
+                })
+            }
+        };
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+            obj.insert("sourceId".to_string(), json!(source_id));
+        }
+        Ok(report)
+    }
+
+    /// Check every contributed usage source across running plugins.
+    /// One source failing yields an error entry for that source and
+    /// does not stop the others; an empty result is an empty list.
+    pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
+        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        let mut reports = Vec::new();
+        for process in processes {
+            let sources = {
+                let inner = process.inner.lock().await;
+                if inner.status != PluginStatus::Running {
+                    continue;
+                }
+                inner.usage_sources.clone()
+            };
+            for source in sources {
+                match self
+                    .check_usage(&process.id, &source.id, caller_permissions)
+                    .await
+                {
+                    Ok(report) => reports.push(report),
+                    Err(e) => reports.push(json!({
+                        "pluginId": process.id,
+                        "sourceId": source.id,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+        }
+        reports
     }
 
     /// Invoke a lifecycle hook on every running plugin that declared it.
@@ -1199,7 +1340,10 @@ for line in sys.stdin:
         init_settings = msg["params"].get("settings", {})
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}})
+        result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
+        if mode == "usage":
+            result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
+        send({"jsonrpc":"2.0","id":msg["id"],"result":result})
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
         if mode == "crash":
@@ -1222,6 +1366,8 @@ for line in sys.stdin:
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
     elif method == "plugin.hook.invoke":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
+    elif method == "plugin.usage.check":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"pong":True}})
 "#;
@@ -1405,6 +1551,49 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(result["set"]["error"]["code"], -32003);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn usage_source_contribution_check_and_list() {
+        let dir = write_plugin("usage", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(info.usage_sources.len(), 1);
+        assert_eq!(info.usage_sources[0].id, "quota");
+        let report = manager
+            .check_usage("test-plugin", "quota", &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(report["usedPercent"], 42);
+        assert_eq!(report["pluginId"], "test-plugin");
+        assert_eq!(report["sourceId"], "quota");
+        // Caller without the required permission is denied.
+        let err = manager
+            .check_usage("test-plugin", "quota", &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        // Unknown source is an explicit error, not an empty report.
+        assert!(manager
+            .check_usage("test-plugin", "nope", &perms(&["daemon.read"]))
+            .await
+            .is_err());
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["usedPercent"], 42);
+        manager.shutdown_all().await;
+
+        // Operator grants nothing: source still declared, check denied
+        // because the plugin itself was not granted daemon.read.
+        let dir = write_plugin("usage", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        let err = manager
+            .check_usage("test-plugin", "quota", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
         manager.shutdown_all().await;
     }
 
