@@ -6,6 +6,7 @@ members = [
     "crates/agents-cli",
     "crates/agents-store",
     "crates/agents-daemon",
+    "crates/agents-host-link",
     "crates/agents-mcp",
     "crates/agents-plugins",
     "crates/agents-kernel-store",
@@ -28,6 +29,7 @@ agents-kernel-fs = { path = "crates/agents-kernel-fs" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
+agents-host-link = { path = "crates/agents-host-link" }
 async-trait = "0.1"
 futures-util = "0.3"
 tokio-tungstenite = "0.26"

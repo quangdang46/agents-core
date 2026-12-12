@@ -10,7 +10,10 @@
 //! `docs/permissions.md` for the model.
 
 pub mod auth;
-pub mod host_link;
+/// Physical host link manager, extracted below the daemon (issue #3)
+/// so MCP `serverId` routing can share it without depending on the
+/// daemon. Re-exported here for existing `crate::host_link` paths.
+pub use agents_host_link as host_link;
 pub mod protocol;
 pub mod rpc;
 pub mod server;
