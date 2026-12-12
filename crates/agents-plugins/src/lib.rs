@@ -286,20 +286,12 @@ impl PluginSettingsStore {
             plugin: plugin_id.to_string(),
             message: format!("create settings dir: {e}"),
         })?;
-        let tmp = self.dir.join(format!(".{plugin_id}.json.tmp"));
-        std::fs::write(&tmp, &text).map_err(|e| PluginError::Io {
-            plugin: plugin_id.to_string(),
-            message: format!("write settings: {e}"),
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| PluginError::Io {
-            plugin: plugin_id.to_string(),
-            message: format!("rename settings: {e}"),
-        })
+        agents_kernel_fs::atomic_file::write_file_atomic_private(&path, text.as_bytes()).map_err(
+            |e| PluginError::Io {
+                plugin: plugin_id.to_string(),
+                message: format!("write settings: {e}"),
+            },
+        )
     }
 }
 

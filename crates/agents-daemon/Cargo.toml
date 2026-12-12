@@ -15,6 +15,7 @@ name = "agents-daemon"
 path = "src/main.rs"
 
 [dependencies]
+agents-kernel-fs.workspace = true
 agents-core.workspace = true
 agents-host-link.workspace = true
 agents-providers.workspace = true

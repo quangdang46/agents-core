@@ -85,15 +85,9 @@ pub fn load(home: &Path) -> Result<Vec<FinishSubscription>, String> {
 fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let path = store_path(home);
-    let tmp = home.join(format!(".finish-subscriptions.{}.tmp", std::process::id()));
     let body = Value::Array(subscriptions.iter().map(|s| s.to_json()).collect()).to_string();
-    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    agents_kernel_fs::atomic_file::write_file_atomic_private(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Register intent, coalescing an existing registration for the same

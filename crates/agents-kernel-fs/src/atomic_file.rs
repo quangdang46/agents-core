@@ -17,7 +17,7 @@
 //! core will call it directly once it owns storage.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -151,12 +151,11 @@ fn temp_path_for(file_path: &Path) -> PathBuf {
     directory.join(format!(".{file_name}.{unique}.tmp"))
 }
 
-/// Write `data` to `file_path` atomically (temp file + rename), creating
-/// parent directories. On failure the temp file is removed best-effort.
-pub fn write_file_atomic_with(
+fn write_file_atomic_inner(
     file_path: &Path,
     data: &[u8],
     runtime: &dyn ReplaceRuntime,
+    private: bool,
 ) -> io::Result<()> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -165,7 +164,29 @@ pub fn write_file_atomic_with(
     }
     let temp_path = temp_path_for(file_path);
     let result = (|| -> io::Result<()> {
-        fs::write(&temp_path, data)?;
+        if private {
+            // Create the temp file owner-only before any secret bytes land
+            // in it, then fsync before rename so a crash cannot expose a
+            // truncated credential store as the new contents.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+            }
+        } else {
+            fs::write(&temp_path, data)?;
+        }
         replace_file(&temp_path, file_path, runtime)
     })();
     if result.is_err() {
@@ -174,9 +195,36 @@ pub fn write_file_atomic_with(
     result
 }
 
+/// Write `data` to `file_path` atomically (temp file + rename), creating
+/// parent directories. On failure the temp file is removed best-effort.
+pub fn write_file_atomic_with(
+    file_path: &Path,
+    data: &[u8],
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    write_file_atomic_inner(file_path, data, runtime, false)
+}
+
 /// Production-path convenience wrapper (system rename/clock/sleeper).
 pub fn write_file_atomic(file_path: &Path, data: &[u8]) -> io::Result<()> {
     write_file_atomic_with(file_path, data, &SystemRuntime)
+}
+
+/// Private variant for credential-bearing files: the temp file is created
+/// mode `0600` on Unix before writing, synced, then renamed over the
+/// target. Parent directories are created; on failure the temp file is
+/// removed best-effort and previous contents are preserved.
+pub fn write_file_atomic_private_with(
+    file_path: &Path,
+    data: &[u8],
+    runtime: &dyn ReplaceRuntime,
+) -> io::Result<()> {
+    write_file_atomic_inner(file_path, data, runtime, true)
+}
+
+/// Production-path private convenience wrapper.
+pub fn write_file_atomic_private(file_path: &Path, data: &[u8]) -> io::Result<()> {
+    write_file_atomic_private_with(file_path, data, &SystemRuntime)
 }
 
 /// JSON variant mirroring TS `writeJsonFileAtomic(file, value)`:
@@ -194,4 +242,40 @@ pub fn write_json_file_atomic_with<T: serde::Serialize>(
 /// Production-path JSON convenience wrapper.
 pub fn write_json_file_atomic<T: serde::Serialize>(file_path: &Path, value: &T) -> io::Result<()> {
     write_json_file_atomic_with(file_path, value, &SystemRuntime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_write_overwrites_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "agents-kernel-fs-private-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("nested").join("secret.json");
+        write_file_atomic_private(&path, b"one").unwrap();
+        write_file_atomic_private(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
 }
