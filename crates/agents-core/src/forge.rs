@@ -51,11 +51,12 @@ pub fn parse_forge_id(forge: &str) -> Option<String> {
     Some(normalized)
 }
 
-/// Normalize a hostname for comparison (TS `normalizeHost` in
-/// `@agentcore/protocol/git-remote`): lowercase, trim, strip a trailing dot.
+/// Normalize a hostname for comparison. Delegates to the
+/// contract-tested kernel implementation; kernel semantics win, so
+/// trimming is JS `trim()`, all trailing dots are stripped, and
+/// lowercasing is Unicode, not ASCII-only.
 pub fn normalize_host(host: &str) -> String {
-    let lower = host.trim().to_ascii_lowercase();
-    lower.strip_suffix('.').unwrap_or(&lower).to_string()
+    agents_kernel_forge::git_remote::normalize_host(host)
 }
 
 /// Cloud hosts a forge is known by, from the forge manifest
@@ -245,6 +246,13 @@ mod tests {
         assert_eq!(parse_forge_id(".github"), None);
         assert_eq!(parse_forge_id("git hub"), None);
         assert_eq!(parse_forge_id("git/hub"), None);
+    }
+
+    #[test]
+    fn normalize_host_uses_kernel_semantics() {
+        assert_eq!(normalize_host("  GitHub.COM.  "), "github.com");
+        // Kernel semantics: all trailing dots stripped, JS trim.
+        assert_eq!(normalize_host("\u{feff}GitHub.com.."), "github.com");
     }
 
     #[test]
