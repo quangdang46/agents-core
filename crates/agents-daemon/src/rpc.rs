@@ -2414,6 +2414,35 @@ async fn dispatch_admitted(
             )
             .await;
         }
+        "forge.github.pull_request.checkout.request" => {
+            // Checking out mutates a working tree: daemon-management.
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(repo), Some(number), Some(cwd)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+                req_str(body, "cwd"),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.pull_request.checkout requires 'repo', 'number' and 'cwd'",
+                );
+                return;
+            };
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.pull_request.checkout",
+                move |c| {
+                    c.checkout_pull_request(&repo, number, std::path::Path::new(&cwd))?;
+                    Ok(json!({ "checkedOut": true, "number": number, "cwd": cwd }))
+                },
+            )
+            .await;
+        }
         "forge.gitlab.merge_request.request" => {
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
                 return;
