@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 22 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 23 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -21,7 +21,7 @@ TypeScript tree, no `rust/` folder: 22 crates under root `crates/`
 `agents-kernel-tools`, `agents-kernel-plugin`,
 `agents-kernel-cli`, `agents-kernel-hub`,
 `agents-kernel-provider`, `agents-kernel-checkout`,
-`paseo-core-protocol`).
+`agents-kernel-terminal`, `paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -248,7 +248,12 @@ JS imports point at the JS leaf, contract count identical;
 `crates/agents-kernel-checkout` (4 modules: change-request
 checkout, checkout error/git utils/status projection; pure
 renames, JS-text import points at the JS leaf, contract count
-identical).
+identical). Terminal domain split next into
+`crates/agents-kernel-terminal` (12 modules: capture, input
+mode/key, palette + ownership, profiles, replay, restore,
+serializer, size ownership, stream frame, subscription key;
+pure renames, only `serde`/`serde_json`, contract count
+identical; pure helpers only, PTY execution stays a UI concern).
 Remaining domains split one at a time.
 
 ## Forge GitHub writes
