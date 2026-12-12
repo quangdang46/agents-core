@@ -135,6 +135,9 @@ pub struct ServerFeatures {
     /// GitHub forge RPCs (`forge.github.*`) are available.
     #[serde(default)]
     pub forge_github: bool,
+    /// GitLab forge RPCs (`forge.gitlab.*`) are available.
+    #[serde(default)]
+    pub forge_gitlab: bool,
 }
 
 impl Default for ServerFeatures {
@@ -151,6 +154,7 @@ impl Default for ServerFeatures {
             skills: true,
             host_registry: true,
             forge_github: true,
+            forge_gitlab: true,
         }
     }
 }
