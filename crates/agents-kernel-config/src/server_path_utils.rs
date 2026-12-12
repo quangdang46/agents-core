@@ -34,12 +34,12 @@ fn has_home_prefix(value: &str) -> bool {
 }
 
 fn resolve_one(base: &str, target: &str) -> String {
-    crate::git_rev_parse_path::posix_resolve(base, target)
+    agents_kernel_git::git_rev_parse_path::posix_resolve(base, target)
 }
 
 /// `expandUserPath(value, homedir)`.
 pub fn expand_user_path(value: &str, homedir: &str) -> String {
-    let trimmed = crate::js_text::js_trim(value);
+    let trimmed = agents_kernel_js::js_text::js_trim(value);
     if has_home_prefix(trimmed) {
         // TS: resolve(homedir(), trimmed.slice(2)) — slice(2) drops "~/"
         // (or the lone "~"), so "~" -> resolve(home, ""). JS slice clamps.
@@ -56,7 +56,7 @@ pub fn expand_user_path(value: &str, homedir: &str) -> String {
 
 /// `resolvePathFromBase(baseCwd, requestedPath, homedir)`.
 pub fn resolve_path_from_base(base_cwd: &str, requested_path: &str, homedir: &str) -> String {
-    let trimmed = crate::js_text::js_trim(requested_path);
+    let trimmed = agents_kernel_js::js_text::js_trim(requested_path);
     if has_home_prefix(trimmed) || is_absolute_posix(trimmed) || is_absolute_win32(trimmed) {
         expand_user_path(trimmed, homedir)
     } else {

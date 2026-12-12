@@ -83,7 +83,7 @@ fn posix_normalize(path: &str) -> String {
 }
 
 fn posix_resolve(cwd: &str, target: &str) -> String {
-    crate::git_rev_parse_path::posix_resolve(cwd, target)
+    agents_kernel_git::git_rev_parse_path::posix_resolve(cwd, target)
 }
 
 fn normalize_app_dir(raw: Option<&str>) -> Option<String> {

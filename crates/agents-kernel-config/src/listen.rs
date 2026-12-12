@@ -1,6 +1,6 @@
 //! Port of `packages/configuration/src/listen.ts`.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 /// `getMainListenAddress`: pipe/unix/POSIX-path listeners use the whole
 /// trimmed string; anything else (including a Windows drive path, which is
