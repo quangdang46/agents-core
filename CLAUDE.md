@@ -10,13 +10,13 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 
 - `crates/agents-core` — Orchestration library: agent lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules
 - `crates/agents-providers` — Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP
-- `crates/agents-cli` — Thin headless CLI (`agents run/ls/logs/wait`, `agents daemon start`)
+- `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls`, `agents host ls|add|remove`, `agents plugin ls|call`
 - `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
-- `crates/agents-timeline` — timeline/queue kernel store incl. source row (split from the kernel, issue #4)
+- `crates/agents-timeline` — pure timeline projection/merge helpers incl. source row, no SQLite (split from the kernel, issue #4)
 - `crates/agents-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
 - `crates/agents-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
 - `crates/agents-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)
@@ -69,6 +69,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                                 |
 | [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                                          |
 | [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                                   |
+| [docs/hub.md](docs/hub.md) | Hub relationship design contract (not ported yet); local slices: workspace title, typed service principals |
 | [docs/timeline-sync.md](docs/timeline-sync.md)                       | Owned agent history, rewind retirements, live stream vs authoritative fetch, paged catch-up, client replica                    |
 | [docs/file-observation.md](docs/file-observation.md)                 | Recursive watcher ownership, Linux constraints, teardown invariants, and Parcel comparison                                     |
 | [docs/testing.md](docs/testing.md)                                   | TDD workflow, determinism, real dependencies over mocks, test organization                                                     |

@@ -96,3 +96,31 @@ pub fn build_source_row_json(entry: &TimelineEntryInput, seq: i64, timestamp: &s
     }
     Value::Object(obj)
 }
+
+impl TimelineEntryInput {
+    pub fn new(item: Value) -> Self {
+        Self {
+            item,
+            provider: None,
+            timestamp: None,
+            turn_id: None,
+            provider_message_id: None,
+            provider_prompt_text: None,
+            rejected: false,
+            turn_metrics: None,
+        }
+    }
+
+    pub fn with_turn(item: Value, turn_id: &str, timestamp: &str) -> Self {
+        Self {
+            item,
+            provider: None,
+            timestamp: Some(timestamp.to_string()),
+            turn_id: Some(turn_id.to_string()),
+            provider_message_id: None,
+            provider_prompt_text: None,
+            rejected: false,
+            turn_metrics: None,
+        }
+    }
+}

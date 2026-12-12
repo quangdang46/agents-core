@@ -24,9 +24,8 @@
 //! - All mutations run in a single transaction per call, matching the TS
 //!   `DaemonDatabase.write` atomicity.
 //!
-//! No napi binding: this is stateful IO owned by the Rust core once it
-//! replaces the TS store; until then it is exercised only by Rust contract
-//! tests and cross-read proofs.
+//! No napi binding: stateful IO owned by the Rust core, exercised by
+//! Rust contract tests and the production store path.
 
 use rusqlite::{params, Connection};
 use serde_json::Value;

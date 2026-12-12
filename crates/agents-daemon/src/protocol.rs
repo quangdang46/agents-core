@@ -127,9 +127,8 @@ pub struct ServerFeatures {
     /// Skills controller RPCs (`agent.skills.*`) are available.
     #[serde(default)]
     pub skills: bool,
-    /// Host registry RPCs (`host.*`) are available. The physical link
-    /// and routed scopes are later slices; this flag does not claim
-    /// connected-host routing.
+    /// Host registry RPCs (`host.*`) are available. Routing itself is
+    /// claimed by `connected_hosts` / `host_multiplexing` below.
     #[serde(default)]
     pub host_registry: bool,
     /// GitHub forge RPCs (`forge.github.*`) are available.
