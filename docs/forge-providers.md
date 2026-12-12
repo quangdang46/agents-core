@@ -105,7 +105,10 @@ self-host allowlist. Self-hosted detection is a trust gate: the core
 only talks to a forge host that is either a known cloud host or one the
 forge CLI is already authenticated to. Adapter probes must not make
 anonymous HTTP requests to remote-derived hosts, and adapters must not
-route credentials to an unauthenticated host.
+route credentials to an unauthenticated host. An explicit `host`
+in a forge RPC is refused until per-CLI host pinning is wired and
+proven: clients run the operator's CLI default login, and accepting
+a host they then ignore would silently operate on the wrong instance.
 
 ### Web links: `forgeWeb`
 
