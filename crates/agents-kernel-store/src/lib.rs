@@ -7,7 +7,7 @@
 
 pub mod assistant_entry_merge;
 pub mod assistant_message;
-pub mod js_text;
+pub use agents_kernel_js::js_text;
 pub mod queue_store;
 pub mod tool_call_merge;
 pub mod timeline_backend;
