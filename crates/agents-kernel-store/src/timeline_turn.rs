@@ -36,3 +36,14 @@ pub fn is_timeline_turn_trigger(item_type: &str, name: Option<&str>) -> bool {
         || (item_type == "tool_call"
             && name.is_some_and(|name| DELIVERED_PROMPT_TOOL_NAMES.contains(&name)))
 }
+
+/// Value-shaped adapter over [`is_timeline_turn_trigger`] for callers
+/// holding opaque JSON items (projection, backend, curator).
+pub fn is_timeline_turn_trigger_item(item: &serde_json::Value) -> bool {
+    is_timeline_turn_trigger(
+        item.get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        item.get("name").and_then(serde_json::Value::as_str),
+    )
+}

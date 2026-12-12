@@ -21,8 +21,8 @@
 //! outside the four legacy notifications instead of TS's record-index
 //! `undefined` name, which only malformed `agentMessage` values reach.
 //!
-//! `isTimelineTurnTrigger` is private in `timeline_projection.rs`, so its
-//! ~15 lines are inlined here (crate convention), not made `pub(crate)`.
+//! Turn-trigger classification delegates to the canonical
+//! `agents_kernel_store::timeline_turn` port.
 
 use agents_kernel_fs::path_utils::strip_cwd_prefix;
 use agents_kernel_js::js_text::{is_js_whitespace, js_trim, js_trim_end};
@@ -999,26 +999,6 @@ fn format_tool_call_entry(item: &Value, options: &ActivityCuratorOptions) -> Val
     }
 }
 
-/// `isTimelineTurnTrigger` (@agentcore/protocol/timeline-turn), inlined from
-/// `timeline_projection.rs` where it is private.
-fn is_timeline_turn_trigger(item: &Value) -> bool {
-    match item.get("type").and_then(Value::as_str) {
-        Some("user_message") | Some("provider_switch") => true,
-        Some("tool_call") => matches!(
-            item.get("name").and_then(Value::as_str),
-            Some(
-                "heartbeat"
-                    | "agent_message"
-                    | "agent_finished"
-                    | "agent_errored"
-                    | "agent_needs_permission"
-                    | "agent_closed"
-            )
-        ),
-        _ => false,
-    }
-}
-
 /// Template-literal coercion for sender title/id (`${value}`).
 fn js_template_string(value: Option<&Value>) -> String {
     match value {
@@ -1076,7 +1056,7 @@ fn append_tool_call_entries(
     entries.push(format_tool_call_entry(call, options));
     // A prompt the daemon delivered is read in full, like a person's prompt.
     let detail = call.get("detail");
-    if is_timeline_turn_trigger(call)
+    if agents_kernel_store::timeline_turn::is_timeline_turn_trigger_item(call)
         && detail.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("plain_text")
     {
         append_body(entries, detail.and_then(|d| d.get("text")));

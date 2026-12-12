@@ -1005,31 +1005,8 @@ fn timeline_item_identity(item: &Value) -> Option<String> {
         _ => None,
     }
 }
-fn is_timeline_turn_trigger(item: &Value) -> bool {
-    match item.get("type").and_then(Value::as_str) {
-        Some("user_message") | Some("provider_switch") => true,
-        Some("tool_call") => matches!(
-            item.get("name").and_then(Value::as_str),
-            Some(
-                "heartbeat"
-                    | "agent_message"
-                    | "agent_finished"
-                    | "agent_errored"
-                    | "agent_needs_permission"
-                    | "agent_closed"
-            )
-        ),
-        _ => false,
-    }
-}
-fn continues_timeline_turn(a: Option<&str>, b: Option<&str>, trig: bool) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => x == y,
-        _ => !trig,
-    }
-}
 fn continues_shape(p: &RowShape, n: &RowShape) -> bool {
-    continues_timeline_turn(
+    crate::timeline_turn::continues_timeline_turn(
         p.turn_id.as_deref(),
         n.turn_id.as_deref(),
         n.turn_trigger == 1,
@@ -1123,13 +1100,13 @@ fn insert_row(
         None
     };
     sql.execute("INSERT INTO timeline_rows (scope_id,seq_start,seq_end,retired_by,span_start,identity,identity_live,turn_id,turn_trigger,item_type,client_message_id,row) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
-      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if is_timeline_turn_trigger(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
+      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
     Ok(())
 }
 fn save_row(sql: &Connection, scope_id: i64, row: &Value) -> Result<()> {
     let item = &row["item"];
     sql.execute("UPDATE timeline_rows SET seq_end=?1,turn_id=?2,turn_trigger=?3,row=?4 WHERE scope_id=?5 AND seq_start=?6",
-      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if is_timeline_turn_trigger(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])?;
+      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])?;
     Ok(())
 }
 fn insert_text(
