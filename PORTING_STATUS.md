@@ -281,6 +281,11 @@ stable status plus trait constants (`manual`/`action_required`/
 `warning`, raw status preserved) and an aggregate `checksStatus`;
 daemon RPC `forge.github.pull_request.facts` is `workspace.read`.
 Polling (batched, one GraphQL budget) remains a later slice.
+GitLab change-request facts landed next with the same envelope
+shape (`forge: "gitlab"`, `opened` normalized to `open`, head
+sha/draft/merge status, head pipeline normalized to a stable
+status with the `manual` trait); daemon RPC
+`forge.gitlab.merge_request.facts` is `workspace.read`.
 
 ## MCP workspace tools + list_hosts
 
