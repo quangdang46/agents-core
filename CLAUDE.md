@@ -31,6 +31,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-checkout` — change-request checkout, checkout error/git/status kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-terminal` — terminal capture/input/palette/profiles/replay/serializer kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-highlight` — highlight colors/parsers/themes kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-workspace` — workspace/worktree/sha256 kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs

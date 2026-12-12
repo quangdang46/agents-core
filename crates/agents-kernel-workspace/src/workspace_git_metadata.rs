@@ -5,8 +5,8 @@
 //! `posix_basename` mirrors `node:path` POSIX `basename` (the daemon runs
 //! POSIX paths here; TS imports the platform `basename`).
 
-use crate::branch_slug::slugify;
-use crate::git_remote::parse_git_hub_remote_url;
+use agents_kernel_forge::branch_slug::slugify;
+use agents_kernel_forge::git_remote::parse_git_hub_remote_url;
 
 /// `parseGitHubRepoFromRemote`.
 pub fn parse_github_repo_from_remote(remote_url: &str) -> Option<String> {

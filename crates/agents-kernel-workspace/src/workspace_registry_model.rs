@@ -17,7 +17,7 @@ fn bool_field(v: &Value, key: &str) -> bool {
 }
 
 fn trim_head_branch(branch: Option<&str>) -> Option<String> {
-    let normalized = branch.map(crate::js_text::js_trim)?;
+    let normalized = branch.map(agents_kernel_js::js_text::js_trim)?;
     if !normalized.is_empty() && !normalized.eq_ignore_ascii_case("head") {
         Some(normalized.to_string())
     } else {
@@ -51,7 +51,7 @@ pub fn derive_workspace_display_name(cwd: &str, checkout: &Value) -> String {
     let branch = checkout
         .get("currentBranch")
         .and_then(Value::as_str)
-        .map(crate::js_text::js_trim);
+        .map(agents_kernel_js::js_text::js_trim);
     if let Some(branch) = branch {
         if !branch.is_empty() && !branch.eq_ignore_ascii_case("head") {
             return branch.to_string();
