@@ -236,6 +236,45 @@ fn acquire_git_permit(priority: GitPriority) -> GitPermit {
     }
 }
 
+/// Inherited `GIT_*` keys that redirect git's repository, config,
+/// or execution. Stripped for git and forge CLIs (gh/glab/tea run
+/// git as a grandchild, e.g. checkout in a caller-chosen cwd).
+const GIT_ENV_STRIP: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_TRACE",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_SETUP",
+];
+
+/// Command-scope config neutralization propagated via environment
+/// so it reaches git grandchildren of forge CLIs, which accept no
+/// `-c` passthrough. Credential helper / sshCommand / gitProxy
+/// are deliberately kept: forge checkout and plugin clone of
+/// private repos need the operator's global setup, and the cwd
+/// there is operator-chosen for mutation. Residual: wildcard
+/// filter/textconv/merge drivers cannot be overridden generically.
+const GIT_NEUTRALIZE_CONFIG: &[(&str, &str)] = &[
+    ("core.fsmonitor", ""),
+    ("core.hooksPath", "/dev/null"),
+    ("core.pager", "cat"),
+    ("protocol.ext.allow", "never"),
+    ("diff.external", ""),
+];
+
 /// Config overrides prepended to every `git` invocation through
 /// this runner. Workspace directories are untrusted input: a
 /// cloned repo's `.git/config` must not turn a read-only
@@ -288,6 +327,23 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     }
     for (key, value) in &cmd.env_set {
         command.env(key, value);
+    }
+    if matches!(cmd.program.as_str(), "git" | "gh" | "glab" | "tea") {
+        for key in GIT_ENV_STRIP {
+            command.env_remove(key);
+        }
+        // Also drop any inherited GIT_CONFIG_KEY_n/VALUE_n pairs.
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+                command.env_remove(key.as_ref());
+            }
+        }
+        command.env("GIT_CONFIG_COUNT", GIT_NEUTRALIZE_CONFIG.len().to_string());
+        for (i, (key, value)) in GIT_NEUTRALIZE_CONFIG.iter().enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{i}"), key);
+            command.env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
     }
     #[cfg(unix)]
     {
@@ -459,6 +515,35 @@ mod tests {
             started.elapsed()
         );
         configure_git_limits(64, 8);
+    }
+
+    #[test]
+    fn git_env_stripped_and_config_neutralized() {
+        std::env::set_var("GIT_DIR", "/tmp/evil");
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_KEY_0", "core.fsmonitor");
+        std::env::set_var("GIT_CONFIG_VALUE_0", "/tmp/evil.sh");
+        let mut cmd = BoundedCommand::new(
+            "git",
+            &[
+                "config".to_string(),
+                "--get".to_string(),
+                "core.fsmonitor".to_string(),
+            ],
+        );
+        cmd.cwd = Some(std::env::temp_dir());
+        let out = run_bounded(cmd).unwrap();
+        std::env::remove_var("GIT_DIR");
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        std::env::remove_var("GIT_CONFIG_KEY_0");
+        std::env::remove_var("GIT_CONFIG_VALUE_0");
+        // Neutralized value is empty: git prints just a newline
+        // (or nothing), never the inherited evil path.
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("evil"),
+            "inherited git config leaked: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[test]
