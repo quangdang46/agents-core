@@ -375,7 +375,13 @@ rename). Dead duplicate helpers with no caller outside their own
 tests (`DaemonPermission`, `UnattendedPermissionPolicy`,
 `classify_mode_privilege`, `TaskGraph`, the timeline coalescer
 copy) were deleted; the contract-tested kernel versions are the
-single source (see `CLEANUP.md`). GitLab/Gitea polling has no settled batch shape
+single source (see `CLEANUP.md`). Agent-label reads now use the
+kernel label policy too: parent ids are JS-trimmed with blank
+reading as absent, and an open-tab label only detaches a child
+with the exact value `"true"`. Timeline typed items vs kernel
+JSON values and the message-queue source of truth are settled
+internals, not blockers: queues and timelines live in `paseo.db`
+(`docs/data-model.md`), JSONL is fallback/migration only. GitLab/Gitea polling has no settled batch shape
 or budget in `docs/forge-providers.md`, so it is not implemented;
 the facts RPCs are the read path. Plugin registry install and
 relay/hub hosting wait on protocol/hosting decisions the docs do

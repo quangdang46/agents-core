@@ -26,6 +26,7 @@ dependencies = [
  "agents-kernel-host",
  "agents-kernel-schedule",
  "agents-kernel-text",
+ "agents-kernel-tools",
  "agents-store",
  "async-trait",
  "chrono",

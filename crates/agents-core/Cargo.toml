@@ -22,6 +22,7 @@ agents-kernel-forge.workspace = true
 agents-kernel-schedule.workspace = true
 agents-kernel-config.workspace = true
 agents-kernel-text.workspace = true
+agents-kernel-tools.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

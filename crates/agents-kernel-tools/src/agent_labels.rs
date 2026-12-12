@@ -11,6 +11,7 @@
 //! `char::is_whitespace` covers White_Space).
 
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// `PARENT_SERVER_ID_LABEL`.
 pub const PARENT_SERVER_ID_LABEL: &str = "paseo.parent-server-id";
@@ -108,4 +109,47 @@ pub fn parent_address_labels(parent: &AgentAddress) -> Value {
         Value::String(parent.server_id.clone()),
     );
     Value::Object(labels)
+}
+
+/// Typed-map variant of [`get_parent_agent_id_from_labels`] for callers
+/// that already hold `HashMap<String, String>` labels: same JS trim,
+/// blank-after-trim reads as absent.
+pub fn get_parent_agent_id_from_label_map<'a>(
+    labels: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    labels
+        .get(PARENT_AGENT_ID_LABEL)
+        .and_then(|value| trimmed_non_empty(value))
+}
+
+/// Typed-map variant of [`has_open_agent_tab`]: an open-tab label only
+/// counts with the exact value `"true"`.
+pub fn has_open_agent_tab_label_map(labels: &HashMap<String, String>) -> bool {
+    labels
+        .iter()
+        .any(|(label, value)| is_open_agent_tab_label(label) && value == "true")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_label_map_matches_value_semantics() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            PARENT_AGENT_ID_LABEL.to_string(),
+            "\u{FEFF} parent-1 ".to_string(),
+        );
+        assert_eq!(
+            get_parent_agent_id_from_label_map(&labels),
+            Some("parent-1")
+        );
+        labels.insert(PARENT_AGENT_ID_LABEL.to_string(), "  ".to_string());
+        assert_eq!(get_parent_agent_id_from_label_map(&labels), None);
+        labels.insert("paseo.open-agent-tab.c1".to_string(), "false".to_string());
+        assert!(!has_open_agent_tab_label_map(&labels));
+        labels.insert("paseo.open-agent-tab.c1".to_string(), "true".to_string());
+        assert!(has_open_agent_tab_label_map(&labels));
+    }
 }

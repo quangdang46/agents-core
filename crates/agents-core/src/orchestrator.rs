@@ -329,9 +329,10 @@ impl AgentsCore {
             mcp_servers: None,
         });
         if let Some(parent) = &config.parent_agent_id {
-            record
-                .labels
-                .insert("paseo.parent-agent-id".to_string(), parent.clone());
+            record.labels.insert(
+                agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
+                parent.clone(),
+            );
         }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
@@ -1128,9 +1129,7 @@ impl AgentsCore {
                     (
                         c.id.clone(),
                         c.workspace_id.clone(),
-                        c.labels
-                            .keys()
-                            .any(|k| k.starts_with("paseo.open-agent-tab.")),
+                        agents_kernel_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
                     )
                 })
                 .collect();
@@ -1177,10 +1176,12 @@ impl AgentsCore {
         let record = registry
             .get_mut(id)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.labels.remove("paseo.parent-agent-id");
         record
             .labels
-            .retain(|k, _| !k.starts_with("paseo.open-agent-tab."));
+            .remove(agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL);
+        record
+            .labels
+            .retain(|k, _| !agents_kernel_tools::agent_labels::is_open_agent_tab_label(k));
         record.touch();
         let snapshot = record.clone();
         registry.save(&snapshot)?;
