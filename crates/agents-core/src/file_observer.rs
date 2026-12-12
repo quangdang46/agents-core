@@ -178,7 +178,7 @@ async fn observe_loop(
     } else {
         None
     };
-    let polling = watcher.is_none();
+    let mut polling = watcher.is_none();
     let mut poll_gap = POLL_MIN;
 
     loop {
@@ -235,6 +235,23 @@ async fn observe_loop(
             }
             continue;
         };
+        // Polling-to-native retry: a root that was not a git
+        // repository at subscribe time (or whose watcher setup
+        // failed) gets a native watcher once a poll sees a git
+        // repository, instead of polling for the whole
+        // subscription. A failed retry stays on polling cadence.
+        if polling && status.is_git_repository {
+            exclusions = ignored_roots(&cwd).await;
+            stop = Arc::new(AtomicBool::new(false));
+            watcher = start_native_watcher(
+                PathBuf::from(&cwd),
+                git_dirs(&cwd).await,
+                exclusions.clone(),
+                notify_tx.clone(),
+                stop.clone(),
+            );
+            polling = watcher.is_none();
+        }
         if last.as_ref() == Some(&status) {
             if polling {
                 poll_gap = (poll_gap * 2).min(POLL_MAX);
@@ -796,6 +813,39 @@ mod tests {
         let status = next_status(&mut rx).await;
         assert!(status.clean, "committed externally: {status:?}");
 
+        observation.unsubscribe().await;
+    }
+
+    #[tokio::test]
+    async fn observer_retries_native_after_git_init() {
+        // Non-git root at subscribe: degraded polling. After
+        // `git init`, a poll must upgrade to the native watcher, so
+        // the next change publishes on debounce time, not poll time.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let observation = observe_workspace("ws-retry".into(), cwd, bus);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err(), "baseline must not publish");
+
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+        // First poll (5s) sees the repository and publishes.
+        let status = next_status(&mut rx).await;
+        assert!(status.is_git_repository);
+
+        let started = std::time::Instant::now();
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "native watcher should publish on debounce, took {:?}",
+            started.elapsed()
+        );
         observation.unsubscribe().await;
     }
 
