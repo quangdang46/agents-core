@@ -6,13 +6,10 @@
 //! astral char drops the lone high surrogate — Rust strings cannot
 //! carry it).
 
+use agents_kernel_js::js_text::js_trim;
 use serde_json::json;
 
 pub const MAX_INITIAL_AGENT_TITLE_CHARS: usize = 60;
-
-fn js_trim(s: &str) -> &str {
-    agents_kernel_js::js_text::js_trim(s)
-}
 
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

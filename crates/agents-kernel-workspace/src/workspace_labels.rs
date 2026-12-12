@@ -1,11 +1,12 @@
 //! Port of `packages/protocol/src/workspace-labels.ts`.
 //!
-//! The `\s` in the TS regex is the JS whitespace class (White_Space +
-//! U+FEFF), and `.trim()` is the same set — Rust `char::is_whitespace`
-//! covers White_Space, so U+FEFF joins it explicitly. Lowercasing is full
+//! The `\s` in the TS regex is the JS whitespace class and `.trim()`
+//! is the same set, via `agents-kernel-js` (U+FEFF trims, U+0085
+//! NEL does not). Lowercasing is full
 //! Unicode folding, matching JS `toLowerCase()` over the BMP the vectors
 //! exercise.
 
+use agents_kernel_js::js_text::is_js_whitespace;
 /// `WORKSPACE_LABEL_COLORS` in declaration order.
 pub const WORKSPACE_LABEL_COLORS: [&str; 10] = [
     "violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue",
@@ -16,10 +17,6 @@ pub const WORKSPACE_LABEL_COLORS: [&str; 10] = [
 pub struct WorkspaceLabelDefinition {
     pub name: String,
     pub color: String,
-}
-
-fn is_js_whitespace(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
 }
 
 /// `normalizeWorkspaceLabelName`: collapse every whitespace run to one space,

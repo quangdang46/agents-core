@@ -8,6 +8,7 @@
 //! before segment decoding. Build-side percent-encoding is JS
 //! `encodeURIComponent` (unescaped set `A-Za-z0-9-_.!~*'()`).
 
+use agents_kernel_js::js_text::js_trim;
 /// `AgentDeepLinkTarget`: the routed `{ serverId, agentId }` pair.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentDeepLinkTarget {
@@ -20,9 +21,6 @@ pub struct AgentDeepLinkTarget {
 const DEEP_LINK_ERROR: &str = "Agent deep links require a server ID and agent ID.";
 
 /// JS `String.prototype.trim()` whitespace set (White_Space + U+FEFF).
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-}
 
 fn normalize_target(server_id: &str, agent_id: &str) -> Result<(String, String), String> {
     let server_id = js_trim(server_id);

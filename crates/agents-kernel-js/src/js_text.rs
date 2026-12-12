@@ -22,6 +22,11 @@ pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_whitespace)
 }
 
+/// JS `String.prototype.trimEnd`.
+pub fn js_trim_end(s: &str) -> &str {
+    s.trim_end_matches(is_js_whitespace)
+}
+
 /// JS string length in UTF-16 code units.
 pub fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
@@ -54,5 +59,19 @@ pub fn js_value_to_string(value: &serde_json::Value) -> String {
             .collect::<Vec<_>>()
             .join(","),
         serde_json::Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::{is_js_whitespace, js_trim, js_trim_end};
+
+    #[test]
+    fn nel_is_not_js_whitespace() {
+        // U+0085 NEL is Rust whitespace but not JS whitespace.
+        assert!(!is_js_whitespace('\u{85}'));
+        assert_eq!(js_trim("\u{85}x\u{85}"), "\u{85}x\u{85}");
+        assert_eq!(js_trim_end("x\u{85}"), "x\u{85}");
+        assert_eq!(js_trim("\u{feff} x "), "x");
     }
 }

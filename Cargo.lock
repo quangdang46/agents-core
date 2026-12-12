@@ -145,6 +145,7 @@ dependencies = [
 name = "agents-kernel-forge"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-js",
  "serde",
  "serde_json",
 ]
@@ -164,6 +165,7 @@ dependencies = [
 name = "agents-kernel-fs"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-js",
  "serde",
  "serde_json",
 ]
@@ -297,6 +299,7 @@ dependencies = [
 name = "agents-kernel-tools"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-js",
  "serde",
  "serde_json",
 ]

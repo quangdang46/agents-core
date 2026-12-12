@@ -11,5 +11,6 @@ name = "agents_kernel_forge"
 path = "src/lib.rs"
 
 [dependencies]
+agents-kernel-js = { path = "../agents-kernel-js" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
