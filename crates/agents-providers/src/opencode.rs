@@ -415,6 +415,7 @@ pub async fn spawn_server(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        crate::process::strip_child_secret_env(&mut cmd);
         cmd
     })
     .await

@@ -34,13 +34,19 @@
 > linked worktrees and submodules — whose HEAD/index/refs live
 > outside the working tree — publish on external checkout/stage/
 > commit; metadata events classify under their own Worktree/Common
-> scope (longest-prefix root wins).
+> scope (longest-prefix root wins). Rename topology: a directory
+> moved out or deleted releases its subtree watches (inotify
+> watches follow the inode and would otherwise eat the watch cap
+> and report under the old path); a moved/deleted workspace or
+> git root, an event-queue overflow, or a runtime watch failure
+> restarts the watcher on the recreated root, degrading to
+> bounded polling with native retry when the root is not back
+> yet (no parent watch, so a late recreate recovers on poll
+> cadence, not immediately).
 >
 > Still deferred from this contract: macOS/Windows native
 > inventory, the git-directory canary, health metrics, the
-> setup-timeout recovery ladder, rename topology repair for a
-> moved/recreated root in native mode, polling-to-native retry
-> after a later `git init`, and the 250k-entry inventory cap
+> setup-timeout recovery ladder, and the 250k-entry inventory cap
 > (the Linux slice caps watches instead). Do not claim the full
 > contract ported until those land.
 

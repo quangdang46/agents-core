@@ -81,3 +81,45 @@ pub use workspace::{Project, Workspace, WorkspaceKind};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 
 pub use hosts::{load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView};
+
+/// Environment keys carrying daemon/operator secrets that child
+/// processes (providers, plugins, workspace scripts) must not
+/// inherit from the daemon's environment. Provider API keys are
+/// not listed: those are the provider's own auth. An explicitly
+/// configured per-provider/per-plugin env entry still wins — only
+/// inheritance is stripped.
+pub const SECRET_ENV_KEYS: &[&str] = &[
+    "PASEO_PASSWORD",
+    "AGENTS_DAEMON_PASSWORD",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+];
+
+/// Remove inherited secret keys from an environment map about to
+/// be handed to a child process.
+pub fn strip_secret_env(env: &mut std::collections::HashMap<String, String>) {
+    for key in SECRET_ENV_KEYS {
+        env.remove(*key);
+    }
+}
+
+#[cfg(test)]
+mod secret_env_tests {
+    #[test]
+    fn strip_secret_env_removes_only_secrets() {
+        let mut env: std::collections::HashMap<String, String> = [
+            ("PASEO_PASSWORD", "x"),
+            ("GH_TOKEN", "y"),
+            ("ANTHROPIC_API_KEY", "keep"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        super::strip_secret_env(&mut env);
+        assert!(!env.contains_key("PASEO_PASSWORD"));
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert_eq!(env["ANTHROPIC_API_KEY"], "keep");
+        assert_eq!(env["PATH"], "/bin");
+    }
+}

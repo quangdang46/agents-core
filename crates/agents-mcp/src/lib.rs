@@ -606,7 +606,11 @@ fn run_workspace_script_timeout(
         .current_dir(cwd)
         // Never inherit the MCP server's stdin: a script reading it
         // would consume JSON-RPC frames.
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    for key in agents_core::SECRET_ENV_KEYS {
+        builder.env_remove(key);
+    }
+    builder
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
