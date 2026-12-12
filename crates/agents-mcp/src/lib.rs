@@ -208,17 +208,148 @@ impl ToolExecutor for CoreToolExecutor {
                     .collect();
                 Ok(json!({ "schedules": schedules }))
             }
-            // Catalog tools with no Rust-core backing in v1. They stay
-            // listed (the catalog is the contract) and fail explicitly
-            // instead of pretending to work.
-            "workspace_status" | "run_script" | "browser_new_tab" | "browser_list_tabs" => {
-                Err(ToolCallError(format!(
-                    "tool '{name}' is not implemented by the Rust MCP server (v1)"
-                )))
+            "list_hosts" => {
+                let registry = agents_core::HostRegistry::new(self.core.home());
+                let hosts = registry.list().map_err(|e| ToolCallError(e.to_string()))?;
+                let self_id = agents_core::load_or_create_server_id(self.core.home())
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({
+                    "self": { "serverId": self_id },
+                    "hosts": serde_json::to_value(hosts).unwrap_or_default(),
+                }))
             }
+            "workspace_status" => {
+                let cwd = required_arg(&args, "cwd")?.to_string();
+                tokio::task::spawn_blocking(move || workspace_status(&cwd))
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?
+            }
+            "run_script" => {
+                let workspace_id = required_arg(&args, "workspaceId")?.to_string();
+                let script = required_arg(&args, "script")?.to_string();
+                let workspace = self
+                    .core
+                    .list_workspaces(true)
+                    .await
+                    .into_iter()
+                    .find(|w| w.workspace_id == workspace_id)
+                    .ok_or_else(|| ToolCallError(format!("no workspace '{workspace_id}'")))?;
+                let cwd = workspace.cwd.clone();
+                tokio::task::spawn_blocking(move || run_workspace_script(&cwd, &script))
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?
+            }
+            // Browser tabs are a UI-consumer concern: the headless core
+            // has no browser surface. They stay listed (catalog is the
+            // contract) and fail explicitly instead of pretending.
+            "browser_new_tab" | "browser_list_tabs" => Err(ToolCallError(format!(
+                "tool '{name}' is a UI-consumer surface; the headless core has no browser"
+            ))),
             _ => Err(ToolCallError(format!("unknown tool '{name}'"))),
         }
     }
+}
+
+fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// `workspace_status`: git branch, HEAD, dirty/untracked counts for a
+/// directory. Non-git directories report `isGitRepository: false`.
+pub fn workspace_status(cwd: &str) -> Result<Value, ToolCallError> {
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err(ToolCallError(format!("cwd '{cwd}' is not a directory")));
+    }
+    let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head = git_output(cwd, &["rev-parse", "--short", "HEAD"]);
+    let porcelain = git_output(cwd, &["status", "--porcelain"]).unwrap_or_default();
+    let mut modified = 0u64;
+    let mut untracked = 0u64;
+    for line in porcelain.lines() {
+        if line.starts_with("??") {
+            untracked += 1;
+        } else if !line.trim().is_empty() {
+            modified += 1;
+        }
+    }
+    Ok(json!({
+        "cwd": cwd,
+        "isGitRepository": branch.is_some(),
+        "branch": branch,
+        "head": head,
+        "modifiedFiles": modified,
+        "untrackedFiles": untracked,
+        "clean": modified == 0 && untracked == 0,
+    }))
+}
+
+/// `run_script`: run a named `package.json` script in the workspace.
+/// The script name must exist in `package.json` (validated before any
+/// execution); the command itself comes from the workspace's own
+/// manifest and runs via `sh -c`, matching npm semantics. Output is
+/// capped; timeout 120s.
+pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallError> {
+    let manifest_path = std::path::Path::new(cwd).join("package.json");
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| ToolCallError(format!("no readable package.json in '{cwd}': {e}")))?;
+    let manifest: Value = serde_json::from_str(&text)
+        .map_err(|e| ToolCallError(format!("package.json is not valid JSON: {e}")))?;
+    let command = manifest["scripts"][script]
+        .as_str()
+        .ok_or_else(|| ToolCallError(format!("no script '{script}' in package.json")))?
+        .to_string();
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| ToolCallError(format!("spawn script: {e}")))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    return Err(ToolCallError(format!(
+                        "script '{script}' timed out after 120s"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(ToolCallError(format!("wait script: {e}"))),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| ToolCallError(format!("collect script output: {e}")))?;
+    let cap = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        if text.len() > 65536 {
+            format!("{}…[truncated]", &text[..65536])
+        } else {
+            text.into_owned()
+        }
+    };
+    Ok(json!({
+        "script": script,
+        "command": command,
+        "exitCode": output.status.code(),
+        "success": output.status.success(),
+        "stdout": cap(&output.stdout),
+        "stderr": cap(&output.stderr),
+    }))
 }
 
 /// Input schemas for the catalog tools, keyed by tool id. The core
@@ -246,9 +377,8 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["provider", "cwd"],
         ),
-        "list_agents" | "list_workspaces" | "schedule_list" | "browser_list_tabs" => {
-            object(json!({}), &[])
-        }
+        "list_agents" | "list_workspaces" | "schedule_list" | "browser_list_tabs"
+        | "list_hosts" => object(json!({}), &[]),
         "send_agent_message" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -595,5 +725,28 @@ mod tests {
         let resp = server.handle_request("{not json").await.unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn workspace_status_and_run_script() {
+        let dir = std::env::temp_dir().join(format!("mcp-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"hello":"echo hello-from-script"}}"#,
+        )
+        .unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let status = workspace_status(&cwd).unwrap();
+        assert_eq!(status["isGitRepository"], false);
+        let result = run_workspace_script(&cwd, "hello").unwrap();
+        assert_eq!(result["success"], true);
+        assert!(result["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("hello-from-script"));
+        assert!(run_workspace_script(&cwd, "nope; rm -rf /").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

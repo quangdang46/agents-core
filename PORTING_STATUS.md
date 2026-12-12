@@ -87,7 +87,7 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **597 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **598 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
 
 ## Connected hosts, registry slice (issue #3)
@@ -116,6 +116,15 @@ tested, no real writes in tests. Daemon RPCs `forge.github.*`:
 read workspace.read, issue writes workspace.write, merge
 daemon.manage, behind `forgeGithub` feature flag. GitLab/Gitea
 clients remain follow-ups.
+
+## MCP workspace tools + list_hosts
+
+`workspace_status` (git branch/HEAD/dirty counts) and `run_script`
+(named package.json script, validated before execution, capped
+output, 120s timeout) implemented in the MCP executor; `list_hosts`
+added to the catalog and executor (self serverId + registry views).
+Browser-tab tools remain explicit UI-consumer errors. `serverId`
+routing in MCP waits on moving the link manager below the daemon.
 
 ## Remaining toward the GOAL
 
