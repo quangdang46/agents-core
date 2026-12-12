@@ -285,6 +285,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             worker,
         } => {
             if let Some(worker_id) = worker {
+                // Prompt arrives on stdin (see detach spawn): argv
+                // is world-readable via `ps`, prompts are not.
+                let prompt = if prompt == "-" {
+                    use std::io::Read;
+                    let mut text = String::new();
+                    std::io::stdin().read_to_string(&mut text)?;
+                    text
+                } else {
+                    prompt
+                };
                 return run_worker(home, worker_id, prompt).await;
             }
             let core = build_core(home.clone()).await?;
@@ -311,15 +321,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 cmd.arg("--home")
                     .arg(&home)
                     .arg("run")
-                    .arg(&prompt)
+                    .arg("-")
                     .arg("--agent-id")
                     .arg(&agent_id)
                     .arg("--worker")
                     .arg(&agent_id)
-                    .stdin(std::process::Stdio::null())
+                    .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                let child = cmd.spawn()?;
+                let mut child = cmd.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    stdin.write_all(prompt.as_bytes()).await?;
+                    stdin.shutdown().await?;
+                }
                 let pid = child.id().ok_or_else(|| {
                     agents_core::AgentsError::Other("could not spawn worker".into())
                 })?;
