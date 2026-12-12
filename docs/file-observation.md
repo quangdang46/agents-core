@@ -23,7 +23,13 @@
 > changed set restarts the native watcher with the new pruning
 > (restart failure degrades to polling). Publishing stays
 > snapshot-change-only, so events under a newly excluded root
-> cannot publish.
+> cannot publish. The git directory and common directory
+> (`workspace_git_dirs`, via `git rev-parse --absolute-git-dir
+> --git-common-dir`) are watched as their own scoped roots, so
+> linked worktrees and submodules — whose HEAD/index/refs live
+> outside the working tree — publish on external checkout/stage/
+> commit; metadata events classify under their own Worktree/Common
+> scope (longest-prefix root wins).
 >
 > Still deferred from this contract: macOS/Windows native
 > inventory, the git-directory canary, health metrics, the

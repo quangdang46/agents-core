@@ -1,6 +1,7 @@
 //! Port of `packages/protocol/src/ssh-transport.ts` pure helpers.
 //! openSSH spawn / socket wiring remains TS-side.
 
+use agents_kernel_js::js_text::decode_uri_component as percent_decode;
 use serde_json::{json, Map, Value};
 
 pub const DEFAULT_SSH_DAEMON_PORT: i64 = 6767;
@@ -191,33 +192,12 @@ pub fn parse_ssh_transport_uri(value: &str) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-            let v = u8::from_str_radix(hex, 16).ok()?;
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
+/// Form-style decoding for query values: `+` is a space, then strict
+/// percent-decoding, falling back to the raw value when malformed.
+/// Always decodes — the previous copy returned the raw string when no
+/// `+` was present, leaving `%XX` escapes undecoded.
 fn percent_decode_plus(s: &str) -> String {
-    if s.contains('+') {
-        percent_decode(&s.replace('+', " ")).unwrap_or_else(|| s.to_string())
-    } else {
-        s.to_string()
-    }
+    percent_decode(&s.replace('+', " ")).unwrap_or_else(|| s.to_string())
 }
 
 pub fn percent_encode_component(s: &str) -> String {
@@ -301,4 +281,18 @@ pub fn build_ssh_tunnel_args(target: &Value) -> Result<Vec<String>, String> {
 
 pub fn ssh_transport_target_json(target: &Value) -> Value {
     json!(target)
+}
+
+#[cfg(test)]
+mod percent_decode_plus_tests {
+    use super::percent_decode_plus;
+
+    #[test]
+    fn decodes_escapes_even_without_plus() {
+        // Regression: the old copy returned the raw value when no `+`
+        // was present, leaving `%XX` undecoded.
+        assert_eq!(percent_decode_plus("%36%37%36%37"), "6767");
+        assert_eq!(percent_decode_plus("a+b"), "a b");
+        assert_eq!(percent_decode_plus("%zz"), "%zz");
+    }
 }

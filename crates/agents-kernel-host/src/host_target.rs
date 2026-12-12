@@ -6,6 +6,7 @@
 //! exported from the Rust daemon_endpoints module; upgrade by delegating to shared
 //! Rust endpoint parsers when they land.
 
+use agents_kernel_js::js_text::decode_uri_component as percent_decode;
 use serde_json::{json, Map, Value};
 
 use crate::connection_offer::{parse_connection_offer, parse_connection_offer_from_url};
@@ -127,26 +128,6 @@ fn url_host_string(u: &SimpleUrl) -> String {
 
 fn url_origin(u: &SimpleUrl) -> String {
     format!("{}//{}", u.protocol, url_host_string(u))
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let h = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 fn parse_query(search: &str) -> Vec<(String, String)> {
