@@ -731,3 +731,45 @@ dead public wrappers in agents-core, plugin registry
 protocol/hosting, relay/hub hosting, GitLab/Gitea polling
 shape, contributed-provider lifecycle, authenticated provider
 proof (issue #1).
+
+## Final-audit batch (clippy zero, docs truth, CI robustness)
+
+Verified at `8ed2de6`: `cargo test --workspace --offline`
+**711 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open. A final audit (clippy triage, dead code/deps,
+docs/release readiness) found zero unused dependencies across
+the 36 crates and no safe private dead-code deletion beyond one
+helper; zero-caller public items are the ported inventory/seams
+and stay an owner decision.
+
+This batch: clippy advisory warnings burned down to zero
+(`cargo clippy --workspace --all-targets -- -D warnings` exit 0
+locally at the pinned 1.100.1 toolchain, including two
+deny-by-default `absurd_extreme_comparisons` errors in
+agents-media; deliberate scoped allows carry reasons, contract
+test edits are assertion-form only; the CI clippy job stays
+advisory until gating is decided); README provider status,
+quickstart, and embedded example made truthful (pi/muse
+catalog-only, interactive clients library-only pending
+authenticated proof, ProviderOverride parsed not instantiated,
+source-only build with all three binaries, doctest compiles);
+`agents-mcp`/`agents-daemon` gain `--help`/`--version` and
+unknown-arg rejection; development/docker docs corrected
+(`--json` exceptions, password precedence, loopback-only Docker
+publish, `--env-file`); CI pins the 1.100.1 toolchain, adds
+least-privilege `permissions: contents: read`, job timeouts, a
+`agents-core --no-default-features` (no-SQLite) check, and
+Docker concurrency/cleanup; shared ETXTBSY-retrying spawner now
+covers plugin and SSH spawns; file-observer tests await a setup
+ready signal instead of baseline sleeps. Daemon smoke on test
+port 17677 with a scratch home: 0700 home, 0600 credential/db,
+SIGTERM clean, credential removed (port 6767 never touched).
+Expected after this batch merges: **711 passed, 0 failed,
+2 ignored** (no test added, deleted, or weakened; negative
+observer windows lengthened).
+
+Still deferred / owner decisions: everything listed above,
+plus clippy CI gating now that warnings are zero, and the
+release channel (prebuilt binaries/crates.io/image registry;
+README states source-only until decided).
