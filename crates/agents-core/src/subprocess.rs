@@ -236,6 +236,27 @@ fn acquire_git_permit(priority: GitPriority) -> GitPermit {
     }
 }
 
+/// Config overrides prepended to every `git` invocation through
+/// this runner. Workspace directories are untrusted input: a
+/// cloned repo's `.git/config` must not turn a read-only
+/// `git status` (daemon RPC, MCP tool, file observer) into code
+/// execution as the daemon user. Command-line `-c` wins over
+/// repo config and anything it includes. `core.fsmonitor` is the
+/// live vector for status/ls-files; hooks/pager/ext-transport
+/// are neutralized for the clone/checkout-shaped calls. User
+/// global config (identity, safe.directory, credential helpers
+/// for operator-chosen clone URLs) is deliberately untouched.
+const GIT_NEUTRALIZE_ARGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     // Every git command through the shared runner counts against
     // the daemon-global rate/concurrency limits, in its lane.
@@ -249,6 +270,9 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
         None
     };
     let mut command = Command::new(&cmd.program);
+    if cmd.program == "git" {
+        command.args(GIT_NEUTRALIZE_ARGS);
+    }
     command
         .args(&cmd.args)
         .stdin(Stdio::null())
