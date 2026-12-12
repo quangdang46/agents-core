@@ -5,15 +5,10 @@
 //! `matchesCloudHost`, `defaultForgeRegistry`) and the forge-definition
 //! cloud hosts from `packages/protocol/src/forge-manifest.ts`.
 //!
-//! Only the registry is ported. The forge *clients* are NOT ported:
-//! `github-service.ts` alone is 4,647 lines and shells out to the `gh`
-//! CLI for auth, PR/issue reads, check runs, checkouts and merges
-//! (see `packages/server/src/services/forge-cli-command.ts`); GitLab and
-//! Gitea are the same shape over `glab` / the Gitea API. Porting a client
-//! means porting its whole command surface plus live-CLI tests, which is
-//! a follow-up of its own (issue #3), not a small module. The pure pieces
-//! the clients depend on are already in this workspace: git remote parsing
-//! lives in [`crate::workspace`].
+//! The forge clients live in `forge_github.rs`, `forge_gitlab.rs`, and
+//! `forge_gitea.rs` (argv-only over `gh`/`glab`/`tea`); this module is
+//! the registry boundary they register with. Git remote parsing lives
+//! in `agents-kernel-forge`.
 //!
 //! The registry is generic over the service type `S` so the boundary can
 //! be tested without any forge client: register adapters, resolve them by

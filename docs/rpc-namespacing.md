@@ -66,7 +66,7 @@ Keep `requestId` in both request and response payloads. It is the correlation ke
 
 ## Forge Namespacing
 
-Forge-neutral behavior currently uses `checkout.forge.*` for checkout-scoped operations and `forge.search.*` for forge search; forge-specific names belong here only after wire types and session handlers exist (forge clients are not ported yet; see [forge-providers.md](forge-providers.md)):
+Forge RPCs currently use forge-specific names (`forge.github.*`, `forge.gitlab.*`, `forge.gitea.*`; see [forge-providers.md](forge-providers.md)). A forge-neutral name belongs here only when the behavior is genuinely forge-neutral:
 
 - `checkout.forge.*` for operations whose request/response shape is genuinely
   forge-neutral and whose implementation dispatches through the forge resolver.

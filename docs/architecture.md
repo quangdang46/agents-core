@@ -37,9 +37,9 @@ owns business logic.
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
-| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls` |
-| `crates/agents-kernel-*` | Contract-tested pure kernel domains split out of the protocol kernel one at a time (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, …) |
-| `crates/paseo-core-protocol` | Remaining contract-tested pure kernels. It re-exports the split kernel domains so contract tests keep compiling; `agents-store` adapts the kernels, it does not re-implement them |
+| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls`, `agents host ls|add|remove`, `agents plugin ls|call` |
+| `crates/agents-kernel-*` | Contract-tested pure kernel domains, one crate per domain (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, git, agent, frame, collection, text, activity, session, config, media, identity, compat) |
+| `crates/paseo-core-protocol` | Re-export shim over the kernel crates (split complete, no modules of its own); hosts the kernel contract tests |
 
 Dependency direction is one way: surfaces depend on `agents-core`,
 `agents-providers` implements the core's provider traits, and
