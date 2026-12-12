@@ -3,7 +3,7 @@
 //! seam: TS precomputes `selected_path` (realpath-aware relative) and
 //! `canonical_local_path` (resolved + normalized). Rust does string assembly only.
 
-use crate::git_remote::{is_git_hub_host, parse_git_remote_location};
+use agents_kernel_forge::git_remote::{is_git_hub_host, parse_git_remote_location};
 
 pub fn derive_project_key(
     root_path: &str,
