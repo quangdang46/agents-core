@@ -79,6 +79,14 @@ pub struct GitHubPullRequest {
     pub base_ref_name: String,
     pub mergeable: Option<String>,
     pub merged_at: Option<String>,
+    #[serde(default)]
+    pub head_ref_oid: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -97,6 +105,73 @@ pub struct GitHubCheck {
     pub state: String,
     pub bucket: Option<String>,
     pub link: Option<String>,
+}
+
+/// One check result normalized to the forge-neutral shape
+/// (docs/forge-providers.md): stable `status` for aggregation, open
+/// `traits` refinements, provider-native detail in `raw_status`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedCheck {
+    pub name: String,
+    pub status: String,
+    pub traits: Vec<String>,
+    pub raw_status: String,
+    pub link: Option<String>,
+}
+
+/// Normalize one `gh pr checks` row. Bucket wins when present;
+/// `ACTION_REQUIRED` aggregates as failure with the
+/// `action_required` trait, a manual gate aggregates as pending
+/// with the `manual` trait. Unknown states stay `pending` with the
+/// raw value preserved rather than failing the whole facts read.
+pub fn normalize_check(check: &GitHubCheck) -> NormalizedCheck {
+    use crate::forge::{CHECK_TRAIT_ACTION_REQUIRED, CHECK_TRAIT_MANUAL, CHECK_TRAIT_WARNING};
+    let raw = check.state.clone();
+    let upper = raw.to_ascii_uppercase();
+    let (status, traits): (&str, Vec<String>) = match check.bucket.as_deref() {
+        Some("pass") => ("success", Vec::new()),
+        Some("fail") => ("failure", Vec::new()),
+        Some("pending") => ("pending", Vec::new()),
+        Some("skipping") => ("skipped", Vec::new()),
+        Some("cancel") => ("cancelled", Vec::new()),
+        _ if upper == "SUCCESS" => ("success", Vec::new()),
+        _ if upper == "FAILURE" || upper == "ERROR" || upper == "TIMED_OUT" => {
+            ("failure", Vec::new())
+        }
+        _ if upper == "ACTION_REQUIRED" => {
+            ("failure", vec![CHECK_TRAIT_ACTION_REQUIRED.to_string()])
+        }
+        _ if upper.contains("MANUAL") => ("pending", vec![CHECK_TRAIT_MANUAL.to_string()]),
+        _ if upper == "WARNING" || upper == "NEUTRAL" => {
+            ("success", vec![CHECK_TRAIT_WARNING.to_string()])
+        }
+        _ if upper == "SKIPPED" => ("skipped", Vec::new()),
+        _ if upper == "CANCELLED" || upper == "CANCELED" => ("cancelled", Vec::new()),
+        _ => ("pending", Vec::new()),
+    };
+    NormalizedCheck {
+        name: check.name.clone(),
+        status: status.to_string(),
+        traits,
+        raw_status: raw,
+        link: check.link.clone(),
+    }
+}
+
+/// Aggregate normalized checks: any failure wins, then any pending,
+/// then success; no checks is `none`, never a fabricated pass.
+pub fn aggregate_checks(checks: &[NormalizedCheck]) -> &'static str {
+    if checks.is_empty() {
+        return "none";
+    }
+    if checks.iter().any(|c| c.status == "failure") {
+        return "failure";
+    }
+    if checks.iter().any(|c| c.status == "pending") {
+        return "pending";
+    }
+    "success"
 }
 
 /// Runs one `gh` invocation in a working directory (checkout).
@@ -191,7 +266,7 @@ impl GitHubClient {
             "--repo",
             repo,
             "--json",
-            "number,title,state,url,headRefName,baseRefName,mergeable,mergedAt",
+            "number,title,state,url,headRefName,baseRefName,mergeable,mergedAt,headRefOid,isDraft,reviewDecision,updatedAt",
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
@@ -212,7 +287,7 @@ impl GitHubClient {
             "--limit",
             &limit.to_string(),
             "--json",
-            "number,title,state,url,headRefName,baseRefName,mergeable,mergedAt",
+            "number,title,state,url,headRefName,baseRefName,mergeable,mergedAt,headRefOid,isDraft,reviewDecision,updatedAt",
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
@@ -262,6 +337,40 @@ impl GitHubClient {
             "name,state,bucket,link",
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    /// Change-request facts as the open `forgeSpecific` envelope
+    /// (docs/forge-providers.md): `forge` facts-family tag plus
+    /// adapter-owned fields. Shared code promises only the envelope;
+    /// consumers guard the fields they understand. A checks read
+    /// failure degrades to `checksStatus: "none"` with the error in
+    /// `checksError`, so one failing sub-read never hides the PR.
+    pub fn pull_request_facts(&self, repo: &str, number: u64) -> crate::Result<Value> {
+        let pr = self.pull_request(repo, number)?;
+        let (checks, checks_error) = match self.pull_request_checks(repo, number) {
+            Ok(rows) => (rows.iter().map(normalize_check).collect::<Vec<_>>(), None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        let checks_status = aggregate_checks(&checks);
+        Ok(serde_json::json!({
+            "forge": "github",
+            "number": pr.number,
+            "title": pr.title,
+            "state": pr.state.to_ascii_lowercase(),
+            "rawState": pr.state,
+            "url": pr.url,
+            "headRefName": pr.head_ref_name,
+            "headRefOid": pr.head_ref_oid,
+            "baseRefName": pr.base_ref_name,
+            "isDraft": pr.is_draft,
+            "mergeable": pr.mergeable,
+            "reviewDecision": pr.review_decision,
+            "mergedAt": pr.merged_at,
+            "updatedAt": pr.updated_at,
+            "checks": checks,
+            "checksStatus": checks_status,
+            "checksError": checks_error,
+        }))
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
@@ -481,6 +590,28 @@ mod tests {
         );
         let missing = dir.join("agents-core-no-such-checkout-dir");
         assert!(client.checkout_pull_request("o/r", 9, &missing).is_err());
+    }
+
+    #[test]
+    fn pull_request_facts_envelope_and_check_normalization() {
+        let (client, _) = mock_client();
+        let facts = client.pull_request_facts("o/r", 9).unwrap();
+        assert_eq!(facts["forge"], "github");
+        assert_eq!(facts["state"], "merged");
+        assert_eq!(facts["rawState"], "MERGED");
+        // clippy FAILURE aggregates over test SUCCESS.
+        assert_eq!(facts["checksStatus"], "failure");
+        assert_eq!(facts["checks"][0]["status"], "success");
+        assert_eq!(facts["checks"][1]["rawStatus"], "FAILURE");
+        let manual = normalize_check(&GitHubCheck {
+            name: "deploy".into(),
+            state: "ACTION_REQUIRED".into(),
+            bucket: None,
+            link: None,
+        });
+        assert_eq!(manual.status, "failure");
+        assert_eq!(manual.traits, vec!["action_required".to_string()]);
+        assert_eq!(aggregate_checks(&[]), "none");
     }
 
     #[test]

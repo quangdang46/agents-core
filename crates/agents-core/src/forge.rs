@@ -22,6 +22,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Check-result trait constants (docs/forge-providers.md): producers
+/// and consumers share these instead of string literals so
+/// classification and emission cannot drift apart. Traits refine the
+/// stable normalized check `status`; consumers ignore unknown traits.
+pub const CHECK_TRAIT_MANUAL: &str = "manual";
+pub const CHECK_TRAIT_ACTION_REQUIRED: &str = "action_required";
+pub const CHECK_TRAIT_WARNING: &str = "warning";
+
 /// Normalize a forge id the way TS `parseForgeId` does: trim, lowercase,
 /// then require `^[a-z0-9][a-z0-9._-]*$`. Returns `None` for invalid ids.
 pub fn parse_forge_id(forge: &str) -> Option<String> {

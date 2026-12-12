@@ -274,6 +274,13 @@ Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs),
 including PR checkout execution in a validated cwd
 (`forge.gitea.pull_request.checkout`, `daemon.manage`; `tea`
 not present on the dev VM, so no real-CLI proof claimed).
+GitHub change-request facts landed next: `pull_request_facts`
+returns the open `forgeSpecific` envelope (forge tag, normalized
+state, head oid/draft/review fields) with checks normalized to a
+stable status plus trait constants (`manual`/`action_required`/
+`warning`, raw status preserved) and an aggregate `checksStatus`;
+daemon RPC `forge.github.pull_request.facts` is `workspace.read`.
+Polling (batched, one GraphQL budget) remains a later slice.
 
 ## MCP workspace tools + list_hosts
 
