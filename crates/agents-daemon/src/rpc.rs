@@ -2620,6 +2620,30 @@ async fn dispatch_admitted(
             })
             .await;
         }
+        "forge.gitea.pull_request.facts.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.gitea.pull_request.facts requires 'repo' and 'number'",
+                );
+                return;
+            };
+            gitea_rpc(
+                out,
+                request_id,
+                "forge.gitea.pull_request.facts",
+                move |c| Ok(json!({ "forgeSpecific": c.pull_request_facts(&repo, number)? })),
+            )
+            .await;
+        }
         "forge.gitea.issue.create.request" => {
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;

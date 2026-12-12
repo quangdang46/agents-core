@@ -290,6 +290,13 @@ shape (`forge: "gitlab"`, `opened` normalized to `open`, head
 sha/draft/merge status, head pipeline normalized to a stable
 status with the `manual` trait); daemon RPC
 `forge.gitlab.merge_request.facts` is `workspace.read`.
+Gitea change-request facts landed next with the same envelope
+shape (facts-family tag `forge: "gitea"` even for
+Forgejo/Codeberg, closed-plus-`merged` normalized to `merged`,
+head sha/draft/mergeable; no checks fields, Actions status is
+not read); daemon RPC `forge.gitea.pull_request.facts` is
+`workspace.read` (`tea` not present on the dev VM, mock-tested,
+no real-CLI proof claimed).
 
 ## MCP workspace tools + list_hosts
 
