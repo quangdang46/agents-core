@@ -207,6 +207,7 @@ impl AgentsCore {
         self.load_schedules().await?;
         // Repair stale running records: a crash between saving intent and
         // dispatching leaves them `running` with no live runtime.
+        let mut recovered_running: Vec<String> = Vec::new();
         {
             let mut registry = self.inner.registry.write().await;
             let mut machines = self.inner.machines.lock().await;
@@ -227,6 +228,7 @@ impl AgentsCore {
                 .filter(|r| r.last_status == AgentStatus::Running)
                 .map(|r| r.id.clone())
                 .collect();
+            recovered_running = stale.clone();
             for id in stale {
                 if let Some(record) = registry.get_mut(&id) {
                     record.last_status = AgentStatus::Closed;
@@ -240,6 +242,36 @@ impl AgentsCore {
             }
         }
         self.inner.started.store(true, Ordering::SeqCst);
+        // Restart recovery: agents left `running` by a crash get the
+        // resume prompt resent (config `agents.resumeOnStartup`,
+        // default true; `agents.resumePrompt` overrides the text).
+        // Archived/background agents are not resumed.
+        let config = self.load_daemon_config().unwrap_or_default();
+        if config.agents.resume_on_startup.unwrap_or(true) {
+            let prompt = config.agents.resume_prompt.clone().unwrap_or_else(|| {
+                "The daemon restarted while you were working. Continue from where you left off."
+                    .to_string()
+            });
+            let stale: Vec<String> = {
+                let registry = self.inner.registry.read().await;
+                let visible: std::collections::HashSet<String> = registry
+                    .list(false, false)
+                    .iter()
+                    .map(|r| r.id.clone())
+                    .collect();
+                recovered_running
+                    .into_iter()
+                    .filter(|id| visible.contains(id))
+                    .collect()
+            };
+            for id in stale {
+                let core = self.clone();
+                let prompt = prompt.clone();
+                tokio::spawn(async move {
+                    let _ = core.run_agent(&id, &prompt).await;
+                });
+            }
+        }
         Ok(())
     }
 
