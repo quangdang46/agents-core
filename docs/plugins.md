@@ -122,6 +122,7 @@ Host → plugin:
 | `initialize` | `protocolVersion`, `pluginId`, `pluginDirectory`, `capabilities`, `permissions` (granted) | see below |
 | `plugin.tool.call` | `name`, `arguments` | tool result, any JSON |
 | `plugin.hook.invoke` | `name`, `payload` | any JSON |
+| `plugin.usage.check` | `sourceId` | one settled usage report object |
 | `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; killed after 2s |
 
@@ -143,6 +144,20 @@ Host → plugin:
 
 A `protocolVersion` above the host's fails startup. Duplicate or
 empty tool names fail startup.
+
+A plugin may also contribute usage sources in the `initialize`
+result: `"usageSources": [{"id": "quota", "name": "Quota",
+"requiredPermissions": ["daemon.read"]}]`. Duplicate or empty
+source ids fail startup. Checking a source sends
+`plugin.usage.check` with `{sourceId}`; the plugin returns one
+settled report object (any JSON object, e.g. `usedPercent`,
+`resetsAt`), and the host stamps `pluginId`/`sourceId` on it. The
+calling session and the plugin grant must both hold the source's
+`requiredPermissions`. Daemon RPCs: `plugin.usage.check.request`
+(`daemon.read`, one report) and `usage.list_reports.request`
+(`daemon.read`, one `usage.list_reports.update` per settled report
+across all running plugins, then a terminal response; a failing
+source yields an error entry and does not stop the others).
 
 Plugin → host requests (permission in parentheses):
 
@@ -199,6 +214,8 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.restart.request` | `daemon.manage` |
 | `plugin.settings.get.request` | `daemon.read` |
 | `plugin.settings.set.request` | `daemon.manage` |
+| `plugin.usage.check.request` | `daemon.read` + source permissions |
+| `usage.list_reports.request` | `daemon.read` + source permissions |
 
 ## Lifecycle
 
@@ -215,7 +232,7 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
 ## Not implemented yet
 
-Provider, tunnel, worktree-manager, and usage-source contributions;
-registry install. These were TypeScript
+Provider, tunnel, and worktree-manager contributions; registry
+install. Usage-source contributions landed (see above). These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

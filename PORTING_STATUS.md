@@ -86,8 +86,12 @@ operator seed from config written once, daemon
 `plugin-installs/<id>`, fetches and checks out the pinned ref (or
 remote default branch) on each start, argv-only git with prompts
 disabled, embedded-credential URLs rejected, changed-origin or
-dirty installs error instead of resetting. Not yet: provider/tunnel/
-worktree/usage contributions, registry install.
+dirty installs error instead of resetting. Usage-source contributions landed later: plugins declare
+`usageSources` at initialize, `plugin.usage.check` returns one
+settled report (host stamps pluginId/sourceId, caller and plugin
+grants both checked), daemon `plugin.usage.check` +
+streaming `usage.list_reports` RPCs. Not yet: provider/tunnel/
+worktree contributions, registry install.
 
 ## Skills controller (issue #5)
 
