@@ -240,18 +240,20 @@ impl HostLinkManager {
         match registration.target.kind.as_str() {
             "direct" => {
                 // Fail closed: the hello carries the registration
-                // credential/password verbatim, and this build has
-                // no TLS client compiled in, so plaintext ws:// to
-                // a non-loopback host would leak it on the wire.
-                // Loopback ws:// and ssh targets stay available;
-                // wss:// registrations fail at connect until TLS
-                // support lands (docs/connected-hosts.md).
+                // credential/password verbatim, so plaintext ws://
+                // to a non-loopback host would leak it on the wire.
+                // wss:// uses rustls with WebPKI roots (no
+                // self-signed/private-CA acceptance: the credential
+                // is sent in hello, before any identity pin check,
+                // so accept-any would leak it to a MITM). Loopback
+                // ws:// and ssh targets stay available
+                // (docs/connected-hosts.md).
                 if registration.target.url.starts_with("ws://")
                     && registration.target.credential.is_some()
                     && !agents_host::loopback::url_host_is_loopback(&registration.target.url)
                 {
                     return Err(ConnectError::Fatal(format!(
-                        "host '{}' would send its credential over plaintext ws:// to a non-loopback host; use an ssh target or a loopback address",
+                        "host '{}' would send its credential over plaintext ws:// to a non-loopback host; use wss://, an ssh target, or a loopback address",
                         registration.source_key
                     )));
                 }
@@ -798,6 +800,32 @@ mod tests {
         let links = manager(home.path());
         let err = links.probe(&view.registration_id).await.unwrap_err();
         assert!(err.contains("plaintext ws://"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn wss_credential_is_not_refused_as_plaintext() {
+        // TLS client compiled in (rustls/WebPKI): a wss:// target
+        // with a credential attempts the connection instead of
+        // the plaintext refusal. Port 9 loopback refuses fast.
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let view = registry
+            .add(
+                "producer",
+                "remote",
+                None,
+                HostTarget {
+                    kind: "direct".into(),
+                    url: "wss://127.0.0.1:9".into(),
+                    credential: Some("secret".into()),
+                    auth_kind: Some("credential".into()),
+                },
+                true,
+            )
+            .unwrap();
+        let links = manager(home.path());
+        let err = links.probe(&view.registration_id).await.unwrap_err();
+        assert!(!err.contains("plaintext"), "unexpected error: {err}");
     }
 
     #[test]

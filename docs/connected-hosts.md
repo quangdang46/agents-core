@@ -57,7 +57,7 @@ Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select 
 
 ## Ownership and authority
 
-A direct `ws://` registration with a credential is refused at connect time when the host is not certainly loopback (`localhost` or a loopback IP literal): the hello carries the credential verbatim and no TLS client is compiled in yet, so `wss://` registrations also fail at connect until TLS support lands. Use an `ssh` target for remote hosts. Credentials live in A's `hosts.json`, written atomically with mode `0600` on POSIX systems. Discovery returns a safe
+A direct `ws://` registration with a credential is refused at connect time when the host is not certainly loopback (`localhost` or a loopback IP literal): the hello carries the credential verbatim. `wss://` registrations connect over rustls with WebPKI roots; self-signed/private-CA endpoints are refused (no accept-any: the credential is sent in hello, before any identity pin check) — use an `ssh` target or a publicly trusted certificate for remote hosts. Credentials live in A's `hosts.json`, written atomically with mode `0600` on POSIX systems. Discovery returns a safe
 target description. Replacement inputs never come back through a read API. Keep this file private
 when collecting diagnostics or backing up daemon state.
 
