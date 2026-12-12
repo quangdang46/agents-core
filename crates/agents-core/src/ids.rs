@@ -63,27 +63,14 @@ pub fn new_server_id() -> String {
 
 /// Derive the on-disk directory name for an agent's `cwd`.
 ///
-/// Mirrors `projectDirNameFromCwd` (ported in Rust at
-/// `crates/agents-kernel-fs/src/project_dir_name.rs`): the filesystem
-/// root is stripped, path separators become `-`, and a Windows drive letter
-/// becomes a `C-` style prefix.
+/// Delegates to the contract-tested kernel port
+/// (`agents-kernel-fs::project_dir_name`, win32 root rules on every
+/// platform so persisted directories are stable across hosts). The
+/// previous core copy diverged for Windows/UNC cwds
+/// (`C--work-app` vs kernel `C-work-app`); the registry migrates
+/// legacy-named record files on load.
 pub fn project_dir_name_from_cwd(cwd: &str) -> String {
-    let mut s = cwd.replace('\\', "/");
-    // Windows drive letter, e.g. `C:/work/x` -> `C-/work/x`.
-    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
-        let drive = s.as_bytes()[0] as char;
-        s = format!("{}-{}", drive, &s[2..]);
-    }
-    // UNC root `//server/share/...` -> `server-share-...`.
-    while let Some(stripped) = s.strip_prefix('/') {
-        s = stripped.to_string();
-    }
-    let name = s.replace('/', "-");
-    if name.is_empty() {
-        "root".to_string()
-    } else {
-        name
-    }
+    agents_kernel_fs::project_dir_name::project_dir_name_from_cwd(cwd)
 }
 
 #[cfg(test)]
@@ -110,7 +97,11 @@ mod tests {
 
     #[test]
     fn project_dir_name_windows() {
-        assert_eq!(project_dir_name_from_cwd("C:\\work\\app"), "C--work-app");
-        assert_eq!(project_dir_name_from_cwd("C:/work/app"), "C--work-app");
+        assert_eq!(project_dir_name_from_cwd("C:\\work\\app"), "C-work-app");
+        assert_eq!(project_dir_name_from_cwd("C:/work/app"), "C-work-app");
+        assert_eq!(
+            project_dir_name_from_cwd(r"\\server\share\app"),
+            "server-share-app"
+        );
     }
 }

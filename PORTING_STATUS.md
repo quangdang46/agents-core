@@ -151,10 +151,11 @@ identical). Filesystem domain split next into
 `crates/agents-kernel-fs` (`atomic_file`, `path_utils`,
 `project_dir_name`; pure renames), and `agents-core` converged its
 duplicate atomic JSON writer onto the kernel implementation (unique
-temp names, Windows rename retry). `project_dir_name` convergence in
-`agents-core` is deferred: the core copy diverges for Windows/UNC
-cwds, so switching changes on-disk agent directory names and needs
-its own migration unit. Forge domain split next into `crates/agents-kernel-forge`
+temp names, Windows rename retry). `project_dir_name` later
+converged onto the kernel implementation with on-disk migration:
+registry load moves legacy-named record files (`C--work-app`) to the
+canonical kernel path (`C-work-app`), canonical records win over
+legacy duplicates, and stale duplicates are removed. Forge domain split next into `crates/agents-kernel-forge`
 (`branch_slug`, `git_remote`, `forge_web`, `gitea_status`; pure
 renames, contract count identical). The divergent duplicate git-remote/branch-slug copies in
 `agents-core` later converged onto this crate (kernel semantics:
