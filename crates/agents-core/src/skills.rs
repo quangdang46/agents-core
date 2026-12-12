@@ -58,55 +58,30 @@ pub fn sort_utf16(names: &mut [String]) {
     names.sort_by(|a, b| compare_utf16(a, b));
 }
 
-fn is_record(value: &Value) -> bool {
-    value.is_object()
-}
-
 /// Coerce an unknown value to a sorted, de-duplicated list of skill names.
 ///
-/// TS `coerceSkillNames`: only arrays count; only string entries count;
-/// entries are trimmed; empty entries are dropped; duplicates are removed;
-/// the result is sorted (JS UTF-16 order).
+/// Delegates to the contract-tested kernel implementation
+/// (`agents-kernel-config::skill_selection`); kernel semantics win, so
+/// trimming is JS `trim()` (e.g. U+FEFF is stripped), not Rust `trim()`.
 pub fn coerce_skill_names(value: &Value) -> Vec<String> {
-    let Some(array) = value.as_array() else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = Vec::new();
-    for entry in array {
-        let Some(text) = entry.as_str() else {
-            continue;
-        };
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let owned = trimmed.to_string();
-        if !names.contains(&owned) {
-            names.push(owned);
-        }
-    }
-    sort_utf16(&mut names);
-    names
+    agents_kernel_config::skill_selection::coerce_skill_names(value)
 }
 
 /// Coerce an unknown value to a [`SkillSelection`].
 ///
-/// TS `coerceSkillSelection`: non-records, unknown modes, and records
-/// without a usable mode all fall back to `{ mode: "all" }`; `custom`
-/// keeps only the coerced skill list.
+/// Delegates to the contract-tested kernel implementation and maps its
+/// JSON envelope onto the typed enum: non-records, unknown modes, and
+/// records without a usable mode all fall back to `{ mode: "all" }`.
 pub fn coerce_skill_selection(value: &Value) -> SkillSelection {
-    if !is_record(value) {
-        return SkillSelection::default();
-    }
-    match value.get("mode").and_then(|m| m.as_str()) {
-        Some("all") => SkillSelection::All,
+    let coerced = agents_kernel_config::skill_selection::coerce_skill_selection(value);
+    match coerced.get("mode").and_then(|m| m.as_str()) {
         Some("custom") => SkillSelection::Custom {
-            skills: value
+            skills: coerced
                 .get("skills")
                 .map(coerce_skill_names)
                 .unwrap_or_default(),
         },
-        _ => SkillSelection::default(),
+        _ => SkillSelection::All,
     }
 }
 
@@ -874,6 +849,15 @@ mod tests {
         assert_eq!(coerce_skill_names(&json!("nope")), Vec::<String>::new());
         assert_eq!(coerce_skill_names(&json!(null)), Vec::<String>::new());
         assert_eq!(coerce_skill_names(&json!([])), Vec::<String>::new());
+    }
+
+    #[test]
+    fn coerce_skill_names_uses_js_trim_semantics() {
+        // Kernel semantics: JS trim() strips U+FEFF, Rust trim() does not.
+        assert_eq!(
+            coerce_skill_names(&json!(["\u{feff}bom\u{feff}"])),
+            vec!["bom"]
+        );
     }
 
     #[test]

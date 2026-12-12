@@ -20,6 +20,7 @@ agents-kernel-fs = { path = "../agents-kernel-fs" }
 agents-kernel-host.workspace = true
 agents-kernel-forge.workspace = true
 agents-kernel-schedule.workspace = true
+agents-kernel-config.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

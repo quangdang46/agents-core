@@ -361,8 +361,12 @@ session). Restart recovery resends the resume prompt to agents left
 
 ## Remaining toward the GOAL
 
-Full clean Rust headless core. Kernel split (#4) continues one
-domain at a time. GitLab/Gitea polling has no settled batch shape
+Full clean Rust headless core. Kernel split (#4) is complete:
+`paseo-core-protocol` is a re-export shim plus contract tests;
+converging duplicate `agents-core` logic onto the kernel leaf
+crates continues one duplicate at a time (skill-selection
+coercion now delegates to `agents-kernel-config`, JS trim
+semantics). GitLab/Gitea polling has no settled batch shape
 or budget in `docs/forge-providers.md`, so it is not implemented;
 the facts RPCs are the read path. Plugin registry install and
 relay/hub hosting wait on protocol/hosting decisions the docs do
