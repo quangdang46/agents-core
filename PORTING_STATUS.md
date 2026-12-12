@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 25 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 26 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -22,7 +22,8 @@ TypeScript tree, no `rust/` folder: 25 crates under root `crates/`
 `agents-kernel-cli`, `agents-kernel-hub`,
 `agents-kernel-provider`, `agents-kernel-checkout`,
 `agents-kernel-terminal`, `agents-kernel-highlight`,
-`agents-kernel-workspace`, `paseo-core-protocol`).
+`agents-kernel-workspace`, `agents-kernel-git`,
+`paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -264,8 +265,11 @@ automation gate/bootstrap dedupe/git metadata/labels/registry
 model/script runtime store/service env, worktree create
 input/errors, and `sha256` which only workspace git metadata
 used; pure renames, forge/JS imports point at sibling leaves,
-contract count identical). Remaining domains split one at a
-time.
+contract count identical). Git domain split next into
+`crates/agents-kernel-git` (4 modules: metadata event rules,
+process policy, quoted path, rev-parse path; pure renames, only
+`serde`/`serde_json`, contract count identical). Remaining
+domains split one at a time.
 
 ## Forge GitHub writes
 
