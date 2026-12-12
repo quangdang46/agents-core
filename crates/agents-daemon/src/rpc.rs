@@ -2904,6 +2904,42 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.provider.session.run.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(plugin_id), Some(provider_id)) =
+                (req_str(body, "pluginId"), req_str(body, "providerId"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.provider.session.run requires 'pluginId', 'providerId' and 'request'",
+                );
+                return;
+            };
+            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .provider_session_run(&plugin_id, &provider_id, request, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.provider.session.run",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.worktree.create.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;

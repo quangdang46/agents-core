@@ -115,9 +115,13 @@ capability gates), `plugin.provider.status/catalog` return
 settled objects with host-stamped ids, catalog `models`/`modes`
 arrays validated and passed through, caller and plugin grants
 both checked, daemon `plugin.provider.status/catalog` RPCs are
-`daemon.read`; session execution through a contributed
-provider is not integrated and contributed providers do not
-join the built-in registry. Not yet: registry install.
+`daemon.read`. Provider session execution landed later as an
+operator surface: `hasSession` providers run one settled
+`plugin.provider.session.run` (host-minted session id, validated
+prompt/cwd/model/mode request, daemon RPC is `daemon.manage`);
+it creates no agent record and contributed providers do not
+join the built-in registry or agent lifecycle. Not yet:
+registry install (no registry protocol/hosting settled in docs).
 
 ## Skills controller (issue #5)
 
