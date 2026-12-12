@@ -25,7 +25,7 @@ pub fn resolve_git_rev_parse_path(cwd: &str, stdout: &str) -> Option<String> {
 
 /// `node:path` POSIX `resolve`: segments resolve right-to-left; an absolute
 /// segment resets; `.` drops; `..` pops (clamped at root); empty → cwd.
-pub(crate) fn posix_resolve(cwd: &str, target: &str) -> String {
+pub fn posix_resolve(cwd: &str, target: &str) -> String {
     // Node `path.posix.resolve(...paths)`: scan right-to-left, prepend each
     // part with `/`; stop at the first absolute part. Empty parts skipped.
     let mut resolved = String::new();
