@@ -77,7 +77,7 @@ async fn main() -> std::io::Result<()> {
         DaemonConfig {
             host: cli.host,
             port: cli.port,
-            server_id: uuid::Uuid::new_v4().to_string(),
+            server_id: String::new(), // persistent identity from core home
             auth_required: !cli.unsafe_disable_auth,
             password,
             ..Default::default()

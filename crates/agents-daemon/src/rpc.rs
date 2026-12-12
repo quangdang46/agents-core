@@ -31,7 +31,8 @@
 use crate::auth::{
     expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
     DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE, PERM_DAEMON_MANAGE,
-    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
+    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_READ,
+    PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
     agent_json, rpc_error, rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage,
@@ -166,6 +167,7 @@ pub struct RpcContext {
     pub registry: SessionRegistry,
     pub plugins: Arc<agents_plugins::PluginManager>,
     pub skills: Arc<agents_core::SkillsController>,
+    pub hosts: Arc<agents_core::HostRegistry>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -1585,6 +1587,109 @@ async fn dispatch_admitted(
                 }
                 Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
                 Err(e) => err(out, request_id, "skills_error", &e.to_string()),
+            }
+        }
+        "host.list.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            match ctx.hosts.list() {
+                Ok(hosts) => send(
+                    out,
+                    rpc_response(
+                        "host.list",
+                        request_id,
+                        json!({ "hosts": hosts, "selfServerId": ctx.server_id }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+            }
+        }
+        "host.add.request" => {
+            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+                return;
+            }
+            let (Some(source_key), Some(url)) = (req_str(body, "sourceKey"), req_str(body, "url"))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "host.add requires 'sourceKey' and 'url'",
+                );
+                return;
+            };
+            let producer = session
+                .lock()
+                .await
+                .principal_id
+                .clone()
+                .unwrap_or_else(|| "local".to_string());
+            let target = agents_core::HostTarget {
+                kind: req_str(body, "kind").unwrap_or_else(|| "direct".to_string()),
+                url,
+                credential: req_str(body, "credential"),
+            };
+            match ctx.hosts.add(
+                &producer,
+                &source_key,
+                req_str(body, "label"),
+                target,
+                req_bool(body, "update", false),
+            ) {
+                Ok(host) => send(
+                    out,
+                    rpc_response("host.add", request_id, json!({ "host": host })),
+                ),
+                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+            }
+        }
+        "host.update.request" => {
+            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+                return;
+            }
+            let Some(registration_id) = req_str(body, "registrationId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "host.update requires 'registrationId'",
+                );
+                return;
+            };
+            let label = body.get("label").map(|v| v.as_str().map(str::to_string));
+            let enabled = body.get("enabled").and_then(|v| v.as_bool());
+            match ctx.hosts.update(&registration_id, label, enabled) {
+                Ok(host) => send(
+                    out,
+                    rpc_response("host.update", request_id, json!({ "host": host })),
+                ),
+                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+            }
+        }
+        "host.remove.request" => {
+            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+                return;
+            }
+            let Some(registration_id) = req_str(body, "registrationId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "host.remove requires 'registrationId'",
+                );
+                return;
+            };
+            match ctx.hosts.remove(&registration_id) {
+                Ok(removed) => send(
+                    out,
+                    rpc_response(
+                        "host.remove",
+                        request_id,
+                        json!({ "registrationId": registration_id, "removed": removed }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "host_error", &e.to_string()),
             }
         }
         "plugin.list.request" => {

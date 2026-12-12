@@ -33,6 +33,7 @@ pub mod error;
 pub mod events;
 pub mod forge;
 pub mod forge_github;
+pub mod hosts;
 pub mod ids;
 pub mod orchestrator;
 pub mod plugins;
@@ -70,3 +71,5 @@ pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
+
+pub use hosts::{load_or_create_server_id, HostRegistry, HostTarget, HostView};

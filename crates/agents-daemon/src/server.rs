@@ -70,7 +70,7 @@ impl Default for DaemonConfig {
         DaemonConfig {
             host: "127.0.0.1".to_string(),
             port: 6767,
-            server_id: Uuid::new_v4().to_string(),
+            server_id: String::new(),
             auth_required: true,
             password: None,
             skills_source: None,
@@ -85,20 +85,33 @@ pub struct Daemon {
     core: AgentsCore,
     config: DaemonConfig,
     auth: Arc<AuthManager>,
+    server_id: String,
 }
 
 impl Daemon {
     pub fn new(core: AgentsCore, config: DaemonConfig) -> Self {
         let home = core.home().clone();
         let auth = Arc::new(match &config.password {
-            Some(password) => AuthManager::new(home, Some(password.clone())),
-            None => AuthManager::from_env(home),
+            Some(password) => AuthManager::new(home.clone(), Some(password.clone())),
+            None => AuthManager::from_env(home.clone()),
         });
-        Daemon { core, config, auth }
+        // Empty server_id means persistent identity from the core home.
+        let server_id = if config.server_id.is_empty() {
+            agents_core::load_or_create_server_id(&home)
+                .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+        } else {
+            config.server_id.clone()
+        };
+        Daemon {
+            core,
+            config,
+            auth,
+            server_id,
+        }
     }
 
     pub fn server_id(&self) -> &str {
-        &self.config.server_id
+        &self.server_id
     }
 
     pub fn core(&self) -> &AgentsCore {
@@ -172,7 +185,7 @@ impl Daemon {
         let plugins = Arc::new(agents_plugins::PluginManager::new(
             Some(Arc::new(DaemonPluginHost {
                 core: self.core.clone(),
-                server_id: self.config.server_id.clone(),
+                server_id: self.server_id.clone(),
             })),
             Some(self.core.home().clone()),
         ));
@@ -191,13 +204,14 @@ impl Daemon {
         }
         let ctx = RpcContext {
             core: self.core.clone(),
-            server_id: self.config.server_id.clone(),
+            server_id: self.server_id.clone(),
             hostname: hostname(),
             auth: self.auth.clone(),
             auth_required: self.config.auth_required,
             registry: registry.clone(),
             plugins: plugins.clone(),
             skills,
+            hosts: Arc::new(agents_core::HostRegistry::new(self.core.home())),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.

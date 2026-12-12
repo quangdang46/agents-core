@@ -87,12 +87,20 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **591 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **595 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
+
+## Connected hosts, registry slice (issue #3)
+
+Persistent server identity, `hosts.json` registry (0600, credential
+never in read views, producer/source-key semantics, identity
+pinning with explicit replacement), `host.*` RPCs behind
+`hostRegistry` feature flag, `agents host ls|add|remove`. Physical
+link/multiplexing/routed scopes/SSH/relay remain later slices.
 
 ## Remaining toward the GOAL
 
-Full clean Rust headless core. Connected hosts/relay (#3) next, then
+Full clean Rust headless core. Host link next, then
 kernel split
 (#4) one domain at a time, forge beyond GitHub read-only one client
 at a time, MCP/ACP/recovery gaps one at a time. Interactive
