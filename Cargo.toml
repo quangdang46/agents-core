@@ -35,6 +35,7 @@ members = [
     "crates/agents-kernel-config",
     "crates/agents-kernel-media",
     "crates/agents-kernel-identity",
+    "crates/agents-kernel-compat",
     "crates/paseo-core-protocol",
 ]
 

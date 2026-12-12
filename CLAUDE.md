@@ -42,6 +42,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-config` — config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path, skill selection kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-media` — audio utils, image dimensions, legacy usage icons, source row, usage presentation kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-identity` — project key, repository directory, resolve workspace id kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-compat` — legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs
