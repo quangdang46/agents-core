@@ -624,6 +624,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             kind: "direct".to_string(),
                             url,
                             credential,
+                            auth_kind: None,
                         },
                         update,
                     )?;

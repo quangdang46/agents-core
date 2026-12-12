@@ -56,6 +56,9 @@ pub struct HostTarget {
     /// by read APIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// `credential` (default) | `password` | `localCredential`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +225,17 @@ impl HostRegistry {
         Ok(view)
     }
 
+    /// Internal view including credential, for the link layer only.
+    /// Never serialize this into an RPC response.
+    pub fn get_internal(&self, registration_id: &str) -> crate::Result<Option<HostRegistration>> {
+        let _guard = self.lock.lock().unwrap();
+        Ok(self
+            .load()?
+            .registrations
+            .into_iter()
+            .find(|r| r.registration_id == registration_id))
+    }
+
     pub fn update(
         &self,
         registration_id: &str,
@@ -301,6 +315,7 @@ mod tests {
             kind: "direct".into(),
             url: url.into(),
             credential: Some("test-credential".into()),
+            auth_kind: None,
         }
     }
 

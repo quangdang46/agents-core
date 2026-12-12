@@ -202,6 +202,11 @@ impl Daemon {
                 Err(e) => eprintln!("daemon: skills auto-update failed: {e}"),
             });
         }
+        let hosts = Arc::new(agents_core::HostRegistry::new(self.core.home()));
+        let host_links = Arc::new(crate::host_link::HostLinkManager::new(
+            hosts.clone(),
+            self.server_id.clone(),
+        ));
         let ctx = RpcContext {
             core: self.core.clone(),
             server_id: self.server_id.clone(),
@@ -211,7 +216,8 @@ impl Daemon {
             registry: registry.clone(),
             plugins: plugins.clone(),
             skills,
-            hosts: Arc::new(agents_core::HostRegistry::new(self.core.home())),
+            hosts: hosts.clone(),
+            host_links: host_links.clone(),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
@@ -257,6 +263,7 @@ impl Daemon {
         let _ = fanout.await;
         self.auth.remove_local_credential();
         plugins.shutdown_all().await;
+        host_links.disconnect_all().await;
         let _ = self.core.stop().await;
         Ok(())
     }

@@ -87,7 +87,7 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **595 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **596 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
 
 ## Connected hosts, registry slice (issue #3)
@@ -95,8 +95,10 @@ preserved.
 Persistent server identity, `hosts.json` registry (0600, credential
 never in read views, producer/source-key semantics, identity
 pinning with explicit replacement), `host.*` RPCs behind
-`hostRegistry` feature flag, `agents host ls|add|remove`. Physical
-link/multiplexing/routed scopes/SSH/relay remain later slices.
+`hostRegistry` feature flag, `agents host ls|add|remove`. Physical link slice landed next: WebSocket connector, hello/auth,
+capability + pinned-identity + self checks, `host.probe`, allowlisted
+`host.call` forwarding with caller-permission intersection.
+Multiplexing/routed MCP/SSH/relay remain later slices.
 
 ## Remaining toward the GOAL
 

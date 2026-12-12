@@ -1196,3 +1196,65 @@ async fn host_registry_rpc_and_persistent_identity() {
     assert_eq!(persisted.trim(), server_id);
     assert!(daemon.home.path().join("hosts.json").exists());
 }
+
+#[tokio::test]
+async fn host_link_probe_and_forwarded_agent_list() {
+    // Destination daemon B.
+    let dest = start_daemon_with(|c| c.server_id = "dest-server".to_string()).await;
+    let dest_credential = local_credential(&dest.home);
+    // Caller daemon A registers B with B's local credential.
+    let caller = start_daemon_with(|c| c.server_id = "caller-server".to_string()).await;
+    let mut owner = Client::connect(&caller.url).await;
+    hello_local(&mut owner, &caller.home).await;
+    owner
+        .send(json!({
+            "type": "host.add.request",
+            "requestId": "hl1",
+            "sourceKey": "dest",
+            "url": dest.url,
+            "credential": dest_credential,
+            "authKind": "localCredential"
+        }))
+        .await;
+    let added = owner.next_of_type("host.add.response").await;
+    let registration_id = added["payload"]["host"]["registrationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    owner
+        .send(json!({
+            "type": "host.probe.request",
+            "requestId": "hl2",
+            "registrationId": registration_id
+        }))
+        .await;
+    let probe = owner.next_of_type("host.probe.response").await;
+    assert_eq!(probe["payload"]["status"], "connected");
+    assert_eq!(probe["payload"]["serverId"], "dest-server");
+    owner
+        .send(json!({
+            "type": "host.call.request",
+            "requestId": "hl3",
+            "registrationId": registration_id,
+            "rpc": "agent.list",
+            "params": {}
+        }))
+        .await;
+    let called = owner.next_of_type("host.call.response").await;
+    assert_eq!(called["payload"]["result"]["agents"], json!([]));
+    // Non-allowlisted RPCs (second hop) are refused locally.
+    owner
+        .send(json!({
+            "type": "host.call.request",
+            "requestId": "hl4",
+            "registrationId": registration_id,
+            "rpc": "host.list",
+            "params": {}
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "host_error");
+    owner.close().await;
+    let _ = caller.shutdown.send(());
+    let _ = dest.shutdown.send(());
+}

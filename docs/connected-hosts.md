@@ -5,10 +5,12 @@
 > store (0600, safe read views, producer/source-key semantics,
 > identity pinning), `host.list/add/update/remove` RPCs behind
 > `server_info.features.hostRegistry`, and `agents host ls|add|remove`
-> run today. The physical link, multiplexing, routed scopes, SSH, and
-> relay below are the design contract for later slices; a registered
-> host reports status `registered`, never `connected`, until the link
-> lands.
+> run today. The physical link slice also landed: one WebSocket per
+> registration, hello/auth, capability + pinned-identity + self
+> checks, `host.probe` and allowlisted `host.call` forwarding with
+> caller-permission intersection (no second hop). Multiplexed
+> virtual sessions, reconnect/backoff, routed MCP delegation, SSH,
+> and relay below remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable
