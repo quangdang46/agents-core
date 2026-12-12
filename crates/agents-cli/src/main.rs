@@ -324,10 +324,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     agents_core::AgentsError::Other("could not spawn worker".into())
                 })?;
                 std::fs::create_dir_all(home.join("workers"))?;
-                std::fs::write(
-                    home.join("workers").join(format!("{agent_id}.pid")),
-                    pid.to_string(),
-                )?;
+                if let Some(pid_file) = worker_pid_file(&home, &agent_id) {
+                    std::fs::write(pid_file, pid.to_string())?;
+                }
                 // Detach: do not wait.
                 drop(child);
                 if json_mode {
@@ -473,13 +472,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Stop { agent_id } => {
-            // Detached worker: signal it by pid file.
-            let pid_file = home.join("workers").join(format!("{agent_id}.pid"));
-            if pid_file.exists() {
-                let pid = std::fs::read_to_string(&pid_file)?.trim().to_string();
+            // Detached worker: signal it by pid file, after
+            // validating the id, the pid, and (on Linux) that the
+            // pid is still this agent's worker.
+            let pid_file = worker_pid_file(&home, &agent_id);
+            if let Some(pid_file) = pid_file.filter(|path| path.exists()) {
+                let pid = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| parse_worker_pid(&text));
+                let Some(pid) = pid.filter(|pid| pid_is_worker(*pid, &agent_id)) else {
+                    println!("stale worker pid file for agent {agent_id}; not signalling");
+                    let _ = std::fs::remove_file(&pid_file);
+                    return Ok(());
+                };
                 let status = tokio::process::Command::new("kill")
                     .arg("-TERM")
-                    .arg(&pid)
+                    .arg(pid.to_string())
                     .status()
                     .await;
                 match status {
@@ -1031,6 +1039,49 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     }
 }
 
+/// Agent ids become pid-file names under `<home>/workers/`; only a
+/// single safe path segment is acceptable (ids are UUIDs in
+/// practice). Anything else is refused before touching the
+/// filesystem, so `stop ../../x` cannot escape the workers dir.
+fn worker_pid_file(home: &std::path::Path, agent_id: &str) -> Option<PathBuf> {
+    let safe = !agent_id.is_empty()
+        && agent_id.len() <= 128
+        && !agent_id.starts_with('.')
+        && agent_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    safe.then(|| home.join("workers").join(format!("{agent_id}.pid")))
+}
+
+/// Parse a pid-file body: a plain pid > 1, nothing else. A
+/// crafted file must not turn `stop` into `kill -TERM -1`
+/// (every process) or signal init.
+fn parse_worker_pid(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match text.parse::<u32>() {
+        Ok(pid) if pid > 1 => Some(pid),
+        _ => None,
+    }
+}
+
+/// On Linux, confirm the pid is still our detached worker for
+/// this agent (pid reuse after a crash must not signal an
+/// unrelated process). Where `/proc` is unavailable the parsed
+/// pid is trusted, matching the previous behavior.
+fn pid_is_worker(pid: u32, agent_id: &str) -> bool {
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => {
+            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+            args.windows(2)
+                .any(|pair| pair[0] == b"--worker" && pair[1] == agent_id.as_bytes())
+        }
+        Err(_) => !std::path::Path::new("/proc").exists(),
+    }
+}
+
 /// Detached worker: run one turn for an existing agent, then exit.
 async fn run_worker(
     home: PathBuf,
@@ -1039,11 +1090,52 @@ async fn run_worker(
 ) -> Result<(), agents_core::AgentsError> {
     let core = build_core(home.clone()).await?;
     std::fs::create_dir_all(home.join("workers"))?;
-    std::fs::write(
-        home.join("workers").join(format!("{agent_id}.pid")),
-        std::process::id().to_string(),
-    )?;
+    let pid_file = worker_pid_file(&home, &agent_id);
+    if let Some(pid_file) = &pid_file {
+        std::fs::write(pid_file, std::process::id().to_string())?;
+    }
     let result = core.run_agent(&agent_id, &prompt).await;
-    let _ = std::fs::remove_file(home.join("workers").join(format!("{agent_id}.pid")));
+    if let Some(pid_file) = &pid_file {
+        let _ = std::fs::remove_file(pid_file);
+    }
     result.map(|_| ())
+}
+
+#[cfg(test)]
+mod worker_pid_tests {
+    use super::*;
+
+    #[test]
+    fn pid_file_rejects_traversal_ids() {
+        let home = std::path::Path::new("/home/x");
+        assert!(worker_pid_file(home, "abc-123").is_some());
+        for bad in [
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "..",
+            ".hidden",
+            "",
+            "a b",
+            "a\0b",
+        ] {
+            assert!(worker_pid_file(home, bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pid_parse_rejects_signal_tricks() {
+        assert_eq!(parse_worker_pid("1234\n"), Some(1234));
+        for bad in ["-1", "0", "1", "12x", "", "1 2", "+12"] {
+            assert_eq!(parse_worker_pid(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn own_pid_is_not_a_worker_for_an_agent() {
+        // This test process has no --worker argument.
+        if std::path::Path::new("/proc").exists() {
+            assert!(!pid_is_worker(std::process::id(), "abc-123"));
+        }
+    }
 }
