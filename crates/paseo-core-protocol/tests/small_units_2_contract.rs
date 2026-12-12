@@ -1761,6 +1761,23 @@ fn runtime_mcp_config_contract() {
         with_runtime_paseo_mcp_server(&with_external, "a", Some("http://h/mcp/agents"), None),
         with_external
     );
+    // WHATWG pathname resolves dot segments before the match:
+    // `/x/../mcp/agents` and the `%2e%2e` spelling are internal.
+    for url in [
+        "http://old/x/../mcp/agents?callerAgentId=x",
+        "http://old/x/%2e%2e/mcp/agents",
+        "http://old/./mcp/agents",
+    ] {
+        let config = json!({"mcpServers": {"paseo": {"type": "sse", "url": url}}});
+        assert_eq!(strip_internal_paseo_mcp_server(&config), json!({}), "{url}");
+    }
+    // ...and `/mcp/../elsewhere` resolves away from the internal path.
+    let resolved_external =
+        json!({"mcpServers": {"paseo": {"type": "http", "url": "http://mine/mcp/../elsewhere"}}});
+    assert_eq!(
+        strip_internal_paseo_mcp_server(&resolved_external),
+        resolved_external
+    );
 }
 
 // --- config environment ---
