@@ -44,6 +44,22 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded outbound queue per link: a stalled destination must
+/// fail calls fast instead of buffering frames without bound.
+const MAX_QUEUED_FRAMES: usize = 64;
+/// Bounded in-flight forwarded calls per link.
+const MAX_PENDING_CALLS: usize = 256;
+/// Writer deadline for one frame to a stalled destination.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Same explicit limits as the daemon side: the settled 100 MiB
+/// message contract instead of tungstenite's 64/16 MiB defaults,
+/// which would kill valid routed responses at the client.
+fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_frame_size(Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES))
+}
 
 /// Reconnect + keepalive tuning for one physical link. Defaults:
 /// 4 connect attempts with 250ms→5s capped exponential backoff, a
@@ -158,7 +174,7 @@ pub fn intersect_grants(
 }
 
 struct Link {
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     server_id: String,
     permissions: Vec<String>,
@@ -241,7 +257,11 @@ impl HostLinkManager {
                 }
                 let (ws, _) = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    tokio_tungstenite::connect_async(&registration.target.url),
+                    tokio_tungstenite::connect_async_with_config(
+                        &registration.target.url,
+                        Some(websocket_config()),
+                        false,
+                    ),
                 )
                 .await
                 .map_err(|_| ConnectError::Retryable("host connect timed out".to_string()))?
@@ -284,9 +304,10 @@ impl HostLinkManager {
                 let child = Arc::new(Mutex::new(Some(child)));
                 let ws = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    tokio_tungstenite::client_async(
+                    tokio_tungstenite::client_async_with_config(
                         format!("ws://127.0.0.1:{daemon_port}/"),
                         stream,
+                        Some(websocket_config()),
                     ),
                 )
                 .await
@@ -430,7 +451,7 @@ impl HostLinkManager {
             })
             .unwrap_or_default();
         let multiplexing = info["features"]["hostMultiplexing"] == true;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(MAX_QUEUED_FRAMES);
         let link = Arc::new(Link {
             tx,
             pending: Mutex::new(HashMap::new()),
@@ -443,8 +464,9 @@ impl HostLinkManager {
         let writer_link = link.clone();
         tokio::spawn(async move {
             while let Some(message) = rx.recv().await {
-                if write.send(message).await.is_err() {
-                    break;
+                match tokio::time::timeout(WRITE_TIMEOUT, write.send(message)).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
             }
             *writer_link.alive.lock().await = false;
@@ -465,7 +487,7 @@ impl HostLinkManager {
                 }
                 if keepalive_link
                     .tx
-                    .send(Message::Ping(Vec::new().into()))
+                    .try_send(Message::Ping(Vec::new().into()))
                     .is_err()
                 {
                     *keepalive_link.alive.lock().await = false;
@@ -516,7 +538,7 @@ impl HostLinkManager {
                     // tungstenite's auto-pong only flushes on the next
                     // outbound write, which an idle link may not have.
                     Message::Ping(payload) => {
-                        if reader_link.tx.send(Message::Pong(payload)).is_err() {
+                        if reader_link.tx.try_send(Message::Pong(payload)).is_err() {
                             break;
                         }
                     }
@@ -625,7 +647,15 @@ impl HostLinkManager {
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        link.pending.lock().await.insert(request_id.clone(), tx);
+        {
+            let mut pending = link.pending.lock().await;
+            if pending.len() >= MAX_PENDING_CALLS {
+                return Err(format!(
+                    "host link busy: {MAX_PENDING_CALLS} forwarded calls already in flight"
+                ));
+            }
+            pending.insert(request_id.clone(), tx);
+        }
         let message = build_forwarded_message(rpc, &request_id, &params);
         // Multiplexed destinations admit one virtual session per
         // effective grant set on this physical link; the channel
@@ -643,7 +673,7 @@ impl HostLinkManager {
         };
         if link
             .tx
-            .send(Message::Text(frame.to_string().into()))
+            .try_send(Message::Text(frame.to_string().into()))
             .is_err()
         {
             link.pending.lock().await.remove(&request_id);
@@ -768,6 +798,20 @@ mod tests {
         let links = manager(home.path());
         let err = links.probe(&view.registration_id).await.unwrap_err();
         assert!(err.contains("plaintext ws://"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn websocket_config_matches_settled_message_limit() {
+        let config = websocket_config();
+        assert_eq!(
+            config.max_message_size,
+            Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES)
+        );
+        assert_eq!(
+            config.max_frame_size,
+            Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES)
+        );
+        assert!(MAX_QUEUED_FRAMES > 0 && MAX_PENDING_CALLS > 0);
     }
 
     #[test]
