@@ -15,15 +15,15 @@ TypeScript tree, no `rust/` folder: 36 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
-`agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
-`agents-kernel-forge`, `agents-kernel-tasks`,
-`agents-kernel-schedule`, `agents-kernel-js`,
-`agents-kernel-tools`, `agents-kernel-plugin`,
-`agents-kernel-cli`, `agents-kernel-hub`,
-`agents-kernel-provider`, `agents-kernel-checkout`,
-`agents-kernel-terminal`, `agents-kernel-highlight`,
-`agents-kernel-workspace`, `agents-kernel-git`,
-`agents-kernel-agent`, `agents-kernel-frame`, `agents-kernel-collection`, `agents-kernel-text`, `agents-kernel-activity`, `agents-kernel-session`, `agents-kernel-config`, `agents-kernel-media`, `agents-kernel-identity`, `agents-kernel-compat`, `paseo-core-protocol`).
+`agents-timeline`, `agents-host`, `agents-fs`,
+`agents-forge`, `agents-tasks`,
+`agents-schedule`, `agents-js`,
+`agents-tools`, `agents-plugin-contract`,
+`agents-cli-format`, `agents-hub`,
+`agents-provider-model`, `agents-checkout`,
+`agents-terminal`, `agents-highlight`,
+`agents-workspace`, `agents-git`,
+`agents-agent-model`, `agents-frame`, `agents-collection`, `agents-text`, `agents-activity`, `agents-session`, `agents-config`, `agents-media`, `agents-identity`, `agents-compat`, `paseo-core-protocol`).
 
 ## Verified at snapshot
 
@@ -194,106 +194,106 @@ remains a later slice.
 ## Kernel split (issue #4)
 
 Timeline/queue modules (10 files, 100% renames) moved from
-`paseo-core-protocol` to `crates/agents-kernel-store`;
+`paseo-core-protocol` to `crates/agents-timeline`;
 `paseo-core-protocol` re-exports them, `agents-store` depends on the
 new crate directly. Kernel contract count identical: 413 passed
 (415 listed with 2 ignored). Host/relay domain split next into
-`crates/agents-kernel-host` (11 modules, pure renames, counts
+`crates/agents-host` (11 modules, pure renames, counts
 identical). Filesystem domain split next into
-`crates/agents-kernel-fs` (`atomic_file`, `path_utils`,
+`crates/agents-fs` (`atomic_file`, `path_utils`,
 `project_dir_name`; pure renames), and `agents-core` converged its
 duplicate atomic JSON writer onto the kernel implementation (unique
 temp names, Windows rename retry). `project_dir_name` later
 converged onto the kernel implementation with on-disk migration:
 registry load moves legacy-named record files (`C--work-app`) to the
 canonical kernel path (`C-work-app`), canonical records win over
-legacy duplicates, and stale duplicates are removed. Forge domain split next into `crates/agents-kernel-forge`
+legacy duplicates, and stale duplicates are removed. Forge domain split next into `crates/agents-forge`
 (`branch_slug`, `git_remote`, `forge_web`, `gitea_status`; pure
 renames, contract count identical). The divergent duplicate git-remote/branch-slug copies in
 `agents-core` later converged onto this crate (kernel semantics:
 50-char slugify limit, lowercase-only slug validation, explicit
 remote ports parsed). Tasks domain split next into
-`crates/agents-kernel-tasks` (`task_graph`, `background_work`,
+`crates/agents-tasks` (`task_graph`, `background_work`,
 `workflow_machine`; pure renames, contract count identical).
-Schedule leaf split next into `crates/agents-kernel-schedule`
+Schedule leaf split next into `crates/agents-schedule`
 (`cadence`, `cron_expression`; pure renames, no dependencies).
-JS semantics leaf split next into `crates/agents-kernel-js`
+JS semantics leaf split next into `crates/agents-js`
 (`js_text` from the store kernel, `js_date` from the protocol
 kernel; pure renames, only `serde_json`). `schedule_cron` then
-moved into `crates/agents-kernel-schedule` (depends only on the JS
+moved into `crates/agents-schedule` (depends only on the JS
 leaf), completing the schedule domain. Tools/policy domain split
-next into `crates/agents-kernel-tools` (`agent_labels`,
+next into `crates/agents-tools` (`agent_labels`,
 `paseo_tool_policy`, `tools_config`,
 `unattended_permission_policy`, `tool_name_normalization`,
 `paseo_tool_presentation_detail_sections`; pure renames, only
 `serde`/`serde_json`). The duplicate cron parser/next-run/everyMs
 conversion in `agents-core` later converged onto
-`agents-kernel-schedule` (kernel semantics: month/day names and
+`agents-schedule` (kernel semantics: month/day names and
 day-of-week 7 invalid, intervals cron boundaries would change stay
-rolling). Plugin domain split next into `crates/agents-kernel-plugin`
+rolling). Plugin domain split next into `crates/agents-plugin-contract`
 (8 modules: registry, frame, provider options, refs, overview,
 session identity, source reference, update preview; pure renames,
 only sibling-kernel import paths edited, contract count
-identical). CLI domain split next into `crates/agents-kernel-cli`
+identical). CLI domain split next into `crates/agents-cli-format`
 (7 modules: dispatch, duration, output, project/provider/workspace
 rows, table; pure renames, JS-text imports point at the JS leaf,
 contract count identical). Hub domain split next into
-`crates/agents-kernel-hub` (5 modules: failure advice, origin,
+`crates/agents-hub` (5 modules: failure advice, origin,
 problem, run inputs, starter agent; pure renames, JS-text
 imports point at the JS leaf, contract count identical).
-Provider domain split next into `crates/agents-kernel-provider`
+Provider domain split next into `crates/agents-provider-model`
 (7 modules: history plan/timestamps, model normalize, options,
 snapshot codec, usage env, stale session error; pure renames,
 JS imports point at the JS leaf, contract count identical;
 `provider_switch_handoff_context` stays because it depends on
 `activity_curator`). Checkout domain split next into
-`crates/agents-kernel-checkout` (4 modules: change-request
+`crates/agents-checkout` (4 modules: change-request
 checkout, checkout error/git utils/status projection; pure
 renames, JS-text import points at the JS leaf, contract count
 identical). Terminal domain split next into
-`crates/agents-kernel-terminal` (12 modules: capture, input
+`crates/agents-terminal` (12 modules: capture, input
 mode/key, palette + ownership, profiles, replay, restore,
 serializer, size ownership, stream frame, subscription key;
 pure renames, only `serde`/`serde_json`, contract count
 identical; pure helpers only, PTY execution stays a UI concern).
-Highlight domain split next into `crates/agents-kernel-highlight`
+Highlight domain split next into `crates/agents-highlight`
 (3 modules: colors, parsers, themes; pure renames, only
 `serde_json`, contract count identical; rendering stays a
 UI-consumer concern). Workspace domain split next into
-`crates/agents-kernel-workspace` (10 modules: workspace
+`crates/agents-workspace` (10 modules: workspace
 automation gate/bootstrap dedupe/git metadata/labels/registry
 model/script runtime store/service env, worktree create
 input/errors, and `sha256` which only workspace git metadata
 used; pure renames, forge/JS imports point at sibling leaves,
 contract count identical). Git domain split next into
-`crates/agents-kernel-git` (4 modules: metadata event rules,
+`crates/agents-git` (4 modules: metadata event rules,
 process policy, quoted path, rev-parse path; pure renames, only
 `serde`/`serde_json`, contract count identical). Agent domain
-split next into `crates/agents-kernel-agent` (15 modules:
+split next into `crates/agents-agent-model` (15 modules:
 archive, attention, configuration, deep link, hook state,
 message, metrics, state bucket, title, create-agent, lifecycle;
 pure renames, JS/tools imports point at sibling leaves, contract
 count identical). Remaining domains split one at a time. Text/data domain split
-next into `crates/agents-kernel-text` (10 modules: base64 codec,
+next into `crates/agents-text` (10 modules: base64 codec,
 display model, duration, error utils, JS scanner, JSON
 render/sanitize, scan slice, text match, YAML stringify; pure
 renames, JS-text imports point at the JS leaf, contract count
 identical). Collection/data domain
-split next into `crates/agents-kernel-collection` (8 modules:
+split next into `crates/agents-collection` (8 modules:
 collection query/reducer, versioned collection, sortable pager,
 pagination cursor, fetch page, record patch, shallow equal; pure
 renames, JS-text import points at the JS leaf, contract count
 identical). Frame domain split next
-into `crates/agents-kernel-frame` (4 modules: binary frame demux,
+into `crates/agents-frame` (4 modules: binary frame demux,
 diff batches/frame, file-transfer frame; pure renames, sibling
 imports point at host/terminal/plugin/JS leaves, contract count
 identical).
- Activity domain split next into `crates/agents-kernel-activity` (7 modules: ACP tool-call detail, activity curator, stream coalescer, timeline content, Claude hook activity, provider-switch handoff context, tool-call parsers; pure renames, JS/tools/store imports point at sibling leaves, contract count identical).
- Session/message domain split next into `crates/agents-kernel-session` (11 modules: client message id, finish notification, message defaults, notification preferences, prompt attachments, relationship retry, report tracker, sequence state, session admission, subscription replies, system prompt; pure renames, JS/tools imports point at sibling leaves, contract count identical).
- Config/environment domain split next into `crates/agents-kernel-config` (11 modules: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection; pure renames, JS/git imports point at sibling leaves, contract count identical).
- Media/usage domain split next into `crates/agents-kernel-media` (5 modules: audio utils, image dimensions, legacy usage icons with their SVG assets, source row, usage presentation; pure renames, JS-text import points at the JS leaf, contract count identical; rendering stays a UI-consumer concern).
- Identity domain split next into `crates/agents-kernel-identity` (3 modules: project key, repository directory, resolve workspace id; pure renames, forge/git imports point at sibling leaves, contract count identical).
- Compat/test-util domain split last into `crates/agents-kernel-compat` (4 modules: legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform; pure renames, only `serde_json`, contract count identical). `paseo-core-protocol` now contains only `lib.rs` re-exports of the split kernel crates plus its contract tests.
+ Activity domain split next into `crates/agents-activity` (7 modules: ACP tool-call detail, activity curator, stream coalescer, timeline content, Claude hook activity, provider-switch handoff context, tool-call parsers; pure renames, JS/tools/store imports point at sibling leaves, contract count identical).
+ Session/message domain split next into `crates/agents-session` (11 modules: client message id, finish notification, message defaults, notification preferences, prompt attachments, relationship retry, report tracker, sequence state, session admission, subscription replies, system prompt; pure renames, JS/tools imports point at sibling leaves, contract count identical).
+ Config/environment domain split next into `crates/agents-config` (11 modules: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection; pure renames, JS/git imports point at sibling leaves, contract count identical).
+ Media/usage domain split next into `crates/agents-media` (5 modules: audio utils, image dimensions, legacy usage icons with their SVG assets, source row, usage presentation; pure renames, JS-text import points at the JS leaf, contract count identical; rendering stays a UI-consumer concern).
+ Identity domain split next into `crates/agents-identity` (3 modules: project key, repository directory, resolve workspace id; pure renames, forge/git imports point at sibling leaves, contract count identical).
+ Compat/test-util domain split last into `crates/agents-compat` (4 modules: legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform; pure renames, only `serde_json`, contract count identical). `paseo-core-protocol` now contains only `lib.rs` re-exports of the split kernel crates plus its contract tests.
  Cleanup after the last split: `paseo-core-protocol` dropped its now-unused `rusqlite`/`serde` dependencies (`serde_json` is dev-only, for contract tests) and the root workspace dropped nine unused `agents-kernel-*` workspace-dependency entries; recorded in `CLEANUP.md`.
 
 ## Forge GitHub writes
@@ -365,17 +365,17 @@ Full clean Rust headless core. Kernel split (#4) is complete:
 `paseo-core-protocol` is a re-export shim plus contract tests;
 converging duplicate `agents-core` logic onto the kernel leaf
 crates continues one duplicate at a time (skill-selection
-coercion now delegates to `agents-kernel-config`, JS trim
+coercion now delegates to `agents-config`, JS trim
 semantics; forge `normalize_host` delegates to
-`agents-kernel-forge`; the four hand-rolled mode-0600 atomic
+`agents-forge`; the four hand-rolled mode-0600 atomic
 writes — host registry, daemon auth, finish subscriptions,
 plugin settings — now delegate to the kernel-fs private
 atomic write, temp created owner-only and synced before
 rename). The three `encodeURIComponent` copies converged onto
-`agents-kernel-js::js_text::encode_uri_component`; the host-target
+`agents-js::js_text::encode_uri_component`; the host-target
 copy had escaped `*` (`%2A`) where JS keeps it literal, so relay
 descriptions for server ids containing `*` now match JS. The
-thirteen JS-whitespace copies converged onto `agents-kernel-js`
+thirteen JS-whitespace copies converged onto `agents-js`
 too; four had used Rust `char::is_whitespace`, which trims U+0085
 NEL where JS does not. `strip_cwd_prefix` converged onto
 kernel-fs and the timeline-turn trigger/continues helpers onto

@@ -359,7 +359,7 @@ impl AgentsCore {
         });
         if let Some(parent) = &config.parent_agent_id {
             record.labels.insert(
-                agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
+                agents_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
                 parent.clone(),
             );
         }
@@ -1250,7 +1250,7 @@ impl AgentsCore {
                     (
                         c.id.clone(),
                         c.workspace_id.clone(),
-                        agents_kernel_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
+                        agents_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
                     )
                 })
                 .collect();
@@ -1299,10 +1299,10 @@ impl AgentsCore {
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         record
             .labels
-            .remove(agents_kernel_tools::agent_labels::PARENT_AGENT_ID_LABEL);
+            .remove(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL);
         record
             .labels
-            .retain(|k, _| !agents_kernel_tools::agent_labels::is_open_agent_tab_label(k));
+            .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
         record.touch();
         let snapshot = record.clone();
         registry.save(&snapshot)?;

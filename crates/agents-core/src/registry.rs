@@ -247,7 +247,7 @@ fn legacy_project_dir_name_from_cwd(cwd: &str) -> String {
 
 /// Write JSON atomically: temp file in the target directory, then rename.
 ///
-/// Single implementation lives in `agents-kernel-fs::atomic_file`
+/// Single implementation lives in `agents-fs::atomic_file`
 /// (contract-tested port of `writeJsonFileAtomic`); this wrapper only
 /// preserves the core error type for serialization failures. The kernel
 /// temp name carries pid + counter entropy (the previous core copy used
@@ -258,7 +258,7 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
         return Err(AgentsError::storage("path has no parent directory"));
     }
     let text = serde_json::to_string_pretty(value)?;
-    agents_kernel_fs::atomic_file::write_file_atomic(path, text.as_bytes())?;
+    agents_fs::atomic_file::write_file_atomic(path, text.as_bytes())?;
     Ok(())
 }
 

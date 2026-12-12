@@ -98,7 +98,7 @@ embedded mode binds no public listener), `providers`, and the feature gates
 | `crates/agents-mcp` | MCP server over the tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon |
-| `crates/agents-kernel-*` | Contract-tested pure kernel domains, one crate per domain |
+| `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain |
 | `crates/paseo-core-protocol` | Re-export shim over the kernel crates; hosts the kernel contract tests |
 | `docs/` | System docs (architecture, data model, lifecycle, boundary) — still the source of truth for behaviour |
 | `MIGRATION_POLICY.md` | Binding migration contract (test preservation, Rust port rules) |
@@ -113,7 +113,7 @@ The UI packages (`packages/app`, `packages/desktop`, `packages/website`,
 ```bash
 cargo build --workspace
 cargo test --workspace
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace -p agents-kernel-git -p agents-kernel-plugin -p agents-kernel-store -- --check  # 35/36 crates; paseo-core-protocol excluded by policy
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-activity -p agents-agent-model -p agents-checkout -p agents-cli-format -p agents-collection -p agents-compat -p agents-config -p agents-forge -p agents-frame -p agents-fs -p agents-highlight -p agents-host -p agents-hub -p agents-identity -p agents-js -p agents-media -p agents-provider-model -p agents-schedule -p agents-session -p agents-tasks -p agents-terminal -p agents-text -p agents-tools -p agents-workspace -p agents-git -p agents-plugin-contract -p agents-timeline -- --check  # 35/36 crates; paseo-core-protocol excluded by policy
 ```
 
 ## Status and limits

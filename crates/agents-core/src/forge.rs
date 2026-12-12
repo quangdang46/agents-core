@@ -8,7 +8,7 @@
 //! The forge clients live in `forge_github.rs`, `forge_gitlab.rs`, and
 //! `forge_gitea.rs` (argv-only over `gh`/`glab`/`tea`); this module is
 //! the registry boundary they register with. Git remote parsing lives
-//! in `agents-kernel-forge`.
+//! in `agents-forge`.
 //!
 //! The registry is generic over the service type `S` so the boundary can
 //! be tested without any forge client: register adapters, resolve them by
@@ -51,7 +51,7 @@ pub fn parse_forge_id(forge: &str) -> Option<String> {
 /// trimming is JS `trim()`, all trailing dots are stripped, and
 /// lowercasing is Unicode, not ASCII-only.
 pub fn normalize_host(host: &str) -> String {
-    agents_kernel_forge::git_remote::normalize_host(host)
+    agents_forge::git_remote::normalize_host(host)
 }
 
 /// Cloud hosts a forge is known by, from the forge manifest

@@ -47,7 +47,7 @@ Rules that hold for every adapter:
 - **Stream, don't batch.** Emit timeline events as the provider produces
   them. An adapter that buffers a whole turn makes the agent look hung.
   The core coalesces bursts in the live path through the contract-tested
-  kernel coalescer (`agents-kernel-activity`, hosted by
+  kernel coalescer (`agents-activity`, hosted by
   `agents-core::stream_coalescer`): the first chunk after an idle window
   flushes on the leading edge, the rest of a burst collapses into one
   trailing flush per window, and non-timeline or turn-terminal events

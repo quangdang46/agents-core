@@ -8,7 +8,7 @@
 
 use crate::error::StoreError;
 use crate::SqliteStore;
-use agents_kernel_store::queue_store::{
+use agents_timeline::queue_store::{
     EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage, PromoteStoreResult,
     QueuedMessageUrgency, WithdrawStoreResult,
 };
@@ -145,7 +145,7 @@ impl MessageQueueStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_kernel_store::queue_store::QueuedMessageState;
+    use agents_timeline::queue_store::QueuedMessageState;
     use serde_json::json;
 
     fn input(id: &str, recipient: &str, text: &str) -> EnqueueStoreInput {

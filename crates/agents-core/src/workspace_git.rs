@@ -28,7 +28,7 @@ fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
     command.args(args).current_dir(cwd);
     // Read-only git must not take optional locks or refresh the index
     // on disk (kernel checkout contract).
-    if let Some(env) = agents_kernel_checkout::checkout_git_utils::read_only_git_env().as_object() {
+    if let Some(env) = agents_checkout::checkout_git_utils::read_only_git_env().as_object() {
         for (key, value) in env {
             if let Some(value) = value.as_str() {
                 command.env(key, value);
@@ -46,7 +46,7 @@ fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
 fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = std::process::Command::new("git");
     command.args(args).current_dir(cwd);
-    if let Some(env) = agents_kernel_checkout::checkout_git_utils::read_only_git_env().as_object() {
+    if let Some(env) = agents_checkout::checkout_git_utils::read_only_git_env().as_object() {
         for (key, value) in env {
             if let Some(value) = value.as_str() {
                 command.env(key, value);

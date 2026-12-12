@@ -11,7 +11,7 @@ name = "agents_plugins"
 path = "src/lib.rs"
 
 [dependencies]
-agents-kernel-fs.workspace = true
+agents-fs.workspace = true
 agents-core.workspace = true
 async-trait.workspace = true
 serde.workspace = true

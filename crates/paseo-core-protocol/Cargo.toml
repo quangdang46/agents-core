@@ -2,37 +2,37 @@
 name = "paseo-core-protocol"
 version = "0.1.0"
 edition = "2021"
-description = "Re-export shim over the split agents-kernel-* crates; hosts the kernel contract tests (issue #4)"
+description = "Re-export shim over the split domain crates; hosts the kernel contract tests (issue #4)"
 license = "Apache-2.0"
 
 [dependencies]
-agents-kernel-store = { path = "../agents-kernel-store" }
-agents-kernel-host = { path = "../agents-kernel-host" }
-agents-kernel-fs = { path = "../agents-kernel-fs" }
-agents-kernel-forge = { path = "../agents-kernel-forge" }
-agents-kernel-tasks = { path = "../agents-kernel-tasks" }
-agents-kernel-schedule = { path = "../agents-kernel-schedule" }
-agents-kernel-js = { path = "../agents-kernel-js" }
-agents-kernel-tools = { path = "../agents-kernel-tools" }
-agents-kernel-plugin = { path = "../agents-kernel-plugin" }
-agents-kernel-cli = { path = "../agents-kernel-cli" }
-agents-kernel-hub = { path = "../agents-kernel-hub" }
-agents-kernel-provider = { path = "../agents-kernel-provider" }
-agents-kernel-checkout = { path = "../agents-kernel-checkout" }
-agents-kernel-terminal = { path = "../agents-kernel-terminal" }
-agents-kernel-highlight = { path = "../agents-kernel-highlight" }
-agents-kernel-workspace = { path = "../agents-kernel-workspace" }
-agents-kernel-git = { path = "../agents-kernel-git" }
-agents-kernel-agent = { path = "../agents-kernel-agent" }
-agents-kernel-frame = { path = "../agents-kernel-frame" }
-agents-kernel-collection = { path = "../agents-kernel-collection" }
-agents-kernel-text = { path = "../agents-kernel-text" }
-agents-kernel-activity = { path = "../agents-kernel-activity" }
-agents-kernel-session = { path = "../agents-kernel-session" }
-agents-kernel-config = { path = "../agents-kernel-config" }
-agents-kernel-media = { path = "../agents-kernel-media" }
-agents-kernel-identity = { path = "../agents-kernel-identity" }
-agents-kernel-compat = { path = "../agents-kernel-compat" }
+agents-timeline = { path = "../agents-timeline" }
+agents-host = { path = "../agents-host" }
+agents-fs = { path = "../agents-fs" }
+agents-forge = { path = "../agents-forge" }
+agents-tasks = { path = "../agents-tasks" }
+agents-schedule = { path = "../agents-schedule" }
+agents-js = { path = "../agents-js" }
+agents-tools = { path = "../agents-tools" }
+agents-plugin-contract = { path = "../agents-plugin-contract" }
+agents-cli-format = { path = "../agents-cli-format" }
+agents-hub = { path = "../agents-hub" }
+agents-provider-model = { path = "../agents-provider-model" }
+agents-checkout = { path = "../agents-checkout" }
+agents-terminal = { path = "../agents-terminal" }
+agents-highlight = { path = "../agents-highlight" }
+agents-workspace = { path = "../agents-workspace" }
+agents-git = { path = "../agents-git" }
+agents-agent-model = { path = "../agents-agent-model" }
+agents-frame = { path = "../agents-frame" }
+agents-collection = { path = "../agents-collection" }
+agents-text = { path = "../agents-text" }
+agents-activity = { path = "../agents-activity" }
+agents-session = { path = "../agents-session" }
+agents-config = { path = "../agents-config" }
+agents-media = { path = "../agents-media" }
+agents-identity = { path = "../agents-identity" }
+agents-compat = { path = "../agents-compat" }
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }

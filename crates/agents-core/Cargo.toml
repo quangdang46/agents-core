@@ -16,17 +16,17 @@ sqlite = ["dep:agents-store"]
 
 [dependencies]
 agents-store = { path = "../agents-store", optional = true }
-agents-kernel-fs = { path = "../agents-kernel-fs" }
-agents-kernel-host.workspace = true
-agents-kernel-forge.workspace = true
-agents-kernel-schedule.workspace = true
-agents-kernel-config.workspace = true
-agents-kernel-text.workspace = true
-agents-kernel-tools.workspace = true
-agents-kernel-activity.workspace = true
-agents-kernel-checkout = { path = "../agents-kernel-checkout" }
-agents-kernel-git = { path = "../agents-kernel-git" }
-agents-kernel-js = { path = "../agents-kernel-js" }
+agents-fs = { path = "../agents-fs" }
+agents-host.workspace = true
+agents-forge.workspace = true
+agents-schedule.workspace = true
+agents-config.workspace = true
+agents-text.workspace = true
+agents-tools.workspace = true
+agents-activity.workspace = true
+agents-checkout = { path = "../agents-checkout" }
+agents-git = { path = "../agents-git" }
+agents-js = { path = "../agents-js" }
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

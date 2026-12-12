@@ -1,0 +1,15 @@
+[package]
+name = "agents-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Git kernel helpers: metadata event rules, process policy, quoted paths, rev-parse paths (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_git"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

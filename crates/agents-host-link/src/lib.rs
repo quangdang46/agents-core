@@ -237,12 +237,12 @@ impl HostLinkManager {
                 // argv (`-W 127.0.0.1:<daemonPort>`, BatchMode).
                 // A fresh SSH process per physical link; it reaches
                 // an already running daemon, never starts one.
-                let target = agents_kernel_host::ssh_transport::parse_ssh_transport_uri(
+                let target = agents_host::ssh_transport::parse_ssh_transport_uri(
                     &registration.target.url,
                 )
                 .map_err(ConnectError::Fatal)?;
                 let daemon_port = target["daemonPort"].as_i64().unwrap_or(6767);
-                let args = agents_kernel_host::ssh_transport::build_ssh_tunnel_args(&target)
+                let args = agents_host::ssh_transport::build_ssh_tunnel_args(&target)
                     .map_err(ConnectError::Fatal)?;
                 let mut child = tokio::process::Command::new(&self.ssh_program)
                     .args(&args)

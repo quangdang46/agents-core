@@ -1,0 +1,16 @@
+[package]
+name = "agents-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session/message kernel helpers: client message id, finish notification, message defaults, notification preferences, prompt attachments, relationship retry, report tracker, sequence state, session admission, subscription replies, system prompt (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_session"
+path = "src/lib.rs"
+
+[dependencies]
+agents-js = { path = "../agents-js" }
+agents-tools = { path = "../agents-tools" }
+serde_json = { version = "1", features = ["preserve_order"] }

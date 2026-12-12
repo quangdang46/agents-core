@@ -31,11 +31,11 @@ use crate::rpc::{
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
-use agents_kernel_host::hostnames::{
+use agents_host::hostnames::{
     is_hostname_allowed, merge_hostnames, normalize_allowed_origin, parse_hostnames_env,
     HostnamesConfig, Origin,
 };
-use agents_kernel_host::loopback::is_loopback_ip;
+use agents_host::loopback::is_loopback_ip;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;

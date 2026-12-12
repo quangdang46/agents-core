@@ -28,7 +28,7 @@ gate below).
   under `crates/` — the `agents-*` product crates (`agents-core`,
   `agents-providers`, `agents-cli`, `agents-store`, `agents-daemon`,
   `agents-mcp`, `agents-plugins`, `agents-host-link`), 27
-  `agents-kernel-*` domain crates split from the kernel, and
+  domain crates split from the kernel, and
   `paseo-core-protocol` (now only re-exports + contract tests)
   (per `MIGRATION_POLICY.md`: "Rust code lives in a
   `crates/` directory at the repo root — a Cargo workspace with one
@@ -55,15 +55,15 @@ gate below).
 | `error.rs` | typed errors (`packages/server/AGENTS.md` fail-explicitly rule) | ported |
 | `config.rs` | `PaseoCoreConfig` (`packages/core/src/index.ts`), `config.json` (`docs/data-model.md` §2) | ported |
 | `ids.rs` | `prj_`/`wks_` ids, `projectDirNameFromCwd` (`agent-storage.ts`) | ported |
-| `agent.rs` | agent record (`docs/data-model.md` §1), `AgentStatus`, `AgentFeature`, `PersistenceHandle` (mode privilege is `agents-kernel-agent`) | ported |
+| `agent.rs` | agent record (`docs/data-model.md` §1), `AgentStatus`, `AgentFeature`, `PersistenceHandle` (mode privilege is `agents-agent-model`) | ported |
 | `provider.rs` | `AgentClient` / `AgentSession` / `AgentStreamEvent` (`agent-sdk-types.ts`) | ported |
 | `session.rs` | lifecycle state machine (`docs/agent-lifecycle.md`), run-generation anti-stale-settle token, idle-collection policy | ported |
 | `registry.rs` | `agent-storage.ts` — JSON records, atomic write (`daemon-files/src/atomic-file.ts`), tolerant load | ported |
 | `events.rs` | `AgentManager.subscribe` → `AgentManagerEvent` (deleted boundary doc; see `docs/architecture.md`) | ported |
-| `tasks.rs` | message queue (task graph is `agents-kernel-tasks`) (`agent-messages/`, queue/steer/interrupt, hold-on-stop, max 100) | ported |
-| `timeline.rs` | timeline projection + assistant/tool-call merge (`timeline-projection.ts`), fetch paging (stream coalescer is `agents-kernel-activity`) | ported |
+| `tasks.rs` | message queue (task graph is `agents-tasks`) (`agent-messages/`, queue/steer/interrupt, hold-on-stop, max 100) | ported |
+| `timeline.rs` | timeline projection + assistant/tool-call merge (`timeline-projection.ts`), fetch paging (stream coalescer is `agents-activity`) | ported |
 | `workspace.rs` | project/workspace registries (`docs/data-model.md` §4–5), git remote parse, branch slug | ported |
-| `tools.rs` | tool catalog + policy (`tools/paseo-tools.ts`, `paseo-tool-policy.ts`; daemon permissions are `agents-kernel-host`) | ported |
+| `tools.rs` | tool catalog + policy (`tools/paseo-tools.ts`, `paseo-tool-policy.ts`; daemon permissions are `agents-host`) | ported |
 | `schedule.rs` | schedules (`server/schedule/`, `docs/data-model.md` §3), cron parse/validate/next-run, `everyMs` → cron | ported |
 | `orchestrator.rs` | `PaseoCore` facade (`packages/core/src/index.ts`) + `AgentManager` semantics: create/run/stop/resume/archive/detach/delete, queue dispatch, finish-notify parent, restart-recovery repair, rewind (timeline retire) | ported |
 | `store.rs` | SQLite opening + JSONL migration wiring (see `agents-store`) + the orchestrator's SQLite write path (issue #7) | ported (phase 2; write path swapped in issue #7) |

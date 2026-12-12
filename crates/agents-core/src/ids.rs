@@ -38,20 +38,20 @@ pub fn new_schedule_id() -> String {
 pub fn new_server_id() -> String {
     format!(
         "srv_{}",
-        agents_kernel_text::base64_codec::base64url_encode(Uuid::new_v4().as_bytes())
+        agents_text::base64_codec::base64url_encode(Uuid::new_v4().as_bytes())
     )
 }
 
 /// Derive the on-disk directory name for an agent's `cwd`.
 ///
 /// Delegates to the contract-tested kernel port
-/// (`agents-kernel-fs::project_dir_name`, win32 root rules on every
+/// (`agents-fs::project_dir_name`, win32 root rules on every
 /// platform so persisted directories are stable across hosts). The
 /// previous core copy diverged for Windows/UNC cwds
 /// (`C--work-app` vs kernel `C-work-app`); the registry migrates
 /// legacy-named record files on load.
 pub fn project_dir_name_from_cwd(cwd: &str) -> String {
-    agents_kernel_fs::project_dir_name::project_dir_name_from_cwd(cwd)
+    agents_fs::project_dir_name::project_dir_name_from_cwd(cwd)
 }
 
 #[cfg(test)]

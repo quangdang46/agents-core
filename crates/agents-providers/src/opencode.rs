@@ -62,7 +62,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Minimal base64 (standard alphabet, padded) for Basic auth.
 /// Delegates to the contract-tested kernel codec.
 pub fn base64_encode(data: &[u8]) -> String {
-    agents_kernel_text::base64_codec::from_byte_array(data)
+    agents_text::base64_codec::from_byte_array(data)
 }
 
 /// One OpenCode bus event, as delivered over SSE.

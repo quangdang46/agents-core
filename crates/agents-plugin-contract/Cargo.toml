@@ -1,0 +1,18 @@
+[package]
+name = "agents-plugin-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plugin kernel helpers: registry references, frames, provider options, source references (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_plugin_contract"
+path = "src/lib.rs"
+
+[dependencies]
+agents-forge = { path = "../agents-forge" }
+agents-host = { path = "../agents-host" }
+agents-js = { path = "../agents-js" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

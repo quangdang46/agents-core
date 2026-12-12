@@ -1,6 +1,6 @@
 //! Live-path host for the contract-tested kernel stream coalescer.
 //!
-//! The kernel (`agents-kernel-activity`) is deterministic and clock-free:
+//! The kernel (`agents-activity`) is deterministic and clock-free:
 //! it reads TS-shaped timeline items (`messageId`/`callId`) and explicit
 //! `now_ms` values. This adapter is the item-shape bridge plus the timer
 //! host state the orchestrator drives from its run loop:
@@ -22,7 +22,7 @@
 
 use std::time::Instant;
 
-use agents_kernel_activity::agent_stream_coalescer::{
+use agents_activity::agent_stream_coalescer::{
     AgentStreamCoalescer, AgentStreamCoalescerFlush, CoalescerEvent,
 };
 use serde_json::Value;
