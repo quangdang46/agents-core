@@ -27,6 +27,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-plugin` — plugin registry/frame/source kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-cli` — CLI dispatch/formatting/row kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-hub` — hub failure/origin/problem/run-input kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-provider` — provider history/model/options/snapshot/usage kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs

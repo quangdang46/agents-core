@@ -29,7 +29,7 @@ fn env_get<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn has_non_empty(env: &Value, key: &str) -> bool {
-    env_get(env, key).is_some_and(|v| !crate::js_text::js_trim(v).is_empty())
+    env_get(env, key).is_some_and(|v| !agents_kernel_js::js_text::js_trim(v).is_empty())
 }
 
 fn is_enabled_flag(env: &Value, key: &str) -> bool {
@@ -51,7 +51,7 @@ fn is_wrapper_launch(launch: Option<&Value>, expected_binary: &str) -> bool {
         return true;
     }
     let command = launch.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let trimmed = crate::js_text::js_trim(command);
+    let trimmed = agents_kernel_js::js_text::js_trim(command);
     if trimmed.is_empty() {
         return false;
     }
