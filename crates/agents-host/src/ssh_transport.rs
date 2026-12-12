@@ -2,7 +2,7 @@
 //! openSSH spawn / socket wiring remains TS-side.
 
 use agents_js::js_text::decode_uri_component as percent_decode;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 pub const DEFAULT_SSH_DAEMON_PORT: i64 = 6767;
 
@@ -277,10 +277,6 @@ pub fn build_ssh_tunnel_args(target: &Value) -> Result<Vec<String>, String> {
     args.push(format!("127.0.0.1:{daemon_port}"));
     args.push(host);
     Ok(args)
-}
-
-pub fn ssh_transport_target_json(target: &Value) -> Value {
-    json!(target)
 }
 
 #[cfg(test)]
