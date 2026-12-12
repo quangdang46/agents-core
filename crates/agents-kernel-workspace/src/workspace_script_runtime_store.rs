@@ -1,49 +1,10 @@
 //! Port of pure state logic from `packages/server/src/server/workspace-script-runtime-store.ts`.
 //! No IO/timers; deterministic. Subscriber side effects stay TS.
 
-use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use serde_json::{json, Value};
 
 fn key(workspace_id: &str, script_name: &str) -> String {
     format!("{workspace_id}::{script_name}")
-}
-
-fn entries(state: &Value) -> &Map<String, Value> {
-    state
-        .get("entries")
-        .and_then(Value::as_object)
-        .map(|m| m)
-        .unwrap_or_else(|| {
-            // empty static not possible; callers handle
-            panic!("state.entries missing")
-        })
-}
-
-fn entries_or_empty(state: &Value) -> Map<String, Value> {
-    state
-        .get("entries")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-fn by_ws(state: &Value) -> Map<String, Value> {
-    state
-        .get("byWorkspace")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn set_entry_obj(state: &mut Value, k: &str, v: Value) {
-    if !state.get("entries").map(|x| x.is_object()).unwrap_or(false) {
-        state["entries"] = json!({});
-    }
-    state["entries"][k] = v;
-}
-fn remove_entry_obj(state: &mut Value, k: &str) {
-    if let Some(m) = state.get_mut("entries").and_then(|x| x.as_object_mut()) {
-        m.remove(k);
-    }
 }
 
 pub fn empty_state() -> Value {
