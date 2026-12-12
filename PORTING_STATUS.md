@@ -394,7 +394,14 @@ the orchestrator run loop hosts the trailing-window timer, and
 non-timeline / turn-terminal events flush buffered chunks first so
 published order is preserved with bursts collapsed. CI formatting checks cover 35
 of 36 crates; only the `paseo-core-protocol` re-export shim stays
-excluded so contract diffs stay stable. Interactive
+excluded so contract diffs stay stable. WorkspaceGit status landed as the file-observation consumer:
+`agents-core::workspace_git` reads one read-only snapshot
+(`GIT_OPTIONAL_LOCKS=0` from the kernel checkout contract), shared
+by daemon `workspace.git.status.request` (`workspace.read`, feature
+`workspaceGitStatus`, host-link forwardable) and MCP
+`workspace_status` (local shape unchanged, `serverId` routing
+added); the observer itself (`docs/file-observation.md`) is the
+next slice and refreshes through that snapshot. Interactive
 providers (#1) are not registry defaults until proven against
 authenticated real CLIs. Terminal/PTY and browser-tab tools are
 deliberately not ported (UI concern).

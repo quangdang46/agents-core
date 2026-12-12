@@ -209,6 +209,10 @@ impl CoreToolExecutor {
                     }),
                 ),
                 "list_workspaces" => ("workspace.list", json!({})),
+                "workspace_status" => (
+                    "workspace.git.status",
+                    json!({ "cwd": required_arg(args, "cwd")? }),
+                ),
                 "create_workspace" => {
                     // projectId is destination-local; omission lets the
                     // destination open the project rooted at cwd.
@@ -338,6 +342,11 @@ impl CoreToolExecutor {
                         if let Some(id) = &finish_subscription_id {
                             out["finishSubscriptionId"] = json!(id);
                         }
+                        out
+                    }
+                    "workspace_status" => {
+                        let mut out = payload["status"].clone();
+                        out["serverId"] = json!(server_id);
                         out
                     }
                     "create_workspace" => json!({
@@ -557,46 +566,14 @@ impl ToolExecutor for CoreToolExecutor {
     }
 }
 
-fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        None
-    }
-}
-
 /// `workspace_status`: git branch, HEAD, dirty/untracked counts for a
-/// directory. Non-git directories report `isGitRepository: false`.
+/// directory, via the core WorkspaceGit snapshot (one implementation
+/// shared with the daemon RPC). Non-git directories report
+/// `isGitRepository: false`.
 pub fn workspace_status(cwd: &str) -> Result<Value, ToolCallError> {
-    if !std::path::Path::new(cwd).is_dir() {
-        return Err(ToolCallError(format!("cwd '{cwd}' is not a directory")));
-    }
-    let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let head = git_output(cwd, &["rev-parse", "--short", "HEAD"]);
-    let porcelain = git_output(cwd, &["status", "--porcelain"]).unwrap_or_default();
-    let mut modified = 0u64;
-    let mut untracked = 0u64;
-    for line in porcelain.lines() {
-        if line.starts_with("??") {
-            untracked += 1;
-        } else if !line.trim().is_empty() {
-            modified += 1;
-        }
-    }
-    Ok(json!({
-        "cwd": cwd,
-        "isGitRepository": branch.is_some(),
-        "branch": branch,
-        "head": head,
-        "modifiedFiles": modified,
-        "untrackedFiles": untracked,
-        "clean": modified == 0 && untracked == 0,
-    }))
+    let status =
+        agents_core::workspace_git_status(cwd).map_err(|e| ToolCallError(e.to_string()))?;
+    serde_json::to_value(status).map_err(|e| ToolCallError(e.to_string()))
 }
 
 /// `run_script`: run a named `package.json` script in the workspace.
@@ -718,7 +695,13 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["cwd"],
         ),
-        "workspace_status" => object(json!({ "cwd": { "type": "string" } }), &["cwd"]),
+        "workspace_status" => object(
+            json!({
+                "cwd": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the workspace directory (from list_hosts)" }
+            }),
+            &["cwd"],
+        ),
         "run_script" => object(
             json!({
                 "workspaceId": { "type": "string" },

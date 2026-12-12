@@ -149,6 +149,9 @@ pub struct ServerFeatures {
     /// with per-channel attenuated grants) is available.
     #[serde(default)]
     pub host_multiplexing: bool,
+    /// `workspace.git.status.request` read-only git snapshot RPC.
+    #[serde(default)]
+    pub workspace_git_status: bool,
 }
 
 impl Default for ServerFeatures {
@@ -169,6 +172,7 @@ impl Default for ServerFeatures {
             forge_gitea: true,
             connected_hosts: true,
             host_multiplexing: true,
+            workspace_git_status: true,
         }
     }
 }

@@ -101,9 +101,11 @@ impl ConnectError {
 /// not listed is refused locally before it reaches the destination.
 pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     match rpc {
-        "agent.list" | "agent.logs" | "agent.subscribe" | "workspace.list" => {
-            Some("workspace.read")
-        }
+        "agent.list"
+        | "agent.logs"
+        | "agent.subscribe"
+        | "workspace.list"
+        | "workspace.git.status" => Some("workspace.read"),
         "agent.create" | "agent.run" | "agent.prompt" | "agent.stop" | "agent.archive"
         | "agent.delete" | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
@@ -1098,6 +1100,10 @@ pump(sock, sys.stdout.buffer)
         );
         assert_eq!(
             forwarded_rpc_permission("workspace.list"),
+            Some("workspace.read")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("workspace.git.status"),
             Some("workspace.read")
         );
         assert_eq!(

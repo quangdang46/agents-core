@@ -1944,6 +1944,55 @@ async fn dispatch_admitted(
                 ),
             );
         }
+        "workspace.git.status.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            // workspaceId selects a record on this daemon; cwd is
+            // the shape a routed caller from another host sends.
+            let result = if let Some(workspace_id) = req_str(body, "workspaceId") {
+                ctx.core.workspace_git_status(&workspace_id).await
+            } else if let Some(cwd) = req_str(body, "cwd") {
+                tokio::task::spawn_blocking(move || agents_core::workspace_git_status(&cwd))
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(agents_core::AgentsError::Other(format!(
+                            "workspace git status task: {e}"
+                        )))
+                    })
+            } else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.git.status requires 'workspaceId' or 'cwd'",
+                );
+                return;
+            };
+            match result {
+                Ok(status) => send(
+                    out,
+                    rpc_response(
+                        "workspace.git.status",
+                        request_id,
+                        json!({ "status": status }),
+                    ),
+                ),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "workspace_git_status_failed",
+                    &e.to_string(),
+                ),
+            }
+        }
         "workspace.create.request" => {
             if !require_any(
                 session,
