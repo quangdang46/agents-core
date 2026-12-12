@@ -21,6 +21,7 @@ name = "agents-core"
 version = "0.1.0"
 dependencies = [
  "agents-kernel-fs",
+ "agents-kernel-host",
  "agents-store",
  "async-trait",
  "chrono",
@@ -60,6 +61,7 @@ name = "agents-host-link"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-kernel-host",
  "futures-util",
  "serde_json",
  "tempfile",

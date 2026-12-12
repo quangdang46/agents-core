@@ -24,8 +24,14 @@
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next
-> call reconnects. Multiplexed virtual sessions, SSH, and relay
-> below remain later slices.
+> call reconnects. SSH targets landed next: a registration with
+> target kind `ssh` and an `ssh://` transport URI (validated by the
+> kernel parser at registration) spawns a fresh OpenSSH process per
+> physical link (`ssh -W 127.0.0.1:<daemonPort>`, BatchMode so no
+> password prompt can hang the link) and runs the same hello/auth
+> and allowlisted forwarding over the pipe; the process is killed
+> when the link dies. Multiplexed virtual sessions and relay below
+> remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

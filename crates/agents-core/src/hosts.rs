@@ -49,7 +49,8 @@ fn write_private(path: &Path, text: &str) -> crate::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTarget {
-    /// `direct` (WebSocket URL) today; `ssh` and `relay` are later slices.
+    /// `direct` (WebSocket URL) or `ssh` (`ssh://` transport URI,
+    /// see kernel `ssh_transport`); `relay` is a later slice.
     pub kind: String,
     pub url: String,
     /// Paired credential / password for the destination. Never returned
@@ -171,16 +172,25 @@ impl HostRegistry {
         target: HostTarget,
         update: bool,
     ) -> crate::Result<HostView> {
-        if target.kind != "direct" {
-            return Err(crate::AgentsError::Other(format!(
-                "host target kind '{}' is not supported yet (only 'direct')",
-                target.kind
-            )));
-        }
-        if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
-            return Err(crate::AgentsError::Other(
-                "direct host target url must start with ws:// or wss://".to_string(),
-            ));
+        match target.kind.as_str() {
+            "direct" => {
+                if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
+                    return Err(crate::AgentsError::Other(
+                        "direct host target url must start with ws:// or wss://".to_string(),
+                    ));
+                }
+            }
+            "ssh" => {
+                // Validate with the contract-tested kernel parser so a
+                // bad URI fails at registration, not at connect time.
+                agents_kernel_host::ssh_transport::parse_ssh_transport_uri(&target.url)
+                    .map_err(crate::AgentsError::Other)?;
+            }
+            other => {
+                return Err(crate::AgentsError::Other(format!(
+                    "host target kind '{other}' is not supported yet (only 'direct' and 'ssh')"
+                )));
+            }
         }
         let _guard = self.lock.lock().unwrap();
         let mut file = self.load()?;
@@ -414,6 +424,58 @@ mod tests {
         }
         assert!(registry.remove(&view.registration_id).unwrap());
         assert!(!registry.remove(&view.registration_id).unwrap());
+    }
+
+    #[test]
+    fn ssh_target_validated_by_kernel_parser() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let ssh = |url: &str| HostTarget {
+            kind: "ssh".into(),
+            url: url.into(),
+            credential: None,
+            auth_kind: None,
+        };
+        let view = registry
+            .add("p", "ssh-1", None, ssh("ssh://user@example.com"), false)
+            .unwrap();
+        assert_eq!(view.target_kind, "ssh");
+        registry
+            .add(
+                "p",
+                "ssh-2",
+                None,
+                ssh("ssh://example.com:2222?daemonPort=7000"),
+                false,
+            )
+            .unwrap();
+        // Password in URI, bad option, and relay kind are refused.
+        assert!(registry
+            .add(
+                "p",
+                "ssh-3",
+                None,
+                ssh("ssh://user:secret@example.com"),
+                false
+            )
+            .is_err());
+        assert!(registry
+            .add("p", "ssh-4", None, ssh("ssh://example.com?bogus=1"), false)
+            .is_err());
+        assert!(registry
+            .add(
+                "p",
+                "relay-1",
+                None,
+                HostTarget {
+                    kind: "relay".into(),
+                    url: "relay://example".into(),
+                    credential: None,
+                    auth_kind: None,
+                },
+                false
+            )
+            .is_err());
     }
 
     #[test]
