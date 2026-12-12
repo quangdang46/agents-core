@@ -282,3 +282,9 @@ Clean audit (verified with rg + cargo check on both workspaces):
   `agents-kernel-activity::agent_stream_coalescer`). Their seven
   self-only unit tests were deleted with them; the kernel contract
   tests covering the real TS semantics are unchanged.
+- Deleted five dead private helpers in
+  `agents-kernel-workspace::workspace_script_runtime_store`
+  (`entries`, `entries_or_empty`, `by_ws`, `set_entry_obj`,
+  `remove_entry_obj`) with no caller in the file, plus their
+  now-unused `Map`/`BTreeMap` imports. The public contract surface
+  of the module is unchanged.
