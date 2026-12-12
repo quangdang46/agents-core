@@ -64,7 +64,7 @@ pub fn new_server_id() -> String {
 /// Derive the on-disk directory name for an agent's `cwd`.
 ///
 /// Mirrors `projectDirNameFromCwd` (ported in Rust at
-/// `crates/paseo-core-protocol/src/project_dir_name.rs`): the filesystem
+/// `crates/agents-kernel-fs/src/project_dir_name.rs`): the filesystem
 /// root is stripped, path separators become `-`, and a Windows drive letter
 /// becomes a `C-` style prefix.
 pub fn project_dir_name_from_cwd(cwd: &str) -> String {

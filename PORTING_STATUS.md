@@ -11,9 +11,10 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 8 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 11 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
+`agents-kernel-store`, `agents-kernel-host`, `agents-kernel-fs`,
 `paseo-core-protocol`).
 
 ## Verified at snapshot
@@ -100,13 +101,22 @@ capability + pinned-identity + self checks, `host.probe`, allowlisted
 `host.call` forwarding with caller-permission intersection.
 Multiplexing/routed MCP/SSH/relay remain later slices.
 
-## Kernel split, store domain (issue #4)
+## Kernel split (issue #4)
 
 Timeline/queue modules (10 files, 100% renames) moved from
 `paseo-core-protocol` to `crates/agents-kernel-store`;
 `paseo-core-protocol` re-exports them, `agents-store` depends on the
 new crate directly. Kernel contract count identical: 413 passed
-(415 listed with 2 ignored). Host/relay domain split next into `crates/agents-kernel-host` (11 modules, pure renames, counts identical). Remaining domains split one at a time.
+(415 listed with 2 ignored). Host/relay domain split next into
+`crates/agents-kernel-host` (11 modules, pure renames, counts
+identical). Filesystem domain split next into
+`crates/agents-kernel-fs` (`atomic_file`, `path_utils`,
+`project_dir_name`; pure renames), and `agents-core` converged its
+duplicate atomic JSON writer onto the kernel implementation (unique
+temp names, Windows rename retry). `project_dir_name` convergence in
+`agents-core` is deferred: the core copy diverges for Windows/UNC
+cwds, so switching changes on-disk agent directory names and needs
+its own migration unit. Remaining domains split one at a time.
 
 ## Forge GitHub writes
 

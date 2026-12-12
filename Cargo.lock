@@ -20,6 +20,7 @@ dependencies = [
 name = "agents-core"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-fs",
  "agents-store",
  "async-trait",
  "chrono",
@@ -51,6 +52,14 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uuid",
+]
+
+[[package]]
+name = "agents-kernel-fs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -735,6 +744,7 @@ dependencies = [
 name = "paseo-core-protocol"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-fs",
  "agents-kernel-host",
  "agents-kernel-store",
  "rusqlite",

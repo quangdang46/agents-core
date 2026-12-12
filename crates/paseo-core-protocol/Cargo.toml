@@ -8,6 +8,7 @@ license = "Apache-2.0"
 [dependencies]
 agents-kernel-store = { path = "../agents-kernel-store" }
 agents-kernel-host = { path = "../agents-kernel-host" }
+agents-kernel-fs = { path = "../agents-kernel-fs" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

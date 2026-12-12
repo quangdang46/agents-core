@@ -10,6 +10,7 @@ members = [
     "crates/agents-plugins",
     "crates/agents-kernel-store",
     "crates/agents-kernel-host",
+    "crates/agents-kernel-fs",
     "crates/paseo-core-protocol",
 ]
 
@@ -23,6 +24,7 @@ repository = "https://github.com/quangdang46/agents-core"
 agents-plugins = { path = "crates/agents-plugins" }
 agents-kernel-store = { path = "crates/agents-kernel-store" }
 agents-kernel-host = { path = "crates/agents-kernel-host" }
+agents-kernel-fs = { path = "crates/agents-kernel-fs" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }

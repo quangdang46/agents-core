@@ -173,28 +173,20 @@ impl AgentRegistry {
 }
 
 /// Write JSON atomically: temp file in the target directory, then rename.
-/// Port of `writeJsonFileAtomic` (`packages/daemon-files/src/atomic-file.ts`,
-/// also ported in Rust at `crates/paseo-core-protocol/src/atomic_file.rs`).
+///
+/// Single implementation lives in `agents-kernel-fs::atomic_file`
+/// (contract-tested port of `writeJsonFileAtomic`); this wrapper only
+/// preserves the core error type for serialization failures. The kernel
+/// temp name carries pid + counter entropy (the previous core copy used
+/// pid only, so concurrent same-process writes to one file collided)
+/// and rename retries on Windows sharing violations.
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AgentsError::storage("path has no parent directory"))?;
-    std::fs::create_dir_all(parent)?;
-    let text = serde_json::to_string_pretty(value)?;
-    let tmp_name = format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, text.as_bytes())?;
-    match std::fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e.into())
-        }
+    if path.parent().is_none() {
+        return Err(AgentsError::storage("path has no parent directory"));
     }
+    let text = serde_json::to_string_pretty(value)?;
+    agents_kernel_fs::atomic_file::write_file_atomic(path, text.as_bytes())?;
+    Ok(())
 }
 
 fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
