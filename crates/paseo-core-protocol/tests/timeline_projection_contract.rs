@@ -639,4 +639,16 @@ fn continues_projected_turn_matches_turn_trigger_rules() {
         &entry(None, assistant.clone()),
         &entry(None, json!({"type": "tool_call", "name": "shell"})),
     ));
+
+    // Present-null turnId is a value, not absence: both null
+    // continues even for a trigger row; null vs string does not.
+    let mut null_prev = entry(None, assistant.clone());
+    null_prev["turnId"] = json!(null);
+    let mut null_next = entry(None, json!({"type": "user_message", "text": "u"}));
+    null_next["turnId"] = json!(null);
+    assert!(continues_projected_turn(&null_prev, &null_next));
+    assert!(!continues_projected_turn(
+        &null_prev,
+        &entry(Some("a"), assistant.clone()),
+    ));
 }

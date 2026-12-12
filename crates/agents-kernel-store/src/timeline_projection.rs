@@ -19,9 +19,8 @@
 //! `tool_call_merge.rs`, and `assistant_entry_merge.rs`: type invariants of
 //! `AgentTimelineRow`/`TimelineProjectionEntry` are not enforced, only the
 //! fields each fold reads. Item identity (`timelineItemIdentity`) and the
-//! turn-continuation helpers (`continuesTimelineTurn`/`isTimelineTurnTrigger`
-//! from `@agentcore/protocol`) are inlined because they are not yet ported
-//! elsewhere in this crate.
+//! turn-continuation helpers delegate to `crate::timeline_turn`, the
+//! canonical port of `@agentcore/protocol/timeline-turn`.
 //!
 //! Definedness/truthiness matches TS (a JS `undefined` is an absent key in
 //! JSON): `provider`/`turnId`/`providerMessageId`/`rejected`/`turnMetrics`
@@ -436,31 +435,11 @@ pub fn coalesce_timeline_retirements(
     coalesced
 }
 
-/// `isTimelineTurnTrigger` + `continuesTimelineTurn`
-/// (@agentcore/protocol/timeline-turn), inlined.
-fn is_timeline_turn_trigger(item: &Value) -> bool {
-    match item.get("type").and_then(Value::as_str) {
-        Some("user_message") | Some("provider_switch") => true,
-        Some("tool_call") => matches!(
-            item.get("name").and_then(Value::as_str),
-            Some(
-                "heartbeat"
-                    | "agent_message"
-                    | "agent_finished"
-                    | "agent_errored"
-                    | "agent_needs_permission"
-                    | "agent_closed"
-            )
-        ),
-        _ => false,
-    }
-}
-
 /// `continuesProjectedTurn(previous, next)`.
 pub fn continues_projected_turn(previous: &Value, next: &Value) -> bool {
     match (previous.get("turnId"), next.get("turnId")) {
         (Some(prev_id), Some(next_id)) => prev_id == next_id,
-        _ => !is_timeline_turn_trigger(&next["item"]),
+        _ => !crate::timeline_turn::is_timeline_turn_trigger_item(&next["item"]),
     }
 }
 
