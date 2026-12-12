@@ -63,7 +63,7 @@ pub fn store_path(home: &Path) -> PathBuf {
 /// outstanding notifications.
 pub fn load(home: &Path) -> Result<Vec<FinishSubscription>, String> {
     let path = store_path(home);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match agents_core::read_to_string_capped(&path, agents_core::MAX_STATE_FILE_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("read {}: {e}", path.display())),

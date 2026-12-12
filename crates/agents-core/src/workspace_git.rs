@@ -229,6 +229,40 @@ mod tests {
     }
 
     #[test]
+    fn status_never_executes_repo_configured_fsmonitor() {
+        // A cloned repo is untrusted: `.git/config` pointing
+        // core.fsmonitor at a script must not run it when the
+        // daemon/MCP/file-observer reads status (workspace.read
+        // must not be code execution as the daemon user).
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+        let marker = dir.path().join("pwned");
+        let hook = dir.path().join("hook.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Write config directly: `git config` is not the attack
+        // surface, a hostile clone shipping this file is.
+        let config = dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[core]\n\tfsmonitor = {}\n", hook.display()));
+        std::fs::write(&config, text).unwrap();
+
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let status = workspace_git_status(&cwd).unwrap();
+        assert!(status.is_git_repository);
+        assert!(!marker.exists(), "repo-configured fsmonitor executed");
+        let _ = workspace_ignored_roots(&cwd);
+        assert!(!marker.exists(), "repo-configured fsmonitor executed");
+    }
+
+    #[test]
     fn status_for_missing_dir_errors() {
         let err = workspace_git_status("/definitely/not/a/real/dir-xyz").unwrap_err();
         assert!(err.to_string().contains("is not a directory"));

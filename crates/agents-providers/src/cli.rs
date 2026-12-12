@@ -336,17 +336,39 @@ impl CliSession {
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut mapper = crate::claude::ClaudeLineMapper::new(resume);
-        let status = run_one_shot(&self.binary, &argv, cwd, &env, prompt, |line| {
-            for event in mapper.feed(&line, &provider, &turn_id2) {
-                let _ = events2.send(event);
-            }
-        })
+        let status = run_one_shot(
+            &self.binary,
+            &argv,
+            cwd,
+            &env,
+            prompt,
+            &self.cancelled,
+            |line| {
+                for event in mapper.feed(&line, &provider, &turn_id2) {
+                    let _ = events2.send(event);
+                }
+            },
+        )
         .await;
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
         }
         let final_text = mapper.final_text().to_string();
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
+        if self.cancelled.load(Ordering::SeqCst) {
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.spec.id.to_string(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id,
+                final_text,
+                usage: None,
+                timeline: Vec::new(),
+                canceled: true,
+            });
+        }
         match status {
             Ok(status) if status.success() => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
@@ -438,23 +460,31 @@ impl AgentSession for CliSession {
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut text = String::new();
-        let status = run_one_shot(&self.binary, &argv, cwd, &env, stdin_prompt, |line| {
-            text.push_str(&line);
-            text.push('\n');
-            let _ = events2.send(AgentStreamEvent::Timeline {
-                item: agents_core::TimelineItem::new(
-                    Some(turn_id2.clone()),
-                    agents_core::TimelineKind::AssistantMessage {
-                        message_id: format!("{turn_id2}-msg"),
-                        text: line,
-                    },
-                ),
-                provider: provider.clone(),
-                turn_id: Some(turn_id2.clone()),
-                timestamp: None,
-                turn_metrics: None,
-            });
-        })
+        let status = run_one_shot(
+            &self.binary,
+            &argv,
+            cwd,
+            &env,
+            stdin_prompt,
+            &self.cancelled,
+            |line| {
+                text.push_str(&line);
+                text.push('\n');
+                let _ = events2.send(AgentStreamEvent::Timeline {
+                    item: agents_core::TimelineItem::new(
+                        Some(turn_id2.clone()),
+                        agents_core::TimelineKind::AssistantMessage {
+                            message_id: format!("{turn_id2}-msg"),
+                            text: line,
+                        },
+                    ),
+                    provider: provider.clone(),
+                    turn_id: Some(turn_id2.clone()),
+                    timestamp: None,
+                    turn_metrics: None,
+                });
+            },
+        )
         .await;
         match status {
             Ok(status) if status.success() => {
@@ -504,8 +534,8 @@ impl AgentSession for CliSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        // One-shot runs are short-lived; v1 marks cancellation and lets the
-        // process finish. A process-killing interrupt is a follow-up.
+        // run_one_shot polls this flag and kills the child's
+        // process group; the run then reports TurnCanceled.
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
