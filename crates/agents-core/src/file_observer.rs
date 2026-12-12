@@ -107,8 +107,22 @@ pub fn observe_workspace(
     cwd: String,
     bus: crate::events::EventBus,
 ) -> WorkspaceObservation {
+    observe_workspace_with_ready(workspace_id, cwd, bus, None)
+}
+
+/// Same as [`observe_workspace`], plus a ready signal fired once the
+/// baseline snapshot and watcher setup (including the setup re-read)
+/// are complete. Tests await it instead of sleeping a fixed baseline
+/// delay, which races setup on a loaded CI runner: a write landing
+/// before the baseline is swallowed by it and the test times out.
+pub(crate) fn observe_workspace_with_ready(
+    workspace_id: String,
+    cwd: String,
+    bus: crate::events::EventBus,
+    ready: Option<oneshot::Sender<()>>,
+) -> WorkspaceObservation {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(observe_loop(workspace_id, cwd, bus, shutdown_rx));
+    let task = tokio::spawn(observe_loop(workspace_id, cwd, bus, shutdown_rx, ready));
     WorkspaceObservation {
         shutdown: Some(shutdown_tx),
         task: Some(task),
@@ -169,6 +183,7 @@ async fn observe_loop(
     cwd: String,
     bus: crate::events::EventBus,
     mut shutdown: oneshot::Receiver<()>,
+    ready: Option<oneshot::Sender<()>>,
 ) {
     let mut last = refresh(&workspace_id, &cwd).await;
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
@@ -211,6 +226,10 @@ async fn observe_loop(
                 });
             }
         }
+    }
+
+    if let Some(ready) = ready {
+        let _ = ready.send(());
     }
 
     loop {
@@ -989,16 +1008,54 @@ mod tests {
     async fn next_status(
         rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
     ) -> WorkspaceGitStatus {
+        next_status_where(rx, |_| true).await
+    }
+
+    /// Wait for a status satisfying `pred`, skipping intermediate
+    /// snapshots (rename/move sequences can publish several).
+    async fn next_status_where(
+        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        pred: impl Fn(&WorkspaceGitStatus) -> bool,
+    ) -> WorkspaceGitStatus {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx.recv().await.unwrap() {
-                    CoreEvent::WorkspaceGitStatus { status, .. } => return status,
+                    CoreEvent::WorkspaceGitStatus { status, .. } if pred(&status) => return status,
                     _ => continue,
                 }
             }
         })
         .await
         .expect("workspace git status event within timeout")
+    }
+
+    /// Subscribe and await baseline+watcher setup instead of sleeping.
+    async fn subscribe_ready(id: &str, cwd: String, bus: EventBus) -> WorkspaceObservation {
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let observation = observe_workspace_with_ready(id.into(), cwd, bus, Some(ready_tx));
+        tokio::time::timeout(Duration::from_secs(10), ready_rx)
+            .await
+            .expect("observer ready within timeout")
+            .expect("observer task alive");
+        observation
+    }
+
+    /// Assert no status publishes for longer than the debounce window
+    /// plus margin, so a late event cannot leak into the next assert.
+    async fn assert_no_status(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>, why: &str) {
+        let deadline = tokio::time::Instant::now() + DEBOUNCE + Duration::from_millis(700);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Err(_) => return,
+                Ok(Ok(CoreEvent::WorkspaceGitStatus { status, .. })) => {
+                    panic!("{why}: unexpected status {status:?}")
+                }
+                Ok(Ok(_)) => continue,
+                // Bus dropped (e.g. after unsubscribe): nothing can
+                // publish anymore, which is the asserted outcome.
+                Ok(Err(_)) => return,
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1054,9 +1111,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = dir.path().to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-1".into(), cwd, bus);
-        // Give the baseline snapshot a moment; it must not publish.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-1", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
@@ -1068,8 +1123,7 @@ mod tests {
         // even after the root is removed.
         observation.unsubscribe().await;
         std::fs::write(dir.path().join("tracked.txt"), "three\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(rx.try_recv().is_err(), "no event after unsubscribe");
+        assert_no_status(&mut rx, "no event after unsubscribe").await;
     }
 
     #[tokio::test]
@@ -1086,15 +1140,13 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = dir.path().to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-ignore".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-ignore", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         // Writes inside the ignored tree publish nothing.
         std::fs::write(dir.path().join("node_modules/pkg/index.js"), "y").unwrap();
         std::fs::write(dir.path().join("node_modules/new-file.js"), "z").unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(rx.try_recv().is_err(), "ignored tree must stay silent");
+        assert_no_status(&mut rx, "ignored tree must stay silent").await;
 
         // A newly ignored directory created after subscribe is pruned
         // on the exclusion refresh its creation triggers.
@@ -1103,13 +1155,9 @@ mod tests {
         assert_eq!(status.modified_files, 1, ".gitignore edit publishes");
         std::fs::create_dir_all(dir.path().join("build/out")).unwrap();
         std::fs::write(dir.path().join("build/out/app.js"), "x").unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
         // build/ is ignored; only the still-uncommitted .gitignore
         // change is in the snapshot, already published above.
-        assert!(
-            rx.try_recv().is_err(),
-            "newly ignored tree must stay silent"
-        );
+        assert_no_status(&mut rx, "newly ignored tree must stay silent").await;
 
         // Tracked changes still publish after exclusion refreshes.
         std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
@@ -1142,8 +1190,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = linked.to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-linked".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-linked", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         // External checkout: HEAD moves in the external gitdir.
@@ -1174,8 +1221,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = dir.path().to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-retry".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-retry", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         git(dir.path(), &["init", "-b", "main"]);
@@ -1210,8 +1256,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = ws.to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-rename".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-rename", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         // Rename the root away and recreate it as a fresh repository
@@ -1232,17 +1277,17 @@ mod tests {
 
         // The renamed-away tree is no longer watched.
         std::fs::write(old.join("tracked.txt"), "three\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(rx.try_recv().is_err(), "old root must stay silent");
+        assert_no_status(&mut rx, "old root must stay silent").await;
 
         // Native again: the next change publishes on debounce time.
-        let started = std::time::Instant::now();
-        std::fs::write(ws.join("tracked.txt"), "four\n").unwrap();
         // Snapshot may already be modified=1; commit first so the
-        // next edit is a fresh change.
+        // next edit is a fresh change. Timer starts after the commit
+        // so git process time on a loaded runner is not counted.
+        std::fs::write(ws.join("tracked.txt"), "four\n").unwrap();
         git(&ws, &["add", "tracked.txt"]);
         git(&ws, &["commit", "-m", "four"]);
-        let status = next_status(&mut rx).await;
+        let started = std::time::Instant::now();
+        let status = next_status_where(&mut rx, |s| s.clean).await;
         assert!(status.clean, "committed in recreated root: {status:?}");
         assert!(
             started.elapsed() < Duration::from_secs(4),
@@ -1265,8 +1310,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let cwd = ws.to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-move".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let observation = subscribe_ready("ws-move", cwd, bus).await;
         assert!(rx.try_recv().is_err(), "baseline must not publish");
 
         let outside = dir.path().join("sub-out");
@@ -1279,8 +1323,7 @@ mod tests {
         // modified=1, so the untracked file is what makes the
         // moved-back snapshot differ from the moved-out one.
         std::fs::write(outside.join("new.txt"), "new\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(rx.try_recv().is_err(), "outside tree must stay silent");
+        assert_no_status(&mut rx, "outside tree must stay silent").await;
 
         std::fs::rename(&outside, ws.join("sub")).unwrap();
         let status = next_status(&mut rx).await;
@@ -1300,8 +1343,7 @@ mod tests {
         git(dir.path(), &["init", "-b", "main"]);
         let bus = EventBus::new();
         let cwd = dir.path().to_string_lossy().into_owned();
-        let observation = observe_workspace("ws-2".into(), cwd, bus);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let observation = subscribe_ready("ws-2", cwd, bus).await;
         std::fs::remove_dir_all(dir.path()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), observation.unsubscribe())
             .await
