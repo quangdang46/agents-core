@@ -73,6 +73,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-cli"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-forge"
 version = "0.1.0"
 dependencies = [
@@ -815,6 +824,7 @@ dependencies = [
 name = "paseo-core-protocol"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-cli",
  "agents-kernel-forge",
  "agents-kernel-fs",
  "agents-kernel-host",
