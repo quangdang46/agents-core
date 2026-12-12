@@ -184,8 +184,8 @@ Terminal activity contributes to the workspace status bucket **per `workspaceId`
 ## Daemon database
 
 `$AGENTS_CORE_HOME/paseo.db` is one SQLite file that the core opens at startup
-(`crates/agents-store`, over the kernel backends in
-`crates/paseo-core-protocol`). Agent timelines and agent message queues live here. Each store is a
+(`crates/agents-store`, over the timeline backends in
+`crates/agents-timeline`). Agent timelines and agent message queues live here. Each store is a
 schema module: its own table-name prefix and an append-only list of migrations.
 
 - **Migrations.** Startup runs every module's pending migrations in one transaction, so a failed
@@ -303,7 +303,7 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
 }
 ```
 
-All fields are optional with sensible defaults.
+All fields are optional with sensible defaults. **Not implemented in the Rust daemon:** `daemon.trustedProxies`, `daemon.agentProfiles`, `worktrees.servicePorts`, and `agents.metadataGeneration` are target-contract fields with no parser or consumer yet; the daemon neither advertises `features.agentProfiles` nor acts on them.
 
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition

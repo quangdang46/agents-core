@@ -32,18 +32,18 @@ owns business logic.
 | --- | --- |
 | `crates/agents-core` | Orchestration library: agent lifecycle, provider registry, event bus, timeline model, workspaces/projects, tool catalog, schedules, tasks, skills, config, and the plugin/forge boundary types (`plugins.rs`, `forge.rs`) |
 | `crates/agents-providers` | Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP. Providers handle their own authentication; the core never manages API keys |
-| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). A thin adapter over the kernel backends; it does not re-implement them |
+| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). A thin adapter over the `agents-timeline` backends; it does not re-implement them |
 | `crates/agents-daemon` | WebSocket daemon: session layer and dotted-namespace RPCs over the core. Loopback by default (`127.0.0.1:6767`) |
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
 | `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls`, `agents host ls|add|remove`, `agents plugin ls|call` |
-| `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, git, agent, frame, collection, text, activity, session, config, media, identity, compat) |
-| `crates/paseo-core-protocol` | Re-export shim over the kernel crates (split complete, no modules of its own); hosts the kernel contract tests |
+| `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (timeline, host, fs, forge, tasks, schedule, js, tools, plugin-contract, cli-format, hub, provider-model, checkout, terminal, highlight, workspace, git, agent-model, frame, collection, text, activity, session, config, media, identity, compat) |
+| `crates/paseo-core-protocol` | Re-export shim over the domain crates (split complete, no modules of its own); hosts the contract tests |
 
 Dependency direction is one way: surfaces depend on `agents-core`,
 `agents-providers` implements the core's provider traits, and
-`agents-store` adapts the kernel crates for the core. Kernel leaf crates
+`agents-store` adapts the domain crates for the core. Domain leaf crates
 depend only on sibling leaves. Nothing depends on the CLI, daemon, or
 MCP crates.
 

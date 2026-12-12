@@ -411,7 +411,7 @@ The daemon decides whether a delivery is a message or a tool call, and clients r
   are plain tool calls. `plain_text` detail carries the sender in `label`, the body in `text`, and
   the icon. Clients render the heading from the tool name, so no notification event reaches them.
 
-The timeline-turn trigger list in the kernel crate (`crates/paseo-core-protocol/src/timeline_turn.rs`) lists the delivered tool names that
+The timeline-turn trigger list in `crates/agents-timeline/src/timeline_turn.rs` lists the delivered tool names that
 start a turn. Add a name there when the daemon projects a new delivery. Rows that older daemons stored
 with notification `agentMessage` metadata are rewritten to the plain call at presentation
 (`COMPAT(agentNotificationMetadata)`). Stream reduction and disk-cache serialization preserve the
@@ -454,8 +454,8 @@ canonical assistant prefix, it stays in the head lane. No row may be returned in
 
 - Owned history and timeline model: `crates/agents-core/src/timeline.rs`
 - Persistence (SQLite fold, paging, migration): `crates/agents-store`
-- Timeline kernels (projection, identity, turn triggers):
-  `crates/paseo-core-protocol/src/timeline_*.rs`
+- Timeline domain crate (projection, identity, turn triggers):
+  `crates/agents-timeline/src/timeline_*.rs`
 - Live stream forwarding to subscribers: `crates/agents-daemon/src/rpc.rs`
 - Client replica and sync planning belong to UI consumers; the contract
   they implement is this document.
