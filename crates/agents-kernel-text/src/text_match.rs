@@ -7,6 +7,7 @@
 //! units and case folding follows Rust's full Unicode lowercase (final
 //! sigma included, matching JS).
 
+use agents_kernel_js::js_text::js_len;
 use agents_kernel_js::js_text::{is_js_whitespace, js_trim};
 /// One scored match. `spread` is absent (`None`) on every tier but the
 /// subsequence and fuzzy tiers.
@@ -93,10 +94,6 @@ const TIER_FUZZY: i64 = 6;
 /// Chars in the JS `\s` set (White_Space + line terminators + U+FEFF).
 
 /// JS `String.prototype.trim()` (the `\s` set above).
-
-fn js_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
 
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()

@@ -402,7 +402,7 @@ impl SqliteTimelineBackend {
                 return Ok(true);
             }
         }
-        let identity = timeline_item_identity(&entry.item);
+        let identity = crate::timeline_identity::timeline_item_identity(&entry.item);
         let Some(identity) = identity else {
             return Ok(false);
         };
@@ -965,20 +965,6 @@ fn item_text(item: &Value) -> String {
         _ => String::new(),
     }
 }
-fn timeline_item_identity(item: &Value) -> Option<String> {
-    match item.get("type").and_then(Value::as_str) {
-        Some("tool_call") => item
-            .get("callId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        Some("plugin") => {
-            let pid = item.get("pluginId").and_then(Value::as_str)?;
-            let id = item.get("id").and_then(Value::as_str)?;
-            Some(format!("{pid}/{id}"))
-        }
-        _ => None,
-    }
-}
 fn continues_shape(p: &RowShape, n: &RowShape) -> bool {
     crate::timeline_turn::continues_timeline_turn(
         p.turn_id.as_deref(),
@@ -1046,7 +1032,7 @@ fn insert_row(
         None
     };
     sql.execute("INSERT INTO timeline_rows (scope_id,seq_start,seq_end,retired_by,span_start,identity,identity_live,turn_id,turn_trigger,item_type,client_message_id,row) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
-      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
+      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, crate::timeline_identity::timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if crate::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
     Ok(())
 }
 fn save_row(sql: &Connection, scope_id: i64, row: &Value) -> Result<()> {
@@ -1252,7 +1238,7 @@ fn create_scope(
     let mut live_identity_at: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     for row in &rows {
-        if let Some(identity) = timeline_item_identity(&row["item"]) {
+        if let Some(identity) = crate::timeline_identity::timeline_item_identity(&row["item"]) {
             if row["item"].get("type").and_then(Value::as_str) == Some("tool_call")
                 && seq_of(row, "seqStart").unwrap_or(0) <= active_segment_start_seq
             {
@@ -1265,7 +1251,7 @@ fn create_scope(
     let mut ranges: Vec<(i64, i64, i64)> = Vec::new();
     for row in &rows {
         let seq_start = seq_of(row, "seqStart").unwrap_or(0);
-        let identity = timeline_item_identity(&row["item"]);
+        let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
         insert_row(
             sql,
             record.id,
@@ -1380,7 +1366,7 @@ fn find_steered_assistant_row(
 }
 
 fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> Result<()> {
-    let identity = timeline_item_identity(&row["item"]);
+    let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
     if let Some(identity_name) = identity.as_deref() {
         if let Some(identity_record) = find_identity_row(sql, record.id, identity_name)? {
             let identity_row = parse_row(&identity_record);

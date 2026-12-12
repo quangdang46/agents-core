@@ -25,6 +25,7 @@
 //! `agents_kernel_store::timeline_turn` port.
 
 use agents_kernel_fs::path_utils::strip_cwd_prefix;
+use agents_kernel_js::js_text::js_len;
 use agents_kernel_js::js_text::{is_js_whitespace, js_trim, js_trim_end};
 use serde_json::{Map, Value};
 
@@ -40,10 +41,6 @@ const MAX_TOOL_SUMMARY_CHARS: usize = 200;
 // ---------------------------------------------------------------------------
 // Small JS-string helpers (JS length/slicing is in UTF-16 code units)
 // ---------------------------------------------------------------------------
-
-fn js_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
 
 fn js_slice(s: &str, start: usize, max_units: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().skip(start).take(max_units).collect();
