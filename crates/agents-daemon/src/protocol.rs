@@ -162,6 +162,10 @@ pub struct ServerFeatures {
     /// sessions cannot manage their own access (docs/hub.md).
     #[serde(default)]
     pub daemon_service_principals: bool,
+    /// `agent.metadata.update.request` +
+    /// `workspace.metadata.update.request` (replace-whole-object).
+    #[serde(default)]
+    pub metadata_update: bool,
 }
 
 impl Default for ServerFeatures {
@@ -186,6 +190,7 @@ impl Default for ServerFeatures {
             workspace_file_observation: true,
             workspace_title_set: true,
             daemon_service_principals: true,
+            metadata_update: true,
         }
     }
 }
@@ -284,6 +289,8 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
         "cwd": r.cwd,
         "workspaceId": r.workspace_id,
         "title": r.title,
+        "labels": r.labels,
+        "metadata": r.metadata,
         "status": status_wire(r.last_status),
         "createdAt": r.created_at,
         "updatedAt": r.updated_at,

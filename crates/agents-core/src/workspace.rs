@@ -275,6 +275,26 @@ impl WorkspaceRegistry {
         Ok(out)
     }
 
+    /// Replace the plugin-owned metadata object wholesale
+    /// (`workspace.metadata.update.request`). The daemon validates
+    /// shape/size; the core never reads a key.
+    pub fn set_workspace_metadata(
+        &mut self,
+        workspace_id: &str,
+        metadata: HashMap<String, Value>,
+    ) -> Result<Workspace> {
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        ws.metadata = metadata;
+        ws.updated_at = Utc::now();
+        let out = ws.clone();
+        self.save()?;
+        Ok(out)
+    }
+
     /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
     /// history must not infer workspace lifecycle from agent state.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
