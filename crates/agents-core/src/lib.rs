@@ -32,6 +32,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod forge;
+pub mod forge_gitea;
 pub mod forge_github;
 pub mod forge_gitlab;
 pub mod hosts;

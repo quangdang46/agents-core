@@ -138,6 +138,9 @@ pub struct ServerFeatures {
     /// GitLab forge RPCs (`forge.gitlab.*`) are available.
     #[serde(default)]
     pub forge_gitlab: bool,
+    /// Gitea forge RPCs (`forge.gitea.*`) are available.
+    #[serde(default)]
+    pub forge_gitea: bool,
 }
 
 impl Default for ServerFeatures {
@@ -155,6 +158,7 @@ impl Default for ServerFeatures {
             host_registry: true,
             forge_github: true,
             forge_gitlab: true,
+            forge_gitea: true,
         }
     }
 }
