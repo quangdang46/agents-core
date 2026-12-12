@@ -112,7 +112,7 @@ pub fn array_buffer_to_base64(bytes: &[u8]) -> String {
 /// `base64ToArrayBuffer`: trim, URL-safe → standard, pad to a multiple of 4
 /// (by JS string length), then base64-js decode.
 pub fn base64_to_array_buffer(base64: &str) -> Result<Vec<u8>, String> {
-    let standard: String = crate::js_text::js_trim(base64)
+    let standard: String = agents_kernel_js::js_text::js_trim(base64)
         .chars()
         .map(|c| match c {
             '-' => '+',
@@ -120,7 +120,7 @@ pub fn base64_to_array_buffer(base64: &str) -> Result<Vec<u8>, String> {
             other => other,
         })
         .collect();
-    let pad = (4 - (crate::js_text::js_len(&standard) % 4)) % 4;
+    let pad = (4 - (agents_kernel_js::js_text::js_len(&standard) % 4)) % 4;
     let mut normalized = standard;
     for _ in 0..pad {
         normalized.push('=');
