@@ -62,6 +62,7 @@ dependencies = [
  "agents-core",
  "futures-util",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "uuid",
@@ -98,9 +99,11 @@ name = "agents-mcp"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-host-link",
  "agents-providers",
  "async-trait",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

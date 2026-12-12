@@ -54,13 +54,142 @@ pub trait ToolExecutor: Send + Sync {
 }
 
 /// Production executor: catalog tools backed by `AgentsCore`.
+///
+/// Tools that accept `serverId` route to a connected host through the
+/// shared [`agents_host_link::HostLinkManager`] (issue #3): omission
+/// or this daemon's own id selects local execution, a learned
+/// destination id forwards the mapped allowlisted RPC, and an unknown
+/// id is an error — never a silent local fallback. MCP stdio is a
+/// same-user local-trust surface; the destination still enforces the
+/// link principal's grants, and only the single permission the mapped
+/// RPC requires is presented as the caller grant.
 pub struct CoreToolExecutor {
     core: AgentsCore,
+    host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
 }
 
 impl CoreToolExecutor {
     pub fn new(core: AgentsCore) -> Self {
-        CoreToolExecutor { core }
+        CoreToolExecutor {
+            core,
+            host_links: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn self_server_id(&self) -> Result<String, ToolCallError> {
+        agents_core::load_or_create_server_id(self.core.home())
+            .map_err(|e| ToolCallError(e.to_string()))
+    }
+
+    fn host_links(&self) -> Result<Arc<agents_host_link::HostLinkManager>, ToolCallError> {
+        if let Some(links) = self.host_links.get() {
+            return Ok(links.clone());
+        }
+        let manager = Arc::new(agents_host_link::HostLinkManager::new(
+            Arc::new(agents_core::HostRegistry::new(self.core.home())),
+            self.self_server_id()?,
+        ));
+        let _ = self.host_links.set(manager);
+        Ok(self.host_links.get().unwrap().clone())
+    }
+
+    /// Route one tool call to the host selected by `serverId`.
+    /// Returns `None` when the call is local (no id, or own id).
+    async fn routed_call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolCallError>> {
+        let server_id = arg(args, "serverId")?;
+        match self.self_server_id() {
+            Ok(self_id) if self_id == server_id => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        // Tool -> (forwarded RPC, params). Only tools whose semantics
+        // fit one request/response round-trip route today.
+        let mapped: Result<(&str, Value), ToolCallError> = (|| {
+            Ok(match name {
+                "list_agents" => ("agent.list", json!({})),
+                "create_agent" => {
+                    let mut params = json!({
+                        "provider": required_arg(args, "provider")?,
+                        "cwd": required_arg(args, "cwd")?,
+                    });
+                    for field in ["title", "modeId", "model", "prompt"] {
+                        if let Some(value) = arg(args, field) {
+                            params[field] = json!(value);
+                        }
+                    }
+                    ("agent.create", params)
+                }
+                "cancel_agent" => (
+                    "agent.stop",
+                    json!({ "agentId": required_arg(args, "agentId")? }),
+                ),
+                "archive_agent" => (
+                    "agent.archive",
+                    json!({ "agentId": required_arg(args, "agentId")? }),
+                ),
+                // Prompting a remote child needs acceptance
+                // acknowledgement + finish-notification observation
+                // (docs/connected-hosts.md); agent.run only replies
+                // when the turn settles, so forwarding it here would
+                // block past the link timeout with unknown outcome.
+                "send_agent_message" => {
+                    return Err(ToolCallError(
+                        "send_agent_message with serverId is not routed yet: \
+                         remote prompt acknowledgement and finish notifications \
+                         are a later connected-hosts slice"
+                            .to_string(),
+                    ))
+                }
+                "create_workspace" | "list_workspaces" => {
+                    return Err(ToolCallError(format!(
+                        "{name} with serverId is not routed yet: no forwardable \
+                         workspace RPC exists on the destination daemon"
+                    )))
+                }
+                _ => {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' does not accept serverId routing"
+                    )))
+                }
+            })
+        })();
+        Some(
+            async {
+                let (rpc, params) = mapped?;
+                let required = agents_host_link::forwarded_rpc_permission(rpc)
+                    .ok_or_else(|| ToolCallError(format!("RPC '{rpc}' is not forwardable")))?;
+                let caller: std::collections::HashSet<String> =
+                    [required.to_string()].into_iter().collect();
+                let payload = self
+                    .host_links()?
+                    .call_by_server_id(server_id, rpc, params, &caller)
+                    .await
+                    .map_err(ToolCallError)?;
+                Ok(match name {
+                    // Match the local result shape where the destination
+                    // payload carries the agent snapshot.
+                    "create_agent" | "archive_agent" => {
+                        let agent_id = payload["agent"]["id"]
+                            .as_str()
+                            .or_else(|| payload["agentId"].as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let mut out = json!({ "agentId": agent_id, "serverId": server_id });
+                        if name == "archive_agent" {
+                            out["archived"] = json!(true);
+                        }
+                        out
+                    }
+                    "list_agents" => {
+                        let mut out = payload;
+                        out["serverId"] = json!(server_id);
+                        out
+                    }
+                    _ => payload,
+                })
+            }
+            .await,
+        )
     }
 }
 
@@ -75,6 +204,9 @@ fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallErr
 #[async_trait]
 impl ToolExecutor for CoreToolExecutor {
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        if let Some(routed) = self.routed_call(name, &args).await {
+            return routed;
+        }
         match name {
             "list_agents" => {
                 let agents: Vec<Value> = self
@@ -373,27 +505,39 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "title": { "type": "string" },
                 "modeId": { "type": "string" },
                 "model": { "type": "string" },
-                "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" }
+                "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
+                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" }
             }),
             &["provider", "cwd"],
         ),
-        "list_agents" | "list_workspaces" | "schedule_list" | "browser_list_tabs"
-        | "list_hosts" => object(json!({}), &[]),
+        "list_agents" | "list_workspaces" => object(
+            json!({
+                "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" }
+            }),
+            &[],
+        ),
+        "schedule_list" | "browser_list_tabs" | "list_hosts" => object(json!({}), &[]),
         "send_agent_message" => object(
             json!({
                 "agentId": { "type": "string" },
-                "message": { "type": "string" }
+                "message": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" }
             }),
             &["agentId", "message"],
         ),
-        "cancel_agent" | "archive_agent" => {
-            object(json!({ "agentId": { "type": "string" } }), &["agentId"])
-        }
+        "cancel_agent" | "archive_agent" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId"],
+        ),
         "create_workspace" => object(
             json!({
                 "projectId": { "type": "string" },
                 "cwd": { "type": "string" },
-                "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] }
+                "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] },
+                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" }
             }),
             &["projectId", "cwd"],
         ),
@@ -725,6 +869,41 @@ mod tests {
         let resp = server.handle_request("{not json").await.unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn server_id_routing_unknown_host_errors_and_self_is_local() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core);
+        // Unknown destination: explicit error, no local fallback.
+        let err = executor
+            .call("list_agents", json!({ "serverId": "no-such-host" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
+        // Own id selects local execution.
+        let self_id = executor.self_server_id().unwrap();
+        let local = executor
+            .call("list_agents", json!({ "serverId": self_id }))
+            .await
+            .unwrap();
+        assert_eq!(local["agents"].as_array().unwrap().len(), 0);
+        // Remote prompt is not routed yet and says so instead of
+        // blocking on agent.run until the link timeout.
+        let err = executor
+            .call(
+                "send_agent_message",
+                json!({ "agentId": "agt_1", "message": "hi", "serverId": "dest" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("not routed yet"), "{}", err.0);
+        // Schemas advertise serverId on routed tools.
+        let schema = tool_input_schema("list_agents");
+        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        let schema = tool_input_schema("create_agent");
+        assert_eq!(schema["properties"]["serverId"]["type"], "string");
     }
 
     #[test]

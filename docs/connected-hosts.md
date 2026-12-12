@@ -8,8 +8,14 @@
 > run today. The physical link slice also landed: one WebSocket per
 > registration, hello/auth, capability + pinned-identity + self
 > checks, `host.probe` and allowlisted `host.call` forwarding with
-> caller-permission intersection (no second hop). Multiplexed
-> virtual sessions, reconnect/backoff, routed MCP delegation, SSH,
+> caller-permission intersection (no second hop). > The link manager lives below the daemon in
+> `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
+> `list_agents`, `create_agent`, `cancel_agent`, and `archive_agent`
+> accept `serverId` and forward the mapped allowlisted RPC to the
+> host whose identity was pinned by `host.probe` (discover ids with
+> `list_hosts`); an unknown id errors, never falls back to local.
+> Remote `send_agent_message` and workspace tools are not routed yet
+> and say so. Multiplexed virtual sessions, reconnect/backoff, SSH,
 > and relay below remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
