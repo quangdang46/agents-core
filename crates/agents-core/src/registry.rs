@@ -39,33 +39,77 @@ impl AgentRegistry {
         if !self.root.exists() {
             return Ok(0);
         }
-        let mut count = 0;
         // Records live in `agents/{sanitized-cwd}/{id}.json`; a few early
         // records may sit directly under `agents/` (relative cwd) — read
         // those too instead of dropping them.
+        let mut files = Vec::new();
         for file in list_files(&self.root)? {
             if file.extension().and_then(|e| e.to_str()) == Some("json") {
-                count += self.load_file(&file)?;
+                files.push(file);
             }
         }
         for project_dir in list_dirs(&self.root)? {
             for file in list_files(&project_dir)? {
-                if file.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
+                if file.extension().and_then(|e| e.to_str()) == Some("json") {
+                    files.push(file);
                 }
-                count += self.load_file(&file)?;
             }
         }
+        // Canonical-path records win over legacy-named duplicates of
+        // the same agent, regardless of directory sort order.
+        let mut loaded: Vec<(PathBuf, AgentRecord)> = Vec::new();
+        for file in &files {
+            if let Some(record) = self.read_file(file)? {
+                loaded.push((file.clone(), record));
+            }
+        }
+        loaded.sort_by_key(|(file, record)| file != &self.path_for(record));
+        for (_, record) in &loaded {
+            self.agents
+                .entry(record.id.clone())
+                .or_insert_with(|| record.clone());
+        }
+        let count = self.agents.len();
+        self.migrate_legacy_files(&loaded);
         Ok(count)
     }
 
-    fn load_file(&mut self, file: &Path) -> Result<usize> {
+    /// Move record files written under the legacy directory naming
+    /// (see `legacy_project_dir_name_from_cwd`) to the canonical
+    /// kernel-derived path. A legacy duplicate next to a canonical
+    /// file is removed so a stale copy cannot resurrect on the next
+    /// load. Best-effort: a failed move leaves the file readable in
+    /// place and is retried on the next load.
+    fn migrate_legacy_files(&self, loaded: &[(PathBuf, AgentRecord)]) {
+        for (file, record) in loaded {
+            let canonical = self.path_for(record);
+            if file == &canonical || file != &self.legacy_path_for(record) {
+                continue;
+            }
+            if canonical.exists() {
+                let _ = std::fs::remove_file(file);
+                continue;
+            }
+            if let Some(parent) = canonical.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            if let Err(e) = std::fs::rename(file, &canonical) {
+                eprintln!(
+                    "warning: could not migrate agent file {} to {}: {}",
+                    file.display(),
+                    canonical.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    fn read_file(&self, file: &Path) -> Result<Option<AgentRecord>> {
         let text = std::fs::read_to_string(file)?;
         match serde_json::from_str::<AgentRecord>(&text) {
-            Ok(record) => {
-                self.agents.insert(record.id.clone(), record);
-                Ok(1)
-            }
+            Ok(record) => Ok(Some(record)),
             Err(e) => {
                 // A corrupt record must not blank the whole registry;
                 // skip it and keep going (same policy as the TS
@@ -75,7 +119,7 @@ impl AgentRegistry {
                     file.display(),
                     e
                 );
-                Ok(0)
+                Ok(None)
             }
         }
     }
@@ -153,9 +197,10 @@ impl AgentRegistry {
             .agents
             .remove(id)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        let path = self.path_for(&record);
-        if path.exists() {
-            std::fs::remove_file(&path)?;
+        for path in [self.path_for(&record), self.legacy_path_for(&record)] {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
         }
         Ok(record)
     }
@@ -166,9 +211,37 @@ impl AgentRegistry {
             .join(format!("{}.json", record.id))
     }
 
+    fn legacy_path_for(&self, record: &AgentRecord) -> PathBuf {
+        self.root
+            .join(legacy_project_dir_name_from_cwd(&record.cwd))
+            .join(format!("{}.json", record.id))
+    }
+
     fn persist(&self, record: &AgentRecord) -> Result<()> {
         let path = self.path_for(record);
         write_json_atomic(&path, record)
+    }
+}
+
+// COMPAT(projectDirName): added in v0.1, remove after 2027-06-01.
+// The pre-convergence core copy of the directory derivation, kept
+// only so `load_from_disk` can find and migrate record files it
+// wrote for Windows/UNC cwds (`C--work-app` instead of the kernel
+// contract's `C-work-app`). Never use for new writes.
+fn legacy_project_dir_name_from_cwd(cwd: &str) -> String {
+    let mut s = cwd.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        let drive = s.as_bytes()[0] as char;
+        s = format!("{}-{}", drive, &s[2..]);
+    }
+    while let Some(stripped) = s.strip_prefix('/') {
+        s = stripped.to_string();
+    }
+    let name = s.replace('/', "-");
+    if name.is_empty() {
+        "root".to_string()
+    } else {
+        name
     }
 }
 
@@ -272,6 +345,42 @@ mod tests {
         assert_eq!(reg.list(false, false).len(), 1);
         assert_eq!(reg.list(true, true).len(), 3);
         assert_eq!(reg.list(false, true).len(), 2);
+    }
+
+    #[test]
+    fn legacy_named_record_file_migrates_on_load() {
+        let dir = tmp_home();
+        // Record written by the pre-convergence naming for a
+        // Windows cwd: agents/C--work-app/a1.json.
+        let legacy_dir = dir.path().join("agents").join("C--work-app");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let record = AgentRecord::new("a1".into(), "codex".into(), r"C:\work\app".into());
+        std::fs::write(
+            legacy_dir.join("a1.json"),
+            serde_json::to_string_pretty(&record).unwrap(),
+        )
+        .unwrap();
+
+        let mut reg = AgentRegistry::new(dir.path());
+        assert_eq!(reg.load_from_disk().unwrap(), 1);
+        let canonical = dir.path().join("agents").join("C-work-app").join("a1.json");
+        assert!(canonical.exists(), "record migrated to canonical path");
+        assert!(!legacy_dir.join("a1.json").exists(), "legacy file moved");
+        assert_eq!(reg.path_for(reg.get("a1").unwrap()), canonical);
+
+        // A stale legacy duplicate next to the canonical file is
+        // removed on load and never wins over the canonical record.
+        let mut stale = record.clone();
+        stale.provider = "stale-provider".into();
+        std::fs::write(
+            legacy_dir.join("a1.json"),
+            serde_json::to_string_pretty(&stale).unwrap(),
+        )
+        .unwrap();
+        let mut reg2 = AgentRegistry::new(dir.path());
+        assert_eq!(reg2.load_from_disk().unwrap(), 1);
+        assert_eq!(reg2.get("a1").unwrap().provider, "codex");
+        assert!(!legacy_dir.join("a1.json").exists(), "duplicate removed");
     }
 
     #[test]
