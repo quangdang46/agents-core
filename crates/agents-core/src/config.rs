@@ -134,6 +134,11 @@ pub struct PluginSourceConfig {
     /// the manifest requests (the operator installed it deliberately).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
+    /// Operator-provided initial settings, seeded into the plugin's
+    /// settings store on first start. Once the plugin (or operator
+    /// RPC) writes settings, the stored value wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

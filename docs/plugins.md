@@ -124,6 +124,8 @@ Plugin → host requests (permission in parentheses):
 | `host.daemon.info` | `daemon.read` | `serverId`, `version`, `protocolVersion` |
 | `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`) |
 | `host.notification.send` | `daemon.manage` | `{status, notificationId?, delivered?}` |
+| `host.settings.get` | `daemon.read` | `{settings}` — the plugin's own settings object |
+| `host.settings.set` | `daemon.manage` | `{settings}` — replaces the whole object |
 
 `host.notification.send` takes `{title, body?, level?, dedupeKey?}`
 (`level`: `info` | `warning` | `error`). The headless core has no OS
@@ -137,6 +139,17 @@ the delivered session count.
 An ungranted host method returns error `-32003`; an unknown method
 returns `-32601`. Plugins may send `plugin.log` / `plugin.event`
 notifications; they land in the plugin log buffer.
+
+Settings are one JSON object per plugin, persisted at
+`$AGENTS_CORE_HOME/plugin-settings/<plugin-id>.json` (atomic write,
+mode 0600, 64 KiB cap). A plugin only ever reaches its own file.
+The current settings arrive in the `initialize` params as
+`settings`. An operator may seed initial settings with a
+`settings` object in the plugin's `config.json` entry; the seed is
+written once on first start, and a stored object is never
+overwritten by config afterwards. Operators read/replace settings
+over the daemon RPCs below; a replace takes effect on the plugin's
+next `host.settings.get` and next initialize.
 
 ## Permissions
 
@@ -157,6 +170,8 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.logs.request` | `daemon.read` |
 | `plugin.tool.call.request` | `daemon.manage` + tool permissions |
 | `plugin.restart.request` | `daemon.manage` |
+| `plugin.settings.get.request` | `daemon.read` |
+| `plugin.settings.set.request` | `daemon.manage` |
 
 ## Lifecycle
 
@@ -174,6 +189,6 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 ## Not implemented yet
 
 Provider, tunnel, worktree-manager, and usage-source contributions;
-registry/Git install; plugin settings storage. These were TypeScript
+registry/Git install. These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

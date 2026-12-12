@@ -9,7 +9,9 @@
 //! `plugin.hook.invoke`, `plugin.ping`; notification `shutdown`.
 //! Plugin → host requests: `host.daemon.info` (daemon.read),
 //! `host.agent.list` (workspace.read), `host.notification.send`
-//! (daemon.manage). A plugin may only use permissions it requested in
+//! (daemon.manage), `host.settings.get` (daemon.read) and
+//! `host.settings.set` (daemon.manage) for the plugin's own
+//! persisted settings object. A plugin may only use permissions it requested in
 //! its manifest *and* the operator granted in config; a tool call also
 //! requires the calling session to hold the tool's required
 //! permissions. Permissions attenuate, never widen.
@@ -98,6 +100,114 @@ pub struct PluginInfo {
     pub last_error: Option<String>,
 }
 
+pub const MAX_PLUGIN_SETTINGS_BYTES: usize = 64 * 1024;
+
+/// Per-plugin persisted settings: one JSON object per plugin at
+/// `<core-home>/plugin-settings/<plugin-id>.json`, written
+/// atomically with mode 0600. A plugin can only ever reach its own
+/// file — the id comes from the runtime, never from plugin params.
+#[derive(Debug, Clone)]
+pub struct PluginSettingsStore {
+    dir: PathBuf,
+}
+
+impl PluginSettingsStore {
+    pub fn new(core_home: &Path) -> Self {
+        PluginSettingsStore {
+            dir: core_home.join("plugin-settings"),
+        }
+    }
+
+    fn path_for(&self, plugin_id: &str) -> Result<PathBuf> {
+        let valid = !plugin_id.is_empty()
+            && plugin_id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && plugin_id
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase());
+        if !valid {
+            return Err(PluginError::Manifest(format!(
+                "invalid plugin id '{plugin_id}' for settings storage"
+            )));
+        }
+        Ok(self.dir.join(format!("{plugin_id}.json")))
+    }
+
+    /// Stored settings, or an empty object when none were written.
+    /// A corrupt or non-object file is an error, never silently
+    /// reset — the operator should see and fix it.
+    pub fn get(&self, plugin_id: &str) -> Result<Value> {
+        let path = self.path_for(plugin_id)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let value: Value = serde_json::from_str(&text).map_err(|e| PluginError::Io {
+                    plugin: plugin_id.to_string(),
+                    message: format!("settings file {} is not valid JSON: {e}", path.display()),
+                })?;
+                if !value.is_object() {
+                    return Err(PluginError::Io {
+                        plugin: plugin_id.to_string(),
+                        message: "settings file does not contain a JSON object".to_string(),
+                    });
+                }
+                Ok(value)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+            Err(e) => Err(PluginError::Io {
+                plugin: plugin_id.to_string(),
+                message: format!("read settings: {e}"),
+            }),
+        }
+    }
+
+    pub fn exists(&self, plugin_id: &str) -> bool {
+        self.path_for(plugin_id)
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+
+    /// Replace the whole settings object. Must be a JSON object
+    /// within the size cap; written atomically, mode 0600.
+    pub fn set(&self, plugin_id: &str, settings: &Value) -> Result<()> {
+        if !settings.is_object() {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: "settings must be a JSON object".to_string(),
+            });
+        }
+        let text = serde_json::to_string_pretty(settings).unwrap_or_default();
+        if text.len() > MAX_PLUGIN_SETTINGS_BYTES {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: format!("settings exceed {MAX_PLUGIN_SETTINGS_BYTES} byte limit"),
+            });
+        }
+        let path = self.path_for(plugin_id)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| PluginError::Io {
+            plugin: plugin_id.to_string(),
+            message: format!("create settings dir: {e}"),
+        })?;
+        let tmp = self.dir.join(format!(".{plugin_id}.json.tmp"));
+        std::fs::write(&tmp, &text).map_err(|e| PluginError::Io {
+            plugin: plugin_id.to_string(),
+            message: format!("write settings: {e}"),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| PluginError::Io {
+            plugin: plugin_id.to_string(),
+            message: format!("rename settings: {e}"),
+        })
+    }
+}
+
 /// Host services a plugin may call back into. Implementations must
 /// assume the permission check already passed.
 #[async_trait::async_trait]
@@ -110,6 +220,8 @@ fn host_method_permission(method: &str) -> Option<&'static str> {
         "host.daemon.info" => Some("daemon.read"),
         "host.agent.list" => Some("workspace.read"),
         "host.notification.send" => Some("daemon.manage"),
+        "host.settings.get" => Some("daemon.read"),
+        "host.settings.set" => Some("daemon.manage"),
         _ => None,
     }
 }
@@ -139,6 +251,9 @@ struct PluginProcess {
     logs: StdMutex<VecDeque<String>>,
     restart_count: AtomicU64,
     auto_restart: bool,
+    /// Operator-provided initial settings from config; seeded into
+    /// the store on first start, stored value wins afterwards.
+    initial_settings: Option<Value>,
 }
 
 impl PluginProcess {
@@ -181,6 +296,7 @@ pub struct PluginManager {
     plugins: Mutex<BTreeMap<String, Arc<PluginProcess>>>,
     host: Option<Arc<dyn PluginHost>>,
     core_home: Option<PathBuf>,
+    settings: Option<PluginSettingsStore>,
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
     pub auto_restart: bool,
@@ -188,10 +304,12 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new(host: Option<Arc<dyn PluginHost>>, core_home: Option<PathBuf>) -> Self {
+        let settings = core_home.as_deref().map(PluginSettingsStore::new);
         PluginManager {
             plugins: Mutex::new(BTreeMap::new()),
             host,
             core_home,
+            settings,
             initialize_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             auto_restart: true,
@@ -204,6 +322,16 @@ impl PluginManager {
         &self,
         directory: &Path,
         operator_grant: Option<&[String]>,
+    ) -> Result<PluginInfo> {
+        self.start_plugin_with_settings(directory, operator_grant, None)
+            .await
+    }
+
+    pub async fn start_plugin_with_settings(
+        &self,
+        directory: &Path,
+        operator_grant: Option<&[String]>,
+        initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
         let manifest_path = directory.join(MANIFEST_FILENAME);
         let text = std::fs::read_to_string(&manifest_path).map_err(|e| PluginError::Io {
@@ -256,7 +384,15 @@ impl PluginManager {
             logs: StdMutex::new(VecDeque::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
+            initial_settings,
         });
+        // Seed operator settings once; a stored object (written by
+        // the plugin or operator RPC) is never overwritten by config.
+        if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
+            if !store.exists(&process.id) {
+                store.set(&process.id, seed)?;
+            }
+        }
         self.spawn_and_initialize(&process).await?;
         let info = process.info().await;
         self.plugins
@@ -319,6 +455,7 @@ impl PluginManager {
         // stdout JSON-RPC reader.
         let p = process.clone();
         let host = self.host.clone();
+        let settings = self.settings.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -327,7 +464,7 @@ impl PluginManager {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_plugin_line(&p, host.clone(), &line).await;
+                        handle_plugin_line(&p, host.clone(), settings.clone(), &line).await;
                     }
                     _ => break,
                 }
@@ -353,8 +490,9 @@ impl PluginManager {
                     "protocolVersion": PLUGIN_PROTOCOL_VERSION,
                     "pluginId": process.id,
                     "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "host.daemon.info", "host.agent.list", "host.notification.send"],
+                    "capabilities": ["tools", "hooks", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                     "permissions": granted,
+                    "settings": self.current_settings(process),
                 }),
                 self.initialize_timeout,
             )
@@ -485,6 +623,40 @@ impl PluginManager {
         let p = self.get(id).await?;
         let lines = p.logs.lock().unwrap().iter().cloned().collect();
         Ok(lines)
+    }
+
+    fn current_settings(&self, process: &Arc<PluginProcess>) -> Value {
+        if let Some(store) = &self.settings {
+            if let Ok(value) = store.get(&process.id) {
+                if value.as_object().is_some_and(|o| !o.is_empty()) || store.exists(&process.id) {
+                    return value;
+                }
+            }
+        }
+        process
+            .initial_settings
+            .clone()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// Operator view of a known plugin's settings (daemon RPC).
+    pub async fn settings(&self, plugin_id: &str) -> Result<Value> {
+        let process = self.get(plugin_id).await?;
+        Ok(self.current_settings(&process))
+    }
+
+    /// Operator replace of a known plugin's settings (daemon RPC).
+    /// Takes effect on the plugin's next `host.settings.get` and
+    /// next initialize; a running plugin is not force-restarted.
+    pub async fn set_settings(&self, plugin_id: &str, settings: Value) -> Result<Value> {
+        let _process = self.get(plugin_id).await?;
+        let store = self.settings.as_ref().ok_or_else(|| PluginError::Io {
+            plugin: plugin_id.to_string(),
+            message: "plugin settings storage unavailable (no core home)".to_string(),
+        })?;
+        store.set(plugin_id, &settings)?;
+        Ok(settings)
     }
 
     async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
@@ -662,6 +834,7 @@ async fn write_line(process: &Arc<PluginProcess>, line: &str) -> Result<()> {
 async fn handle_plugin_line(
     process: &Arc<PluginProcess>,
     host: Option<Arc<dyn PluginHost>>,
+    settings: Option<PluginSettingsStore>,
     line: &str,
 ) {
     let value: Value = match serde_json::from_str(line) {
@@ -690,6 +863,31 @@ async fn handle_plugin_line(
             }
             Some(permission) if !process.granted.contains(permission) => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":format!("permission denied: plugin was not granted '{permission}'")}})
+            }
+            Some(_) if method == "host.settings.get" || method == "host.settings.set" => {
+                // Served by the runtime itself: a plugin only ever
+                // reaches its own settings file.
+                let result = match &settings {
+                    None => Err(PluginError::Io {
+                        plugin: process.id.clone(),
+                        message: "plugin settings storage unavailable (no core home)".to_string(),
+                    }),
+                    Some(store) if method == "host.settings.get" => store
+                        .get(&process.id)
+                        .map(|settings| json!({ "settings": settings })),
+                    Some(store) => {
+                        let value = params.get("settings").cloned().unwrap_or(Value::Null);
+                        store
+                            .set(&process.id, &value)
+                            .map(|()| json!({ "settings": value }))
+                    }
+                };
+                match result {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    Err(e) => {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
+                    }
+                }
             }
             Some(_) => match &host {
                 None => {
@@ -734,6 +932,7 @@ mod tests {
     const PLUGIN_PY: &str = r#"
 import json, os, sys, time
 mode = os.environ.get("PLUGIN_MODE", "echo")
+init_settings = {}
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
@@ -742,6 +941,7 @@ for line in sys.stdin:
     if method == "shutdown":
         break
     if method == "initialize":
+        init_settings = msg["params"].get("settings", {})
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}})
@@ -751,7 +951,15 @@ for line in sys.stdin:
             os._exit(3)
         if mode == "slow":
             time.sleep(2)
-        if name == "hostcall":
+        if name == "hostcall" and mode == "settings":
+            send({"jsonrpc":"2.0","id":900,"method":"host.settings.get","params":{}})
+            got = json.loads(sys.stdin.readline())
+            current = got.get("result", {}).get("settings", {})
+            merged = dict(current); merged["bumped"] = True; merged["init"] = init_settings
+            send({"jsonrpc":"2.0","id":901,"method":"host.settings.set","params":{"settings":merged}})
+            set_reply = json.loads(sys.stdin.readline())
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"got":got,"set":set_reply}})
+        elif name == "hostcall":
             send({"jsonrpc":"2.0","id":900,"method":"host.agent.list","params":{}})
             reply = json.loads(sys.stdin.readline())
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"hostReply":reply}})
@@ -870,6 +1078,78 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(result["hostReply"]["error"]["code"], -32003);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn settings_seed_get_set_and_persist_across_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("settings", &["daemon.read", "daemon.manage"]);
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        manager
+            .start_plugin_with_settings(dir.path(), None, Some(json!({"theme": "dark"})))
+            .await
+            .unwrap();
+        // Seed is visible at initialize and through host.settings.get;
+        // the plugin then writes its own object back.
+        let result = manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        assert_eq!(result["got"]["result"]["settings"]["theme"], "dark");
+        assert_eq!(result["set"]["result"]["settings"]["bumped"], true);
+        assert_eq!(result["set"]["result"]["settings"]["init"]["theme"], "dark");
+        // Operator view + file mode.
+        let stored = manager.settings("test-plugin").await.unwrap();
+        assert_eq!(stored["theme"], "dark");
+        assert_eq!(stored["bumped"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join("plugin-settings/test-plugin.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Restart: stored settings win over a different config seed.
+        manager.shutdown_all().await;
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        manager
+            .start_plugin_with_settings(dir.path(), None, Some(json!({"theme": "light"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "dark"
+        );
+        // Operator replace + validation.
+        manager
+            .set_settings("test-plugin", json!({"theme": "solarized"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "solarized"
+        );
+        assert!(manager
+            .set_settings("test-plugin", json!(["not", "an", "object"]))
+            .await
+            .is_err());
+        assert!(manager.settings("unknown-plugin").await.is_err());
+        manager.shutdown_all().await;
+
+        // Without daemon.manage the plugin cannot write settings.
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("settings", &["daemon.read"]);
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let result = manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        assert_eq!(result["set"]["error"]["code"], -32003);
         manager.shutdown_all().await;
     }
 

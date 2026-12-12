@@ -2265,6 +2265,57 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.settings.get.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.settings.get requires 'pluginId'",
+                );
+                return;
+            };
+            match ctx.plugins.settings(&plugin_id).await {
+                Ok(settings) => send(
+                    out,
+                    rpc_response(
+                        "plugin.settings.get",
+                        request_id,
+                        json!({ "pluginId": plugin_id, "settings": settings }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.settings.set.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.settings.set requires 'pluginId'",
+                );
+                return;
+            };
+            let settings = body.get("settings").cloned().unwrap_or(Value::Null);
+            match ctx.plugins.set_settings(&plugin_id, settings).await {
+                Ok(settings) => send(
+                    out,
+                    rpc_response(
+                        "plugin.settings.set",
+                        request_id,
+                        json!({ "pluginId": plugin_id, "settings": settings }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.restart.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
