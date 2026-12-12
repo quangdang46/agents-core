@@ -15,8 +15,12 @@
 > host whose identity was pinned by `host.probe` (discover ids with
 > `list_hosts`); an unknown id errors, never falls back to local.
 > Remote `send_agent_message` and workspace tools are not routed yet
-> and say so. Multiplexed virtual sessions, reconnect/backoff, SSH,
-> and relay below remain later slices.
+> and say so. Transient connect failures retry with capped
+> exponential backoff (auth, self, and changed-identity failures do
+> not), and the physical link runs a keepalive ping; a link with no
+> inbound frame inside the keepalive timeout is dropped and the next
+> call reconnects. Multiplexed virtual sessions, SSH, and relay
+> below remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

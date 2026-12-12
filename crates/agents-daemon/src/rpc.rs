@@ -62,6 +62,11 @@ pub mod close_code {
 #[derive(Debug, Clone)]
 pub enum Outbound {
     Text(String),
+    /// WebSocket pong answering a peer ping. Explicit because with a
+    /// split sink/stream tungstenite's auto-pong only flushes on the
+    /// next outbound write, which an idle connection may not have;
+    /// host-link keepalive depends on a prompt pong.
+    Pong(Vec<u8>),
     Close(u16, String),
 }
 

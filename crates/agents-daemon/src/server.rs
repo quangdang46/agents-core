@@ -444,6 +444,11 @@ async fn serve_connection(
                         break;
                     }
                 }
+                Outbound::Pong(payload) => {
+                    if sink.send(Message::Pong(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
                 Outbound::Close(code, reason) => {
                     let frame = CloseFrame {
                         code: code.into(),
@@ -488,8 +493,13 @@ async fn serve_connection(
             // daemon) have no Rust consumer yet; ignore rather than
             // dropping the socket so a client sending one stays connected.
             Message::Binary(_) => {}
-            // Ping/Pong are handled by tungstenite (auto pong); Close
-            // ends the stream.
+            // Answer pings through the writer task: tungstenite's
+            // auto-pong only flushes on the next outbound write, so
+            // an idle connection would look dead to host-link
+            // keepalive. Pongs need no reply; Close ends the stream.
+            Message::Ping(payload) => {
+                let _ = tx.send(Outbound::Pong(payload.to_vec()));
+            }
             Message::Close(_) => break,
             _ => {}
         }

@@ -107,7 +107,11 @@ The link manager then moved below the daemon into
 MCP `serverId` routing landed next for `list_agents`,
 `create_agent`, `cancel_agent`, `archive_agent` (mapped allowlisted
 RPCs, unknown id errors, no local fallback; remote prompt and
-workspace tools explicitly not routed yet).
+workspace tools explicitly not routed yet). Reconnect/backoff +
+keepalive landed next: transient connect failures retry with capped
+exponential backoff (auth/self/changed-identity do not retry),
+per-registration connect gate, keepalive ping with inbound-frame
+timeout, explicit pong replies on both link and daemon sides.
 Multiplexing/SSH/relay remain later slices.
 
 ## Kernel split (issue #4)
