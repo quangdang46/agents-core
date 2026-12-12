@@ -16,6 +16,8 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
 - `crates/agents-kernel-store` — timeline/queue kernel store (split from the kernel, issue #4)
+- `crates/agents-kernel-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
 - `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
 
 ## Docs
