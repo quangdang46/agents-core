@@ -288,6 +288,7 @@ dependencies = [
  "agents-store",
  "agents-text",
  "async-trait",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

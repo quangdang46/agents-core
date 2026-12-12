@@ -58,10 +58,12 @@ impl JsonRpcTransport {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             crate::process::strip_child_secret_env(&mut cmd);
+            crate::process::configure_provider_child(&mut cmd);
             cmd
         })
         .await
         .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
+        crate::process::drain_child_stderr(&mut child);
         let stdin = child.stdin.take().ok_or_else(|| {
             AgentsError::provider(binary.to_string_lossy(), "no stdin on child process")
         })?;
@@ -98,7 +100,7 @@ impl JsonRpcTransport {
                         // than buffering without bound; pending
                         // requests fail below as on EOF.
                         if let Some(child) = reader._child.lock().unwrap().as_mut() {
-                            let _ = child.start_kill();
+                            crate::process::kill_child_group(child);
                         }
                         break;
                     }

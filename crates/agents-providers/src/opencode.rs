@@ -494,9 +494,9 @@ async fn read_http_response(
 
 /// Spawn `opencode serve` on a free localhost port and wait for it.
 /// Returns the HTTP client for the server. The child is kept alive by
-/// the returned handle; dropping it does not kill the server (the TS
-/// manager refcounts a shared server instead — that ownership lives
-/// with the daemon milestone).
+/// the returned handle; dropping it kills the server process group
+/// (the TS manager refcounts a shared server instead — that
+/// ownership lives with the daemon milestone).
 pub async fn spawn_server(
     binary: &PathBuf,
     cwd: &str,
@@ -511,6 +511,7 @@ pub async fn spawn_server(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         crate::process::strip_child_secret_env(&mut cmd);
+        crate::process::configure_provider_child(&mut cmd);
         cmd
     })
     .await
