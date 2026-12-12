@@ -119,7 +119,7 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
 ## Status and limits
 
 - The Rust core ports the **core orchestration surface** (lifecycle,
-  registry, events, queue, timeline projection/coalescer, workspaces,
+  registry, events, queue, timeline projection, workspaces,
   tools, schedules, provider contract, CLI), plus the WebSocket daemon,
   the MCP server, SQLite timeline/queue storage, and interactive
   provider sessions (Claude resume, Codex AppServer, OpenCode server,
