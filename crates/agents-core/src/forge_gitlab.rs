@@ -70,6 +70,42 @@ pub struct GitLabMergeRequest {
     pub web_url: String,
     pub source_branch: String,
     pub target_branch: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub detailed_merge_status: Option<String>,
+    #[serde(default)]
+    pub head_pipeline: Option<GitLabPipeline>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitLabPipeline {
+    pub status: String,
+    #[serde(default)]
+    pub web_url: Option<String>,
+}
+
+/// Normalize a GitLab pipeline status to the forge-neutral check
+/// shape (docs/forge-providers.md): stable status, trait
+/// refinements, raw status preserved by the caller. A `manual`
+/// pipeline aggregates as pending with the `manual` trait; it is
+/// not a failure and not a pass.
+pub fn normalize_pipeline_status(raw: &str) -> (&'static str, Vec<String>) {
+    use crate::forge::CHECK_TRAIT_MANUAL;
+    match raw.to_ascii_lowercase().as_str() {
+        "success" => ("success", Vec::new()),
+        "failed" => ("failure", Vec::new()),
+        "manual" => ("pending", vec![CHECK_TRAIT_MANUAL.to_string()]),
+        "canceled" | "cancelled" => ("cancelled", Vec::new()),
+        "skipped" => ("skipped", Vec::new()),
+        _ => ("pending", Vec::new()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -138,6 +174,46 @@ impl GitLabClient {
             "json".into(),
         ])?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    /// Change-request facts as the open `forgeSpecific` envelope
+    /// (docs/forge-providers.md), mirroring the GitHub facts shape:
+    /// forge tag, normalized state (`opened` -> `open`), head sha,
+    /// draft/merge status, and the head pipeline normalized to a
+    /// stable check status with traits. No pipeline is
+    /// `pipelineStatus: "none"`, never a fabricated pass.
+    pub fn merge_request_facts(&self, repo: &str, iid: u64) -> crate::Result<Value> {
+        let mr = self.merge_request(repo, iid)?;
+        let state = match mr.state.as_str() {
+            "opened" => "open",
+            other => other,
+        };
+        let (pipeline_status, pipeline_traits, pipeline_raw) = match &mr.head_pipeline {
+            Some(pipeline) => {
+                let (status, traits) = normalize_pipeline_status(&pipeline.status);
+                (status, traits, Some(pipeline.status.clone()))
+            }
+            None => ("none", Vec::new(), None),
+        };
+        Ok(serde_json::json!({
+            "forge": "gitlab",
+            "number": mr.iid,
+            "title": mr.title,
+            "state": state,
+            "rawState": mr.state,
+            "url": mr.web_url,
+            "headRefName": mr.source_branch,
+            "headRefOid": mr.sha,
+            "baseRefName": mr.target_branch,
+            "isDraft": mr.draft,
+            "mergeable": mr.detailed_merge_status,
+            "mergedAt": mr.merged_at,
+            "updatedAt": mr.updated_at,
+            "pipelineStatus": pipeline_status,
+            "pipelineTraits": pipeline_traits,
+            "pipelineRawStatus": pipeline_raw,
+            "pipelineUrl": mr.head_pipeline.as_ref().and_then(|p| p.web_url.clone()),
+        }))
     }
 
     pub fn list_merge_requests(
@@ -276,7 +352,7 @@ mod tests {
                     return Err(crate::AgentsError::Other("not logged in".into()));
                 }
             } else if joined.starts_with("mr view") {
-                r#"{"iid":7,"title":"feat","state":"merged","web_url":"u","source_branch":"feat","target_branch":"main"}"#.to_string()
+                r#"{"iid":7,"title":"feat","state":"merged","web_url":"u","source_branch":"feat","target_branch":"main","draft":false,"sha":"abc123","detailed_merge_status":"mergeable","head_pipeline":{"status":"manual","web_url":"pu"},"updated_at":"2026-12-12T00:00:00Z","merged_at":null}"#.to_string()
             } else if joined.starts_with("mr list") {
                 r#"[{"iid":7,"title":"feat","state":"opened","web_url":"u","source_branch":"feat","target_branch":"main"}]"#.to_string()
             } else if joined.starts_with("issue view") {
@@ -320,6 +396,21 @@ mod tests {
         assert!(calls
             .iter()
             .any(|args| args.contains(&"--remove-source-branch".to_string())));
+    }
+
+    #[test]
+    fn merge_request_facts_envelope_and_pipeline_normalization() {
+        let (client, _) = mock_client();
+        let facts = client.merge_request_facts("o/r", 7).unwrap();
+        assert_eq!(facts["forge"], "gitlab");
+        assert_eq!(facts["state"], "merged");
+        assert_eq!(facts["headRefOid"], "abc123");
+        // Manual pipeline: pending + manual trait, not pass/fail.
+        assert_eq!(facts["pipelineStatus"], "pending");
+        assert_eq!(facts["pipelineTraits"][0], "manual");
+        assert_eq!(facts["pipelineRawStatus"], "manual");
+        assert_eq!(normalize_pipeline_status("success").0, "success");
+        assert_eq!(normalize_pipeline_status("failed").0, "failure");
     }
 
     #[test]

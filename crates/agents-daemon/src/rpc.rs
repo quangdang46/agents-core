@@ -2493,6 +2493,30 @@ async fn dispatch_admitted(
             })
             .await;
         }
+        "forge.gitlab.merge_request.facts.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.gitlab.merge_request.facts requires 'repo' and 'number'",
+                );
+                return;
+            };
+            gitlab_rpc(
+                out,
+                request_id,
+                "forge.gitlab.merge_request.facts",
+                move |c| Ok(json!({ "forgeSpecific": c.merge_request_facts(&repo, number)? })),
+            )
+            .await;
+        }
         "forge.gitlab.issue.create.request" => {
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;
