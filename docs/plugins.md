@@ -126,6 +126,9 @@ Host → plugin:
 | `plugin.tunnel.status` | `providerId` | one settled status object |
 | `plugin.tunnel.open` | `providerId`, `exposureId`, `target` | one settled exposure object |
 | `plugin.tunnel.close` | `providerId`, `exposureId` | one settled object |
+| `plugin.worktree.create` | `request` | one settled object |
+| `plugin.worktree.remove` | `request` | one settled object |
+| `plugin.worktree.restore` | `request` | one settled object |
 | `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; killed after 2s |
 
@@ -180,6 +183,24 @@ provider's `requiredPermissions`. Daemon RPCs:
 `plugin.tunnel.status.request` (`daemon.read`),
 `plugin.tunnel.open.request` and `plugin.tunnel.close.request`
 (`daemon.manage`, because an exposure publishes a local target).
+
+A plugin may also contribute a worktree manager in the
+`initialize` result: `"worktreeManager": {"hasRemove": true,
+"hasRestore": false, "requiredPermissions":
+["workspace.write"]}`. Create is always available; remove and
+restore are explicit errors unless the matching capability was
+advertised. Calls send `plugin.worktree.create` (or
+`.remove` / `.restore`) with `{request}`, where `request`
+follows the kernel create-input shape (`{cwd, action,
+worktreeSlug?, refName?}`; remove/restore take `worktreeRoot`
+or `cwd`). The host validates a non-empty path before calling
+and stamps `pluginId` on the settled object result. Caller and
+plugin grants must both hold `requiredPermissions`. Daemon
+RPCs `plugin.worktree.create.request`,
+`plugin.worktree.remove.request`, and
+`plugin.worktree.restore.request` are `daemon.manage`. The
+workspace-creation workflow does not route through plugin
+managers yet; these RPCs are the operator surface.
 
 Plugin → host requests (permission in parentheses):
 
@@ -241,6 +262,9 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.tunnel.status.request` | `daemon.read` + provider permissions |
 | `plugin.tunnel.open.request` | `daemon.manage` + provider permissions |
 | `plugin.tunnel.close.request` | `daemon.manage` + provider permissions |
+| `plugin.worktree.create.request` | `daemon.manage` + manager permissions |
+| `plugin.worktree.remove.request` | `daemon.manage` + manager permissions |
+| `plugin.worktree.restore.request` | `daemon.manage` + manager permissions |
 
 ## Lifecycle
 
@@ -257,8 +281,8 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
 ## Not implemented yet
 
-Provider and worktree-manager contributions; registry install.
-Usage-source and tunnel-provider contributions landed (see
-above). These were TypeScript
+Provider contributions; registry install. Usage-source,
+tunnel-provider, and worktree-manager contributions landed
+(see above). These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

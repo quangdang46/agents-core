@@ -8,7 +8,9 @@
 //! Host → plugin requests: `initialize`, `plugin.tool.call`,
 //! `plugin.hook.invoke`, `plugin.usage.check`,
 //! `plugin.tunnel.status`, `plugin.tunnel.open`,
-//! `plugin.tunnel.close`, `plugin.ping`; notification `shutdown`.
+//! `plugin.tunnel.close`, `plugin.worktree.create`,
+//! `plugin.worktree.remove`, `plugin.worktree.restore`,
+//! `plugin.ping`; notification `shutdown`.
 //! A plugin may contribute usage sources and tunnel providers in
 //! its `initialize` result; checking a usage source returns one
 //! settled usage report object (docs/glossary.md), and a tunnel
@@ -96,6 +98,20 @@ pub struct PluginUsageSource {
     pub required_permissions: Vec<String>,
 }
 
+/// A worktree manager contributed by a plugin in its
+/// `initialize` result. Create is always available; remove and
+/// restore only when the matching capability is advertised.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWorktreeManager {
+    #[serde(default)]
+    pub has_remove: bool,
+    #[serde(default)]
+    pub has_restore: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_permissions: Vec<String>,
+}
+
 /// A tunnel provider contributed by a plugin in its `initialize`
 /// result. Opening an exposure (`plugin.tunnel.open`) forwards a
 /// validated `{id, host, port}` target; the host mints the
@@ -138,6 +154,8 @@ pub struct PluginInfo {
     pub usage_sources: Vec<PluginUsageSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tunnel_providers: Vec<PluginTunnelProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_manager: Option<PluginWorktreeManager>,
     pub restart_count: u64,
     pub malformed_lines: u64,
     pub last_error: Option<String>,
@@ -538,6 +556,7 @@ struct ProcessInner {
     hooks: Vec<String>,
     usage_sources: Vec<PluginUsageSource>,
     tunnel_providers: Vec<PluginTunnelProvider>,
+    worktree_manager: Option<PluginWorktreeManager>,
     last_error: Option<String>,
     malformed_lines: u64,
 }
@@ -587,6 +606,7 @@ impl PluginProcess {
             hooks: inner.hooks.clone(),
             usage_sources: inner.usage_sources.clone(),
             tunnel_providers: inner.tunnel_providers.clone(),
+            worktree_manager: inner.worktree_manager.clone(),
             restart_count: self.restart_count.load(Ordering::SeqCst),
             malformed_lines: inner.malformed_lines,
             last_error: inner.last_error.clone(),
@@ -684,6 +704,7 @@ impl PluginManager {
                 hooks: Vec::new(),
                 usage_sources: Vec::new(),
                 tunnel_providers: Vec::new(),
+                worktree_manager: None,
                 last_error: None,
                 malformed_lines: 0,
             }),
@@ -796,7 +817,7 @@ impl PluginManager {
                     "protocolVersion": PLUGIN_PROTOCOL_VERSION,
                     "pluginId": process.id,
                     "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "usage", "tunnel", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
+                    "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                     "permissions": granted,
                     "settings": self.current_settings(process),
                 }),
@@ -866,7 +887,22 @@ impl PluginManager {
                         )));
                     }
                 }
+                let worktree_manager: Option<PluginWorktreeManager> =
+                    match value.get("worktreeManager") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match serde_json::from_value(v.clone()) {
+                            Ok(manager) => Some(manager),
+                            Err(e) => {
+                                let _ = self.shutdown_process(process).await;
+                                return Err(PluginError::Manifest(format!(
+                                    "plugin '{}' declared invalid worktreeManager: {e}",
+                                    process.id
+                                )));
+                            }
+                        },
+                    };
                 let mut inner = process.inner.lock().await;
+                inner.worktree_manager = worktree_manager;
                 inner.tools = tools;
                 inner.hooks = hooks;
                 inner.usage_sources = usage_sources;
@@ -1335,6 +1371,164 @@ impl PluginManager {
         Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
     }
 
+    async fn worktree_manager(
+        &self,
+        plugin_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<(Arc<PluginProcess>, PluginWorktreeManager)> {
+        let process = self.get(plugin_id).await?;
+        self.ensure_running(&process).await?;
+        let manager = {
+            let inner = process.inner.lock().await;
+            inner
+                .worktree_manager
+                .clone()
+                .ok_or_else(|| PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!("plugin '{plugin_id}' has no worktree manager"),
+                })?
+        };
+        for permission in &manager.required_permissions {
+            if !caller_permissions.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!("caller lacks '{permission}' required by worktree manager"),
+                });
+            }
+            if !process.granted.contains(permission) {
+                return Err(PluginError::PermissionDenied {
+                    plugin: plugin_id.to_string(),
+                    message: format!(
+                        "plugin was not granted '{permission}' required by worktree manager"
+                    ),
+                });
+            }
+        }
+        Ok((process, manager))
+    }
+
+    async fn worktree_call(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        let (process, manager) = self.worktree_manager(plugin_id, caller_permissions).await?;
+        let capability = match method {
+            "plugin.worktree.create" => true,
+            "plugin.worktree.remove" => manager.has_remove,
+            "plugin.worktree.restore" => manager.has_restore,
+            _ => false,
+        };
+        if !capability {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32601,
+                message: format!("plugin '{plugin_id}' worktree manager does not support {method}"),
+            });
+        }
+        let has_path = ["cwd", "worktreeRoot"].iter().any(|key| {
+            request
+                .get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        if !request.is_object() || !has_path {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message:
+                    "worktree request requires an object with non-empty 'cwd' or 'worktreeRoot'"
+                        .to_string(),
+            });
+        }
+        if let Some(action) = request.get("action") {
+            if !action.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32602,
+                    message: "worktree request 'action' must be a non-empty string".to_string(),
+                });
+            }
+        }
+        let result = self
+            .request(
+                &process,
+                method,
+                json!({ "request": request }),
+                self.request_timeout,
+            )
+            .await?;
+        let mut result = match result {
+            Value::Object(map) => Value::Object(map),
+            other => {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32000,
+                    message: format!("worktree manager returned a non-object result: {other}"),
+                })
+            }
+        };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+        }
+        Ok(result)
+    }
+
+    /// Create a worktree through a plugin-contributed manager.
+    /// The request follows the kernel create-input shape
+    /// (`{cwd, action, worktreeSlug?, refName?}`).
+    pub async fn worktree_create(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.worktree_call(
+            plugin_id,
+            "plugin.worktree.create",
+            request,
+            caller_permissions,
+        )
+        .await
+    }
+
+    /// Remove a worktree; only when the manager advertised
+    /// `hasRemove`.
+    pub async fn worktree_remove(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.worktree_call(
+            plugin_id,
+            "plugin.worktree.remove",
+            request,
+            caller_permissions,
+        )
+        .await
+    }
+
+    /// Restore a worktree; only when the manager advertised
+    /// `hasRestore`.
+    pub async fn worktree_restore(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.worktree_call(
+            plugin_id,
+            "plugin.worktree.restore",
+            request,
+            caller_permissions,
+        )
+        .await
+    }
+
     /// Invoke a lifecycle hook on every running plugin that declared it.
     /// Returns per-plugin results; one plugin failing does not stop others.
     pub async fn emit_hook(&self, hook: &str, payload: Value) -> Vec<(String, Result<Value>)> {
@@ -1561,6 +1755,8 @@ for line in sys.stdin:
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
         if mode == "tunnel":
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
+        if mode == "worktree":
+            result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
@@ -1591,6 +1787,8 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
     elif method == "plugin.tunnel.close":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
+    elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":"/tmp/wt-1"}})
     elif method == "plugin.usage.check":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
@@ -1887,6 +2085,57 @@ for line in sys.stdin:
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn worktree_manager_contribution_create_remove_restore() {
+        let dir = write_plugin("worktree", &["workspace.write"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        let declared = info.worktree_manager.expect("worktree manager declared");
+        assert!(declared.has_remove);
+        assert!(!declared.has_restore);
+        let created = manager
+            .worktree_create(
+                "test-plugin",
+                json!({"cwd": "/repo", "action": "branch-off", "worktreeSlug": "feat-x"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["op"], "plugin.worktree.create");
+        assert_eq!(created["pluginId"], "test-plugin");
+        assert_eq!(created["request"]["worktreeSlug"], "feat-x");
+        let removed = manager
+            .worktree_remove(
+                "test-plugin",
+                json!({"worktreeRoot": "/tmp/wt-1"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed["op"], "plugin.worktree.remove");
+        // Restore was not advertised: explicit error, not a fake success.
+        assert!(manager
+            .worktree_restore(
+                "test-plugin",
+                json!({"worktreeRoot": "/tmp/wt-1"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .is_err());
+        // Caller without the required permission is denied, and a
+        // request without any path is rejected before the plugin.
+        let err = manager
+            .worktree_create("test-plugin", json!({"cwd": "/repo"}), &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert!(manager
+            .worktree_create("test-plugin", json!({}), &perms(&["workspace.write"]))
+            .await
+            .is_err());
         manager.shutdown_all().await;
     }
 
