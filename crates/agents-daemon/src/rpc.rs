@@ -1185,6 +1185,23 @@ async fn skills_rpc<F>(
     }
 }
 
+async fn forge_rpc<F>(out: &Out, request_id: Option<&str>, rpc_name: &str, operation: F)
+where
+    F: FnOnce(&agents_core::forge_github::GitHubClient) -> agents_core::Result<Value>
+        + Send
+        + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        operation(&agents_core::forge_github::GitHubClient::new())
+    })
+    .await
+    {
+        Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
+        Ok(Err(e)) => err(out, request_id, "forge_error", &e.to_string()),
+        Err(e) => err(out, request_id, "forge_error", &e.to_string()),
+    }
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -1747,6 +1764,105 @@ async fn dispatch_admitted(
                 }
                 Err(e) => err(out, request_id, "host_error", &e),
             }
+        }
+        "forge.github.pull_request.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.pull_request requires 'repo' and 'number'",
+                );
+                return;
+            };
+            forge_rpc(out, request_id, "forge.github.pull_request", move |c| {
+                let pr = c.pull_request(&repo, number)?;
+                let checks = c.pull_request_checks(&repo, number).unwrap_or_default();
+                Ok(json!({
+                    "number": pr.number, "title": pr.title, "state": pr.state,
+                    "url": pr.url, "headRefName": pr.head_ref_name,
+                    "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
+                    "checks": checks.iter().map(|ch| json!({"name": ch.name, "state": ch.state, "bucket": ch.bucket})).collect::<Vec<_>>(),
+                }))
+            }).await;
+        }
+        "forge.github.issue.create.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+                return;
+            }
+            let (Some(repo), Some(title)) = (req_str(body, "repo"), req_str(body, "title")) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.issue.create requires 'repo' and 'title'",
+                );
+                return;
+            };
+            let text = req_str(body, "body").unwrap_or_default();
+            forge_rpc(out, request_id, "forge.github.issue.create", move |c| {
+                Ok(json!({ "url": c.create_issue(&repo, &title, &text)? }))
+            })
+            .await;
+        }
+        "forge.github.issue.close.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.issue.close requires 'repo' and 'number'",
+                );
+                return;
+            };
+            let comment = req_str(body, "comment");
+            forge_rpc(out, request_id, "forge.github.issue.close", move |c| {
+                c.close_issue(&repo, number, comment.as_deref())?;
+                Ok(json!({ "closed": true, "number": number }))
+            })
+            .await;
+        }
+        "forge.github.pull_request.merge.request" => {
+            // Merging is a daemon-management action, not a workspace write.
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.github.pull_request.merge requires 'repo' and 'number'",
+                );
+                return;
+            };
+            let method = req_str(body, "method").unwrap_or_else(|| "merge".to_string());
+            let delete_branch = req_bool(body, "deleteBranch", false);
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.pull_request.merge",
+                move |c| {
+                    c.merge_pull_request(&repo, number, &method, delete_branch)?;
+                    Ok(json!({ "merged": true, "number": number }))
+                },
+            )
+            .await;
         }
         "plugin.list.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

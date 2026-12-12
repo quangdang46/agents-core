@@ -132,6 +132,9 @@ pub struct ServerFeatures {
     /// connected-host routing.
     #[serde(default)]
     pub host_registry: bool,
+    /// GitHub forge RPCs (`forge.github.*`) are available.
+    #[serde(default)]
+    pub forge_github: bool,
 }
 
 impl Default for ServerFeatures {
@@ -147,6 +150,7 @@ impl Default for ServerFeatures {
             plugin_runtime: true,
             skills: true,
             host_registry: true,
+            forge_github: true,
         }
     }
 }
