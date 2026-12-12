@@ -27,7 +27,9 @@
 //! including when the root was renamed or removed.
 
 use crate::events::CoreEvent;
-use crate::workspace_git::{workspace_git_status_for, workspace_ignored_roots, WorkspaceGitStatus};
+use crate::workspace_git::{
+    workspace_git_dirs, workspace_git_status_for, workspace_ignored_roots, WorkspaceGitStatus,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -98,6 +100,14 @@ async fn refresh(workspace_id: &str, cwd: &str) -> Option<WorkspaceGitStatus> {
         .flatten()
 }
 
+async fn git_dirs(cwd: &str) -> Option<(PathBuf, PathBuf)> {
+    let cwd = cwd.to_string();
+    tokio::task::spawn_blocking(move || workspace_git_dirs(&cwd))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn ignored_roots(cwd: &str) -> Vec<PathBuf> {
     let cwd = cwd.to_string();
     tokio::task::spawn_blocking(move || workspace_ignored_roots(&cwd))
@@ -157,6 +167,7 @@ async fn observe_loop(
     let mut watcher = if is_git {
         start_native_watcher(
             PathBuf::from(&cwd),
+            git_dirs(&cwd).await,
             exclusions.clone(),
             notify_tx.clone(),
             stop.clone(),
@@ -199,6 +210,7 @@ async fn observe_loop(
                 stop = Arc::new(AtomicBool::new(false));
                 watcher = start_native_watcher(
                     PathBuf::from(&cwd),
+                    git_dirs(&cwd).await,
                     exclusions.clone(),
                     notify_tx.clone(),
                     stop.clone(),
@@ -249,16 +261,18 @@ async fn observe_loop(
 #[cfg(target_os = "linux")]
 fn start_native_watcher(
     root: PathBuf,
+    git_dirs: Option<(PathBuf, PathBuf)>,
     exclusions: Vec<PathBuf>,
     notify: mpsc::Sender<()>,
     stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    linux::start(root, exclusions, notify, stop)
+    linux::start(root, git_dirs, exclusions, notify, stop)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn start_native_watcher(
     _root: PathBuf,
+    _git_dirs: Option<(PathBuf, PathBuf)>,
     _exclusions: Vec<PathBuf>,
     _notify: mpsc::Sender<()>,
     _stop: Arc<AtomicBool>,
@@ -270,7 +284,8 @@ fn start_native_watcher(
 mod linux {
     use super::{Path, PathBuf, DEBOUNCE, MAX_WATCHES};
     use agents_kernel_git::git_metadata_event_rules::{
-        classify_git_metadata_path, GitMetadataEffect, GitMetadataScope,
+        classify_git_metadata_path, get_pruned_git_metadata_paths, GitMetadataEffect,
+        GitMetadataScope,
     };
     use std::collections::HashMap;
     use std::ffi::CString;
@@ -289,11 +304,25 @@ mod linux {
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF;
 
+    /// Which classifier scope a watched git root belongs to. A plain
+    /// repository's git dir is also its common dir (`Both`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Scope {
+        Worktree,
+        Common,
+        Both,
+    }
+
     struct Watcher {
         fd: i32,
         /// watch descriptor -> directory path
         dirs: HashMap<i32, PathBuf>,
         root: PathBuf,
+        /// Git metadata roots outside (or inside) the working tree:
+        /// `(git_dir, Worktree)`, `(common_dir, Common)`, deduped to
+        /// `Both` for a plain repository. Linked worktrees and
+        /// submodules keep HEAD/index/refs here, not under `root`.
+        git_roots: Vec<(PathBuf, Scope)>,
         /// Fully git-ignored directory roots: never watched, events
         /// below them never relevant.
         exclusions: Vec<PathBuf>,
@@ -303,9 +332,7 @@ mod linux {
         fn excluded(&self, path: &Path) -> bool {
             self.exclusions.iter().any(|root| path.starts_with(root))
         }
-    }
 
-    impl Watcher {
         fn add_watch(&mut self, dir: &Path) -> bool {
             if self.dirs.len() >= MAX_WATCHES {
                 return false;
@@ -321,10 +348,12 @@ mod linux {
             true
         }
 
-        /// Watch `dir` and every subdirectory below it, pruning the
-        /// git object/log/hook/worktree-administration trees.
-        /// Returns false when the cap is hit or a watch fails.
-        fn add_tree(&mut self, dir: &Path) -> bool {
+        /// Watch `dir` and every subdirectory below it. `scope` is
+        /// `None` for the working tree (git roots and ignored trees
+        /// pruned) and the classifier scope for a git metadata root
+        /// (kernel pruned paths skipped). Returns false when the cap
+        /// is hit or a watch fails.
+        fn add_tree(&mut self, dir: &Path, scope: Option<Scope>) -> bool {
             if !self.add_watch(dir) {
                 return false;
             }
@@ -334,55 +363,126 @@ mod linux {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if !is_dir || pruned(&self.root, &path) || self.excluded(&path) {
+                if !is_dir || self.pruned(&path, scope) {
                     continue;
                 }
-                if !self.add_tree(&path) {
+                if !self.add_tree(&path, scope) {
                     return false;
                 }
             }
             true
         }
-    }
 
-    /// Directories never watched: git internals the classifier
-    /// ignores wholesale. `.git` itself and its ref dirs stay
-    /// watched so HEAD/index/ref changes are observed.
-    fn pruned(root: &Path, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix(root) else {
-            return true;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        matches!(
-            rel.as_str(),
-            ".git/objects" | ".git/logs" | ".git/hooks" | ".git/worktrees"
-        )
-    }
-
-    /// Is this event relevant to the git snapshot? Working-tree
-    /// events always are; git-metadata events go through the kernel
-    /// classifier so lock files and object churn stay silent.
-    fn relevant(root: &Path, exclusions: &[PathBuf], path: &Path) -> bool {
-        if exclusions.iter().any(|excluded| path.starts_with(excluded)) {
-            return false;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
-            return true;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if let Some(meta) = rel.strip_prefix(".git/") {
-            let effect = classify_git_metadata_path(GitMetadataScope::Worktree, meta);
-            if effect != GitMetadataEffect::Ignore {
-                return true;
+        fn pruned(&self, path: &Path, scope: Option<Scope>) -> bool {
+            match scope {
+                None => {
+                    if self.excluded(path) {
+                        return true;
+                    }
+                    // Git roots get their own scoped watch tree.
+                    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    if self.git_roots.iter().any(|(root, _)| *root == canon) {
+                        return true;
+                    }
+                    // Fallback when git dirs could not be resolved:
+                    // keep the historical `.git` subtree pruning.
+                    if self.git_roots.is_empty() {
+                        if let Ok(rel) = path.strip_prefix(&self.root) {
+                            let rel = rel.to_string_lossy().replace('\\', "/");
+                            return matches!(
+                                rel.as_str(),
+                                ".git/objects" | ".git/logs" | ".git/hooks" | ".git/worktrees"
+                            );
+                        }
+                    }
+                    false
+                }
+                Some(scope) => {
+                    let Some((git_root, _)) = self
+                        .git_roots
+                        .iter()
+                        .filter(|(root, _)| path.starts_with(root))
+                        .max_by_key(|(root, _)| root.as_os_str().len())
+                    else {
+                        return true;
+                    };
+                    let Ok(rel) = path.strip_prefix(git_root) else {
+                        return true;
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    pruned_rel_paths(scope).iter().any(|p| *p == rel)
+                }
             }
-            let effect = classify_git_metadata_path(GitMetadataScope::Common, meta);
-            return effect != GitMetadataEffect::Ignore;
         }
-        rel != ".git"
+
+        /// Scope of the git root containing `path`, longest prefix
+        /// wins (a worktree git dir lives inside the common dir).
+        fn git_scope(&self, path: &Path) -> Option<(PathBuf, Scope)> {
+            self.git_roots
+                .iter()
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.as_os_str().len())
+                .cloned()
+        }
+
+        /// Is this event relevant to the git snapshot? Working-tree
+        /// events always are (outside ignored trees); git-metadata
+        /// events go through the kernel classifier under their own
+        /// scope so lock files and object churn stay silent.
+        fn relevant(&self, path: &Path) -> bool {
+            if let Some((git_root, scope)) = self.git_scope(path) {
+                let Ok(rel) = path.strip_prefix(&git_root) else {
+                    return true;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.is_empty() {
+                    return false;
+                }
+                let scopes: &[GitMetadataScope] = match scope {
+                    Scope::Worktree => &[GitMetadataScope::Worktree],
+                    Scope::Common => &[GitMetadataScope::Common],
+                    Scope::Both => &[GitMetadataScope::Worktree, GitMetadataScope::Common],
+                };
+                return scopes.iter().any(|scope| {
+                    classify_git_metadata_path(scope.clone(), &rel) != GitMetadataEffect::Ignore
+                });
+            }
+            if self.excluded(path) {
+                return false;
+            }
+            // Unresolved git dirs: historical `.git/` handling.
+            if let Ok(rel) = path.strip_prefix(&self.root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if let Some(meta) = rel.strip_prefix(".git/") {
+                    return [GitMetadataScope::Worktree, GitMetadataScope::Common]
+                        .iter()
+                        .any(|scope| {
+                            classify_git_metadata_path(scope.clone(), meta)
+                                != GitMetadataEffect::Ignore
+                        });
+                }
+                return rel != ".git";
+            }
+            true
+        }
+    }
+
+    fn pruned_rel_paths(scope: Scope) -> Vec<String> {
+        let mut paths = Vec::new();
+        if matches!(scope, Scope::Worktree | Scope::Both) {
+            paths.extend(get_pruned_git_metadata_paths(GitMetadataScope::Worktree));
+        }
+        if matches!(scope, Scope::Common | Scope::Both) {
+            paths.extend(get_pruned_git_metadata_paths(GitMetadataScope::Common));
+        }
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     pub fn start(
         root: PathBuf,
+        git_dirs: Option<(PathBuf, PathBuf)>,
         exclusions: Vec<PathBuf>,
         notify: mpsc::Sender<()>,
         stop: Arc<AtomicBool>,
@@ -391,13 +491,35 @@ mod linux {
         if fd < 0 {
             return None;
         }
+        let git_roots = match git_dirs {
+            Some((git_dir, common_dir)) if git_dir == common_dir => {
+                vec![(git_dir, Scope::Both)]
+            }
+            Some((git_dir, common_dir)) => {
+                vec![(git_dir, Scope::Worktree), (common_dir, Scope::Common)]
+            }
+            None => Vec::new(),
+        };
         let mut watcher = Watcher {
             fd,
             dirs: HashMap::new(),
             root: root.clone(),
+            git_roots,
             exclusions,
         };
-        if !watcher.add_tree(&root) {
+        let mut ok = watcher.add_tree(&root, None);
+        if ok {
+            for (git_root, scope) in watcher.git_roots.clone() {
+                // A git root inside the working tree was pruned from
+                // the working-tree walk; watch it scoped here. Any
+                // root failing (cap/error) degrades to polling.
+                if !watcher.add_tree(&git_root, Some(scope)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
             unsafe { libc::close(fd) };
             return None;
         }
@@ -454,12 +576,13 @@ mod linux {
                         // their subtree (scoped topology repair).
                         if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
                             && mask & libc::IN_ISDIR != 0
-                            && !pruned(&watcher.root, &path)
-                            && !watcher.excluded(&path)
                         {
-                            let _ = watcher.add_tree(&path);
+                            let scope = watcher.git_scope(&path).map(|(_, scope)| scope);
+                            if !watcher.pruned(&path, scope) {
+                                let _ = watcher.add_tree(&path, scope);
+                            }
                         }
-                        if relevant(&watcher.root, &watcher.exclusions, &path) {
+                        if watcher.relevant(&path) {
                             pending_since = Some(Instant::now());
                         }
                     }
@@ -583,6 +706,51 @@ mod tests {
         std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
         let status = next_status(&mut rx).await;
         assert_eq!(status.modified_files, 2);
+
+        observation.unsubscribe().await;
+    }
+
+    #[tokio::test]
+    async fn observer_sees_external_gitdir_changes_in_linked_worktree() {
+        // Linked worktree: HEAD/index live in
+        // `<main>/.git/worktrees/<name>`, outside the observed root.
+        // A checkout by another process touches only that external
+        // gitdir (plus the working tree files it rewrites); staging
+        // touches only the external index. Both must publish.
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-b", "main"]);
+        std::fs::write(main.join("tracked.txt"), "one\n").unwrap();
+        git(&main, &["add", "tracked.txt"]);
+        git(&main, &["commit", "-m", "init"]);
+        let linked = dir.path().join("linked");
+        git(
+            &main,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = linked.to_string_lossy().into_owned();
+        let observation = observe_workspace("ws-linked".into(), cwd, bus);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err(), "baseline must not publish");
+
+        // External checkout: HEAD moves in the external gitdir.
+        git(&linked, &["checkout", "-b", "topic"]);
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.branch.as_deref(), Some("topic"));
+
+        // External stage + commit: index/HEAD/ref all live in the
+        // external gitdir/common dir; the snapshot goes clean.
+        std::fs::write(linked.join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1);
+        git(&linked, &["add", "tracked.txt"]);
+        git(&linked, &["commit", "-m", "two"]);
+        let status = next_status(&mut rx).await;
+        assert!(status.clean, "committed externally: {status:?}");
 
         observation.unsubscribe().await;
     }
