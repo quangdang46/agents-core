@@ -53,7 +53,7 @@ See [testing.md](testing.md) for the testing standard and
 Format only the crates you touched:
 
 ```bash
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-kernel-activity -p agents-kernel-agent -p agents-kernel-checkout -p agents-kernel-cli -p agents-kernel-collection -p agents-kernel-compat -p agents-kernel-config -p agents-kernel-forge -p agents-kernel-frame -p agents-kernel-fs -p agents-kernel-highlight -p agents-kernel-host -p agents-kernel-hub -p agents-kernel-identity -p agents-kernel-js -p agents-kernel-media -p agents-kernel-provider -p agents-kernel-schedule -p agents-kernel-session -p agents-kernel-tasks -p agents-kernel-terminal -p agents-kernel-text -p agents-kernel-tools -p agents-kernel-workspace -p agents-kernel-git -p agents-kernel-plugin -p agents-kernel-store
 ```
 
 Never `cargo fmt --all`: it reformats `crates/paseo-core-protocol`,

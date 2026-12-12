@@ -260,7 +260,10 @@ pub fn format_plugin_identity(identity: &Value) -> String {
     match identity.get("pluginPath") {
         None => format!("{source}:undefined"),
         Some(v) if v.as_str() == Some(".") => source,
-        Some(v) => format!("{source}:{}", agents_kernel_js::js_text::js_value_to_string(v)),
+        Some(v) => format!(
+            "{source}:{}",
+            agents_kernel_js::js_text::js_value_to_string(v)
+        ),
     }
 }
 
