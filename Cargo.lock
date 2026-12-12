@@ -27,6 +27,7 @@ dependencies = [
  "agents-kernel-fs",
  "agents-kernel-git",
  "agents-kernel-host",
+ "agents-kernel-js",
  "agents-kernel-schedule",
  "agents-kernel-text",
  "agents-kernel-tools",

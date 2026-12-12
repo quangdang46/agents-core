@@ -17,6 +17,7 @@
 //! shapes (unknown keys rejected where TS uses `.strict()`) and the
 //! asset-path rule from `manifest.ts`.
 
+use agents_kernel_js::js_text::js_trim;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,7 +38,7 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
 /// A manifest asset path: relative, forward slashes, stays inside the
 /// plugin package. TS `PluginAssetPathSchema` in `manifest.ts`.
 pub fn is_valid_asset_path(value: &str) -> bool {
-    if value.is_empty() || value != value.trim() {
+    if value.is_empty() || value != js_trim(value) {
         return false;
     }
     if value.starts_with('/') {
@@ -121,7 +122,7 @@ pub fn known_plugin_permissions() -> Vec<String> {
 
 fn trimmed_non_empty(value: &Value) -> Option<String> {
     let text = value.as_str()?;
-    let trimmed = text.trim();
+    let trimmed = js_trim(text);
     if trimmed.is_empty() {
         None
     } else {
@@ -230,7 +231,7 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
                 let text = arg.as_str().ok_or_else(|| {
                     "plugin manifest: build arguments must be strings".to_string()
                 })?;
-                if text.trim().is_empty() {
+                if js_trim(text).is_empty() {
                     return Err("plugin manifest: build arguments must not be blank".to_string());
                 }
                 argv.push(text.to_string());
@@ -251,7 +252,7 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         for part in argv {
             let text = part
                 .as_str()
-                .filter(|t| !t.trim().is_empty())
+                .filter(|t| !js_trim(t).is_empty())
                 .ok_or_else(|| {
                     "plugin manifest: 'command' entries must be non-blank strings".to_string()
                 })?;
@@ -993,6 +994,20 @@ mod tests {
         ] {
             assert!(parse_plugin_manifest(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn manifest_trim_uses_js_semantics() {
+        // zod `.trim()` is JS trim: U+FEFF is trimmed, U+0085 NEL is not
+        // (Rust `str::trim` does the opposite on both).
+        let ok =
+            parse_plugin_manifest("{\"id\":\"echo\",\"name\":\"\u{feff} Echo \u{feff}\"}").unwrap();
+        assert_eq!(ok.name.as_deref(), Some("Echo"));
+        let ok = parse_plugin_manifest("{\"id\":\"echo\",\"name\":\"\u{85}Echo\u{85}\"}").unwrap();
+        assert_eq!(ok.name.as_deref(), Some("\u{85}Echo\u{85}"));
+        // A name of only NEL is non-blank in JS; only FEFF is blank.
+        assert!(parse_plugin_manifest("{\"id\":\"echo\",\"name\":\"\u{85}\"}").is_ok());
+        assert!(parse_plugin_manifest("{\"id\":\"echo\",\"name\":\"\u{feff}\"}").is_err());
     }
 
     #[test]
