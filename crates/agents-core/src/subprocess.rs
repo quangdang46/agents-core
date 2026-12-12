@@ -325,6 +325,12 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
             command.env_remove(key);
         }
     }
+    // The bounded runner only spawns non-provider children
+    // (git/forge/workspace-git/plugin clone): provider API keys
+    // are not theirs to inherit.
+    for key in crate::PROVIDER_API_KEY_ENV_KEYS {
+        command.env_remove(key);
+    }
     for (key, value) in &cmd.env_set {
         command.env(key, value);
     }
