@@ -7,10 +7,38 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 pub type TeaRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+
+/// Runs one `tea` invocation in a working directory (checkout).
+pub type TeaCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
+
+fn default_cwd_runner() -> TeaCwdRunner {
+    Arc::new(|args: &[String], cwd: &Path| {
+        let output = Command::new("tea")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| {
+                crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn tea: {e}")))
+            })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(crate::AgentsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "tea {} failed: {}",
+                    args.first().map(String::as_str).unwrap_or(""),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )))
+        }
+    })
+}
 
 fn default_runner() -> TeaRunner {
     Arc::new(|args: &[String]| {
@@ -58,6 +86,7 @@ pub struct GiteaIssue {
 
 pub struct GiteaClient {
     runner: TeaRunner,
+    cwd_runner: TeaCwdRunner,
 }
 
 impl Default for GiteaClient {
@@ -70,11 +99,16 @@ impl GiteaClient {
     pub fn new() -> Self {
         GiteaClient {
             runner: default_runner(),
+            cwd_runner: default_cwd_runner(),
         }
     }
 
     pub fn with_runner(runner: TeaRunner) -> Self {
-        GiteaClient { runner }
+        let cwd_runner: TeaCwdRunner = {
+            let runner = runner.clone();
+            Arc::new(move |args: &[String], _cwd: &Path| runner(args))
+        };
+        GiteaClient { runner, cwd_runner }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {
@@ -168,6 +202,34 @@ impl GiteaClient {
         self.run_text(&args)?;
         Ok(())
     }
+
+    /// Argv for checking out a PR in a working directory.
+    pub fn checkout_pull_request_args(repo: &str, index: u64) -> Vec<String> {
+        vec![
+            "pulls".into(),
+            "checkout".into(),
+            index.to_string(),
+            "--repo".into(),
+            repo.into(),
+        ]
+    }
+
+    /// Check out a PR branch in an existing working directory.
+    /// Mutates that checkout; callers permission-gate it (daemon
+    /// RPC layer requires `daemon.manage`). A missing or
+    /// non-directory `cwd` is an explicit error, never a fallback
+    /// to the daemon's own directory.
+    pub fn checkout_pull_request(&self, repo: &str, index: u64, cwd: &Path) -> crate::Result<()> {
+        if !cwd.is_dir() {
+            return Err(crate::AgentsError::Other(format!(
+                "checkout cwd '{}' is not an existing directory",
+                cwd.display()
+            )));
+        }
+        let args = Self::checkout_pull_request_args(repo, index);
+        (self.cwd_runner)(&args, cwd)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -190,7 +252,10 @@ mod tests {
                 r#"{"index":2,"title":"bug","state":"open","html_url":"u"}"#.to_string()
             } else if joined.starts_with("issue create") {
                 "https://codeberg.org/o/r/issues/3\n".to_string()
-            } else if joined.starts_with("issue close") || joined.starts_with("pr merge") {
+            } else if joined.starts_with("issue close")
+                || joined.starts_with("pr merge")
+                || joined.starts_with("pulls checkout")
+            {
                 "".to_string()
             } else {
                 return Err(crate::AgentsError::Other(format!(
@@ -214,5 +279,24 @@ mod tests {
             .is_err());
         let calls = calls.lock().unwrap();
         assert!(calls.iter().flatten().any(|a| a == "t; rm -rf /"));
+    }
+
+    #[test]
+    fn checkout_execution_validates_cwd_and_runs_argv() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let runner: TeaRunner = Arc::new(move |args: &[String]| {
+            recorded.lock().unwrap().push(args.to_vec());
+            Ok(String::new())
+        });
+        let client = GiteaClient::with_runner(runner);
+        let dir = std::env::temp_dir();
+        client.checkout_pull_request("o/r", 5, &dir).unwrap();
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &vec!["pulls", "checkout", "5", "--repo", "o/r"]
+        );
+        let missing = dir.join("agents-core-no-such-checkout-dir");
+        assert!(client.checkout_pull_request("o/r", 5, &missing).is_err());
     }
 }
