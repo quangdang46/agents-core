@@ -565,7 +565,10 @@ impl AuthManager {
     }
 
     fn load_store(&self) -> AuthResult<AuthStore> {
-        match std::fs::read_to_string(self.store_path()) {
+        match agents_core::read_to_string_capped(
+            &self.store_path(),
+            agents_core::MAX_STATE_FILE_BYTES,
+        ) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| {
                 AuthError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,

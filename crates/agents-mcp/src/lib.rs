@@ -591,7 +591,7 @@ fn run_workspace_script_timeout(
     timeout: std::time::Duration,
 ) -> Result<Value, ToolCallError> {
     let manifest_path = std::path::Path::new(cwd).join("package.json");
-    let text = std::fs::read_to_string(&manifest_path)
+    let text = agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
         .map_err(|e| ToolCallError(format!("no readable package.json in '{cwd}': {e}")))?;
     let manifest: Value = serde_json::from_str(&text)
         .map_err(|e| ToolCallError(format!("package.json is not valid JSON: {e}")))?;

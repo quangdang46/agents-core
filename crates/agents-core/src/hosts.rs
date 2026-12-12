@@ -22,7 +22,7 @@ pub const MAX_HOST_REGISTRATIONS: usize = 64;
 /// by peers is meaningless if this changes every run.
 pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
     let path = home.join(SERVER_ID_FILENAME);
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Ok(text) = crate::read_to_string_capped(&path, 4096) {
         let id = text.trim().to_string();
         if !id.is_empty() {
             return Ok(id);
@@ -130,7 +130,7 @@ impl HostRegistry {
     }
 
     fn load(&self) -> crate::Result<HostsFile> {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_to_string_capped(&self.path, crate::MAX_STATE_FILE_BYTES) {
             Ok(text) => Ok(serde_json::from_str(&text)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostsFile::default()),
             Err(e) => Err(e.into()),
