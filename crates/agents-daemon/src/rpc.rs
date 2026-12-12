@@ -31,8 +31,8 @@
 use crate::auth::{
     expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
     DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE, PERM_DAEMON_MANAGE,
-    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_READ,
-    PERM_WORKSPACE_WRITE,
+    PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE,
+    PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
     agent_json, rpc_error, rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage,
@@ -1953,6 +1953,68 @@ async fn dispatch_admitted(
                     json!({ "workspaces": workspaces }),
                 ),
             );
+        }
+        "workspace.title.set.request" => {
+            // docs/hub.md: a hub.execute session may title a
+            // workspace without workspace.manage; either grant
+            // admits, neither widens the other.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.title.set requires 'workspaceId'",
+                );
+                return;
+            };
+            // `title: null` clears the override back to
+            // displayName; a missing or blank title is a malformed
+            // request, not a clear, so a typo cannot erase a title.
+            let title = match body.get("title") {
+                Some(Value::Null) => None,
+                Some(Value::String(t)) if !t.trim().is_empty() => Some(t.as_str()),
+                _ => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.title.set requires 'title' as a string or null",
+                    );
+                    return;
+                }
+            };
+            match ctx.core.set_workspace_title(&workspace_id, title).await {
+                Ok(workspace) => send(
+                    out,
+                    rpc_response(
+                        "workspace.title.set",
+                        request_id,
+                        json!({ "workspace": workspace }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "workspace_not_found",
+                    &format!("no workspace '{id}'"),
+                ),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "workspace_title_set_failed",
+                    &e.to_string(),
+                ),
+            }
         }
         "workspace.git.status.request" => {
             if !require_any(

@@ -416,3 +416,15 @@ ladder, 250k inventory cap. Interactive
 providers (#1) are not registry defaults until proven against
 authenticated real CLIs. Terminal/PTY and browser-tab tools are
 deliberately not ported (UI concern).
+
+## Hub local slice: workspace title (Refs #3)
+
+`workspace.title.set.request` is implemented: core
+`set_workspace_title` persists the title override (`title: null`
+clears back to `displayName`; a missing or blank `title` is
+malformed, not a clear; unknown id is `workspace_not_found`), the daemon admits
+`workspace.manage|hub.execute` per docs/hub.md so a hub.execute-only
+principal titles without workspace.manage, and `server_info`
+advertises `workspaceTitleSet`. This does not claim the Hub
+relationship: enrollment, CLI login/connect, relationship store,
+and wire hosting remain unported pending hosting decisions.

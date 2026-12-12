@@ -252,6 +252,29 @@ impl WorkspaceRegistry {
             .collect()
     }
 
+    /// Set or clear the user-visible title override (`title: null`
+    /// in the data model means "use `displayName`"). A blank title
+    /// clears the override instead of persisting an empty name.
+    pub fn set_workspace_title(
+        &mut self,
+        workspace_id: &str,
+        title: Option<&str>,
+    ) -> Result<Workspace> {
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        ws.title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        ws.updated_at = Utc::now();
+        let out = ws.clone();
+        self.save()?;
+        Ok(out)
+    }
+
     /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
     /// history must not infer workspace lifecycle from agent state.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
