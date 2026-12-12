@@ -11,14 +11,14 @@ use serde_json::json;
 pub const MAX_INITIAL_AGENT_TITLE_CHARS: usize = 60;
 
 fn js_trim(s: &str) -> &str {
-    crate::js_text::js_trim(s)
+    agents_kernel_js::js_text::js_trim(s)
 }
 
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_run = false;
     for ch in s.chars() {
-        if crate::js_text::is_js_whitespace(ch) {
+        if agents_kernel_js::js_text::is_js_whitespace(ch) {
             if !in_run {
                 out.push(' ');
                 in_run = true;
@@ -32,7 +32,7 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn slice_utf16(s: &str, max_units: usize) -> String {
-    if crate::js_text::js_len(s) <= max_units {
+    if agents_kernel_js::js_text::js_len(s) <= max_units {
         return s.to_string();
     }
     let mut units: Vec<u16> = s.encode_utf16().take(max_units).collect();
@@ -47,7 +47,7 @@ fn derive_initial_agent_title(prompt: &str) -> Option<String> {
     let first = prompt
         .split('\n')
         .map(|line| js_trim(line.strip_suffix('\r').unwrap_or(line)))
-        .find(|line| crate::js_text::js_len(line) > 0)?;
+        .find(|line| agents_kernel_js::js_text::js_len(line) > 0)?;
     let collapsed = collapse_ws(first);
     let normalized = js_trim(&collapsed);
     if normalized.is_empty() {

@@ -30,7 +30,7 @@ pub fn projected_message_ids(item: &Value) -> Vec<String> {
 }
 
 fn js_trim(s: &str) -> &str {
-    crate::js_text::js_trim(s)
+    agents_kernel_js::js_text::js_trim(s)
 }
 
 /// `findSubmitted(history, candidates)` -> submitted candidate ids in input order.

@@ -3,7 +3,7 @@
 //! Records cross as JSON objects (key order preserved by `preserve_order`,
 //! matching the TS spread/assignment order).
 
-use crate::js_date::js_date_parse;
+use agents_kernel_js::js_date::js_date_parse;
 use serde_json::{Map, Value};
 
 /// `buildArchivedAgentRecord` over opaque JSON records.

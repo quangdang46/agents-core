@@ -1,7 +1,7 @@
 //! Pure text-building parts of `packages/protocol/src/agent-attention-notification.ts`.
 //! State-lookup helpers that depend on JS iterators/Map identity stay TS.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 use serde_json::{json, Value};
 
 const NOTIFICATION_PREVIEW_LIMIT: usize = 220;

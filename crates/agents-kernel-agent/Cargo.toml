@@ -1,0 +1,17 @@
+[package]
+name = "agents-kernel-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Agent kernel helpers: archive, attention, configuration, deep link, hook state, message, metrics, state bucket, title, create-agent, lifecycle (split from paseo-core-protocol, issue #4)"
+
+[lib]
+name = "agents_kernel_agent"
+path = "src/lib.rs"
+
+[dependencies]
+agents-kernel-js = { path = "../agents-kernel-js" }
+agents-kernel-tools = { path = "../agents-kernel-tools" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
