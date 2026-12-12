@@ -27,10 +27,12 @@
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
 use crate::protocol::agent_json;
 use crate::rpc::{
-    close_code, handle_inbound, ConnHandle, Outbound, RpcContext, SessionRegistry, SessionState,
+    close_code, handle_inbound, ConnHandle, Out, Outbound, RpcContext, SessionRegistry,
+    SessionState, MAX_OUTBOUND_QUEUED_BYTES,
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
+use agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES;
 use agents_host::hostnames::{
     is_hostname_allowed, merge_hostnames, normalize_allowed_origin, parse_hostnames_env,
     HostnamesConfig, Origin,
@@ -44,11 +46,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use uuid::Uuid;
 
 /// How long a connection may take to complete admission (hello).
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the HTTP upgrade handshake may take before the socket is
+/// dropped (slowloris guard; same budget as hello admission).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Explicit WebSocket limits matching the settled 100 MiB message
+/// contract (docs/connected-hosts.md) instead of tungstenite's
+/// 64 MiB message / 16 MiB frame defaults, which cut valid routed
+/// frames. A single frame may carry a whole message.
+pub fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+}
 
 /// Daemon configuration (CLI flags / env).
 #[derive(Debug, Clone)]
@@ -335,11 +351,19 @@ impl Daemon {
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
+                Some(done) = conns.join_next(), if !conns.is_empty() => {
+                    if let Err(e) = done {
+                        eprintln!("daemon: connection task failed: {e}");
+                    }
+                }
                 accepted = listener.accept() => {
                     let (stream, addr) = match accepted {
                         Ok(pair) => pair,
                         Err(e) => {
                             eprintln!("daemon: accept error: {e}");
+                            // Back off so EMFILE-style failures do
+                            // not spin the accept loop.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         }
                     };
@@ -365,6 +389,7 @@ impl Daemon {
             conns.clear();
         }
         conns.abort_all();
+        while conns.join_next().await.is_some() {}
         fanout.abort();
         let _ = fanout.await;
         self.auth.remove_local_credential();
@@ -539,8 +564,10 @@ async fn serve_connection(
     // is tried at hello as local credential, then credential token, then
     // password (see rpc.rs). It is never logged.
     let mut bearer: Option<String> = None;
-    let ws = tokio_tungstenite::accept_hdr_async(
-        stream,
+    let ws = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async_with_config(
+            stream,
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
          mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
             let headers = request.headers();
@@ -595,12 +622,22 @@ async fn serve_connection(
                 }
             }
             Ok(response)
-        },
+            },
+            Some(websocket_config()),
+        ),
     )
     .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket handshake timeout")
+    })?
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let (mut sink, mut source) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
+    let tx = channel.out;
+    let mut rx = channel.rx;
+    let queued = channel.queued;
+    let mut overflow_rx = channel.overflow_rx;
+    let mut writer_overflow = overflow_rx.clone();
     let conn_id = Uuid::new_v4();
     let mut initial = SessionState {
         conn_id: Some(conn_id),
@@ -628,17 +665,40 @@ async fn serve_connection(
     // Writer task: outbound queue -> socket. A Close unit sends the
     // close frame (after any queued text, FIFO) and ends the task.
     let mut writer = tokio::spawn(async move {
-        while let Some(outbound) = rx.recv().await {
+        loop {
+            let outbound = tokio::select! {
+                outbound = rx.recv() => match outbound {
+                    Some(outbound) => outbound,
+                    None => break,
+                },
+                _ = writer_overflow.changed() => {
+                    if *writer_overflow.borrow() {
+                        // Slow consumer: queued bytes passed the
+                        // 64 MiB budget. Best-effort close frame
+                        // with a short deadline, then drop the sink
+                        // instead of buffering without bound.
+                        let frame = CloseFrame {
+                            code: close_code::THROTTLED.into(),
+                            reason: "outbound buffer limit".into(),
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            sink.send(Message::Close(Some(frame))),
+                        )
+                        .await;
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let byte_len = outbound.byte_len();
+            let mut failed;
             match outbound {
                 Outbound::Text(text) => {
-                    if sink.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                    failed = sink.send(Message::Text(text.into())).await.is_err();
                 }
                 Outbound::Pong(payload) => {
-                    if sink.send(Message::Pong(payload.into())).await.is_err() {
-                        break;
-                    }
+                    failed = sink.send(Message::Pong(payload.into())).await.is_err();
                 }
                 Outbound::Close(code, reason) => {
                     let frame = CloseFrame {
@@ -646,8 +706,15 @@ async fn serve_connection(
                         reason: reason.into(),
                     };
                     let _ = sink.send(Message::Close(Some(frame))).await;
-                    break;
+                    failed = true;
                 }
+            }
+            queued.fetch_sub(
+                byte_len.min(queued.load(std::sync::atomic::Ordering::SeqCst)),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if failed {
+                break;
             }
         }
         let _ = sink.close().await;
@@ -659,6 +726,12 @@ async fn serve_connection(
     loop {
         let admitted = session.lock().await.authenticated;
         let msg = tokio::select! {
+            _ = overflow_rx.changed() => {
+                if *overflow_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
             msg = source.next() => msg,
             _ = tokio::time::sleep_until(hello_deadline), if !admitted => {
                 let _ = tx.send(Outbound::Close(
@@ -1016,5 +1089,24 @@ mod bind_policy_tests {
         assert!(daemon
             .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
             .is_ok());
+    }
+
+    #[test]
+    fn websocket_config_matches_settled_message_limit() {
+        let config = websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+    }
+
+    #[test]
+    fn outbound_budget_overflow_signals_and_refuses() {
+        let channel = Out::channel(8);
+        let out = channel.out;
+        assert!(out.send(Outbound::Text("12345678".into())).is_ok());
+        assert!(out.send(Outbound::Text("x".into())).is_err());
+        assert!(*channel.overflow_rx.borrow());
+        // Close frames still pass after overflow.
+        assert!(out.send(Outbound::Close(1013, "slow".into())).is_ok());
+        assert_eq!(channel.queued.load(std::sync::atomic::Ordering::SeqCst), 8);
     }
 }

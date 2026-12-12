@@ -24,37 +24,30 @@ pub struct WorkspaceGitStatus {
 }
 
 fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    command.args(args).current_dir(cwd);
-    // Read-only git must not take optional locks or refresh the index
-    // on disk (kernel checkout contract).
-    if let Some(env) = agents_checkout::checkout_git_utils::read_only_git_env().as_object() {
-        for (key, value) in env {
-            if let Some(value) = value.as_str() {
-                command.env(key, value);
-            }
-        }
-    }
-    let output = command.output().ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        None
-    }
+    git_output_bytes(cwd, args).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = std::process::Command::new("git");
-    command.args(args).current_dir(cwd);
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = crate::subprocess::BoundedCommand::new("git", &args);
+    cmd.cwd = Some(PathBuf::from(cwd));
+    cmd.timeout = std::time::Duration::from_secs(30);
+    // Porcelain/ls-files on a huge repo: generous cap, but bounded;
+    // truncation is an explicit failure (None), never a silently
+    // under-counted snapshot.
+    cmd.stdout_cap = 64 * 1024 * 1024;
+    // Read-only git must not take optional locks or refresh the index
+    // on disk (kernel checkout contract); never prompt.
+    cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     if let Some(env) = agents_checkout::checkout_git_utils::read_only_git_env().as_object() {
         for (key, value) in env {
             if let Some(value) = value.as_str() {
-                command.env(key, value);
+                cmd.env_set.push((key.clone(), value.to_string()));
             }
         }
     }
-    let output = command.output().ok()?;
-    if output.status.success() {
+    let output = crate::subprocess::run_bounded(cmd).ok()?;
+    if output.status.success() && !output.stdout_truncated {
         Some(output.stdout)
     } else {
         None

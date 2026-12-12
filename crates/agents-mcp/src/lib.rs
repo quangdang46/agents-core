@@ -909,17 +909,28 @@ impl McpServer {
     /// Serve stdio: read newline-delimited JSON-RPC from stdin, write
     /// responses to stdout. Runs until stdin closes.
     pub async fn serve_stdio(&self) -> std::io::Result<()> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncWriteExt, BufReader};
         let stdin = tokio::io::stdin();
         let mut reader = BufReader::new(stdin);
         let mut stdout = tokio::io::stdout();
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                break;
-            }
+            let line = match agents_core::line_reader::read_line_bounded(
+                &mut reader,
+                agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+            )
+            .await?
+            {
+                agents_core::line_reader::BoundedLine::Line(line) => line,
+                agents_core::line_reader::BoundedLine::TooLong => {
+                    agents_core::line_reader::discard_until_newline(&mut reader).await?;
+                    let response = error_response(None, -32700, "line exceeds 100 MiB cap");
+                    stdout.write_all(response.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
+                    continue;
+                }
+                agents_core::line_reader::BoundedLine::Eof => break,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;

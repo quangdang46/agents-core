@@ -9,7 +9,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 /// Runs one `glab` invocation, returning stdout. Injectable for tests.
@@ -20,45 +19,19 @@ pub type GlabCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> +
 
 fn default_cwd_runner() -> GlabCwdRunner {
     Arc::new(|args: &[String], cwd: &Path| {
-        let output = Command::new("glab")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .map_err(|e| {
-                crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn glab: {e}")))
-            })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(crate::AgentsError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "glab {} failed: {}",
-                    args.first().map(String::as_str).unwrap_or(""),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            )))
-        }
+        crate::subprocess::run_cli_text(
+            "glab",
+            args,
+            Some(cwd.to_path_buf()),
+            std::time::Duration::from_secs(300),
+            &[],
+        )
     })
 }
 
 fn default_runner() -> GlabRunner {
     Arc::new(|args: &[String]| {
-        let output = Command::new("glab").args(args).output().map_err(|e| {
-            crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn glab: {e}")))
-        })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(crate::AgentsError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "glab {} failed: {}",
-                    args.first().map(String::as_str).unwrap_or(""),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            )))
-        }
+        crate::subprocess::run_cli_text("glab", args, None, std::time::Duration::from_secs(60), &[])
     })
 }
 

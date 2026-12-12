@@ -29,8 +29,41 @@ impl SqliteStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        // docs/data-model.md: the DB and its -wal/-shm files are
+        // mode 0600 on every open. Pre-create 0600 so SQLite's
+        // sidecars inherit the mode, then chmod existing files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let timeline = SqliteTimelineBackend::open(path)?;
         let queue = SqliteAgentMessageQueueStore::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let file = if suffix.is_empty() {
+                    path.to_path_buf()
+                } else {
+                    let mut os = path.as_os_str().to_os_string();
+                    os.push(suffix);
+                    PathBuf::from(os)
+                };
+                if file.exists() {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+        }
         Ok(Self {
             path: Some(path.to_path_buf()),
             timeline,
@@ -247,5 +280,29 @@ mod tests {
         let queued = store.list_by_recipient("agent-9").unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].text, "follow-up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_and_sidecars_are_0600_on_every_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar), 0o600, "{suffix}");
+            }
+        }
+        drop(store);
+        // A pre-existing loose DB is tightened on reopen.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _store = SqliteStore::open(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
     }
 }

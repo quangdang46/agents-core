@@ -82,6 +82,39 @@ impl Default for CoreConfig {
     }
 }
 
+/// Ensure the core home directory exists. A newly created home is
+/// mode 0700 on Unix (it holds prompts, config, credentials-adjacent
+/// state); an existing home is never chmodded — the operator may
+/// have deliberately chosen its mode, and record files inside are
+/// 0600 regardless. Only the leaf gets 0700, not parent chains.
+pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
+    if home.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = home.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(home) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::create_dir(home) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Pure home resolution (env values as parameters so tests do not
 /// mutate process env).
 fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> PathBuf {
@@ -96,7 +129,7 @@ fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> Path
 
 #[cfg(test)]
 mod home_tests {
-    use super::home_from_env;
+    use super::{ensure_core_home, home_from_env};
     use std::path::PathBuf;
 
     #[test]
@@ -114,6 +147,24 @@ mod home_tests {
             home_from_env(Some(String::new()), Some("/home/u".into())),
             PathBuf::from("/home/u/.agents-core")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_home_is_0700_existing_home_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ensure-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("nested").join(".agents-core");
+        ensure_core_home(&home).unwrap();
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // Existing home keeps operator-chosen mode.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_core_home(&home).unwrap();
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

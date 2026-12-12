@@ -188,6 +188,7 @@ impl AgentsCore {
             return Ok(());
         }
         let home = self.home().clone();
+        crate::config::ensure_core_home(&home)?;
         for dir in ["agents", "projects", "schedules", "timeline"] {
             std::fs::create_dir_all(home.join(dir))?;
         }

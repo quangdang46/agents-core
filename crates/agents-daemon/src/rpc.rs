@@ -43,8 +43,9 @@ use agents_core::timeline::DEFAULT_FETCH_PAGE;
 use agents_core::AgentsCore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use uuid::Uuid;
 
 /// WebSocket close codes used by the auth layer.
@@ -71,7 +72,99 @@ pub enum Outbound {
     Close(u16, String),
 }
 
-pub type Out = mpsc::UnboundedSender<Outbound>;
+/// Byte budget for one connection's queued outbound frames
+/// (docs/timeline-sync.md: the daemon closes a socket whose outbound
+/// buffer passes 64 MiB; kernel contract constant).
+pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
+    agents_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
+
+/// Bounded outbound sender: queued bytes are accounted on send and
+/// released by the writer after each frame is written. A frame that
+/// would pass the budget is refused and flips the overflow signal so
+/// the connection (or virtual channel) closes instead of buffering
+/// without bound for a slow consumer. Close frames always pass.
+#[derive(Clone)]
+pub struct Out {
+    tx: mpsc::UnboundedSender<Outbound>,
+    queued: Arc<AtomicUsize>,
+    budget: usize,
+    overflowed: Arc<AtomicBool>,
+    overflow_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Out")
+            .field("queued", &self.queued.load(Ordering::SeqCst))
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct OutChannel {
+    pub out: Out,
+    pub rx: mpsc::UnboundedReceiver<Outbound>,
+    pub queued: Arc<AtomicUsize>,
+    pub overflow_rx: watch::Receiver<bool>,
+}
+
+impl Out {
+    pub fn channel(budget: usize) -> OutChannel {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let (overflow_tx, overflow_rx) = watch::channel(false);
+        OutChannel {
+            out: Out {
+                tx,
+                queued: queued.clone(),
+                budget,
+                overflowed: Arc::new(AtomicBool::new(false)),
+                overflow_tx,
+            },
+            rx,
+            queued,
+            overflow_rx,
+        }
+    }
+
+    pub fn send(&self, outbound: Outbound) -> Result<(), ()> {
+        let len = match &outbound {
+            Outbound::Text(text) => text.len(),
+            Outbound::Pong(payload) => payload.len(),
+            Outbound::Close(..) => 0,
+        };
+        let is_close = matches!(outbound, Outbound::Close(..));
+        if self.overflowed.load(Ordering::SeqCst) && !is_close {
+            return Err(());
+        }
+        if !is_close {
+            let prev = self.queued.fetch_add(len, Ordering::SeqCst);
+            if prev.saturating_add(len) > self.budget {
+                self.queued.fetch_sub(len, Ordering::SeqCst);
+                self.overflowed.store(true, Ordering::SeqCst);
+                let _ = self.overflow_tx.send(true);
+                return Err(());
+            }
+        }
+        if self.tx.send(outbound).is_err() {
+            if !is_close {
+                self.queued.fetch_sub(len, Ordering::SeqCst);
+            }
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+impl Outbound {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Outbound::Text(text) => text.len(),
+            Outbound::Pong(payload) => payload.len(),
+            Outbound::Close(..) => 0,
+        }
+    }
+}
 
 /// A live connection as seen by the registry (fan-out, eviction).
 #[derive(Clone)]
@@ -617,11 +710,33 @@ async fn handle_channel_envelope(
             // Forwarding task: wrap every channel outbound frame in
             // the channel envelope. A channel-level close never
             // closes the physical socket.
-            let (channel_tx, mut channel_rx) = mpsc::unbounded_channel::<Outbound>();
+            let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
+            let channel_tx = channel.out;
+            let mut channel_rx = channel.rx;
+            let channel_queued = channel.queued;
+            let mut channel_overflow = channel.overflow_rx;
             let physical_out = out.clone();
             let wrap_id = channel_id.clone();
             tokio::spawn(async move {
-                while let Some(frame) = channel_rx.recv().await {
+                loop {
+                    let frame = tokio::select! {
+                        frame = channel_rx.recv() => match frame {
+                            Some(frame) => frame,
+                            None => break,
+                        },
+                        _ = channel_overflow.changed() => {
+                            if *channel_overflow.borrow() {
+                                // Channel budget passed: close only
+                                // this channel, never siblings.
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    channel_queued.fetch_sub(
+                        frame.byte_len().min(channel_queued.load(Ordering::SeqCst)),
+                        Ordering::SeqCst,
+                    );
                     let wrapped = match frame {
                         Outbound::Text(text) => {
                             let message: Value =
@@ -1629,6 +1744,32 @@ async fn dispatch_admitted(
     request_id: Option<&str>,
     body: &Value,
 ) {
+    // Forge trust gate: repo shape, positive number, and explicit
+    // host are validated before any forge CLI is spawned. The host
+    // is never caller-selected through the repo string.
+    if let Some(forge) = msg_type
+        .strip_prefix("forge.")
+        .and_then(|rest| rest.split('.').next())
+    {
+        let gate = (|| -> Result<(), String> {
+            if let Some(repo) = req_str(body, "repo") {
+                agents_core::forge::validate_forge_repo(forge, &repo)?;
+            }
+            if let Some(number) = body.get("number") {
+                if number.as_u64().map(|n| n == 0).unwrap_or(true) {
+                    return Err("forge 'number' must be a positive integer".to_string());
+                }
+            }
+            if let Some(host) = req_str(body, "host") {
+                agents_core::forge::validate_forge_host(forge, &host)?;
+            }
+            Ok(())
+        })();
+        if let Err(message) = gate {
+            err(out, request_id, "invalid_request", &message);
+            return;
+        }
+    }
     match msg_type {
         "ping" => {
             if require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

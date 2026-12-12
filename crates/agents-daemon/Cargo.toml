@@ -28,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 bcrypt.workspace = true
 agents-host.workspace = true
+agents-config.workspace = true
 agents-text.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

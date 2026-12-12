@@ -43,7 +43,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 
@@ -299,10 +299,13 @@ fn install_error(plugin_id: &str, message: String) -> PluginError {
 /// Run one `git` argv (never a shell) with terminal prompts disabled
 /// so a credential prompt cannot hang daemon startup.
 fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+    let args_owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = agents_core::subprocess::BoundedCommand::new("git", &args_owned);
+    // Clone/fetch of a large plugin repo gets the checkout budget;
+    // local status/remote calls finish far inside it.
+    cmd.timeout = std::time::Duration::from_secs(300);
+    cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let output = agents_core::subprocess::run_bounded(cmd)
         .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -786,9 +789,28 @@ impl PluginManager {
         // stderr drain: bounded log buffer, never blocks the child.
         let p = process.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                p.log(format!("stderr: {line}"));
+            let mut reader = BufReader::new(stderr);
+            loop {
+                match agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    agents_core::line_reader::MAX_LOG_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
+                        p.log(format!("stderr: {line}"));
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        p.log("stderr: [line truncated: exceeds 64 KiB]".to_string());
+                        if agents_core::line_reader::discard_until_newline(&mut reader)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
             }
         });
         // stdout JSON-RPC reader.
@@ -796,17 +818,35 @@ impl PluginManager {
         let host = self.host.clone();
         let settings = self.settings.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
+            let mut too_long = false;
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                         if line.trim().is_empty() {
                             continue;
                         }
                         handle_plugin_line(&p, host.clone(), settings.clone(), &line).await;
                     }
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        too_long = true;
+                        break;
+                    }
                     _ => break,
                 }
+            }
+            if too_long {
+                let mut inner = p.inner.lock().await;
+                if let Some(child) = inner.child.as_mut() {
+                    let _ = child.kill().await;
+                }
+                inner.last_error =
+                    Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
             }
             let mut inner = p.inner.lock().await;
             if inner.status == PluginStatus::Running {

@@ -38,6 +38,7 @@ pub mod forge_github;
 pub mod forge_gitlab;
 pub mod hosts;
 pub mod ids;
+pub mod line_reader;
 pub mod orchestrator;
 pub mod plugins;
 pub mod provider;
@@ -49,6 +50,7 @@ pub mod skills_controller;
 #[cfg(feature = "sqlite")]
 pub mod store;
 pub mod stream_coalescer;
+pub mod subprocess;
 pub mod tasks;
 pub mod timeline;
 pub mod tools;

@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
@@ -127,6 +127,84 @@ pub fn parse_sse_block(block: &str) -> Option<OpenCodeEvent> {
     Some(event)
 }
 
+/// Caps for the hand-rolled HTTP client: header block 64 KiB
+/// (settled auxiliary cap), body / SSE block the settled 100 MiB
+/// message limit. Declared lengths are checked before allocating.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = agents_core::line_reader::MAX_STDIO_LINE_BYTES;
+
+fn provider_err(message: impl Into<String>) -> AgentsError {
+    AgentsError::provider("opencode", message.into())
+}
+
+/// Reject anything that could split the request line or inject a
+/// header. `directory` comes from a workspace cwd, which may
+/// legally contain CR/LF on Unix — that cwd cannot be represented
+/// in a header, so it is an explicit error, never injection.
+fn validate_http_parts(
+    method: &str,
+    path: &str,
+    host: &str,
+    directory: Option<&str>,
+) -> Result<()> {
+    if !matches!(method, "GET" | "POST") {
+        return Err(provider_err(format!("unsupported HTTP method '{method}'")));
+    }
+    if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(provider_err("invalid HTTP path"));
+    }
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return Err(provider_err("invalid HTTP host"));
+    }
+    if let Some(dir) = directory {
+        if dir.chars().any(|c| c.is_control()) {
+            return Err(provider_err(
+                "workspace directory contains control characters and cannot be sent as a header",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn host_header(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Session ids come from the server / persisted records; encode
+/// them as one path segment so `/`, `?`, CR/LF cannot smuggle a
+/// different endpoint.
+fn session_path(session_id: &str, suffix: &str) -> String {
+    format!(
+        "/session/{}{}",
+        agents_js::js_text::encode_uri_component(session_id),
+        suffix
+    )
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+) -> Result<Option<String>> {
+    match agents_core::line_reader::read_line_bounded(reader, cap)
+        .await
+        .map_err(|e| provider_err(e.to_string()))?
+    {
+        agents_core::line_reader::BoundedLine::Line(line) => Ok(Some(line)),
+        agents_core::line_reader::BoundedLine::TooLong => {
+            Err(provider_err("HTTP line exceeds size cap"))
+        }
+        agents_core::line_reader::BoundedLine::Eof => Ok(None),
+    }
+}
+
 /// Minimal HTTP client for a localhost OpenCode server.
 #[derive(Debug, Clone)]
 pub struct OpenCodeHttp {
@@ -171,6 +249,7 @@ impl OpenCodeHttp {
         body: Option<Value>,
         wait_timeout: Option<Duration>,
     ) -> Result<(u16, Value)> {
+        validate_http_parts(method, path, &self.host, self.directory.as_deref())?;
         let work = async {
             let mut stream = self.connect().await?;
             let body_bytes = body
@@ -179,8 +258,8 @@ impl OpenCodeHttp {
                 .transpose()?
                 .unwrap_or_default();
             let mut head = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
-                self.host, self.port
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+                host_header(&self.host, self.port)
             );
             if let Some(auth) = self.auth_header() {
                 head.push_str(&format!("Authorization: {auth}\r\n"));
@@ -219,10 +298,11 @@ impl OpenCodeHttp {
     /// Open the SSE event stream. The caller reads [`OpenCodeEvent`]s
     /// from the returned reader until it ends.
     pub async fn event_stream(&self) -> Result<OpenCodeSseStream> {
+        validate_http_parts("GET", "/event", &self.host, self.directory.as_deref())?;
         let mut stream = self.connect().await?;
         let mut head = format!(
-            "GET /event HTTP/1.1\r\nHost: {}:{}\r\nAccept: text/event-stream\r\n",
-            self.host, self.port
+            "GET /event HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n",
+            host_header(&self.host, self.port)
         );
         if let Some(auth) = self.auth_header() {
             head.push_str(&format!("Authorization: {auth}\r\n"));
@@ -236,24 +316,25 @@ impl OpenCodeHttp {
             .await
             .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .await
-            .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+        let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+            .await?
+            .unwrap_or_default();
         if !status_line.contains(" 200") {
             return Err(AgentsError::provider(
                 "opencode",
                 format!("event stream rejected: {}", status_line.trim()),
             ));
         }
-        // Skip headers.
+        // Skip headers (bounded total).
+        let mut header_bytes = status_line.len();
         loop {
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+            let line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+                .await?
+                .unwrap_or_default();
+            header_bytes += line.len();
+            if header_bytes > MAX_HTTP_HEADER_BYTES {
+                return Err(provider_err("HTTP headers exceed size cap"));
+            }
             if line.trim().is_empty() {
                 break;
             }
@@ -294,38 +375,39 @@ impl OpenCodeSseStream {
     pub async fn next_event(&mut self) -> Result<Option<OpenCodeEvent>> {
         let mut block = String::new();
         loop {
-            let mut line = String::new();
-            let n = self
-                .reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
-            if n == 0 {
-                return Ok(if block.trim().is_empty() {
-                    None
-                } else {
-                    parse_sse_block(&block)
-                });
-            }
+            let line = match read_bounded_line(&mut self.reader, MAX_HTTP_BODY_BYTES).await? {
+                Some(line) => line,
+                None => {
+                    return Ok(if block.trim().is_empty() {
+                        None
+                    } else {
+                        parse_sse_block(&block)
+                    });
+                }
+            };
             if line.trim().is_empty() {
                 return Ok(parse_sse_block(&block));
             }
+            if block.len() + line.len() + 1 > MAX_HTTP_BODY_BYTES {
+                return Err(provider_err("SSE event exceeds size cap"));
+            }
             block.push_str(&line);
+            block.push('\n');
         }
     }
 }
 
 /// Read one HTTP/1.1 response: `(status, headers, body)`.
-/// Supports `Content-Length` and `chunked` bodies.
+/// Supports `Content-Length` and `chunked` bodies. Header block,
+/// declared lengths, and accumulated body are all capped before
+/// allocating (a server declaring gigabytes cannot OOM the daemon).
 async fn read_http_response(
     stream: &mut TcpStream,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+    let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+        .await?
+        .unwrap_or_default();
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -334,12 +416,15 @@ async fn read_http_response(
             AgentsError::provider("opencode", format!("bad HTTP status line: {status_line}"))
         })?;
     let mut headers = HashMap::new();
+    let mut header_bytes = status_line.len();
     loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+        let line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+            .await?
+            .unwrap_or_default();
+        header_bytes += line.len();
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(provider_err("HTTP headers exceed size cap"));
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
@@ -355,15 +440,16 @@ async fn read_http_response(
         .unwrap_or(false)
     {
         loop {
-            let mut size_line = String::new();
-            reader
-                .read_line(&mut size_line)
-                .await
-                .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+            let size_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+                .await?
+                .unwrap_or_default();
             let size = usize::from_str_radix(size_line.trim(), 16)
                 .map_err(|_| AgentsError::provider("opencode", "bad chunked size"))?;
             if size == 0 {
                 break;
+            }
+            if body.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+                return Err(provider_err("HTTP body exceeds size cap"));
             }
             let mut chunk = vec![0u8; size];
             reader
@@ -377,10 +463,13 @@ async fn read_http_response(
                 .await
                 .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
         }
-    } else if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
+    } else if let Some(raw_len) = headers.get("content-length") {
+        let len: usize = raw_len
+            .parse()
+            .map_err(|_| provider_err("bad content-length"))?;
+        if len > MAX_HTTP_BODY_BYTES {
+            return Err(provider_err("HTTP body exceeds size cap"));
+        }
         let mut buf = vec![0u8; len];
         reader
             .read_exact(&mut buf)
@@ -388,11 +477,17 @@ async fn read_http_response(
             .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
         body = buf;
     } else {
-        // No length: read until close (Connection: close responses).
-        reader
+        // No length: read until close (Connection: close responses),
+        // capped at cap+1 so overflow is detected, not buffered.
+        let mut limited =
+            tokio::io::AsyncReadExt::take(&mut reader, (MAX_HTTP_BODY_BYTES + 1) as u64);
+        limited
             .read_to_end(&mut body)
             .await
             .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+        if body.len() > MAX_HTTP_BODY_BYTES {
+            return Err(provider_err("HTTP body exceeds size cap"));
+        }
     }
     Ok((status, headers, body))
 }
@@ -507,7 +602,7 @@ impl AgentClient for OpenCodeClient {
         let (status, _value) = http
             .request(
                 "GET",
-                &format!("/session/{}", handle.session_id),
+                &session_path(&handle.session_id, ""),
                 None,
                 Some(DEFAULT_TIMEOUT),
             )
@@ -770,7 +865,7 @@ impl AgentSession for OpenCodeSession {
         }
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
-        let message_path = format!("/session/{session_id}/message");
+        let message_path = session_path(&session_id, "/message");
         let message_fut = http.request("POST", &message_path, Some(body), None);
         tokio::pin!(message_fut);
         let mut final_text = String::new();
@@ -780,7 +875,7 @@ impl AgentSession for OpenCodeSession {
                 let _ = http
                     .request(
                         "POST",
-                        &format!("/session/{session_id}/abort"),
+                        &session_path(&session_id, "/abort"),
                         None,
                         Some(DEFAULT_TIMEOUT),
                     )
@@ -893,7 +988,7 @@ impl AgentSession for OpenCodeSession {
             .http
             .request(
                 "POST",
-                &format!("/session/{}/prompt_async", self.session_id),
+                &session_path(&self.session_id, "/prompt_async"),
                 Some(json!({ "parts": [{ "type": "text", "text": prompt }] })),
                 Some(DEFAULT_TIMEOUT),
             )
@@ -985,7 +1080,7 @@ impl AgentSession for OpenCodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[test]
     fn base64_matches_known_vectors() {
@@ -994,6 +1089,45 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"opencode:secret"), "b3BlbmNvZGU6c2VjcmV0");
+    }
+
+    #[test]
+    fn http_parts_validation_and_session_encoding() {
+        assert!(validate_http_parts("GET", "/event", "127.0.0.1", Some("/tmp/ws")).is_ok());
+        assert!(
+            validate_http_parts("GET", "/event", "127.0.0.1", Some("/tmp/a\r\nInjected: x"))
+                .is_err()
+        );
+        assert!(validate_http_parts("GET", "/event HTTP/1.1\r\nX: y", "127.0.0.1", None).is_err());
+        assert!(validate_http_parts("DELETE", "/event", "127.0.0.1", None).is_err());
+        assert!(validate_http_parts("GET", "/event", "evil\r\nhost", None).is_err());
+        assert_eq!(host_header("::1", 4096), "[::1]:4096");
+        assert_eq!(
+            session_path("a/b?x\r\n", "/message"),
+            "/session/a%2Fb%3Fx%0D%0A/message"
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_declared_content_length_rejected_before_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let http = OpenCodeHttp::new("127.0.0.1", port);
+        let err = http
+            .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds size cap"), "{err}");
     }
 
     #[test]

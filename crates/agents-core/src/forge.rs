@@ -66,6 +66,64 @@ pub fn cloud_hosts_for(forge_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Validate a forge repository path from an untrusted caller.
+/// GitHub/Gitea: exactly `owner/name`. GitLab: `group[/subgroup…]/project`.
+/// Host-qualified paths (`host/owner/repo`), URLs, flag-shaped
+/// (`-…`), whitespace/control, `@`/`:` and `.`/`..` segments are
+/// refused: the host is never caller-selected through the repo
+/// string (trust gate, docs/forge-providers.md).
+pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
+    let segments: Vec<&str> = repo.split('/').collect();
+    let count_ok = match forge_id {
+        "gitlab" => segments.len() >= 2,
+        _ => segments.len() == 2,
+    };
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('-')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !count_ok || !segments.iter().all(|part| part_ok(part)) {
+        return Err(format!(
+            "invalid {forge_id} repo '{repo}': expected {}",
+            if forge_id == "gitlab" {
+                "group[/subgroup]/project"
+            } else {
+                "owner/name"
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an explicit forge host from an untrusted caller.
+/// Only the forge's known cloud hosts are accepted explicitly;
+/// a self-hosted instance is reached through the operator's CLI
+/// default login by omitting `host` (the operator configured and
+/// authenticated that host). Probing + pinning an arbitrary
+/// caller-supplied host is not wired, so it is refused explicitly
+/// rather than routed unauthenticated.
+pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
+    let normalized = normalize_host(host);
+    let cloud: &[&str] = match forge_id {
+        "github" => &["github.com"],
+        "gitlab" => &["gitlab.com"],
+        "gitea" => &["codeberg.org", "gitea.com"],
+        _ => &[],
+    };
+    if cloud.iter().any(|h| normalize_host(h) == normalized) {
+        Ok(())
+    } else {
+        Err(format!(
+            "forge host '{host}' is not a known {forge_id} cloud host; omit 'host' to use the operator-configured CLI default"
+        ))
+    }
+}
+
 /// How a forge adapter is registered. Mirrors TS `ForgeAdapterRegistration`.
 /// `create_service` builds the adapter's service object; `matches_host`
 /// answers synchronously from the manifest's cloud hosts; `probe_host` is
@@ -317,5 +375,35 @@ mod tests {
             Some("gitea")
         );
         assert_eq!(registry.probe_host("other.example.com").await, None);
+    }
+
+    #[test]
+    fn forge_repo_and_host_validation() {
+        assert!(validate_forge_repo("github", "owner/name").is_ok());
+        assert!(validate_forge_repo("gitea", "owner/name.git").is_ok());
+        assert!(validate_forge_repo("gitlab", "group/sub/project").is_ok());
+        for bad in [
+            "host.example/owner/name",
+            "https://github.com/owner/name",
+            "-owner/name",
+            "owner/-name",
+            "owner",
+            "owner/",
+            "/name",
+            "owner/../name",
+            "owner/na me",
+            "owner@host/name",
+            "owner:name/repo",
+            "",
+        ] {
+            assert!(validate_forge_repo("github", bad).is_err(), "{bad}");
+        }
+        assert!(validate_forge_repo("gitlab", "onlyone").is_err());
+        assert!(validate_forge_host("github", "github.com").is_ok());
+        assert!(validate_forge_host("github", "GitHub.com.").is_ok());
+        assert!(validate_forge_host("gitlab", "gitlab.com").is_ok());
+        assert!(validate_forge_host("gitea", "codeberg.org").is_ok());
+        assert!(validate_forge_host("github", "evil.example").is_err());
+        assert!(validate_forge_host("github", "169.254.169.254").is_err());
     }
 }
