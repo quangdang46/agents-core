@@ -95,6 +95,10 @@ pub const SECRET_ENV_KEYS: &[&str] = &[
     "AGENTS_DAEMON_PASSWORD",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "OPENCODE_SERVER_PASSWORD",
 ];
 
 /// Cap for small JSON state files (hosts, auth store, agent

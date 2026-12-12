@@ -541,14 +541,20 @@ impl AuthManager {
     /// Env password resolution: `PASEO_PASSWORD` wins over the
     /// `AGENTS_DAEMON_PASSWORD` alias (TS compatibility first).
     pub fn from_env(home: PathBuf) -> Self {
+        // Remove from the process env once read so no child
+        // process can inherit the daemon password.
         let password = std::env::var("PASEO_PASSWORD")
+            .inspect(|_| std::env::remove_var("PASEO_PASSWORD"))
             .ok()
             .filter(|p| !p.is_empty())
             .or_else(|| {
                 std::env::var("AGENTS_DAEMON_PASSWORD")
+                    .inspect(|_| std::env::remove_var("AGENTS_DAEMON_PASSWORD"))
                     .ok()
                     .filter(|p| !p.is_empty())
             });
+        std::env::remove_var("PASEO_PASSWORD");
+        std::env::remove_var("AGENTS_DAEMON_PASSWORD");
         Self::new(home, password)
     }
 

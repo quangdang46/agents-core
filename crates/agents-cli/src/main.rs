@@ -635,11 +635,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     update,
                 } => {
                     let credential = match &credential_env {
-                        Some(var) => Some(std::env::var(var).map_err(|_| {
-                            agents_core::AgentsError::Other(format!(
-                                "--credential-env {var}: variable is unset"
-                            ))
-                        })?),
+                        Some(var) => Some(
+                            std::env::var(var)
+                                .inspect(|_| std::env::remove_var(var))
+                                .map_err(|_| {
+                                    agents_core::AgentsError::Other(format!(
+                                        "--credential-env {var}: variable is unset"
+                                    ))
+                                })?,
+                        ),
                         None => None,
                     };
                     let host = registry.add(

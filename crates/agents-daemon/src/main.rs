@@ -51,7 +51,7 @@ async fn main() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
 
     let password = match &cli.password_env {
-        Some(var) => match std::env::var(var) {
+        Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {
             Ok(value) if !value.is_empty() => Some(value),
             _ => {
                 eprintln!("agents-daemon: --password-env {var}: variable is unset or empty");
