@@ -223,6 +223,22 @@ impl HostLinkManager {
         }
         match registration.target.kind.as_str() {
             "direct" => {
+                // Fail closed: the hello carries the registration
+                // credential/password verbatim, and this build has
+                // no TLS client compiled in, so plaintext ws:// to
+                // a non-loopback host would leak it on the wire.
+                // Loopback ws:// and ssh targets stay available;
+                // wss:// registrations fail at connect until TLS
+                // support lands (docs/connected-hosts.md).
+                if registration.target.url.starts_with("ws://")
+                    && registration.target.credential.is_some()
+                    && !agents_host::loopback::url_host_is_loopback(&registration.target.url)
+                {
+                    return Err(ConnectError::Fatal(format!(
+                        "host '{}' would send its credential over plaintext ws:// to a non-loopback host; use an ssh target or a loopback address",
+                        registration.source_key
+                    )));
+                }
                 let (ws, _) = tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     tokio_tungstenite::connect_async(&registration.target.url),
@@ -723,6 +739,29 @@ mod tests {
         );
         assert!(links.resolve_registration_id("unknown").is_err());
         assert!(links.resolve_registration_id("self-server").is_err());
+    }
+
+    #[tokio::test]
+    async fn plaintext_ws_credential_to_remote_host_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let view = registry
+            .add(
+                "producer",
+                "remote",
+                None,
+                HostTarget {
+                    kind: "direct".into(),
+                    url: "ws://192.0.2.10:6767".into(),
+                    credential: Some("secret".into()),
+                    auth_kind: Some("credential".into()),
+                },
+                true,
+            )
+            .unwrap();
+        let links = manager(home.path());
+        let err = links.probe(&view.registration_id).await.unwrap_err();
+        assert!(err.contains("plaintext ws://"), "unexpected error: {err}");
     }
 
     #[test]
