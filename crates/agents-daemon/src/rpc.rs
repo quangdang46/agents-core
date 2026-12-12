@@ -81,6 +81,23 @@ pub struct ConnHandle {
 
 pub type SessionRegistry = Arc<Mutex<HashMap<Uuid, ConnHandle>>>;
 
+/// One admitted virtual session (multiplexed channel) on a physical
+/// connection: isolated subscriptions and attenuated grants under the
+/// physical link principal (docs/connected-hosts.md). Replies and
+/// fan-out events for the channel are wrapped in
+/// `{type:"session",channelId,message}` envelopes by the forwarding
+/// task behind `out`; the channel is also registered in the session
+/// registry under `registry_id` so event fan-out reaches it.
+#[derive(Debug, Clone)]
+pub struct VirtualChannel {
+    pub session: Arc<Mutex<SessionState>>,
+    pub registry_id: Uuid,
+    pub out: Out,
+}
+
+/// Simultaneous virtual channels admitted on one physical link.
+pub const MAX_VIRTUAL_CHANNELS: usize = 64;
+
 /// Per-connection session state: hello identity, admission, subscriptions.
 #[derive(Debug, Default)]
 pub struct SessionState {
@@ -105,6 +122,9 @@ pub struct SessionState {
     /// current frame so a rejected/evicted client cannot keep trying
     /// on the same socket. Cleared by a successful re-admission.
     pub closed: bool,
+    /// Admitted virtual channels by channel id (physical sessions
+    /// only; a virtual session never admits sub-channels).
+    pub channels: HashMap<String, VirtualChannel>,
 }
 
 impl SessionState {
@@ -154,6 +174,7 @@ impl SessionState {
         self.authenticated = false;
         self.permissions.clear();
         self.subscriptions.clear();
+        self.channels.clear();
         self.pending_bearer = None;
     }
 }
@@ -373,6 +394,11 @@ async fn dispatch(
             handle_pairing_redeem(ctx, session, out, request_id.as_deref(), body).await
         }
         // TS session envelope: unwrap and dispatch the inner message.
+        // With a `channelId` it is a multiplexed virtual-session
+        // envelope admitted under this physical link (issue #3).
+        "session" if body.get("channelId").is_some() => {
+            handle_channel_envelope(ctx, session, out, body).await
+        }
         "session" => match body.get("message") {
             Some(inner) => match serde_json::from_value::<InboundMessage>(inner.clone()) {
                 Ok(inner_msg) => Box::pin(dispatch(ctx, session, out, &inner_msg)).await,
@@ -429,6 +455,252 @@ async fn dispatch(
             dispatch_admitted(ctx, session, out, other, request_id.as_deref(), body).await;
         }
     }
+}
+
+/// Destination-side virtual-session channel admission (issue #3,
+/// docs/connected-hosts.md). The physical session must already be
+/// admitted; a channel is admitted under its principal with grants
+/// attenuated by the envelope's `sessionPermissions` (intersection
+/// only, never widening). Each channel owns isolated subscriptions.
+/// An envelope with no `message` admits (or reports) the channel; an
+/// envelope with `close:true` releases it. Re-admitting an existing
+/// channel with different effective grants closes it — changing a
+/// parent's grants closes its channels; the next envelope re-admits
+/// with current authority. Replies and fan-out for the channel are
+/// wrapped in the same envelope shape.
+async fn handle_channel_envelope(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    body: &Value,
+) {
+    if !is_authenticated(session).await {
+        close_session(
+            session,
+            out,
+            close_code::INVALID_HELLO,
+            "channel envelope before hello",
+        )
+        .await;
+        return;
+    }
+    let Some(channel_id) = body.get("channelId").and_then(|v| v.as_str()) else {
+        err(out, None, "invalid_channel", "channelId must be a string");
+        return;
+    };
+    if channel_id.is_empty() || channel_id.len() > 256 || channel_id.chars().any(|c| c.is_control())
+    {
+        err(
+            out,
+            None,
+            "invalid_channel",
+            "channelId must be 1-256 bytes without control characters",
+        );
+        return;
+    }
+    let channel_id = channel_id.to_string();
+    if body.get("close").and_then(|v| v.as_bool()) == Some(true) {
+        let removed = session.lock().await.channels.remove(&channel_id);
+        if let Some(channel) = removed {
+            ctx.registry.lock().await.remove(&channel.registry_id);
+        }
+        send(
+            out,
+            json!({ "type": "session", "channelId": channel_id, "closed": true }),
+        );
+        return;
+    }
+    // Requested attenuation, validated like hello.sessionPermissions:
+    // invalid permission strings reject, never silently drop.
+    let requested: Option<Vec<String>> = match body.get("sessionPermissions") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let strings: Option<Vec<String>> = items
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect();
+            match strings.and_then(|list| validate_permissions(&list).ok()) {
+                Some(valid) => Some(valid),
+                None => {
+                    err(out, None, "invalid_channel", "invalid sessionPermissions");
+                    return;
+                }
+            }
+        }
+        Some(_) => {
+            err(
+                out,
+                None,
+                "invalid_channel",
+                "sessionPermissions must be an array",
+            );
+            return;
+        }
+    };
+    let channel = {
+        let mut physical = session.lock().await;
+        let effective: HashSet<String> = match &requested {
+            Some(requested) => physical
+                .permissions
+                .iter()
+                .filter(|p| requested.contains(p))
+                .cloned()
+                .collect(),
+            None => physical.permissions.clone(),
+        };
+        if let Some(existing) = physical.channels.get(&channel_id).cloned() {
+            let admitted = existing.session.lock().await.permissions.clone();
+            if requested.is_some() && admitted != effective {
+                // Grant change closes the channel; it does not
+                // silently re-scope a live virtual session.
+                physical.channels.remove(&channel_id);
+                drop(physical);
+                ctx.registry.lock().await.remove(&existing.registry_id);
+                send(
+                    out,
+                    json!({
+                        "type": "session",
+                        "channelId": channel_id,
+                        "closed": true,
+                        "reason": "grants_changed",
+                    }),
+                );
+                return;
+            }
+            existing
+        } else {
+            if physical.channels.len() >= MAX_VIRTUAL_CHANNELS {
+                err(
+                    out,
+                    None,
+                    "channel_limit",
+                    "too many virtual channels on this link",
+                );
+                return;
+            }
+            let registry_id = Uuid::new_v4();
+            let virtual_session = Arc::new(Mutex::new(SessionState {
+                client_id: physical
+                    .client_id
+                    .as_ref()
+                    .map(|id| format!("{id}#{channel_id}")),
+                client_type: physical.client_type.clone(),
+                protocol_version: physical.protocol_version,
+                conn_id: Some(registry_id),
+                authenticated: true,
+                principal_id: physical.principal_id.clone(),
+                credential_id: physical.credential_id.clone(),
+                auth_kind: physical.auth_kind.clone(),
+                permissions: effective,
+                ..Default::default()
+            }));
+            // Forwarding task: wrap every channel outbound frame in
+            // the channel envelope. A channel-level close never
+            // closes the physical socket.
+            let (channel_tx, mut channel_rx) = mpsc::unbounded_channel::<Outbound>();
+            let physical_out = out.clone();
+            let wrap_id = channel_id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = channel_rx.recv().await {
+                    let wrapped = match frame {
+                        Outbound::Text(text) => {
+                            let message: Value =
+                                serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+                            Outbound::Text(
+                                json!({
+                                    "type": "session",
+                                    "channelId": wrap_id,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Outbound::Pong(payload) => Outbound::Pong(payload),
+                        Outbound::Close(code, reason) => Outbound::Text(
+                            json!({
+                                "type": "session",
+                                "channelId": wrap_id,
+                                "closed": true,
+                                "code": code,
+                                "reason": reason,
+                            })
+                            .to_string(),
+                        ),
+                    };
+                    if physical_out.send(wrapped).is_err() {
+                        break;
+                    }
+                }
+            });
+            let channel = VirtualChannel {
+                session: virtual_session.clone(),
+                registry_id,
+                out: channel_tx.clone(),
+            };
+            physical
+                .channels
+                .insert(channel_id.clone(), channel.clone());
+            drop(physical);
+            ctx.registry.lock().await.insert(
+                registry_id,
+                ConnHandle {
+                    tx: channel_tx,
+                    session: virtual_session,
+                },
+            );
+            channel
+        }
+    };
+    let Some(inner) = body.get("message") else {
+        let mut permissions: Vec<String> = channel
+            .session
+            .lock()
+            .await
+            .permissions
+            .iter()
+            .cloned()
+            .collect();
+        permissions.sort();
+        send(
+            out,
+            json!({
+                "type": "session",
+                "channelId": channel_id,
+                "admitted": true,
+                "permissions": permissions,
+            }),
+        );
+        return;
+    };
+    let inner_msg = match serde_json::from_value::<InboundMessage>(inner.clone()) {
+        Ok(msg) => msg,
+        Err(_) => {
+            err(
+                &channel.out,
+                None,
+                "invalid_json",
+                "session.message is malformed",
+            );
+            return;
+        }
+    };
+    // A virtual session is already admitted under the physical
+    // principal: no second hello, no pairing, no sub-channels, and
+    // no second hop through host management RPCs.
+    if matches!(
+        inner_msg.msg_type.as_str(),
+        "hello" | "daemon.auth.pairing.redeem.request"
+    ) || inner.get("channelId").is_some()
+    {
+        err(
+            &channel.out,
+            inner_msg.request_id().as_deref(),
+            "invalid_channel",
+            "virtual session is already admitted; nested admission is not allowed",
+        );
+        return;
+    }
+    Box::pin(dispatch(ctx, &channel.session, &channel.out, &inner_msg)).await;
 }
 
 // ---------------------------------------------------------------------------

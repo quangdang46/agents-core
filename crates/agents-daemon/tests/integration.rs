@@ -1451,3 +1451,114 @@ for line in sys.stdin:
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn virtual_channel_admission_attenuates_and_grant_change_closes() {
+    // Destination-side multiplexing (issue #3): one physical link
+    // admits isolated virtual sessions whose grants are the physical
+    // principal's attenuated by the envelope. A read-only channel
+    // cannot write even though the physical session is the owner;
+    // changing the channel's grants closes it instead of re-scoping.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut owner, &daemon.home).await;
+    assert_eq!(info["features"]["hostMultiplexing"], true);
+    assert_eq!(info["features"]["connectedHosts"], true);
+
+    // Admit a read-only channel (envelope without a message).
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-a",
+            "sessionPermissions": ["workspace.read", "daemon.read"],
+        }))
+        .await;
+    let admitted = owner.next().await;
+    assert_eq!(admitted["channelId"], "scope-a", "frame: {admitted}");
+    assert_eq!(admitted["admitted"], true);
+    assert_eq!(
+        admitted["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+
+    // Read RPC inside the channel succeeds, reply wrapped.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-a",
+            "message": { "type": "agent.list.request", "requestId": "c1" },
+        }))
+        .await;
+    let listed = owner.next().await;
+    assert_eq!(listed["channelId"], "scope-a", "frame: {listed}");
+    assert_eq!(listed["message"]["type"], "agent.list.response");
+    assert_eq!(listed["message"]["requestId"], "c1");
+
+    // Write RPC inside the read-only channel is denied by the
+    // channel grants, not the physical owner's.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-a",
+            "message": {
+                "type": "workspace.create.request",
+                "requestId": "c2",
+                "cwd": "/tmp",
+            },
+        }))
+        .await;
+    let denied = owner.next().await;
+    assert_eq!(denied["channelId"], "scope-a", "frame: {denied}");
+    assert_eq!(denied["message"]["type"], "rpc_error");
+    assert_eq!(denied["message"]["error"]["code"], "permission_denied");
+
+    // A second channel with write grants is isolated from the first.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-b",
+            "sessionPermissions": ["workspace.read", "workspace.write"],
+            "message": { "type": "agent.list.request", "requestId": "c3" },
+        }))
+        .await;
+    let listed_b = owner.next().await;
+    assert_eq!(listed_b["channelId"], "scope-b", "frame: {listed_b}");
+    assert_eq!(listed_b["message"]["type"], "agent.list.response");
+
+    // Changing scope-a's grants closes it; the next envelope
+    // re-admits with the new authority.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-a",
+            "sessionPermissions": ["workspace.read", "workspace.write"],
+            "message": { "type": "agent.list.request", "requestId": "c4" },
+        }))
+        .await;
+    let closed = owner.next().await;
+    assert_eq!(closed["channelId"], "scope-a", "frame: {closed}");
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["reason"], "grants_changed");
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "scope-a",
+            "sessionPermissions": ["workspace.read", "workspace.write"],
+            "message": { "type": "agent.list.request", "requestId": "c5" },
+        }))
+        .await;
+    let readmitted = owner.next().await;
+    assert_eq!(readmitted["message"]["type"], "agent.list.response");
+    assert_eq!(readmitted["message"]["requestId"], "c5");
+
+    // Explicit close releases the channel.
+    owner
+        .send(json!({ "type": "session", "channelId": "scope-a", "close": true }))
+        .await;
+    let released = owner.next().await;
+    assert_eq!(released["closed"], true);
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
