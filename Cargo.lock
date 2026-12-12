@@ -85,6 +85,7 @@ dependencies = [
 name = "agents-kernel-activity"
 version = "0.1.0"
 dependencies = [
+ "agents-kernel-fs",
  "agents-kernel-js",
  "agents-kernel-store",
  "agents-kernel-tools",

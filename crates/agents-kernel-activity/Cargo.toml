@@ -11,6 +11,7 @@ name = "agents_kernel_activity"
 path = "src/lib.rs"
 
 [dependencies]
+agents-kernel-fs = { path = "../agents-kernel-fs" }
 agents-kernel-js = { path = "../agents-kernel-js" }
 agents-kernel-store = { path = "../agents-kernel-store" }
 agents-kernel-tools = { path = "../agents-kernel-tools" }

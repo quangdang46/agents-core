@@ -19,9 +19,8 @@
 //!   exactly `\s+&&\s+` separator runs. The TS `replace` only strips a
 //!   leading `cd ... && ` once, and only when the wrapper prefix matched
 //!   (see `stripShellWrapperPrefix`).
-//! - `strip_cwd_prefix` mirrors `path-utils.ts` exactly, including returning
-//!   the *original* `filePath` (not the normalized copy) when no prefix
-//!   matches.
+//! - `strip_cwd_prefix` is re-exported from the canonical
+//!   agents-kernel-fs port of `path-utils.ts`, as in TS.
 //! - `extract_todos` mirrors `TodosSchema.safeParse`: the value must be an
 //!   object with a `todos` array whose items have string `content`, a
 //!   `status` in the enum, and optional string `activeForm`. Unknown keys are
@@ -177,26 +176,10 @@ pub fn strip_shell_wrapper_prefix(command: &str) -> String {
     strip_cd_and_prefix(rest).to_string()
 }
 
-/// JS `stripCwdPrefix(filePath, cwd?)` from `@agentcore/protocol/path-utils`.
-pub fn strip_cwd_prefix(file_path: &str, cwd: Option<&str>) -> String {
-    let Some(cwd) = cwd else {
-        return file_path.to_string();
-    };
-    if cwd.is_empty() || file_path.is_empty() {
-        return file_path.to_string();
-    }
-    let normalized_cwd = cwd.replace('\\', "/");
-    let normalized_cwd = normalized_cwd.trim_end_matches('/');
-    let normalized_path = file_path.replace('\\', "/");
-    let prefix = format!("{normalized_cwd}/");
-    if let Some(stripped) = normalized_path.strip_prefix(&prefix) {
-        return stripped.to_string();
-    }
-    if normalized_path == normalized_cwd {
-        return ".".to_string();
-    }
-    file_path.to_string()
-}
+/// JS `stripCwdPrefix(filePath, cwd?)` re-exported from
+/// `@agentcore/protocol/path-utils`, exactly as the TS module
+/// re-exports it; the canonical port lives in agents-kernel-fs.
+pub use agents_kernel_fs::path_utils::strip_cwd_prefix;
 
 /// JS `extractTodos`: Zod `safeParse` of `{ todos: TodoItem[] }`; any
 /// mismatch yields an empty vec. On success unknown keys are stripped and
