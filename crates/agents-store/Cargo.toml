@@ -1,18 +1,11 @@
 [package]
 name = "agents-store"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-repository = "https://github.com/quangdang46/agents-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "SQLite timeline + message-queue store for the headless Rust core (byte-compatible with the TS paseo.db schema)"
 
-# NOTE: no [workspace] table here on purpose. This crate is built as part
-# of the root workspace (via the `agents-store` path dependency in
-# `crates/agents-core`) until the coordinator adds "crates/agents-store"
-# to the root Cargo.toml members; adding a [workspace] table would break
-# the root workspace build ("multiple workspace roots"). Standalone
-# verification is `cargo test -p agents-store` once it is a member (or
-# `cargo test -p agents-core`, which exercises it through the store module).
 [dependencies]
 agents-timeline = { path = "../agents-timeline" }
 agents-js = { path = "../agents-js" }
