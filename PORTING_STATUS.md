@@ -77,8 +77,12 @@ contract 413 preserved. Notification dispatcher landed later:
 `host.notification.send` validates title/level, dedupes by
 `dedupeKey` (60s), rate-limits per plugin (30/min), and fans a
 `plugin.notification` frame to admitted `daemon.read` sessions.
-Not yet: provider/tunnel/worktree/usage contributions, registry/Git
-install, plugin settings.
+Plugin settings storage landed later: per-plugin JSON object at
+`plugin-settings/<id>.json` (atomic, 0600, 64 KiB cap),
+`host.settings.get/set` gated by daemon.read/daemon.manage,
+operator seed from config written once, daemon
+`plugin.settings.get/set` RPCs. Not yet: provider/tunnel/
+worktree/usage contributions, registry/Git install.
 
 ## Skills controller (issue #5)
 
@@ -147,9 +151,10 @@ temp names, Windows rename retry). `project_dir_name` convergence in
 cwds, so switching changes on-disk agent directory names and needs
 its own migration unit. Forge domain split next into `crates/agents-kernel-forge`
 (`branch_slug`, `git_remote`, `forge_web`, `gitea_status`; pure
-renames, contract count identical). Converging the divergent
-duplicate git-remote/branch-slug copies in `agents-core` is a
-separate behavior-change unit. Tasks domain split next into
+renames, contract count identical). The divergent duplicate git-remote/branch-slug copies in
+`agents-core` later converged onto this crate (kernel semantics:
+50-char slugify limit, lowercase-only slug validation, explicit
+remote ports parsed). Tasks domain split next into
 `crates/agents-kernel-tasks` (`task_graph`, `background_work`,
 `workflow_machine`; pure renames, contract count identical).
 Schedule leaf split next into `crates/agents-kernel-schedule`
