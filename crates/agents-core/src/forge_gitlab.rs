@@ -1,0 +1,259 @@
+//! GitLab forge client over the `glab` CLI (read + write slice).
+//!
+//! Same shape as `forge_github`: argv-only invocations, injectable
+//! runner for tests, `glab` owns authentication. Callers must only
+//! point this at a host `glab` is already authenticated to
+//! ([`GitLabClient::probe_host`]). Writes are permission-gated by
+//! callers (daemon RPC layer).
+
+use serde::Deserialize;
+use serde_json::Value;
+use std::process::Command;
+use std::sync::Arc;
+
+/// Runs one `glab` invocation, returning stdout. Injectable for tests.
+pub type GlabRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+
+fn default_runner() -> GlabRunner {
+    Arc::new(|args: &[String]| {
+        let output = Command::new("glab").args(args).output().map_err(|e| {
+            crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("spawn glab: {e}")))
+        })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(crate::AgentsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "glab {} failed: {}",
+                    args.first().map(String::as_str).unwrap_or(""),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )))
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitLabMergeRequest {
+    pub iid: u64,
+    pub title: String,
+    pub state: String,
+    pub web_url: String,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitLabIssue {
+    pub iid: u64,
+    pub title: String,
+    pub state: String,
+    pub web_url: String,
+}
+
+pub struct GitLabClient {
+    runner: GlabRunner,
+}
+
+impl Default for GitLabClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GitLabClient {
+    pub fn new() -> Self {
+        GitLabClient {
+            runner: default_runner(),
+        }
+    }
+
+    pub fn with_runner(runner: GlabRunner) -> Self {
+        GitLabClient { runner }
+    }
+
+    fn run_json(&self, args: &[String]) -> crate::Result<Value> {
+        let stdout = (self.runner)(args)?;
+        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+    }
+
+    fn run_text(&self, args: &[String]) -> crate::Result<String> {
+        (self.runner)(args)
+    }
+
+    /// True when `glab` is authenticated to exactly this host.
+    pub fn probe_host(&self, host: &str) -> bool {
+        let args = vec![
+            "auth".into(),
+            "status".into(),
+            "--hostname".into(),
+            host.to_string(),
+        ];
+        (self.runner)(&args).is_ok()
+    }
+
+    pub fn merge_request(&self, repo: &str, iid: u64) -> crate::Result<GitLabMergeRequest> {
+        let value = self.run_json(&[
+            "mr".into(),
+            "view".into(),
+            iid.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--output".into(),
+            "json".into(),
+        ])?;
+        serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    pub fn list_merge_requests(
+        &self,
+        repo: &str,
+        state: &str,
+        limit: u32,
+    ) -> crate::Result<Vec<GitLabMergeRequest>> {
+        let mut args = vec![
+            "mr".into(),
+            "list".into(),
+            "--repo".into(),
+            repo.into(),
+            "--per-page".into(),
+            limit.to_string(),
+            "--output".into(),
+            "json".into(),
+        ];
+        match state {
+            "merged" => args.push("--merged".into()),
+            "closed" => args.push("--closed".into()),
+            "all" => args.push("--all".into()),
+            _ => {}
+        }
+        let value = self.run_json(&args)?;
+        serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    pub fn issue(&self, repo: &str, iid: u64) -> crate::Result<GitLabIssue> {
+        let value = self.run_json(&[
+            "issue".into(),
+            "view".into(),
+            iid.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--output".into(),
+            "json".into(),
+        ])?;
+        serde_json::from_value(value).map_err(crate::AgentsError::from)
+    }
+
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str) -> crate::Result<String> {
+        let out = self.run_text(&[
+            "issue".into(),
+            "create".into(),
+            "--repo".into(),
+            repo.into(),
+            "--title".into(),
+            title.into(),
+            "--description".into(),
+            body.into(),
+        ])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn close_issue(&self, repo: &str, iid: u64) -> crate::Result<()> {
+        self.run_text(&[
+            "issue".into(),
+            "close".into(),
+            iid.to_string(),
+            "--repo".into(),
+            repo.into(),
+        ])?;
+        Ok(())
+    }
+
+    pub fn merge_merge_request(
+        &self,
+        repo: &str,
+        iid: u64,
+        squash: bool,
+        delete_branch: bool,
+    ) -> crate::Result<()> {
+        let mut args = vec![
+            "mr".into(),
+            "merge".into(),
+            iid.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--yes".into(),
+        ];
+        if squash {
+            args.push("--squash".into());
+        }
+        if delete_branch {
+            args.push("--remove-source-branch".into());
+        }
+        self.run_text(&args)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn mock_client() -> (GitLabClient, Arc<Mutex<Vec<Vec<String>>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let runner: GlabRunner = Arc::new(move |args: &[String]| {
+            recorded.lock().unwrap().push(args.to_vec());
+            let joined = args.join(" ");
+            let out = if joined.starts_with("auth status") {
+                if joined.contains("gitlab.com") {
+                    "Logged in".to_string()
+                } else {
+                    return Err(crate::AgentsError::Other("not logged in".into()));
+                }
+            } else if joined.starts_with("mr view") {
+                r#"{"iid":7,"title":"feat","state":"merged","web_url":"u","source_branch":"feat","target_branch":"main"}"#.to_string()
+            } else if joined.starts_with("mr list") {
+                r#"[{"iid":7,"title":"feat","state":"opened","web_url":"u","source_branch":"feat","target_branch":"main"}]"#.to_string()
+            } else if joined.starts_with("issue view") {
+                r#"{"iid":3,"title":"bug","state":"opened","web_url":"u"}"#.to_string()
+            } else if joined.starts_with("issue create") {
+                "https://gitlab.com/o/r/-/issues/4\n".to_string()
+            } else if joined.starts_with("issue close") || joined.starts_with("mr merge") {
+                "".to_string()
+            } else {
+                return Err(crate::AgentsError::Other(format!(
+                    "unexpected glab args: {joined}"
+                )));
+            };
+            Ok(out)
+        });
+        (GitLabClient::with_runner(runner), calls)
+    }
+
+    #[test]
+    fn gitlab_read_write_argv() {
+        let (client, calls) = mock_client();
+        assert!(client.probe_host("gitlab.com"));
+        assert!(!client.probe_host("evil.example.com"));
+        assert_eq!(client.merge_request("o/r", 7).unwrap().state, "merged");
+        assert_eq!(
+            client.list_merge_requests("o/r", "all", 5).unwrap().len(),
+            1
+        );
+        assert_eq!(client.issue("o/r", 3).unwrap().title, "bug");
+        assert_eq!(
+            client.create_issue("o/r", "t; rm -rf /", "b").unwrap(),
+            "https://gitlab.com/o/r/-/issues/4"
+        );
+        client.close_issue("o/r", 3).unwrap();
+        client.merge_merge_request("o/r", 7, true, true).unwrap();
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().flatten().any(|a| a == "t; rm -rf /"));
+        assert!(calls
+            .iter()
+            .any(|args| args.contains(&"--remove-source-branch".to_string())));
+    }
+}

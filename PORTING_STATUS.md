@@ -87,7 +87,7 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **600 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **601 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
 
 ## Connected hosts, registry slice (issue #3)
@@ -114,8 +114,8 @@ Issue create/comment/close, PR comment/merge (merge|squash|rebase,
 optional branch delete), checkout argv — argv-only via `gh`, mock
 tested, no real writes in tests. Daemon RPCs `forge.github.*`:
 read workspace.read, issue writes workspace.write, merge
-daemon.manage, behind `forgeGithub` feature flag. GitLab/Gitea
-clients remain follow-ups.
+daemon.manage, behind `forgeGithub` feature flag. GitLab client landed next (glab argv, mock-tested, `forge.gitlab.*`
+RPCs); Gitea remains a follow-up.
 
 ## MCP workspace tools + list_hosts
 

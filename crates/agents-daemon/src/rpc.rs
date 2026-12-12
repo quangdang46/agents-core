@@ -1202,6 +1202,23 @@ where
     }
 }
 
+async fn gitlab_rpc<F>(out: &Out, request_id: Option<&str>, rpc_name: &str, operation: F)
+where
+    F: FnOnce(&agents_core::forge_gitlab::GitLabClient) -> agents_core::Result<Value>
+        + Send
+        + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        operation(&agents_core::forge_gitlab::GitLabClient::new())
+    })
+    .await
+    {
+        Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
+        Ok(Err(e)) => err(out, request_id, "forge_error", &e.to_string()),
+        Err(e) => err(out, request_id, "forge_error", &e.to_string()),
+    }
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -1859,6 +1876,80 @@ async fn dispatch_admitted(
                 "forge.github.pull_request.merge",
                 move |c| {
                     c.merge_pull_request(&repo, number, &method, delete_branch)?;
+                    Ok(json!({ "merged": true, "number": number }))
+                },
+            )
+            .await;
+        }
+        "forge.gitlab.merge_request.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.gitlab.merge_request requires 'repo' and 'number'",
+                );
+                return;
+            };
+            gitlab_rpc(out, request_id, "forge.gitlab.merge_request", move |c| {
+                let mr = c.merge_request(&repo, number)?;
+                Ok(json!({
+                    "number": mr.iid, "title": mr.title, "state": mr.state,
+                    "url": mr.web_url, "sourceBranch": mr.source_branch,
+                    "targetBranch": mr.target_branch,
+                }))
+            })
+            .await;
+        }
+        "forge.gitlab.issue.create.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+                return;
+            }
+            let (Some(repo), Some(title)) = (req_str(body, "repo"), req_str(body, "title")) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.gitlab.issue.create requires 'repo' and 'title'",
+                );
+                return;
+            };
+            let text = req_str(body, "body").unwrap_or_default();
+            gitlab_rpc(out, request_id, "forge.gitlab.issue.create", move |c| {
+                Ok(json!({ "url": c.create_issue(&repo, &title, &text)? }))
+            })
+            .await;
+        }
+        "forge.gitlab.merge_request.merge.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let (Some(repo), Some(number)) = (
+                req_str(body, "repo"),
+                body.get("number").and_then(|v| v.as_u64()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "forge.gitlab.merge_request.merge requires 'repo' and 'number'",
+                );
+                return;
+            };
+            let squash = req_bool(body, "squash", false);
+            let delete_branch = req_bool(body, "deleteBranch", false);
+            gitlab_rpc(
+                out,
+                request_id,
+                "forge.gitlab.merge_request.merge",
+                move |c| {
+                    c.merge_merge_request(&repo, number, squash, delete_branch)?;
                     Ok(json!({ "merged": true, "number": number }))
                 },
             )
