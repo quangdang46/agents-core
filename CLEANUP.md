@@ -259,3 +259,10 @@ Clean audit (verified with rg + cargo check on both workspaces):
   still claimed forge clients / plugin runtime / connected hosts were
   not ported (README, glossary, rpc-namespacing, architecture,
   `forge.rs` module doc).
+- Converged exact duplicates: plugin-id validation (agents-plugins
+  copy deleted), plugin permission list (single source in
+  agents-kernel-host), skills-controller config save (kernel atomic
+  write instead of fixed temp name). Removed the ninth unused
+  `serde` dep (agents-kernel-session), a duplicate
+  tokio-tungstenite dev-dependency in agents-daemon, and dead
+  .gitignore comment remnants.

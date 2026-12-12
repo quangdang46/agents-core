@@ -114,17 +114,10 @@ pub struct PluginManifest {
 }
 
 /// Daemon permission names a plugin may request (docs/permissions.md).
-pub const KNOWN_PLUGIN_PERMISSIONS: &[&str] = &[
-    "daemon.read",
-    "daemon.manage",
-    "tunnel.manage",
-    "access.manage",
-    "workspace.read",
-    "workspace.write",
-    "workspace.manage",
-    "automation.manage",
-    "hub.execute",
-];
+/// Single source of truth is the contract-tested kernel list.
+pub fn known_plugin_permissions() -> Vec<String> {
+    agents_kernel_host::session_authorization::daemon_permissions()
+}
 
 fn trimmed_non_empty(value: &Value) -> Option<String> {
     let text = value.as_str()?;
@@ -275,7 +268,7 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
             let text = part.as_str().ok_or_else(|| {
                 "plugin manifest: 'permissions' entries must be strings".to_string()
             })?;
-            if !KNOWN_PLUGIN_PERMISSIONS.contains(&text) {
+            if !agents_kernel_host::session_authorization::is_daemon_permission(text) {
                 return Err(format!("plugin manifest: unknown permission '{text}'"));
             }
             if !parsed.contains(&text.to_string()) {

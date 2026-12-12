@@ -1,4 +1,4 @@
-# Rust workspace build output and napi addons
+# Rust workspace build output
 /target/
 **/target/
 
@@ -23,8 +23,6 @@
 .idea/
 *.sublime-*
 
-# Testing
-
 # Misc
 *.pem
 
@@ -45,8 +43,5 @@ CLAUDE.local.md
 PLAN.md
 **/.claude/settings.local.json
 
-# Heap snapshots dumped by --heapsnapshot-near-heap-limit; keep them for debugging.
 
-# Project-local Serena configuration and memories.
 
-# Runtime-generated CLI client identity (core home state, not repo source)

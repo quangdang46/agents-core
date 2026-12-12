@@ -256,10 +256,10 @@ impl SkillsController {
 
     fn save_config(&self, config: &DaemonConfig) -> crate::Result<()> {
         std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
-        let text = serde_json::to_string_pretty(config)?;
-        let tmp = self.home.join("config.json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| io("write config", e))?;
-        std::fs::rename(&tmp, self.home.join("config.json")).map_err(|e| io("rename config", e))
+        // Kernel atomic write (pid+counter temp name, Windows rename
+        // retry) instead of a fixed config.json.tmp that collides
+        // under concurrent writes.
+        crate::registry::write_json_atomic(&self.home.join("config.json"), config)
     }
 
     pub fn selection(&self) -> crate::Result<SkillSelection> {

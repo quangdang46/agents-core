@@ -705,9 +705,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         })?;
                     // Local operator is owner-equivalent.
                     let caller: std::collections::HashSet<String> =
-                        agents_core::plugins::KNOWN_PLUGIN_PERMISSIONS
-                            .iter()
-                            .map(|s| s.to_string())
+                        agents_core::plugins::known_plugin_permissions()
+                            .into_iter()
                             .collect();
                     match manager
                         .call_tool(&plugin_id, &tool, arguments, &caller)
