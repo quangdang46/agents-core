@@ -1744,6 +1744,32 @@ async fn dispatch_admitted(
     request_id: Option<&str>,
     body: &Value,
 ) {
+    // Forge trust gate: repo shape, positive number, and explicit
+    // host are validated before any forge CLI is spawned. The host
+    // is never caller-selected through the repo string.
+    if let Some(forge) = msg_type
+        .strip_prefix("forge.")
+        .and_then(|rest| rest.split('.').next())
+    {
+        let gate = (|| -> Result<(), String> {
+            if let Some(repo) = req_str(body, "repo") {
+                agents_core::forge::validate_forge_repo(forge, &repo)?;
+            }
+            if let Some(number) = body.get("number") {
+                if number.as_u64().map(|n| n == 0).unwrap_or(true) {
+                    return Err("forge 'number' must be a positive integer".to_string());
+                }
+            }
+            if let Some(host) = req_str(body, "host") {
+                agents_core::forge::validate_forge_host(forge, &host)?;
+            }
+            Ok(())
+        })();
+        if let Err(message) = gate {
+            err(out, request_id, "invalid_request", &message);
+            return;
+        }
+    }
     match msg_type {
         "ping" => {
             if require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
