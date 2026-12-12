@@ -9,6 +9,7 @@ members = [
     "crates/agents-mcp",
     "crates/agents-plugins",
     "crates/agents-kernel-store",
+    "crates/agents-kernel-host",
     "crates/paseo-core-protocol",
 ]
 
@@ -21,6 +22,7 @@ repository = "https://github.com/quangdang46/agents-core"
 [workspace.dependencies]
 agents-plugins = { path = "crates/agents-plugins" }
 agents-kernel-store = { path = "crates/agents-kernel-store" }
+agents-kernel-host = { path = "crates/agents-kernel-host" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }
