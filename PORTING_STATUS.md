@@ -87,7 +87,7 @@ import_legacy_selection` (daemon.manage) behind
 `server_info.features.skills`. Bundled skill content is
 operator-supplied (`AGENTS_SKILLS_SOURCE` or
 `<core-home>/skills-source`); old Paseo skill texts not re-shipped.
-Tests: **598 passed, 0 failed, 2 ignored**; kernel contract 413
+Tests: **600 passed, 0 failed, 2 ignored**; kernel contract 413
 preserved.
 
 ## Connected hosts, registry slice (issue #3)
@@ -125,6 +125,14 @@ output, 120s timeout) implemented in the MCP executor; `list_hosts`
 added to the catalog and executor (self serverId + registry views).
 Browser-tab tools remain explicit UI-consumer errors. `serverId`
 routing in MCP waits on moving the link manager below the daemon.
+
+## ACP resume + restart recovery
+
+ACP `resume_session` now sends `session/load` with the persisted
+session id (error propagates; orchestrator falls back to a fresh
+session). Restart recovery resends the resume prompt to agents left
+`running` by a crash (`agents.resumeOnStartup` default true,
+`agents.resumePrompt` overrides; archived/background excluded).
 
 ## Remaining toward the GOAL
 

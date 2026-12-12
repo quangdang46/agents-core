@@ -174,17 +174,11 @@ impl AcpClient {
     }
 }
 
-#[async_trait]
-impl AgentClient for AcpClient {
-    fn provider(&self) -> &str {
-        self.spec.id
-    }
-
-    fn capabilities(&self) -> &AgentCapabilityFlags {
-        &self.capabilities
-    }
-
-    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+impl AcpClient {
+    async fn spawn_initialized(
+        &self,
+        config: &AgentSessionConfig,
+    ) -> Result<(Arc<AcpTransport>, mpsc::UnboundedReceiver<AcpIncoming>)> {
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "ACP agent binary '{}' not found on PATH",
@@ -203,6 +197,35 @@ impl AgentClient for AcpClient {
                 }),
             )
             .await?;
+        Ok((transport, incoming))
+    }
+
+    /// Test constructor with an explicit binary path.
+    pub fn with_binary(spec: AcpSpec, binary_path: PathBuf) -> Self {
+        AcpClient {
+            spec,
+            capabilities: AgentCapabilityFlags {
+                supports_session_persistence: true,
+                supports_dynamic_modes: false,
+                ..Default::default()
+            },
+            binary_path: Some(binary_path),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentClient for AcpClient {
+    fn provider(&self) -> &str {
+        self.spec.id
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        &self.capabilities
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        let (transport, incoming) = self.spawn_initialized(config).await?;
         let new_session = transport
             .request(
                 "session/new",
@@ -234,12 +257,42 @@ impl AgentClient for AcpClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        let session = self.create_session(overrides).await?;
-        // ACP `session/load` replays a previous session into the new one.
-        // The session object exposes it via `load_previous` below; v1 keeps
-        // the fresh session and records the handle for the next turn.
-        let _ = handle;
-        Ok(session)
+        // ACP `session/load` replays the previous session. On failure
+        // the error propagates; the orchestrator falls back to a fresh
+        // session (ensure_session), so a stale handle never wedges an
+        // agent.
+        let session_id = handle
+            .native_handle
+            .clone()
+            .unwrap_or_else(|| handle.session_id.clone());
+        if session_id.is_empty() {
+            return Err(AgentsError::provider(
+                self.spec.id,
+                "ACP resume handle has no session id",
+            ));
+        }
+        let (transport, incoming) = self.spawn_initialized(overrides).await?;
+        transport
+            .request(
+                "session/load",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": overrides.cwd,
+                    "mcpServers": [],
+                }),
+            )
+            .await?;
+        Ok(Arc::new(AcpSession {
+            provider: self.spec.id.to_string(),
+            session_id,
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            pending_permissions: Mutex::new(Vec::new()),
+            server_requests: Mutex::new(HashMap::new()),
+            turn_counter: AtomicU64::new(0),
+        }))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -762,6 +815,61 @@ done
             }
         }
         assert!(saw_text && saw_tool_call && saw_completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_resume_uses_session_load() {
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      ;;
+    *'"method":"session/load"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      case "$line" in
+        *'"sessionId":"acp-sess-9"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+          ;;
+        *)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"unknown session\"}}"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: "mock-acp",
+            label: "Mock ACP",
+            binary: "mock-acp",
+            args: vec![],
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let handle = PersistenceHandle {
+            provider: "mock-acp".into(),
+            session_id: "acp-sess-9".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let session = client.resume_session(&handle, &config).await.unwrap();
+        assert_eq!(session.id(), Some("acp-sess-9"));
+        let bad = PersistenceHandle {
+            session_id: "nope".into(),
+            ..handle
+        };
+        assert!(client.resume_session(&bad, &config).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -387,3 +387,68 @@ async fn jsonl_home_migrates_then_writes_to_sqlite() {
     assert_eq!(head.seq, 5);
     assert_eq!(head.size, 4);
 }
+
+#[tokio::test]
+async fn restart_recovery_resends_resume_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let agent_id;
+    {
+        let core = AgentsCore::new(CoreConfig::new(home.clone()));
+        core.register_provider(Arc::new(MockClient::new())).await;
+        core.start().await.unwrap();
+        let agent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: "/tmp/work".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        agent_id = agent.id.clone();
+        core.run_agent(&agent.id, "first turn").await.unwrap();
+        core.stop().await.unwrap();
+    }
+    // Simulate a crash mid-turn: record left in `running`.
+    fn find_record(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_record(&path, id) {
+                    return Some(found);
+                }
+            } else if path
+                .file_name()
+                .map(|n| n.to_string_lossy() == format!("{id}.json"))
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let record_path = find_record(&home.join("agents"), &agent_id).expect("agent record");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    record["lastStatus"] = serde_json::json!("running");
+    std::fs::write(&record_path, record.to_string()).unwrap();
+
+    let core = AgentsCore::new(CoreConfig::new(home.clone()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.unwrap();
+    // Recovery runs async; poll for the resume turn to settle.
+    let mut resumed = false;
+    for _ in 0..100 {
+        let rows = core.fetch_timeline(&agent_id, 0, 200).await;
+        if rows.iter().any(|r| {
+            matches!(&r.kind, agents_core::TimelineKind::UserMessage { text, .. } if text.contains("daemon restarted"))
+        }) {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(resumed, "resume prompt was not resent after restart");
+    core.stop().await.unwrap();
+}
