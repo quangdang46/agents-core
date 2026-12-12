@@ -9,7 +9,9 @@
 > `forge.github.pull_request.checkout` /
 > `forge.gitlab.merge_request.checkout` /
 > `forge.gitea.pull_request.checkout`, `daemon.manage`).
-> Facts/polling depth is the remaining follow-up;
+> GitHub change-request facts landed as the open `forgeSpecific`
+> envelope (`forge.github.pull_request.facts`, normalized checks
+> with trait constants); polling depth is the remaining follow-up;
 > this document is the contract for that work.
 
 The forge layer is a registry/manifest system. A forge is a runtime
