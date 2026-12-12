@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Thin headless CLI for agents-core: run / ls / logs / stop / create / wait / archive / provider ls"
+description = "Thin headless CLI for agents-core: run/create/ls/logs/wait/stop/archive/delete/inspect/status, daemon, provider, workspace, schedule, host, plugin"
 
 [[bin]]
 name = "agents"

@@ -8,14 +8,21 @@ WebSocket or to the MCP server over stdio.
 ```bash
 docker build -t agents-core .
 docker run -d --name agents-core \
-  -p 6767:6767 \
+  -p 127.0.0.1:6767:6767 \
   -v agents-core-data:/data \
-  -e PASEO_PASSWORD='change-me' \
+  --env-file agents-core.env \
   agents-core
 ```
 
-State lives in the `/data` volume (`AGENTS_CORE_HOME=/data`):
-`paseo.db`, agent records, and `daemon-auth.json`. Back up the volume,
+Put the password in `agents-core.env` as a `PASEO_PASSWORD` entry
+(keep it out of shell history and process listings). The port
+publish above binds host loopback only: direct WebSocket is
+plaintext, so reaching the daemon from another machine needs a
+tunnel or TLS-terminating proxy, not a wider publish.
+
+State lives in the `/data` volume (`AGENTS_CORE_HOME=/data`), including
+`paseo.db`, agent records, `daemon-auth.json`, `config.json`,
+`local-credential`, `projects/`, and `schedules/`. Back up the volume,
 not the container.
 
 Auth is required. The daemon binds `0.0.0.0:6767` in the image and

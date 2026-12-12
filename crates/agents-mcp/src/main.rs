@@ -10,19 +10,25 @@
 use agents_core::{AgentsCore, CoreConfig};
 use agents_mcp::core_mcp_server;
 use agents_providers::builtin_registry;
+use clap::Parser;
 use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "agents-mcp",
+    version,
+    about = "MCP server over stdio for agents-core"
+)]
+struct Cli {
+    /// Home directory for agent records, timelines, workspaces.
+    #[arg(long)]
+    home: Option<PathBuf>,
+}
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let mut home = CoreConfig::default_home();
-    while let Some(arg) = args.next() {
-        if arg == "--home" {
-            if let Some(value) = args.next() {
-                home = PathBuf::from(value);
-            }
-        }
-    }
+    let cli = Cli::parse();
+    let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
     let registry = builtin_registry();
     for id in registry.providers() {

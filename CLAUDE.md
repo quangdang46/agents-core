@@ -2,7 +2,7 @@
 
 agents-core is a headless Rust core for monitoring and controlling local AI coding agents. There is no UI in this repo — any UI is a consumer of this core, never part of it.
 
-**Supported agents:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Antigravity, and Muse Code.
+**Wired providers today:** mock, Claude Code / Codex / OpenCode one-shot, ACP (Copilot, Antigravity, Cursor, Kimi, Kiro, Trae). Pi/Muse are catalog-only; interactive Codex AppServer / OpenCode server / Pi RPC / Muse MSP clients are library-only pending authenticated proof (issue #1).
 
 ## Repository map
 
@@ -112,7 +112,7 @@ cargo clean            # Clean target/ regularly; never commit target/ (check `g
 ./target/debug/agents-mcp             # MCP server on stdio
 ```
 
-State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default (issue #8): same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env, bcrypt at rest). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
+State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default (issue #8): same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
 
 See [PORTING.md](PORTING.md) for the module map and [docs/development.md](docs/development.md) for setup and debugging.
 
@@ -143,7 +143,8 @@ talk to this core over the WebSocket daemon or MCP server.
 
 ## Debugging
 
-The daemon logs to stderr. Agent timelines live in the core home
-(`~/.agents-core` by default): `agents/<id>.json` for records,
-`timeline/<id>.jsonl` (legacy) or `paseo.db` (SQLite) for timelines.
+The daemon logs to stderr. Agent state lives in the core home
+(`~/.agents-core` by default): records at
+`agents/<sanitized-cwd>/<id>.json`, timelines in `paseo.db` (SQLite;
+`timeline/<id>.jsonl` is legacy/fallback only).
 `./target/debug/agents logs <agent-id>` prints one agent's timeline.

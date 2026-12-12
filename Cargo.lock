@@ -234,6 +234,7 @@ dependencies = [
  "agents-host-link",
  "agents-providers",
  "async-trait",
+ "clap",
  "futures-util",
  "serde_json",
  "tempfile",

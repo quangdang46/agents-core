@@ -12,7 +12,11 @@ use std::path::PathBuf;
 use tokio::sync::oneshot;
 
 #[derive(Parser, Debug)]
-#[command(name = "agents-daemon", about = "WebSocket daemon for agents-core")]
+#[command(
+    name = "agents-daemon",
+    version,
+    about = "WebSocket daemon for agents-core"
+)]
 struct Cli {
     /// Interface to listen on.
     #[arg(long, default_value = "127.0.0.1")]
