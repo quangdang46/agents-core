@@ -369,7 +369,7 @@ coercion now delegates to `agents-config`, JS trim
 semantics; forge `normalize_host` delegates to
 `agents-forge`; the four hand-rolled mode-0600 atomic
 writes — host registry, daemon auth, finish subscriptions,
-plugin settings — now delegate to the kernel-fs private
+plugin settings — now delegate to the agents-fs private
 atomic write, temp created owner-only and synced before
 rename). The three `encodeURIComponent` copies converged onto
 `agents-js::js_text::encode_uri_component`; the host-target
@@ -378,8 +378,8 @@ descriptions for server ids containing `*` now match JS. The
 thirteen JS-whitespace copies converged onto `agents-js`
 too; four had used Rust `char::is_whitespace`, which trims U+0085
 NEL where JS does not. `strip_cwd_prefix` converged onto
-kernel-fs and the timeline-turn trigger/continues helpers onto
-the canonical kernel-store port (present-null `turnId` pinned in
+agents-fs and the timeline-turn trigger/continues helpers onto
+the canonical agents-timeline port (present-null `turnId` pinned in
 contract tests). Dead duplicate helpers with no caller outside their own
 tests (`DaemonPermission`, `UnattendedPermissionPolicy`,
 `classify_mode_privilege`, `TaskGraph`, the timeline coalescer
@@ -461,12 +461,12 @@ only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
 remain open.
 
 Landed since PR #100: JS number-to-string converged onto
-kernel-js (exponent formatting matched ECMAScript); typed service
+agents-js (exponent formatting matched ECMAScript); typed service
 principals (`device|service`, opaque external subject,
 self-management guard) for the hub authority model; file
 observation git-ignore exclusion pruning, external-gitdir
 watching for linked worktrees/submodules, and debounce max-wait;
-percent-decode converged onto kernel-js (ssh form copy had left
+percent-decode converged onto agents-js (ssh form copy had left
 `%XX` undecoded without a `+`); plugin manifest trim uses JS
 semantics; docs mark the unimplemented metadata/provider-switch/
 timeline-subscription/rewind RPCs as gaps. Security: the
@@ -480,9 +480,9 @@ always claimed: Host allowlist (typed `daemon.hostnames`, alias
 (`daemon.cors.allowedOrigins`, `PASEO_CORS_ORIGINS`) at the
 WebSocket upgrade, closing the foreign-browser owner-session
 hole in `--unsafe-disable-auth` mode; one resolved-address
-loopback predicate in kernel-host; dot-segment resolution and
-timeline `now_iso` converged onto kernel-js; `source_row` moved
-from kernel-media to kernel-store with `TimelineEntry` unified;
+loopback predicate in agents-host; dot-segment resolution and
+timeline `now_iso` converged onto agents-js; `source_row` moved
+from agents-media to agents-timeline with `TimelineEntry` unified;
 file observer setup re-read, drop-joins-watcher, and
 polling-to-native retry after `git init`. Expected after that
 batch merges: **671 passed, 0 failed, 2 ignored**.
@@ -555,6 +555,40 @@ Still deferred: explicit self-hosted forge host probe+pin (needs
 real `gh`/`glab`/`tea` verification), macOS/Windows native file
 inventory, git-dir canary, health metrics, setup-timeout ladder,
 250k inventory cap, plugin clone disk cap. Owner decisions
+pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
+link for templates, protocol fmt exclusion permanence, dead
+public wrappers in agents-core.
+
+## Crate rename + metadata/autoArchive/git-limits batch
+
+Verified at `7487bd5` (PR #133): `cargo test --workspace`
+**694 passed, 0 failed, 2 ignored**, measured directly; remote
+only `main`, 36 crates, no `target/` on disk. Issues #1, #3, #4
+remain open.
+
+The owner dropped `-kernel` from crate names: the 27 domain
+crates are `agents-<domain>`, with collisions resolved as
+`agents-cli-format`, `agents-timeline`, `agents-plugin-contract`,
+`agents-provider-model`, and `agents-agent-model`. One mechanical
+rename PR; tests identical.
+
+This batch: `agent.metadata.update.request` and
+`workspace.metadata.update.request` (replace-whole-object, 64 KiB
+cap, feature `metadataUpdate`, labels+metadata exposed on agent
+JSON); `autoArchive` on agent create (archive after the first
+terminal turn, isolated workspace cascades when unreferenced);
+git process limits enforced in the shared bounded runner
+(rate/concurrency, high/normal/background lanes, env over
+persisted `daemon.git`); docs post-rename truth (domain list,
+dead timeline paths, unimplemented config fields marked).
+Expected after this batch merges: **696 passed, 0 failed,
+2 ignored**.
+
+Still deferred: explicit self-hosted forge host probe+pin,
+macOS/Windows native file inventory, git-dir canary, health
+metrics, setup-timeout ladder, 250k inventory cap, plugin clone
+disk cap, workspace/agent idempotency receipts, timeline
+freshness check, provider-switch executor. Owner decisions
 pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
 link for templates, protocol fmt exclusion permanence, dead
 public wrappers in agents-core.
