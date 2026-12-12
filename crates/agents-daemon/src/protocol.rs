@@ -124,6 +124,9 @@ pub struct ServerFeatures {
     /// Any-language process plugins (`plugin.*` RPCs) are available.
     #[serde(default)]
     pub plugin_runtime: bool,
+    /// Skills controller RPCs (`agent.skills.*`) are available.
+    #[serde(default)]
+    pub skills: bool,
 }
 
 impl Default for ServerFeatures {
@@ -137,6 +140,7 @@ impl Default for ServerFeatures {
             daemon_pairing: true,
             daemon_credentials: true,
             plugin_runtime: true,
+            skills: true,
         }
     }
 }

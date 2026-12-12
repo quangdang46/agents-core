@@ -58,7 +58,7 @@ gate below).
 | `schedule.rs` | schedules (`server/schedule/`, `docs/data-model.md` §3), cron parse/validate/next-run, `everyMs` → cron | ported |
 | `orchestrator.rs` | `PaseoCore` facade (`packages/core/src/index.ts`) + `AgentManager` semantics: create/run/stop/resume/archive/detach/delete, queue dispatch, finish-notify parent, restart-recovery repair, rewind (timeline retire) | ported |
 | `store.rs` | SQLite opening + JSONL migration wiring (see `agents-store`) + the orchestrator's SQLite write path (issue #7) | ported (phase 2; write path swapped in issue #7) |
-| `skills.rs` | skill selection + managed-files manifest (`server/orchestration-skills/`) | ported (selection + manifest + sync engine ported (issue #14)) |
+| `skills.rs` + `skills_controller.rs` | skill selection, managed-files manifest, sync engine, operations, single-writer controller + filesystem transaction (`server/orchestration-skills/`) | ported (issue #5) |
 | `plugins.rs` | plugin manifest validation + legacy boundary types (`server/plugins/`) | ported; runtime is `crates/agents-plugins` (issue #2, decision B) |
 | `forge.rs` | forge registry, forge-id parsing, host normalization (`services/`) | ported (registry; clients are a follow-up) |
 
@@ -228,7 +228,7 @@ port, `CHANGELOG.zh-CN.md` as history.
 | Relay / connected hosts / hub / tunnels | Optional transports, gated (issue #2). `deploy-relay.yml` and `docker.yml` were deleted with the TS tree; relay deploy is a follow-up, not a silent drop; the Rust Docker image landed in issue #16 (Dockerfile + CI build, auth fail-closed) |
 | Forge clients (GitHub/GitLab/Gitea) | `github-service.ts` alone is 4,647 lines shelling out to `gh`; same shape for the others. Registry (`forge.rs`) + GitHub read-only slice (`forge_github.rs`, issue #18) ported; remaining clients/writes are follow-ups |
 | Plugin contributions | Runtime landed (issue #2, decision B: any-language stdio JSON-RPC, `crates/agents-plugins`). Provider/tunnel/worktree/usage contributions, registry/Git install, settings storage, notification dispatcher remain follow-ups on that protocol |
-| Skills sync transaction/controller | sync engine (#14) + operations/paths (#22) ported; controller/transaction + daemon wiring is the next unit |
+| Bundled skills content | Controller/transaction + daemon wiring landed (issue #5). Bundled skill content is operator-supplied via `AGENTS_SKILLS_SOURCE` or `<core-home>/skills-source`; the old Paseo skill texts were not re-shipped (stale product/plugin API references) |
 | Interactive provider gaps | Codex background terminals / subagent tracking / history import / rewind; OpenCode permission replies / `session/compact` / server sharing; Pi resume (transcript import); Muse approvals / usage / subagents; Antigravity quirk (agy 1.5.13–1.5.19 frames executor failure as assistant text) is documented, not normalized. New interactive clients are deliberately NOT in `builtin_registry` until proven against the real CLIs |
 | Terminal engine / PTY worker | NOT ported, by verdict: it exists to give the UI interactive shells; agents run over pipes, never a PTY; optional even in the TS daemon |
 

@@ -41,6 +41,7 @@ pub mod registry;
 pub mod schedule;
 pub mod session;
 pub mod skills;
+pub mod skills_controller;
 #[cfg(feature = "sqlite")]
 pub mod store;
 pub mod tasks;
@@ -51,7 +52,7 @@ pub mod workspace;
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
-pub use config::{CoreConfig, DaemonConfig, PluginSourceConfig, ProviderOverride};
+pub use config::{CoreConfig, DaemonConfig, PluginSourceConfig, ProviderOverride, SkillsSettings};
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
@@ -66,5 +67,6 @@ pub use provider::{
 };
 pub use schedule::{Schedule, ScheduleCadence, ScheduleStatus, ScheduleTarget};
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
+pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};

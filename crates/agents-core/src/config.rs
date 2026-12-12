@@ -222,9 +222,23 @@ impl Default for GitLimits {
     }
 }
 
+/// `agents.skills` settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Stored as raw JSON and coerced on read (`coerce_skill_selection`)
+    /// so legacy/malformed shapes never break config loading.
+    pub selection: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentsSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<SkillsSettings>,
     #[serde(default)]
     pub providers: HashMap<String, ProviderOverride>,
     /// `true` (default): resume running agents on startup.

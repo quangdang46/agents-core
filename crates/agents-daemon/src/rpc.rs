@@ -165,6 +165,7 @@ pub struct RpcContext {
     pub auth_required: bool,
     pub registry: SessionRegistry,
     pub plugins: Arc<agents_plugins::PluginManager>,
+    pub skills: Arc<agents_core::SkillsController>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -1155,6 +1156,32 @@ async fn handle_password_set(
 // Admitted-session RPCs
 // ---------------------------------------------------------------------------
 
+async fn skills_rpc<F>(
+    ctx: &RpcContext,
+    out: &Out,
+    request_id: Option<&str>,
+    rpc_name: &str,
+    operation: F,
+) where
+    F: FnOnce(&agents_core::SkillsController) -> agents_core::Result<agents_core::SkillsSnapshot>
+        + Send
+        + 'static,
+{
+    let skills = ctx.skills.clone();
+    match tokio::task::spawn_blocking(move || operation(&skills)).await {
+        Ok(Ok(snapshot)) => send(
+            out,
+            rpc_response(
+                rpc_name,
+                request_id,
+                serde_json::to_value(snapshot).unwrap_or_default(),
+            ),
+        ),
+        Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
+        Err(e) => err(out, request_id, "skills_error", &e.to_string()),
+    }
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -1493,6 +1520,72 @@ async fn dispatch_admitted(
                     json!({ "agentId": agent_id, "subscribed": false }),
                 ),
             );
+        }
+        "agent.skills.get_status.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            skills_rpc(ctx, out, request_id, "agent.skills.get_status", |c| {
+                c.status()
+            })
+            .await;
+        }
+        "agent.skills.reconcile.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let confirm = req_bool(body, "confirm", false);
+            skills_rpc(ctx, out, request_id, "agent.skills.reconcile", move |c| {
+                c.reconcile(confirm)
+            })
+            .await;
+        }
+        "agent.skills.uninstall.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            skills_rpc(ctx, out, request_id, "agent.skills.uninstall", |c| {
+                c.uninstall()
+            })
+            .await;
+        }
+        "agent.skills.save_selection.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let selection = agents_core::skills::coerce_skill_selection(
+                body.get("selection").unwrap_or(&Value::Null),
+            );
+            let confirm = req_bool(body, "confirm", false);
+            skills_rpc(
+                ctx,
+                out,
+                request_id,
+                "agent.skills.save_selection",
+                move |c| c.save_selection(selection, confirm),
+            )
+            .await;
+        }
+        "agent.skills.import_legacy_selection.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let skills = ctx.skills.clone();
+            match tokio::task::spawn_blocking(move || skills.import_legacy_selection()).await {
+                Ok(Ok(imported)) => {
+                    skills_rpc(
+                        ctx,
+                        out,
+                        request_id,
+                        "agent.skills.import_legacy_selection",
+                        |c| c.status(),
+                    )
+                    .await;
+                    let _ = imported;
+                }
+                Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
+                Err(e) => err(out, request_id, "skills_error", &e.to_string()),
+            }
         }
         "plugin.list.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

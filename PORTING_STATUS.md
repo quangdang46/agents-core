@@ -73,10 +73,27 @@ contract 413 preserved. Not yet: provider/tunnel/worktree/usage
 contributions, registry/Git install, plugin settings, notification
 dispatcher.
 
+## Skills controller (issue #5)
+
+Single-writer `SkillsController` with filesystem transaction
+(capturing → converging, crash recovery with byte-for-byte rollback,
+foreign transaction dirs untouched), selection persisted at
+`agents.skills.selection` (raw JSON, coerced on read; legacy
+top-level `skills.selection` importable), confirmation required for
+removals, selection retained on uninstall, startup auto-update
+(adds/updates only). Daemon RPCs `agent.skills.get_status`
+(daemon.read) and `reconcile/uninstall/save_selection/
+import_legacy_selection` (daemon.manage) behind
+`server_info.features.skills`. Bundled skill content is
+operator-supplied (`AGENTS_SKILLS_SOURCE` or
+`<core-home>/skills-source`); old Paseo skill texts not re-shipped.
+Tests: **591 passed, 0 failed, 2 ignored**; kernel contract 413
+preserved.
+
 ## Remaining toward the GOAL
 
-Full clean Rust headless core. Skills controller (#5) next, then
-connected hosts/relay (#3) one transport at a time, kernel split
+Full clean Rust headless core. Connected hosts/relay (#3) next, then
+kernel split
 (#4) one domain at a time, forge beyond GitHub read-only one client
 at a time, MCP/ACP/recovery gaps one at a time. Interactive
 providers (#1) are not registry defaults until proven against
