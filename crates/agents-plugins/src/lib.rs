@@ -635,6 +635,10 @@ pub struct PluginManager {
     settings: Option<PluginSettingsStore>,
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
+    /// Deadline for writing one line to plugin stdin; a plugin
+    /// that stops reading must not wedge every caller behind the
+    /// stdin lock.
+    pub write_timeout: Duration,
     pub auto_restart: bool,
     next_exposure: AtomicU64,
 }
@@ -649,6 +653,7 @@ impl PluginManager {
             settings,
             initialize_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(10),
             auto_restart: true,
             next_exposure: AtomicU64::new(1),
         }
@@ -1019,7 +1024,7 @@ impl PluginManager {
             "jsonrpc": "2.0", "id": id, "method": method, "params": params
         }))
         .unwrap();
-        if let Err(e) = write_line(process, &line).await {
+        if let Err(e) = write_line(process, &line, self.write_timeout).await {
             process.inner.lock().await.pending.remove(&id);
             return Err(e);
         }
@@ -1899,7 +1904,7 @@ fn resolve_program(directory: &Path, program: &str) -> PathBuf {
     }
 }
 
-async fn write_line(process: &Arc<PluginProcess>, line: &str) -> Result<()> {
+async fn write_line(process: &Arc<PluginProcess>, line: &str, timeout: Duration) -> Result<()> {
     let mut inner = process.inner.lock().await;
     let stdin = inner
         .stdin
@@ -1908,25 +1913,28 @@ async fn write_line(process: &Arc<PluginProcess>, line: &str) -> Result<()> {
             plugin: process.id.clone(),
             message: "stdin closed".to_string(),
         })?;
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .and_then(|_| {
-            // write_all is async; newline handled by second call below
-            Ok(())
-        })
-        .map_err(|e| PluginError::Io {
+    // One buffer, one deadline: the inner lock is held across the
+    // write (frame atomicity), so an unbounded write to a plugin
+    // that stopped reading stdin would wedge status/shutdown and
+    // every other caller behind it.
+    let mut frame = Vec::with_capacity(line.len() + 1);
+    frame.extend_from_slice(line.as_bytes());
+    frame.push(b'\n');
+    let write = async {
+        stdin.write_all(&frame).await?;
+        stdin.flush().await
+    };
+    match tokio::time::timeout(timeout, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(PluginError::Io {
             plugin: process.id.clone(),
             message: e.to_string(),
-        })?;
-    stdin.write_all(b"\n").await.map_err(|e| PluginError::Io {
-        plugin: process.id.clone(),
-        message: e.to_string(),
-    })?;
-    stdin.flush().await.map_err(|e| PluginError::Io {
-        plugin: process.id.clone(),
-        message: e.to_string(),
-    })
+        }),
+        Err(_) => Err(PluginError::Timeout {
+            plugin: process.id.clone(),
+            millis: timeout.as_millis() as u64,
+        }),
+    }
 }
 
 async fn handle_plugin_line(
@@ -1999,7 +2007,7 @@ async fn handle_plugin_line(
                 },
             },
         };
-        let _ = write_line(process, &response.to_string()).await;
+        let _ = write_line(process, &response.to_string(), Duration::from_secs(10)).await;
         return;
     }
     // Response to a host request.
@@ -2052,6 +2060,8 @@ for line in sys.stdin:
         if mode == "worktree":
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
+        if mode == "deaf":
+            time.sleep(8)
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
         if mode == "crash":
@@ -2490,6 +2500,34 @@ for line in sys.stdin:
         let info = manager.restart("test-plugin").await.unwrap();
         assert_eq!(info.status, PluginStatus::Running);
         assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn write_to_deaf_plugin_times_out() {
+        let dir = write_plugin("deaf", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.write_timeout = Duration::from_millis(300);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // Far larger than the pipe buffer: the plugin never reads,
+        // so the write itself must hit the deadline instead of
+        // wedging behind the stdin lock.
+        let big = "x".repeat(1024 * 1024);
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.call_tool(
+                "test-plugin",
+                "echo",
+                json!({ "big": big }),
+                &perms(&["workspace.read"]),
+            ),
+        )
+        .await
+        .expect("write wedged")
+        .unwrap_err();
+        assert!(matches!(err, PluginError::Timeout { .. }), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
         manager.shutdown_all().await;
     }
 
