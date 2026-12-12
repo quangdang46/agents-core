@@ -140,11 +140,17 @@ impl CoreToolExecutor {
                             .to_string(),
                     ))
                 }
-                "create_workspace" | "list_workspaces" => {
-                    return Err(ToolCallError(format!(
-                        "{name} with serverId is not routed yet: no forwardable \
-                         workspace RPC exists on the destination daemon"
-                    )))
+                "list_workspaces" => ("workspace.list", json!({})),
+                "create_workspace" => {
+                    // projectId is destination-local; omission lets the
+                    // destination open the project rooted at cwd.
+                    let mut params = json!({ "cwd": required_arg(args, "cwd")? });
+                    for field in ["projectId", "kind"] {
+                        if let Some(value) = arg(args, field) {
+                            params[field] = json!(value);
+                        }
+                    }
+                    ("workspace.create", params)
                 }
                 _ => {
                     return Err(ToolCallError(format!(
@@ -180,11 +186,17 @@ impl CoreToolExecutor {
                         }
                         out
                     }
-                    "list_agents" => {
+                    "list_agents" | "list_workspaces" => {
                         let mut out = payload;
                         out["serverId"] = json!(server_id);
                         out
                     }
+                    "create_workspace" => json!({
+                        "workspaceId": payload["workspace"]["workspaceId"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        "serverId": server_id,
+                    }),
                     _ => payload,
                 })
             }
@@ -278,8 +290,22 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({ "agentId": record.id, "archived": true }))
             }
             "create_workspace" => {
-                let project_id = required_arg(&args, "projectId")?;
                 let cwd = required_arg(&args, "cwd")?;
+                // projectId omission opens the project rooted at cwd,
+                // matching workspace.create on the daemon.
+                let project_id_owned;
+                let project_id = match arg(&args, "projectId") {
+                    Some(id) => id,
+                    None => {
+                        project_id_owned = self
+                            .core
+                            .create_project(cwd)
+                            .await
+                            .map_err(|e| ToolCallError(e.to_string()))?
+                            .project_id;
+                        &project_id_owned
+                    }
+                };
                 let kind = match arg(&args, "kind").unwrap_or("localCheckout") {
                     "worktree" => WorkspaceKind::Worktree,
                     "directory" => WorkspaceKind::Directory,
@@ -539,7 +565,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" }
             }),
-            &["projectId", "cwd"],
+            &["cwd"],
         ),
         "workspace_status" => object(json!({ "cwd": { "type": "string" } }), &["cwd"]),
         "run_script" => object(
@@ -899,6 +925,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.0.contains("not routed yet"), "{}", err.0);
+        // Workspace tools route too: unknown host errors explicitly,
+        // and local create without projectId opens the cwd project.
+        let err = executor
+            .call("list_workspaces", json!({ "serverId": "no-such-host" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
+        let created = executor
+            .call(
+                "create_workspace",
+                json!({ "cwd": home.path().to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        assert!(!created["workspaceId"].as_str().unwrap().is_empty());
+        let listed = executor.call("list_workspaces", json!({})).await.unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
         // Schemas advertise serverId on routed tools.
         let schema = tool_input_schema("list_agents");
         assert_eq!(schema["properties"]["serverId"]["type"], "string");

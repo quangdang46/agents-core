@@ -87,10 +87,11 @@ impl ConnectError {
 /// not listed is refused locally before it reaches the destination.
 pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     match rpc {
-        "agent.list" | "agent.logs" | "agent.subscribe" => Some("workspace.read"),
-        "agent.create" | "agent.run" | "agent.stop" | "agent.archive" | "agent.delete" => {
-            Some("workspace.write")
+        "agent.list" | "agent.logs" | "agent.subscribe" | "workspace.list" => {
+            Some("workspace.read")
         }
+        "agent.create" | "agent.run" | "agent.stop" | "agent.archive" | "agent.delete"
+        | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")
         }
@@ -706,6 +707,14 @@ mod tests {
         );
         assert_eq!(
             forwarded_rpc_permission("agent.create"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("workspace.list"),
+            Some("workspace.read")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("workspace.create"),
             Some("workspace.write")
         );
         assert_eq!(forwarded_rpc_permission("host.call"), None);
