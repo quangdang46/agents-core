@@ -24,6 +24,7 @@
 //! `isTimelineTurnTrigger` is private in `timeline_projection.rs`, so its
 //! ~15 lines are inlined here (crate convention), not made `pub(crate)`.
 
+use agents_kernel_fs::path_utils::strip_cwd_prefix;
 use agents_kernel_js::js_text::{is_js_whitespace, js_trim, js_trim_end};
 use serde_json::{Map, Value};
 
@@ -136,30 +137,6 @@ pub fn to_summary_text(value: &str) -> Option<String> {
     }
     let kept = String::from_utf16_lossy(&units);
     Some(format!("{}…", js_trim_end(&kept)))
-}
-
-// ---------------------------------------------------------------------------
-// path-utils.ts: stripCwdPrefix
-// ---------------------------------------------------------------------------
-
-fn strip_cwd_prefix(file_path: &str, cwd: Option<&str>) -> String {
-    let Some(cwd) = cwd.filter(|c| !c.is_empty()) else {
-        return file_path.to_string();
-    };
-    if file_path.is_empty() {
-        return file_path.to_string();
-    }
-    let normalized_cwd = cwd.replace('\\', "/");
-    let normalized_cwd = normalized_cwd.trim_end_matches('/');
-    let normalized_path = file_path.replace('\\', "/");
-    let prefix = format!("{normalized_cwd}/");
-    if let Some(rest) = normalized_path.strip_prefix(&prefix) {
-        return rest.to_string();
-    }
-    if normalized_path == normalized_cwd {
-        return ".".to_string();
-    }
-    file_path.to_string()
 }
 
 // ---------------------------------------------------------------------------
