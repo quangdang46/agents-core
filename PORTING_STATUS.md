@@ -173,7 +173,11 @@ next into `crates/agents-kernel-tools` (`agent_labels`,
 `paseo_tool_policy`, `tools_config`,
 `unattended_permission_policy`, `tool_name_normalization`,
 `paseo_tool_presentation_detail_sections`; pure renames, only
-`serde`/`serde_json`). Remaining domains split one at a time.
+`serde`/`serde_json`). The duplicate cron parser/next-run/everyMs
+conversion in `agents-core` later converged onto
+`agents-kernel-schedule` (kernel semantics: month/day names and
+day-of-week 7 invalid, intervals cron boundaries would change stay
+rolling). Remaining domains split one at a time.
 
 ## Forge GitHub writes
 
