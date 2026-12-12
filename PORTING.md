@@ -1,27 +1,36 @@
 # PORTING.md — TypeScript → Rust
 
+> **Historical module map.** This file records how the TS tree mapped
+> to Rust during the port. Current status, test counts, and remaining
+> work live in `PORTING_STATUS.md`; where the two disagree, that file
+> wins.
+
 Fresh snapshot repository (2026-12-12), continuing from the legacy repository's `main` at `4b7f6f172`. Historical PR/issue numbers below refer to the deleted legacy repository unless explicitly marked current. Goal: a headless Rust core that orchestrates
 coding agents, with no UI. Source of truth for behaviour: `docs/`
 (architecture, data model, agent lifecycle, permissions) and
 `MIGRATION_POLICY.md` (binding contract).
 
-## Status (2026-12-11, phase 2)
+## Status (historical, 2026-12-11 phase 2; see PORTING_STATUS.md)
 
 This branch is now **full Rust**: the legacy TypeScript tree (`packages/`,
 `plugins/`, `scripts/`, root `package.json`, TS configs) was deleted, the
 UI packages were already deleted in phase 1, and 418 verified-unused
 files/folders were cleaned (see `CLEANUP.md`). What remains is the Rust
 workspace (all crates under root `crates/`, including the kernels), `docs/`, and repo scaffolding — 367 tracked
-files after consolidation (was 3,409). `cargo test --workspace`: **545 passed, 0 failed**
+files after consolidation (was 3,409; 393 tracked files and 36 crates
+at the last refresh). `cargo test --workspace` then: **545 passed, 0 failed**
 (includes the kernel contract tests, which link on Linux since the napi
 gate below).
 
 ## Layout decision
 
 - The Rust workspace lives at the repo root: `Cargo.toml` + every crate
-  under `crates/` — `agents-core`, `agents-providers`, `agents-cli`,
-  `agents-store`, `agents-daemon`, `agents-mcp`, `paseo-core-protocol`,
-  `paseo-core` (per `MIGRATION_POLICY.md`: "Rust code lives in a
+  under `crates/` — the `agents-*` product crates (`agents-core`,
+  `agents-providers`, `agents-cli`, `agents-store`, `agents-daemon`,
+  `agents-mcp`, `agents-plugins`, `agents-host-link`), 27
+  `agents-kernel-*` domain crates split from the kernel, and
+  `paseo-core-protocol` (now only re-exports + contract tests)
+  (per `MIGRATION_POLICY.md`: "Rust code lives in a
   `crates/` directory at the repo root — a Cargo workspace with one
   crate per ported module/domain"). There is no separate `rust/`
   folder or duplicate workspace; the kernel crates were moved here by
@@ -60,7 +69,7 @@ gate below).
 | `store.rs` | SQLite opening + JSONL migration wiring (see `agents-store`) + the orchestrator's SQLite write path (issue #7) | ported (phase 2; write path swapped in issue #7) |
 | `skills.rs` + `skills_controller.rs` | skill selection, managed-files manifest, sync engine, operations, single-writer controller + filesystem transaction (`server/orchestration-skills/`) | ported (issue #5) |
 | `plugins.rs` | plugin manifest validation + legacy boundary types (`server/plugins/`) | ported; runtime is `crates/agents-plugins` (issue #2, decision B) |
-| `forge.rs` | forge registry, forge-id parsing, host normalization (`services/`) | ported (registry; clients are a follow-up) |
+| `forge.rs` | forge registry, forge-id parsing, host normalization (`services/`) | ported; GitHub/GitLab/Gitea clients, writes, checkout, facts, and GitHub polling landed after this map was written |
 
 ### `crates/agents-providers` — provider adapters
 
@@ -71,7 +80,7 @@ gate below).
 | `claude.rs` | Claude `--print --output-format stream-json --verbose [--resume <id>]` | ported (phase 2): stream-json parser, line mapper, session capture → `--resume` |
 | `codex.rs` | Codex AppServer (`codex app-server`) | ported (phase 2, core lifecycle): initialize / thread/start / turn/start/steer/interrupt / thread/resume. Not in `builtin_registry` yet — one-shot `codex exec` stays default until proven against the real CLI. Issue #12: handshake (initialize/initialized/thread/start) verified against codex-cli 0.164.0-alpha.9 on the VM, but that CLI is not logged in, so no turn/steer/interrupt/resume proof yet; client fixed to real turn shapes (nested turn id/status, failed turn errors, resume without orphan thread) |
 | `opencode.rs` | `opencode serve` REST + SSE | ported (phase 2, core lifecycle): hand-rolled localhost HTTP + SSE client. Not in `builtin_registry` yet — needs a server-management story first |
-| `pi.rs` | Pi JSONL RPC (`pi --mode rpc`) | ported (phase 2, core lifecycle): prompt/steer/abort/get_state. Resume not ported (needs `--session` + transcript import) |
+| `pi.rs` | Pi JSONL RPC (`pi --mode rpc`) | ported (phase 2, core lifecycle): prompt/steer/abort/get_state. Resume plumbing ported (`--session <handle>` + `get_state` liveness); new-session handle capture unproven, so persistence capability stays honestly false pending authenticated proof |
 | `msp.rs` | Muse Session Protocol (`muse serve`) | ported (phase 2, core lifecycle): fingerprint handshake, UUIDv7 commandIds, overload retry, view backfill. Live view-item streaming envelope needs verification against a live `muse serve` |
 | `acp.rs` | `providers/generic-acp-agent.ts`, `acp-agent.ts` | ported: stdio JSON-RPC, initialize/session/new/session/prompt, session/update mapping, permission requests. Copilot (`copilot --acp`) and Antigravity (`agy acp`) registered as ACP specs |
 | `jsonrpc.rs` | shared NDJSON-RPC transport (extracted from `acp.rs`) | ported (phase 2) |
@@ -182,14 +191,14 @@ Node addon is built with `cargo build --features napi` (or
 `napi build --features napi`). `agents-store/src/napi_stubs.rs` from
 the first draft was deleted — no stubs remain. Consequence:
 `cargo test --workspace` now runs the kernel contract tests too
-(545 tests total, 0 failed).
+(545 tests total then, 0 failed).
 
 ### CI (phase 2)
 
 `.github/workflows/rust.yml` (push to `main`, PRs into `main`,
 path-filtered to `crates/**`, `Cargo.toml`, `Cargo.lock`): `fmt`
-(scoped to the `agents-*` crates; the kernel crate is not reformatted
-in a layout move), `clippy` (`continue-on-error`, advisory while the
+(now gating 35 of 36 crates; only `paseo-core-protocol` is excluded
+by policy to keep the contract layout stable), `clippy` (`continue-on-error`, advisory while the
 port is young), `test` (`cargo test --workspace --locked`, which
 includes the kernel contract tests).
 No TypeScript job of any kind. The old `ci.yml` (TS) was deleted with
@@ -225,11 +234,11 @@ port, `CHANGELOG.zh-CN.md` as history.
 
 | Area | Why not in this PR |
 | ---- | ------------------ |
-| Relay / connected hosts / hub / tunnels | Optional transports, gated (issue #2). `deploy-relay.yml` and `docker.yml` were deleted with the TS tree; relay deploy is a follow-up, not a silent drop; the Rust Docker image landed in issue #16 (Dockerfile + CI build, auth fail-closed) |
-| Forge clients (GitHub/GitLab/Gitea) | `github-service.ts` alone is 4,647 lines shelling out to `gh`; same shape for the others. Registry (`forge.rs`) + GitHub read-only slice (`forge_github.rs`, issue #18) ported; remaining clients/writes are follow-ups |
-| Plugin contributions | Runtime landed (issue #2, decision B: any-language stdio JSON-RPC, `crates/agents-plugins`). Provider/tunnel/worktree/usage contributions, registry/Git install, settings storage, notification dispatcher remain follow-ups on that protocol |
+| Relay / hub hosting | Connected hosts landed (registry, link, SSH, multiplexing, finish notifications); relay/hub hosting and origin defaults remain unsettled design decisions. The Rust Docker image landed (Dockerfile + CI build, auth fail-closed) |
+| Forge depth | GitHub/GitLab/Gitea clients, writes, checkout, facts, and GitHub batched polling landed. GitLab/Gitea polling batch shape/budget is unsettled in `docs/forge-providers.md`; facts RPCs are the read path |
+| Plugin registry install | Runtime landed (decision B: any-language stdio JSON-RPC) with provider/tunnel/worktree/usage contributions, Git install, settings, and notifications. Registry protocol/hosting/trust is unsettled; registry sources stay explicitly unsupported |
 | Bundled skills content | Controller/transaction + daemon wiring landed (issue #5). Bundled skill content is operator-supplied via `AGENTS_SKILLS_SOURCE` or `<core-home>/skills-source`; the old Paseo skill texts were not re-shipped (stale product/plugin API references) |
-| Interactive provider gaps | Codex background terminals / subagent tracking / history import / rewind; OpenCode permission replies / `session/compact` / server sharing; Pi resume (transcript import); Muse approvals / usage / subagents; Antigravity quirk (agy 1.5.13–1.5.19 frames executor failure as assistant text) is documented, not normalized. New interactive clients are deliberately NOT in `builtin_registry` until proven against the real CLIs |
+| Interactive provider gaps | Codex background terminals / subagent tracking / history import / rewind; OpenCode permission replies / `session/compact` / server sharing; Pi handle capture/rewind proof; Muse approvals / usage / subagents; Antigravity quirk (agy 1.5.13–1.5.19 frames executor failure as assistant text) is documented, not normalized. New interactive clients are deliberately NOT in `builtin_registry` until proven against the real CLIs |
 | Terminal engine / PTY worker | NOT ported, by verdict: it exists to give the UI interactive shells; agents run over pipes, never a PTY; optional even in the TS daemon |
 
 ## Behaviour deltas vs the TS daemon (known, intentional)
