@@ -12,7 +12,11 @@ use std::path::PathBuf;
 use tokio::sync::oneshot;
 
 #[derive(Parser, Debug)]
-#[command(name = "agents-daemon", about = "WebSocket daemon for agents-core")]
+#[command(
+    name = "agents-daemon",
+    version,
+    about = "WebSocket daemon for agents-core"
+)]
 struct Cli {
     /// Interface to listen on.
     #[arg(long, default_value = "127.0.0.1")]
@@ -48,7 +52,7 @@ async fn main() -> std::io::Result<()> {
     }
     core.start()
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let password = match &cli.password_env {
         Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {
