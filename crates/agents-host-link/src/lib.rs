@@ -288,6 +288,9 @@ impl HostLinkManager {
                 for key in agents_core::SECRET_ENV_KEYS {
                     command.env_remove(key);
                 }
+                for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
+                    command.env_remove(key);
+                }
                 let mut child = command
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())

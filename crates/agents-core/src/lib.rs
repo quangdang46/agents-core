@@ -101,6 +101,40 @@ pub const SECRET_ENV_KEYS: &[&str] = &[
     "OPENCODE_SERVER_PASSWORD",
 ];
 
+/// Provider API keys: the provider child's own auth, so provider
+/// spawns keep them, but non-provider children (workspace
+/// scripts, git/forge CLIs, plugin git clone) must not inherit
+/// them — a repo script has no business reading the operator's
+/// model-provider keys.
+pub const PROVIDER_API_KEY_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "COHERE_API_KEY",
+    "HUGGINGFACE_API_KEY",
+    "HF_TOKEN",
+    "CURSOR_API_KEY",
+    "WINDSURF_API_KEY",
+    "AIDER_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "CURSOR_AUTH_TOKEN",
+    "COPILOT_GITHUB_TOKEN",
+    "PASEO_HUB_API_KEY",
+];
+
 /// Cap for small JSON state files (hosts, auth store, agent
 /// records, plugin settings, finish subscriptions). They are
 /// written by this core and stay far below this; a larger file

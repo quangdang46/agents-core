@@ -610,6 +610,9 @@ fn run_workspace_script_timeout(
     for key in agents_core::SECRET_ENV_KEYS {
         builder.env_remove(key);
     }
+    for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
+        builder.env_remove(key);
+    }
     builder
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
