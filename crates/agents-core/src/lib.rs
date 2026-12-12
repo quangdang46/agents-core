@@ -14,6 +14,14 @@
 //!
 //! # async fn run() -> agents_core::Result<()> {
 //! let core = AgentsCore::new(CoreConfig::new(".agents-core-home"));
+//! // The core starts with an empty provider registry: register the
+//! // built-in clients (mock, CLI, ACP) or your own AgentClient first.
+//! let registry = agents_providers::builtin_registry();
+//! for id in registry.providers() {
+//!     if let Some(client) = registry.get(&id) {
+//!         core.register_provider(client).await;
+//!     }
+//! }
 //! core.start().await?;
 //! let agent = core.agents().create(AgentSessionConfig {
 //!     provider: "mock".into(),
