@@ -286,26 +286,6 @@ pub struct AgentMode {
     pub is_unattended: Option<bool>,
 }
 
-/// Mode privilege classification (port of `classifyModePrivilege` in
-/// `packages/server/src/server/agent/create-agent-mode.ts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModePrivilege {
-    ReadOnly,
-    Standard,
-    Unattended,
-}
-
-pub fn classify_mode_privilege(mode_id: Option<&str>, is_unattended: bool) -> ModePrivilege {
-    if is_unattended {
-        return ModePrivilege::Unattended;
-    }
-    match mode_id {
-        Some("plan") | Some("read-only") | Some("readonly") => ModePrivilege::ReadOnly,
-        _ => ModePrivilege::Standard,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,21 +311,5 @@ mod tests {
         assert!(AgentStatus::Running.is_live());
         assert!(!AgentStatus::Closed.is_live());
         assert!(!AgentStatus::Error.is_live());
-    }
-
-    #[test]
-    fn mode_privilege() {
-        assert_eq!(
-            classify_mode_privilege(Some("plan"), false),
-            ModePrivilege::ReadOnly
-        );
-        assert_eq!(
-            classify_mode_privilege(Some("default"), true),
-            ModePrivilege::Unattended
-        );
-        assert_eq!(
-            classify_mode_privilege(None, false),
-            ModePrivilege::Standard
-        );
     }
 }
