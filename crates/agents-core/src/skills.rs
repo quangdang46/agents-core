@@ -196,28 +196,58 @@ pub struct RemoveSkillTargets {
     pub codex_dir: String,
 }
 
-fn hash_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn hash_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
-fn hash_file(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| hash_bytes(&b))
+fn files_equal(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+            return false;
+        };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
 }
 
 fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
-    let src_bytes = std::fs::read(src).map_err(|e| io_err("read skill source", e))?;
-    if let Ok(dst_bytes) = std::fs::read(dst) {
-        if dst_bytes == src_bytes {
-            return Ok(false);
-        }
+    // Streamed compare + copy: skill assets can be large and must
+    // not be slurped whole into memory.
+    std::fs::File::open(src).map_err(|e| io_err("read skill source", e))?;
+    if files_equal(src, dst) {
+        return Ok(false);
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
     }
-    std::fs::write(dst, &src_bytes).map_err(|e| io_err("write skill file", e))?;
+    std::fs::copy(src, dst).map_err(|e| io_err("write skill file", e))?;
     Ok(true)
 }
 
@@ -635,8 +665,8 @@ fn hash_skill_dir(skill_dir: &Path) -> Option<SkillFiles> {
     let rels = list_files_recursive(skill_dir).ok()?;
     let mut files = SkillFiles::new();
     for rel in rels {
-        let bytes = std::fs::read(skill_dir.join(&rel)).ok()?;
-        files.insert(rel, hash_bytes(&bytes));
+        let hash = hash_file(&skill_dir.join(&rel))?;
+        files.insert(rel, hash);
     }
     Some(files)
 }
