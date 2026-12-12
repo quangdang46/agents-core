@@ -57,6 +57,7 @@ impl JsonRpcTransport {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            crate::process::strip_child_secret_env(&mut cmd);
             cmd
         })
         .await

@@ -591,10 +591,12 @@ pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallEr
         .as_str()
         .ok_or_else(|| ToolCallError(format!("no script '{script}' in package.json")))?
         .to_string();
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .current_dir(cwd)
+    let mut command_builder = std::process::Command::new("sh");
+    command_builder.arg("-c").arg(&command).current_dir(cwd);
+    for key in agents_core::SECRET_ENV_KEYS {
+        command_builder.env_remove(key);
+    }
+    let mut child = command_builder
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

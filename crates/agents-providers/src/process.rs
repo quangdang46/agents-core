@@ -53,8 +53,18 @@ fn is_executable(path: &Path) -> bool {
 /// own business — the core never injects API keys.
 pub fn launch_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
+    // Daemon/operator secrets are not inherited; an explicitly
+    // configured provider env entry below still wins.
+    agents_core::strip_secret_env(&mut env);
     env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
     env
+}
+
+/// Strip inherited secret keys from a provider child command.
+pub fn strip_child_secret_env(cmd: &mut Command) {
+    for key in agents_core::SECRET_ENV_KEYS {
+        cmd.env_remove(key);
+    }
 }
 
 /// Spawn, retrying briefly on ETXTBSY ("Text file busy", os error 26).

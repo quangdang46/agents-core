@@ -49,12 +49,6 @@ use tokio::sync::{oneshot, Mutex};
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 const MAX_LOG_LINES: usize = 200;
-const SECRET_ENV_KEYS: &[&str] = &[
-    "PASEO_PASSWORD",
-    "AGENTS_DAEMON_PASSWORD",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-];
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -759,7 +753,7 @@ impl PluginManager {
             .env_clear();
         for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
             if let Ok(v) = std::env::var(key) {
-                if !SECRET_ENV_KEYS.contains(&key) {
+                if !agents_core::SECRET_ENV_KEYS.contains(&key) {
                     cmd.env(key, v);
                 }
             }
