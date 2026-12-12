@@ -47,9 +47,15 @@ pub struct ProviderSpec {
     pub label: &'static str,
     /// Binary name on PATH.
     pub binary: &'static str,
-    /// One-shot argv (without the prompt); the prompt is appended last.
+    /// One-shot argv (without the prompt).
     /// `None` means no one-shot mode is modelled yet.
     pub one_shot_args: Option<Vec<&'static str>>,
+    /// Prompt travels on stdin instead of argv (argv is visible
+    /// in `ps`, a dash-leading prompt can parse as a flag, and
+    /// ARG_MAX caps prompt size). Claude `--print` and Codex
+    /// `exec` read the prompt from stdin when none is given;
+    /// OpenCode `run` requires the positional, so it stays argv.
+    pub prompt_via_stdin: bool,
     /// Where the provider keeps session files (for import/resume).
     pub session_dir: Option<&'static str>,
     pub modes: Vec<AgentMode>,
@@ -93,6 +99,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "Claude Code",
             binary: "claude",
             one_shot_args: Some(vec!["--print"]),
+            prompt_via_stdin: true,
             session_dir: Some("~/.claude/projects"),
             modes: vec![mode("default", "Default"), mode("plan", "Plan")],
             models: vec![model("claude", "claude-opus-4-6", "Claude Opus 4.6")],
@@ -103,6 +110,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "Codex",
             binary: "codex",
             one_shot_args: Some(vec!["exec"]),
+            prompt_via_stdin: true,
             session_dir: Some("~/.codex/sessions"),
             modes: vec![
                 mode("default", "Default"),
@@ -117,6 +125,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "OpenCode",
             binary: "opencode",
             one_shot_args: Some(vec!["run"]),
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![
                 mode("default", "Default"),
@@ -130,6 +139,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "Pi",
             binary: "pi",
             one_shot_args: None,
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![mode("default", "Default")],
             models: vec![],
@@ -140,6 +150,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "GitHub Copilot",
             binary: "copilot",
             one_shot_args: None,
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![mode("default", "Default"), mode("plan", "Plan")],
             models: vec![],
@@ -150,6 +161,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "Antigravity",
             binary: "antigravity",
             one_shot_args: None,
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![mode("default", "Default")],
             models: vec![],
@@ -160,6 +172,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             label: "Muse Code",
             binary: "muse",
             one_shot_args: None,
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![mode("default", "Default")],
             models: vec![],
@@ -299,7 +312,8 @@ impl CliSession {
     }
 
     /// Run one Claude turn in stream-json mode: `claude --print
-    /// --output-format stream-json [--resume <id>] <prompt>`, mapping each
+    /// --output-format stream-json [--resume <id>]` with the prompt
+    /// on stdin, mapping each
     /// stream-json line to core events (assistant text, tool calls, tool
     /// results). Captures the provider session id for resume.
     async fn run_claude(
@@ -315,15 +329,14 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = crate::claude::print_args(resume.as_deref());
-        argv.push(prompt.to_string());
+        let argv = crate::claude::print_args(resume.as_deref());
         let env = launch_env(&self.spec.env);
         let cwd = Path::new(&self.config.cwd);
         let provider = self.spec.id.to_string();
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut mapper = crate::claude::ClaudeLineMapper::new(resume);
-        let status = run_one_shot(&self.binary, &argv, cwd, &env, "", |line| {
+        let status = run_one_shot(&self.binary, &argv, cwd, &env, prompt, |line| {
             for event in mapper.feed(&line, &provider, &turn_id2) {
                 let _ = events2.send(event);
             }
@@ -413,14 +426,19 @@ impl AgentSession for CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        argv.push(prompt.to_string());
+        let stdin_prompt = if self.spec.prompt_via_stdin {
+            prompt
+        } else {
+            argv.push(prompt.to_string());
+            ""
+        };
         let env = launch_env(&self.spec.env);
         let cwd = Path::new(&self.config.cwd);
         let provider = self.spec.id.to_string();
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut text = String::new();
-        let status = run_one_shot(&self.binary, &argv, cwd, &env, "", |line| {
+        let status = run_one_shot(&self.binary, &argv, cwd, &env, stdin_prompt, |line| {
             text.push_str(&line);
             text.push('\n');
             let _ = events2.send(AgentStreamEvent::Timeline {
@@ -568,6 +586,7 @@ mod tests {
             label: "Nope",
             binary: "definitely-not-a-real-binary-xyz",
             one_shot_args: None,
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![],
             models: vec![],
@@ -613,7 +632,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let argv_log = dir.join("argv.log");
         let content = format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-42\"}}' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Hi \"}},{{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls\"}}}}]}}}}' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"sess-42\",\"result\":\"Hi there\",\"is_error\":false}}'",
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\ncat >> \"{}.stdin\"\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-42\"}}' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Hi \"}},{{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls\"}}}}]}}}}' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"sess-42\",\"result\":\"Hi there\",\"is_error\":false}}'",
+            argv_log.display(),
             argv_log.display()
         );
         let script = crate::write_mock_script(&dir, "claude", &content);
@@ -623,6 +643,7 @@ mod tests {
             label: "Claude Code",
             binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
             one_shot_args: Some(vec!["--print"]),
+            prompt_via_stdin: false,
             session_dir: None,
             modes: vec![mode("default", "Default")],
             models: vec![],
@@ -674,6 +695,13 @@ mod tests {
             logged.contains("--resume sess-42"),
             "resume run must pass --resume; argv log: {logged}"
         );
+        assert!(
+            !logged.contains("hello") && !logged.contains("again"),
+            "prompt must not ride argv; argv log: {logged}"
+        );
+        let stdin_log = std::fs::read_to_string(dir.join("argv.log.stdin")).unwrap();
+        assert!(stdin_log.contains("hello"), "stdin log: {stdin_log}");
+        assert!(stdin_log.contains("again"), "stdin log: {stdin_log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
