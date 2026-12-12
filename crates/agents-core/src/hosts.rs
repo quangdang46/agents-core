@@ -1,4 +1,4 @@
-//! Connected-host registry (issue #3, first slice): persistent server
+//! Connected-host registry (issue #3): persistent server
 //! identity plus the `hosts.json` registration store.
 //!
 //! Credentials live in `hosts.json`, written atomically with mode 0600.
@@ -6,8 +6,8 @@
 //! The authenticated producer owns its source key: repeating an
 //! unchanged add returns the saved entry (including a user's disabled
 //! state); changed input requires an explicit update. The physical
-//! link, multiplexing, and routed scopes are later slices; this store
-//! is their prerequisite. See `docs/connected-hosts.md`.
+//! link lives in `agents-host-link`; multiplexing and routed scopes
+//! build on this store. See `docs/connected-hosts.md`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
