@@ -53,7 +53,7 @@ See [testing.md](testing.md) for the testing standard and
 Format only the crates you touched:
 
 ```bash
-cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp
+cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link
 ```
 
 Never `cargo fmt --all`: it reformats `crates/paseo-core-protocol`,

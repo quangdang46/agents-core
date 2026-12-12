@@ -6,13 +6,15 @@ body:
   - type: markdown
     attributes:
       value: |
-        Issues are only for bugs. Product discussions go in [GitHub Discussions](https://github.com/getpaseo/paseo/discussions) or `#product` in [Discord](https://discord.gg/jz8T2uahpH) — feature requests opened as issues get closed automatically.
+        Issues are only for bugs. Product discussions, including feature requests, go in [GitHub Discussions](https://github.com/quangdang46/agents-core/discussions) — feature requests opened as issues get closed.
+
+        This repo is the headless Rust core only; there is no app or UI here. Bugs in a UI consumer belong in that consumer's repo.
 
         Before opening, please:
 
         - search existing issues for the same symptom
-        - try to reproduce on the latest version
-        - if it's a UI bug, capture a screenshot or short video. text descriptions of UI bugs almost always lose detail.
+        - try to reproduce on the latest main
+        - redact tokens and credentials from any log or config you paste
 
   - type: textarea
     id: description
@@ -28,12 +30,11 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: The shortest sequence that triggers the bug. If you can't reproduce on demand, say so.
+      description: The shortest sequence that triggers the bug — exact CLI command, RPC, MCP call, or library snippet, ideally against a scratch `--home`. If you can't reproduce on demand, say so.
       placeholder: |
-        1. Open the desktop app
-        2. Pair a daemon
-        3. Click X
-        4. ...
+        1. agents daemon start --home /tmp/agents-scratch
+        2. agents run ...
+        3. ...
     validations:
       required: true
 
@@ -43,31 +44,34 @@ body:
       label: Where did this happen
       description: The surface you saw the bug on. Pick the closest match.
       options:
-        - iOS app
-        - Android app
-        - Web (browser)
-        - Desktop (Electron)
-        - CLI
-        - Daemon
+        - Library (agents-core)
+        - CLI (agents)
+        - Daemon (WebSocket)
+        - MCP (agents-mcp)
+        - Plugin process
+        - Connected host (host-link)
+        - Provider integration
+        - Docker
         - Other
     validations:
       required: true
 
   - type: input
-    id: paseo-version
+    id: version
     attributes:
-      label: Paseo version
-      description: Settings → About in the app, or `paseo --version` from the CLI.
-      placeholder: "0.1.71"
+      label: agents-core version
+      description: "`agents --version`, or the commit SHA if you built from source. Add `rustc --version` for source builds."
+      placeholder: "0.1.0 / commit abc1234"
     validations:
       required: true
 
   - type: input
     id: os-version
     attributes:
-      label: OS version
-      description: Only relevant for desktop, CLI, or daemon issues. Skip for mobile or web.
-      placeholder: "macOS 15.2, Windows 11, Ubuntu 24.04"
+      label: OS and architecture
+      placeholder: "macOS 15.2 arm64, Windows 11 x64, Ubuntu 24.04 x64"
+    validations:
+      required: true
 
   - type: dropdown
     id: provider
@@ -76,9 +80,15 @@ body:
       description: If the bug involves a specific agent provider, pick which one.
       options:
         - Not relevant
+        - mock
         - Claude Code
         - Codex
+        - GitHub Copilot
         - OpenCode
+        - Pi
+        - Antigravity
+        - Muse Code
+        - ACP agent (specify below)
         - Custom provider
 
   - type: textarea
@@ -90,8 +100,7 @@ body:
       placeholder: |
         Claude Code v1.2.3 with Anthropic API
         Codex CLI v0.5.0 with OpenAI API
-        OpenCode v0.3.1
-        (or paste the relevant section of ~/.paseo/config.json for custom providers)
+        (or paste the relevant, redacted section of $AGENTS_CORE_HOME/config.json for custom providers)
 
   - type: textarea
     id: logs
@@ -100,20 +109,19 @@ body:
       description: |
         Paste relevant log output. Strongly preferred for crashes and daemon issues.
 
-        - **Daemon log:** `~/.paseo/daemon.log` (override with `$PASEO_HOME`)
-        - **Electron log (macOS):** `~/Library/Logs/Paseo/main.log`
-        - **Electron log (Windows):** `%APPDATA%\Paseo\logs\main.log`
-        - **Electron log (Linux):** `~/.config/Paseo/logs/main.log`
+        - **Daemon:** stderr output of `agents daemon start`
+        - **Agent timeline:** `agents logs <agent-id>`
+        - Core home is `--home`, `$AGENTS_CORE_HOME`, or `~/.agents-core` by default.
 
         Paste the **full log around the time of the bug**, not a summary. If you used an AI to investigate, paste the raw log it read, not the AI's interpretation. AI summaries skew the signal and waste my time.
       render: text
 
   - type: textarea
-    id: screenshots
+    id: attachments
     attributes:
-      label: Screenshots or video
+      label: Terminal output or protocol captures
       description: |
-        **Required for UI bugs.** Drag and drop directly into this field. Short videos beat screenshots for anything involving interaction or animation.
+        Optional. Raw frames or command output that show the bug.
 
   - type: markdown
     attributes:
