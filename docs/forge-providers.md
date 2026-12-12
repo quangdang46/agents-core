@@ -4,10 +4,11 @@
 > (`crates/agents-core/src/forge.rs`: forge-id parsing, host
 > normalization, cloud hosts, `ForgeRegistry`). GitHub, GitLab, and
 > Gitea clients are ported over their CLIs (`gh`/`glab`/`tea`),
-> including GitHub writes, merges, and GitHub/GitLab checkout
-> execution in a validated cwd (daemon RPCs
+> including GitHub writes, merges, and GitHub/GitLab/Gitea
+> checkout execution in a validated cwd (daemon RPCs
 > `forge.github.pull_request.checkout` /
-> `forge.gitlab.merge_request.checkout`, `daemon.manage`).
+> `forge.gitlab.merge_request.checkout` /
+> `forge.gitea.pull_request.checkout`, `daemon.manage`).
 > Facts/polling depth is the remaining follow-up;
 > this document is the contract for that work.
 

@@ -265,7 +265,10 @@ fallback), daemon RPC `forge.github.pull_request.checkout` is
 RPCs), including merge-request checkout execution in a validated
 cwd (`forge.gitlab.merge_request.checkout`, `daemon.manage`;
 `glab` not present on the dev VM, so no real-CLI proof claimed).
-Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs).
+Gitea client landed next (tea argv, mock-tested, `forge.gitea.*` RPCs),
+including PR checkout execution in a validated cwd
+(`forge.gitea.pull_request.checkout`, `daemon.manage`; `tea`
+not present on the dev VM, so no real-CLI proof claimed).
 
 ## MCP workspace tools + list_hosts
 
