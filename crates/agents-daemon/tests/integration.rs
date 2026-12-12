@@ -1293,3 +1293,47 @@ async fn workspace_list_and_create_rpc() {
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
+
+#[tokio::test]
+async fn agent_prompt_acknowledges_acceptance() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    // Definitely-unsent prompt: unknown agent errors before acceptance.
+    client
+        .send(json!({
+            "type": "agent.prompt.request",
+            "requestId": "p0",
+            "agentId": "agt_missing",
+            "prompt": "hi",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "agent_not_found");
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "p1",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.prompt.request",
+            "requestId": "p2",
+            "agentId": agent_id,
+            "prompt": "hello ack",
+        }))
+        .await;
+    let ack = client.next_of_type("agent.prompt.response").await;
+    assert_eq!(ack["payload"]["accepted"], true);
+    assert_eq!(ack["payload"]["agentId"], agent_id);
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}

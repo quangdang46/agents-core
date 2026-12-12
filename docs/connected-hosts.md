@@ -17,7 +17,10 @@
 > the project rooted at `cwd` there) to the host whose identity was
 > pinned by `host.probe` (discover ids with `list_hosts`); an
 > unknown id errors, never falls back to local. Remote
-> `send_agent_message` is not routed yet and says so. Transient connect failures retry with capped
+> `send_agent_message` forwards `agent.prompt`, which acknowledges
+> acceptance at once (unknown agent errors before acceptance);
+> durable finish-notification observation on the caller daemon
+> remains a later slice. Transient connect failures retry with capped
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next

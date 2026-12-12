@@ -127,19 +127,19 @@ impl CoreToolExecutor {
                     "agent.archive",
                     json!({ "agentId": required_arg(args, "agentId")? }),
                 ),
-                // Prompting a remote child needs acceptance
-                // acknowledgement + finish-notification observation
-                // (docs/connected-hosts.md); agent.run only replies
-                // when the turn settles, so forwarding it here would
-                // block past the link timeout with unknown outcome.
-                "send_agent_message" => {
-                    return Err(ToolCallError(
-                        "send_agent_message with serverId is not routed yet: \
-                         remote prompt acknowledgement and finish notifications \
-                         are a later connected-hosts slice"
-                            .to_string(),
-                    ))
-                }
+                // Remote prompt forwards agent.prompt, which
+                // acknowledges acceptance at once instead of blocking
+                // on agent.run until the turn settles (link timeout,
+                // unknown outcome). Durable finish-notification
+                // observation on the caller daemon remains a later
+                // slice (docs/connected-hosts.md).
+                "send_agent_message" => (
+                    "agent.prompt",
+                    json!({
+                        "agentId": required_arg(args, "agentId")?,
+                        "prompt": required_arg(args, "message")?,
+                    }),
+                ),
                 "list_workspaces" => ("workspace.list", json!({})),
                 "create_workspace" => {
                     // projectId is destination-local; omission lets the
@@ -191,6 +191,12 @@ impl CoreToolExecutor {
                         out["serverId"] = json!(server_id);
                         out
                     }
+                    "send_agent_message" => json!({
+                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
+                        "sent": true,
+                        "accepted": payload["accepted"].as_bool().unwrap_or(false),
+                        "serverId": server_id,
+                    }),
                     "create_workspace" => json!({
                         "workspaceId": payload["workspace"]["workspaceId"]
                             .as_str()
@@ -915,8 +921,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(local["agents"].as_array().unwrap().len(), 0);
-        // Remote prompt is not routed yet and says so instead of
-        // blocking on agent.run until the link timeout.
+        // Remote prompt routes via agent.prompt acknowledgement;
+        // an unknown destination errors explicitly, no local send.
         let err = executor
             .call(
                 "send_agent_message",
@@ -924,7 +930,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.0.contains("not routed yet"), "{}", err.0);
+        assert!(err.0.contains("no connected host"), "{}", err.0);
         // Workspace tools route too: unknown host errors explicitly,
         // and local create without projectId opens the cwd project.
         let err = executor

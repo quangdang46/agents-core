@@ -111,7 +111,11 @@ RPCs, unknown id errors, no local fallback; remote prompt
 explicitly not routed yet). Workspace RPC slice landed next:
 daemon `workspace.list` / `workspace.create` (omitting `projectId`
 opens the project rooted at `cwd`), allowlisted for forwarding,
-and MCP `list_workspaces` / `create_workspace` route by `serverId`. Reconnect/backoff +
+and MCP `list_workspaces` / `create_workspace` route by `serverId`.
+Remote prompt slice landed next: daemon `agent.prompt` acknowledges
+acceptance at once (unknown agent errors before acceptance),
+allowlisted for forwarding, and MCP `send_agent_message` routes by
+`serverId`; durable finish-notification observation remains later. Reconnect/backoff +
 keepalive landed next: transient connect failures retry with capped
 exponential backoff (auth/self/changed-identity do not retry),
 per-registration connect gate, keepalive ping with inbound-frame
