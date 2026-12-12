@@ -158,7 +158,7 @@ Opening, reconnecting, and returning from app background establish whether the c
 Switching between continuously subscribed open chats needs no fetch. Focus alone does not mutate
 timeline state; the response is compared with the local authoritative range first.
 
-A chat with a cached cursor asks the daemon first. The `agent.timeline.set_subscription.request`
+**Not implemented in the Rust daemon:** there is no `agent.timeline.set_subscription.request` and no `features.timelineFreshnessCheck`; `agent.subscribe.request` only registers the session for fan-out, so clients always fetch. The cursor protocol below is the target contract. A chat with a cached cursor asks the daemon first. The `agent.timeline.set_subscription.request`
 that attaches the chat carries its `{ epoch, seq }`, and the response answers `current` or `behind`
 per chat. The daemon attaches before it compares, so an entry committed in between arrives live or
 counts as behind. `current` means the agent is loaded, the epoch matches, and the cursor is at the
@@ -232,14 +232,14 @@ A conversation rewind commits a retirement `{ seq, retireFromSeq }`: active rows
 sequence. The provider children spawned by retired tool calls, and their descendants, are retired
 in the same commit. They leave the listing, keep their history, and drop late provider events.
 
-Clients learn of a retirement live through `agent.timeline.rewind`, and on pages through
+In the Rust daemon clients learn of a retirement live through `agent.timeline.retired` (`{agentId}` only — no retirement range on the wire) and must refetch; `agent.timeline.rewind` does not exist. Target contract: clients learn of a retirement live through `agent.timeline.rewind`, and on pages through
 `retirements`, which lists the retirements whose `seq` lies inside the page's span. The client
 drops the rows it holds in that range; rows without a timeline position are unechoed local sends
 and stay. Retired ranges and the retirement's `seq` count as covered, so forward cursors advance
 through them. Tail, before and prompt-jump pages are served from active rows, so one served before
 a retirement the client already applied is stale and is refetched (`viewed-timeline-sync.ts`).
 
-Clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
+There is no `timeline_rewind_operations` feature or wire-epoch shim in the Rust daemon yet. Target contract: clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
 a wire epoch that changes with each retirement, so they take the destructive replacement they
 always took on rewind. The shim is tagged `COMPAT(timelineRewindOperations)`.
 

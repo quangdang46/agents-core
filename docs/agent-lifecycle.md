@@ -170,7 +170,7 @@ A command the provider accepts out of band is the one exception to admission ord
 
 One provider prompt has one session mode. A batch released by a steer, an interrupt, or a person's prompt uses the latest explicit choice in it, the person's own first. Queued messages with conflicting choices keep separate ordered dispatches.
 
-A provider switch can wait in the queue too (`agent.provider.switch.request` with
+**Not implemented in the Rust daemon:** there is no `agent.provider.switch.request` RPC and no switch executor yet; only the queue model's staged-switch divider exists. The paragraph below is the target contract. A provider switch can wait in the queue too (`agent.provider.switch.request` with
 `activeTurnBehavior: "queue"`). The message carries the target provider and settings, shares a prompt
 with nothing, and divides the queue: what is ahead of it goes to the current provider, and it and
 what follows go to the target. A direct provider switch queues right behind any items queued for
