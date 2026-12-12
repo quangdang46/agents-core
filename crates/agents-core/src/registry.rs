@@ -258,7 +258,9 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
         return Err(AgentsError::storage("path has no parent directory"));
     }
     let text = serde_json::to_string_pretty(value)?;
-    agents_kernel_fs::atomic_file::write_file_atomic(path, text.as_bytes())?;
+    // Records (agent/project/workspace/schedule/config) are private:
+    // temp file is 0600 from creation, rename preserves it.
+    agents_kernel_fs::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
     Ok(())
 }
 

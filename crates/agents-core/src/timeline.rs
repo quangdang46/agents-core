@@ -310,10 +310,14 @@ impl TimelineStore {
         let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
         line.push('\n');
         use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         file.write_all(line.as_bytes())
     }
 

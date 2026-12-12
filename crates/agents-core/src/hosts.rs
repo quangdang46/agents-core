@@ -28,7 +28,7 @@ pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
             return Ok(id);
         }
     }
-    std::fs::create_dir_all(home)?;
+    crate::config::ensure_core_home(home)?;
     let id = uuid::Uuid::new_v4().to_string();
     write_private(&path, &format!("{id}\n"))?;
     Ok(id)
