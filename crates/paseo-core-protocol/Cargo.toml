@@ -18,6 +18,7 @@ agents-kernel-plugin = { path = "../agents-kernel-plugin" }
 agents-kernel-cli = { path = "../agents-kernel-cli" }
 agents-kernel-hub = { path = "../agents-kernel-hub" }
 agents-kernel-provider = { path = "../agents-kernel-provider" }
+agents-kernel-checkout = { path = "../agents-kernel-checkout" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

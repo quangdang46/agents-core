@@ -17,7 +17,7 @@ pub fn build_pull_head_checkout_refs(number: i64) -> Vec<serde_json::Value> {
 /// `normalizeForgeOwnerForBranch`.
 pub fn normalize_forge_owner_for_branch(owner: Option<&str>) -> Option<String> {
     let normalized = owner
-        .map(crate::js_text::js_trim)
+        .map(agents_kernel_js::js_text::js_trim)
         .map(str::to_lowercase)
         .unwrap_or_default();
     let mut chars = normalized.chars();
