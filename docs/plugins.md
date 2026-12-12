@@ -200,9 +200,18 @@ and stamps `pluginId` on the settled object result. Caller and
 plugin grants must both hold `requiredPermissions`. Daemon
 RPCs `plugin.worktree.create.request`,
 `plugin.worktree.remove.request`, and
-`plugin.worktree.restore.request` are `daemon.manage`. The
-workspace-creation workflow does not route through plugin
-managers yet; these RPCs are the operator surface.
+`plugin.worktree.restore.request` are `daemon.manage`.
+Workspace creation routes through a manager on request:
+`workspace.create.request` with `kind: "worktree"` and
+`worktreeManagerPluginId` (plus optional `worktreeRequest`
+object, or top-level `worktreeSlug`/`refName`) requires
+`daemon.manage` on top of `workspace.write`, calls the
+manager first, and creates the workspace record at the
+settled `worktreeRoot`/`cwd`/`path` with that path as
+`worktreeRoot` and the plugin id in workspace metadata. A
+manager failure, or a result with no path, creates no
+workspace. Without the field, workspace creation is the
+plain record path.
 
 A plugin may also contribute agent providers in the
 `initialize` result: `"providers": [{"id": "acme", "label":

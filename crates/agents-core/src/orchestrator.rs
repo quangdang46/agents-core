@@ -1355,6 +1355,21 @@ impl AgentsCore {
             .create_workspace(project_id, cwd, kind)
     }
 
+    pub async fn create_workspace_detailed(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .create_workspace_detailed(project_id, cwd, kind, worktree_root, metadata)
+    }
+
     pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {
         self.inner
             .workspaces
