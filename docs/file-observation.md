@@ -14,11 +14,19 @@
 > barrier on archive/stop (safe after root removal). Watch failure,
 > the watch cap, non-git roots, and non-Linux platforms degrade to
 > bounded polling (5s doubling to 60s while unchanged). Feature
-> `workspaceFileObservation`.
+> `workspaceFileObservation`. Fully git-ignored directory roots
+> (`workspace_ignored_roots`, Git owns ignore evaluation via
+> `ls-files --directory`, so directories containing tracked files
+> are never excluded wholesale) are pruned from the watch set; the
+> exclusion set refreshes on every observer wakeup — ignore-file
+> edits and new-directory topology both wake the loop — and a
+> changed set restarts the native watcher with the new pruning
+> (restart failure degrades to polling). Publishing stays
+> snapshot-change-only, so events under a newly excluded root
+> cannot publish.
 >
 > Still deferred from this contract: macOS/Windows native
-> inventory, `updateIgnore` barriers and git-ignore exclusion
-> refresh, the git-directory canary, health metrics, the
+> inventory, the git-directory canary, health metrics, the
 > setup-timeout recovery ladder, and the 250k-entry inventory cap
 > (the Linux slice caps watches instead). Do not claim the full
 > contract ported until those land.
