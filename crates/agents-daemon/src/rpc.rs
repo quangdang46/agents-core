@@ -1412,6 +1412,73 @@ async fn dispatch_admitted(
                 }
             });
         }
+        "agent.prompt.request" => {
+            // Acceptance-acknowledged prompt (issue #3): unlike
+            // agent.run, which replies when the turn settles, this
+            // validates the agent, admits the prompt in the
+            // background, and acknowledges acceptance at once — the
+            // shape a routed caller on another host needs so the
+            // physical link does not block to its timeout with an
+            // unknown outcome. A definitely-unsent prompt (unknown
+            // agent, missing fields) is an error before acceptance.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.prompt requires 'agentId'",
+                );
+                return;
+            };
+            let Some(prompt) = req_str(body, "prompt").or_else(|| req_str(body, "message")) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.prompt requires 'prompt'",
+                );
+                return;
+            };
+            if ctx.core.snapshot(&agent_id).is_none() {
+                err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{agent_id}'"),
+                );
+                return;
+            }
+            let sender = match req_str(body, "senderKind").as_deref() {
+                Some("agent") => agents_core::tasks::MessageSenderKind::Agent,
+                Some("system") => agents_core::tasks::MessageSenderKind::System,
+                _ => agents_core::tasks::MessageSenderKind::Human,
+            };
+            let core = ctx.core.clone();
+            let run_id = agent_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = core.send_message(&run_id, &prompt, sender, None).await {
+                    eprintln!("agent.prompt for {run_id} failed after acceptance: {e}");
+                }
+            });
+            send(
+                out,
+                rpc_response(
+                    "agent.prompt",
+                    request_id,
+                    json!({ "agentId": agent_id, "accepted": true }),
+                ),
+            );
+        }
         "agent.logs.request" => {
             if !require_any(
                 session,

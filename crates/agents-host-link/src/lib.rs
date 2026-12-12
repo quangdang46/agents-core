@@ -90,8 +90,8 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         "agent.list" | "agent.logs" | "agent.subscribe" | "workspace.list" => {
             Some("workspace.read")
         }
-        "agent.create" | "agent.run" | "agent.stop" | "agent.archive" | "agent.delete"
-        | "workspace.create" => Some("workspace.write"),
+        "agent.create" | "agent.run" | "agent.prompt" | "agent.stop" | "agent.archive"
+        | "agent.delete" | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")
         }
@@ -715,6 +715,10 @@ mod tests {
         );
         assert_eq!(
             forwarded_rpc_permission("workspace.create"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.prompt"),
             Some("workspace.write")
         );
         assert_eq!(forwarded_rpc_permission("host.call"), None);
