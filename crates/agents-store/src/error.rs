@@ -1,7 +1,7 @@
 //! Error type for `agents-store`.
 
-use paseo_core_protocol::queue_store::QueueStoreError;
-use paseo_core_protocol::timeline_backend::TimelineError;
+use agents_kernel_store::queue_store::QueueStoreError;
+use agents_kernel_store::timeline_backend::TimelineError;
 
 #[derive(Debug)]
 pub enum StoreError {

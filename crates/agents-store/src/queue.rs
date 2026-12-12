@@ -8,7 +8,7 @@
 
 use crate::error::StoreError;
 use crate::SqliteStore;
-use paseo_core_protocol::queue_store::{
+use agents_kernel_store::queue_store::{
     EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage, PromoteStoreResult,
     QueuedMessageUrgency, WithdrawStoreResult,
 };
@@ -145,7 +145,7 @@ impl MessageQueueStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_core_protocol::queue_store::QueuedMessageState;
+    use agents_kernel_store::queue_store::QueuedMessageState;
     use serde_json::json;
 
     fn input(id: &str, recipient: &str, text: &str) -> EnqueueStoreInput {
