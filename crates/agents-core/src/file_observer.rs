@@ -19,6 +19,12 @@
 //! publish because publishing is snapshot-change-only and ignored
 //! paths never change the snapshot.
 //!
+//! Rename topology: a directory moved out or deleted releases its
+//! subtree watches (they otherwise follow the inode and eat the
+//! watch cap); a moved/deleted workspace or git root restarts the
+//! watcher on the recreated root, degrading to bounded polling
+//! with native retry when the root is not back yet.
+//!
 //! Deferred from the full contract, documented in
 //! `docs/file-observation.md`: macOS/Windows native inventory, the
 //! git-directory canary, health metrics, and the setup-timeout
@@ -44,6 +50,17 @@ const POLL_MIN: Duration = Duration::from_secs(5);
 const POLL_MAX: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
 const MAX_WATCHES: usize = 8192;
+
+/// Native watcher -> observer loop signal. `Restart` means the
+/// watch topology is broken (root/git-root moved or deleted, queue
+/// overflow, runtime watch failure): the reader thread exits after
+/// delivering it and the loop rebuilds the watcher, or degrades to
+/// polling with native retry when the root is not back yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notify {
+    Changed,
+    Restart,
+}
 
 /// One live workspace observation. Dropping without `unsubscribe`
 /// still stops the task, but only `unsubscribe` is the barrier.
@@ -134,38 +151,6 @@ fn note_snapshot(last: &mut Option<WorkspaceGitStatus>, status: &WorkspaceGitSta
     true
 }
 
-/// Degraded polling after a watcher restart failure: same cadence
-/// and publish rule as the polling path in `observe_loop`.
-async fn break_to_polling(
-    workspace_id: &str,
-    cwd: &str,
-    bus: &crate::events::EventBus,
-    shutdown: &mut oneshot::Receiver<()>,
-    mut last: Option<WorkspaceGitStatus>,
-) {
-    let mut poll_gap = POLL_MIN;
-    loop {
-        tokio::select! {
-            _ = &mut *shutdown => break,
-            _ = tokio::time::sleep(poll_gap) => {}
-        }
-        let Some(status) = refresh(workspace_id, cwd).await else {
-            poll_gap = (poll_gap * 2).min(POLL_MAX);
-            continue;
-        };
-        if last.as_ref() == Some(&status) {
-            poll_gap = (poll_gap * 2).min(POLL_MAX);
-            continue;
-        }
-        poll_gap = POLL_MIN;
-        last = Some(status.clone());
-        bus.publish(CoreEvent::WorkspaceGitStatus {
-            workspace_id: workspace_id.to_string(),
-            status,
-        });
-    }
-}
-
 async fn observe_loop(
     workspace_id: String,
     cwd: String,
@@ -176,7 +161,7 @@ async fn observe_loop(
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
 
     // Native watcher where available; `None` means degraded polling.
-    let (notify_tx, mut notify_rx) = mpsc::channel::<()>(1);
+    let (notify_tx, mut notify_rx) = mpsc::channel::<Notify>(1);
     let mut exclusions = if is_git {
         ignored_roots(&cwd).await
     } else {
@@ -216,24 +201,55 @@ async fn observe_loop(
     }
 
     loop {
-        let changed = if polling {
+        let signal = if polling {
             tokio::select! {
                 _ = &mut shutdown => break,
-                _ = tokio::time::sleep(poll_gap) => true,
+                _ = tokio::time::sleep(poll_gap) => Notify::Changed,
             }
         } else {
             tokio::select! {
                 _ = &mut shutdown => break,
-                msg = notify_rx.recv() => msg.is_some(),
+                msg = notify_rx.recv() => match msg {
+                    Some(signal) => signal,
+                    None => break,
+                },
             }
         };
-        if !changed {
-            break;
+        // A restart signal rebuilds the watcher before anything
+        // else: running the exclusion refresh first could fail on a
+        // vanished root and strand the subscription in polling
+        // without ever processing the restart.
+        let mut restarted = false;
+        if signal == Notify::Restart {
+            restarted = true;
+            stop.store(true, Ordering::SeqCst);
+            if let Some(old) = watcher.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = old.join();
+                })
+                .await;
+            }
+            // The old reader has exited; drain its stale signals so
+            // they cannot wake the new watcher generation.
+            while notify_rx.try_recv().is_ok() {}
+            exclusions = ignored_roots(&cwd).await;
+            stop = Arc::new(AtomicBool::new(false));
+            watcher = start_native_watcher(
+                PathBuf::from(&cwd),
+                git_dirs(&cwd).await,
+                exclusions.clone(),
+                notify_tx.clone(),
+                stop.clone(),
+            );
+            // Root not recreated yet (or cap/error): bounded polling
+            // retries native once a poll sees a git repository.
+            polling = watcher.is_none();
+            poll_gap = POLL_MIN;
         }
         // Refresh git-ignore exclusions on wakeup (ignore-file edits
         // and new directories both land here); a changed set restarts
         // the native watcher so pruning matches current ignore rules.
-        if watcher.is_some() {
+        if !restarted && watcher.is_some() {
             let current = ignored_roots(&cwd).await;
             if current != exclusions {
                 exclusions = current;
@@ -253,11 +269,13 @@ async fn observe_loop(
                     stop.clone(),
                 );
                 if watcher.is_none() {
-                    // Restart failed (cap/error): degrade to polling
-                    // for the rest of this subscription rather than
-                    // retaining a half-pruned watcher.
-                    break_to_polling(&workspace_id, &cwd, &bus, &mut shutdown, last).await;
-                    return;
+                    // Restart failed (cap/error): degrade to bounded
+                    // polling rather than retaining a half-pruned
+                    // watcher; the polling path retries native once
+                    // a poll sees a git repository.
+                    polling = true;
+                    poll_gap = POLL_MIN;
+                    while notify_rx.try_recv().is_ok() {}
                 }
             }
         }
@@ -274,7 +292,7 @@ async fn observe_loop(
         // failed) gets a native watcher once a poll sees a git
         // repository, instead of polling for the whole
         // subscription. A failed retry stays on polling cadence.
-        if polling && status.is_git_repository {
+        if !restarted && polling && status.is_git_repository {
             exclusions = ignored_roots(&cwd).await;
             stop = Arc::new(AtomicBool::new(false));
             watcher = start_native_watcher(
@@ -316,7 +334,7 @@ fn start_native_watcher(
     root: PathBuf,
     git_dirs: Option<(PathBuf, PathBuf)>,
     exclusions: Vec<PathBuf>,
-    notify: mpsc::Sender<()>,
+    notify: mpsc::Sender<Notify>,
     stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     linux::start(root, git_dirs, exclusions, notify, stop)
@@ -327,7 +345,7 @@ fn start_native_watcher(
     _root: PathBuf,
     _git_dirs: Option<(PathBuf, PathBuf)>,
     _exclusions: Vec<PathBuf>,
-    _notify: mpsc::Sender<()>,
+    _notify: mpsc::Sender<Notify>,
     _stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     None
@@ -335,12 +353,12 @@ fn start_native_watcher(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Path, PathBuf, DEBOUNCE, DEBOUNCE_MAX_WAIT, MAX_WATCHES};
+    use super::{Notify, Path, PathBuf, DEBOUNCE, DEBOUNCE_MAX_WAIT, MAX_WATCHES};
     use agents_kernel_git::git_metadata_event_rules::{
         classify_git_metadata_path, get_pruned_git_metadata_paths, GitMetadataEffect,
         GitMetadataScope,
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,10 +384,37 @@ mod linux {
         Both,
     }
 
+    /// Why adding a watch failed. `Churn` is a directory that
+    /// vanished before its queued event was processed (routine in
+    /// builds); `Cap`/`Fatal` mean the topology cannot be kept
+    /// complete and the watcher must restart (degrading to polling
+    /// when the restart hits the same wall).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AddError {
+        Cap,
+        Churn,
+        Fatal,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Action {
+        None,
+        Pending,
+        Restart,
+    }
+
     struct Watcher {
         fd: i32,
         /// watch descriptor -> directory path
         dirs: HashMap<i32, PathBuf>,
+        /// Watch descriptors of the workspace root and git roots:
+        /// losing one breaks the topology, not just a subtree.
+        top_wds: HashSet<i32>,
+        /// Count of `IN_IGNORED` events still owed for watches this
+        /// watcher removed itself. A queued `IN_IGNORED` must not
+        /// delete a newer mapping that reused the same descriptor.
+        tombstones: HashMap<i32, u32>,
+        max_watches: usize,
         root: PathBuf,
         /// Git metadata roots outside (or inside) the working tree:
         /// `(git_dir, Worktree)`, `(common_dir, Common)`, deduped to
@@ -386,32 +431,40 @@ mod linux {
             self.exclusions.iter().any(|root| path.starts_with(root))
         }
 
-        fn add_watch(&mut self, dir: &Path) -> bool {
-            if self.dirs.len() >= MAX_WATCHES {
-                return false;
+        fn add_watch(&mut self, dir: &Path) -> Result<i32, AddError> {
+            let already = self.dirs.values().any(|path| path == dir);
+            if !already && self.dirs.len() >= self.max_watches {
+                return Err(AddError::Cap);
             }
-            let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
-                return false;
-            };
+            let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| AddError::Fatal)?;
             let wd = unsafe { libc::inotify_add_watch(self.fd, c_path.as_ptr(), MASK) };
             if wd < 0 {
-                return false;
+                return Err(match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOENT) | Some(libc::ENOTDIR) => AddError::Churn,
+                    Some(libc::ENOSPC) => AddError::Cap,
+                    _ => AddError::Fatal,
+                });
             }
             self.dirs.insert(wd, dir.to_path_buf());
-            true
+            Ok(wd)
         }
 
-        /// Watch `dir` and every subdirectory below it. `scope` is
-        /// `None` for the working tree (git roots and ignored trees
-        /// pruned) and the classifier scope for a git metadata root
-        /// (kernel pruned paths skipped). Returns false when the cap
-        /// is hit or a watch fails.
-        fn add_tree(&mut self, dir: &Path, scope: Option<Scope>) -> bool {
-            if !self.add_watch(dir) {
-                return false;
-            }
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return true; // vanished mid-scan: churn, not failure
+        /// Watch `dir` and every subdirectory below it, returning
+        /// the top watch descriptor. `scope` is `None` for the
+        /// working tree (git roots and ignored trees pruned) and
+        /// the classifier scope for a git metadata root (kernel
+        /// pruned paths skipped). A subdirectory that vanished
+        /// mid-scan is churn and skipped; cap/permission failures
+        /// propagate.
+        fn add_tree(&mut self, dir: &Path, scope: Option<Scope>) -> Result<i32, AddError> {
+            let top_wd = self.add_watch(dir)?;
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(top_wd),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(AddError::Fatal)
+                }
+                Err(_) => return Ok(top_wd),
             };
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -419,11 +472,112 @@ mod linux {
                 if !is_dir || self.pruned(&path, scope) {
                     continue;
                 }
-                if !self.add_tree(&path, scope) {
-                    return false;
+                match self.add_tree(&path, scope) {
+                    Ok(_) | Err(AddError::Churn) => {}
+                    Err(err) => return Err(err),
                 }
             }
-            true
+            Ok(top_wd)
+        }
+
+        /// Release every watch at or below `path`. Inotify watches
+        /// follow the inode, so a directory moved out of the tree
+        /// would otherwise keep consuming the watch cap and report
+        /// events under its old path.
+        fn remove_subtree(&mut self, path: &Path) {
+            let wds: Vec<i32> = self
+                .dirs
+                .iter()
+                .filter(|(_, dir)| dir.as_path() == path || dir.starts_with(path))
+                .map(|(wd, _)| *wd)
+                .collect();
+            for wd in wds {
+                self.dirs.remove(&wd);
+                self.top_wds.remove(&wd);
+                // The kernel queues IN_IGNORED for a removed watch
+                // whether rm_watch succeeds or the watch was
+                // already gone (EINVAL); count it either way so the
+                // queued event cannot delete a reused descriptor's
+                // newer mapping.
+                *self.tombstones.entry(wd).or_insert(0) += 1;
+                unsafe { libc::inotify_rm_watch(self.fd, wd) };
+            }
+        }
+
+        fn contains_top_root(&self, path: &Path) -> bool {
+            self.top_wds.iter().any(|wd| {
+                self.dirs
+                    .get(wd)
+                    .map(|dir| dir.as_path() == path || dir.starts_with(path))
+                    .unwrap_or(false)
+            })
+        }
+
+        /// One inotify event. Topology repair is scoped: moved-in
+        /// directories scan only their subtree, moved-out/deleted
+        /// directories release theirs, and losing a top root (or
+        /// the event queue overflowing, or a runtime watch failing
+        /// for cap/permission reasons) restarts the watcher.
+        fn handle_event(&mut self, mask: u32, wd: i32, name: &str) -> Action {
+            if mask & libc::IN_Q_OVERFLOW != 0 {
+                // Events were lost; a snapshot refresh cannot repair
+                // watches that were never installed.
+                return Action::Restart;
+            }
+            if mask & libc::IN_IGNORED != 0 {
+                if let Some(count) = self.tombstones.get_mut(&wd) {
+                    if *count > 0 {
+                        *count -= 1;
+                        return Action::None;
+                    }
+                }
+                self.dirs.remove(&wd);
+                if self.top_wds.remove(&wd) {
+                    return Action::Restart;
+                }
+                return Action::None;
+            }
+            let Some(dir) = self.dirs.get(&wd).cloned() else {
+                return Action::None;
+            };
+            let path = if name.is_empty() {
+                dir.clone()
+            } else {
+                dir.join(name)
+            };
+            if mask & (libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_UNMOUNT) != 0 {
+                if self.top_wds.contains(&wd) {
+                    return Action::Restart;
+                }
+                if self.tombstones.get(&wd).copied().unwrap_or(0) > 0 {
+                    // Stale self-event from a subtree already
+                    // cleaned up via its parent's MOVED_FROM.
+                    return Action::None;
+                }
+                self.remove_subtree(&dir);
+                return Action::Pending;
+            }
+            if mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0 && mask & libc::IN_ISDIR != 0 {
+                if self.contains_top_root(&path) {
+                    return Action::Restart;
+                }
+                self.remove_subtree(&path);
+                return Action::Pending;
+            }
+            if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 && mask & libc::IN_ISDIR != 0 {
+                let scope = self.git_scope(&path).map(|(_, scope)| scope);
+                if !self.pruned(&path, scope) {
+                    match self.add_tree(&path, scope) {
+                        Ok(_) | Err(AddError::Churn) => {}
+                        Err(AddError::Cap) | Err(AddError::Fatal) => return Action::Restart,
+                    }
+                }
+            }
+            if self.relevant(&path) {
+                Action::Pending
+            } else {
+                Action::None
+            }
         }
 
         fn pruned(&self, path: &Path, scope: Option<Scope>) -> bool {
@@ -537,7 +691,7 @@ mod linux {
         root: PathBuf,
         git_dirs: Option<(PathBuf, PathBuf)>,
         exclusions: Vec<PathBuf>,
-        notify: mpsc::Sender<()>,
+        notify: mpsc::Sender<Notify>,
         stop: Arc<AtomicBool>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -556,19 +710,33 @@ mod linux {
         let mut watcher = Watcher {
             fd,
             dirs: HashMap::new(),
+            top_wds: HashSet::new(),
+            tombstones: HashMap::new(),
+            max_watches: MAX_WATCHES,
             root: root.clone(),
             git_roots,
             exclusions,
         };
-        let mut ok = watcher.add_tree(&root, None);
+        let mut ok = match watcher.add_tree(&root, None) {
+            Ok(top_wd) => {
+                watcher.top_wds.insert(top_wd);
+                true
+            }
+            Err(_) => false,
+        };
         if ok {
             for (git_root, scope) in watcher.git_roots.clone() {
                 // A git root inside the working tree was pruned from
                 // the working-tree walk; watch it scoped here. Any
                 // root failing (cap/error) degrades to polling.
-                if !watcher.add_tree(&git_root, Some(scope)) {
-                    ok = false;
-                    break;
+                match watcher.add_tree(&git_root, Some(scope)) {
+                    Ok(top_wd) => {
+                        watcher.top_wds.insert(top_wd);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
         }
@@ -593,7 +761,7 @@ mod linux {
         now.duration_since(last) >= DEBOUNCE || now.duration_since(first) >= DEBOUNCE_MAX_WAIT
     }
 
-    fn run(mut watcher: Watcher, notify: mpsc::Sender<()>, stop: Arc<AtomicBool>) {
+    fn run(mut watcher: Watcher, notify: mpsc::Sender<Notify>, stop: Arc<AtomicBool>) {
         let mut buf = vec![0u8; 64 * 1024];
         // (first, last) relevant-event instants of the pending burst.
         let mut pending: Option<(Instant, Instant)> = None;
@@ -626,30 +794,30 @@ mod linux {
                             String::new()
                         };
                         offset += 16 + name_len;
-                        if mask & libc::IN_Q_OVERFLOW != 0 {
-                            mark_pending(&mut pending);
-                            continue;
-                        }
-                        let Some(dir) = watcher.dirs.get(&wd).cloned() else {
-                            continue;
-                        };
-                        let path = if name.is_empty() {
-                            dir.clone()
-                        } else {
-                            dir.join(&name)
-                        };
-                        // New/moved-in directories get watches for
-                        // their subtree (scoped topology repair).
-                        if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
-                            && mask & libc::IN_ISDIR != 0
-                        {
-                            let scope = watcher.git_scope(&path).map(|(_, scope)| scope);
-                            if !watcher.pruned(&path, scope) {
-                                let _ = watcher.add_tree(&path, scope);
+                        match watcher.handle_event(mask, wd, &name) {
+                            Action::None => {}
+                            Action::Pending => mark_pending(&mut pending),
+                            Action::Restart => {
+                                // Deliver reliably: a coalesced
+                                // Changed must not swallow the
+                                // restart. The stop flag bounds the
+                                // wait when the loop is shutting down
+                                // and nobody is receiving.
+                                loop {
+                                    match notify.try_send(Notify::Restart) {
+                                        Ok(()) => break,
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            if stop.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
+                                }
+                                unsafe { libc::close(watcher.fd) };
+                                return;
                             }
-                        }
-                        if watcher.relevant(&path) {
-                            mark_pending(&mut pending);
                         }
                     }
                 }
@@ -660,12 +828,130 @@ mod linux {
             if let Some((first, last)) = pending {
                 if debounce_due(first, last, Instant::now()) {
                     pending = None;
-                    let _ = notify.try_send(());
+                    let _ = notify.try_send(Notify::Changed);
                 }
             }
             let _ = Duration::from_millis(1);
         }
         unsafe { libc::close(watcher.fd) };
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn watcher(root: &Path, max_watches: usize) -> Watcher {
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0);
+            Watcher {
+                fd,
+                dirs: HashMap::new(),
+                top_wds: HashSet::new(),
+                tombstones: HashMap::new(),
+                max_watches,
+                root: root.to_path_buf(),
+                git_roots: Vec::new(),
+                exclusions: Vec::new(),
+            }
+        }
+
+        fn wd_of(watcher: &Watcher, path: &Path) -> i32 {
+            *watcher
+                .dirs
+                .iter()
+                .find(|(_, dir)| dir.as_path() == path)
+                .map(|(wd, _)| wd)
+                .unwrap()
+        }
+
+        #[test]
+        fn remove_subtree_frees_watches_and_tombstone_spares_reused_wd() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("sub/nested")).unwrap();
+            let mut watcher = watcher(dir.path(), MAX_WATCHES);
+            let top = watcher.add_tree(dir.path(), None).unwrap();
+            watcher.top_wds.insert(top);
+            assert_eq!(watcher.dirs.len(), 3);
+
+            let sub = dir.path().join("sub");
+            let sub_wd = wd_of(&watcher, &sub);
+            watcher.remove_subtree(&sub);
+            assert_eq!(watcher.dirs.len(), 1);
+
+            // A newer mapping reusing the descriptor survives the
+            // queued IN_IGNORED from the removal; the next one (the
+            // new watch's own removal) deletes it.
+            watcher.dirs.insert(sub_wd, dir.path().join("elsewhere"));
+            assert_eq!(
+                watcher.handle_event(libc::IN_IGNORED, sub_wd, ""),
+                Action::None
+            );
+            assert!(watcher.dirs.contains_key(&sub_wd));
+            assert_eq!(
+                watcher.handle_event(libc::IN_IGNORED, sub_wd, ""),
+                Action::None
+            );
+            assert!(!watcher.dirs.contains_key(&sub_wd));
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn cap_freed_by_move_out_and_create_over_cap_restarts() {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a", "b"] {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            }
+            let mut watcher = watcher(dir.path(), 3);
+            let top = watcher.add_tree(dir.path(), None).unwrap();
+            watcher.top_wds.insert(top);
+            assert_eq!(watcher.dirs.len(), 3);
+
+            // Creating another directory over the cap restarts
+            // instead of silently leaving it unwatched.
+            std::fs::create_dir_all(dir.path().join("d")).unwrap();
+            assert_eq!(
+                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, "d"),
+                Action::Restart
+            );
+
+            // Moving a subtree out frees cap for the new directory.
+            assert_eq!(
+                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, "a"),
+                Action::Pending
+            );
+            assert_eq!(watcher.dirs.len(), 2);
+            assert_eq!(
+                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, "d"),
+                Action::Pending
+            );
+            assert_eq!(watcher.dirs.len(), 3);
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn top_root_self_move_restarts_and_stale_self_event_ignored() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+            let mut watcher = watcher(dir.path(), MAX_WATCHES);
+            let top = watcher.add_tree(dir.path(), None).unwrap();
+            watcher.top_wds.insert(top);
+            assert_eq!(
+                watcher.handle_event(libc::IN_MOVE_SELF, top, ""),
+                Action::Restart
+            );
+
+            // Rename within the tree: MOVED_FROM cleans the subtree,
+            // the later MOVE_SELF for the same descriptor is stale.
+            let sub_wd = wd_of(&watcher, &dir.path().join("sub"));
+            assert_eq!(
+                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, "sub"),
+                Action::Pending
+            );
+            assert_eq!(
+                watcher.handle_event(libc::IN_MOVE_SELF, sub_wd, ""),
+                Action::None
+            );
+            unsafe { libc::close(watcher.fd) };
+        }
     }
 }
 
@@ -895,6 +1181,103 @@ mod tests {
             "native watcher should publish on debounce, took {:?}",
             started.elapsed()
         );
+        observation.unsubscribe().await;
+    }
+
+    #[tokio::test]
+    async fn observer_recovers_after_root_rename_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        git(&ws, &["init", "-b", "main"]);
+        std::fs::write(ws.join("tracked.txt"), "one\n").unwrap();
+        git(&ws, &["add", "tracked.txt"]);
+        git(&ws, &["commit", "-m", "init"]);
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = ws.to_string_lossy().into_owned();
+        let observation = observe_workspace("ws-rename".into(), cwd, bus);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err(), "baseline must not publish");
+
+        // Rename the root away and recreate it as a fresh repository
+        // at the same path. The old watcher follows the old inode;
+        // the restart signal must rebuild it on the new root (or
+        // degrade to polling and retry native).
+        let old = dir.path().join("ws-old");
+        std::fs::rename(&ws, &old).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        git(&ws, &["init", "-b", "main"]);
+        std::fs::write(ws.join("tracked.txt"), "one\n").unwrap();
+        git(&ws, &["add", "tracked.txt"]);
+        git(&ws, &["commit", "-m", "init"]);
+
+        std::fs::write(ws.join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1, "recreated root publishes");
+
+        // The renamed-away tree is no longer watched.
+        std::fs::write(old.join("tracked.txt"), "three\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(rx.try_recv().is_err(), "old root must stay silent");
+
+        // Native again: the next change publishes on debounce time.
+        let started = std::time::Instant::now();
+        std::fs::write(ws.join("tracked.txt"), "four\n").unwrap();
+        // Snapshot may already be modified=1; commit first so the
+        // next edit is a fresh change.
+        git(&ws, &["add", "tracked.txt"]);
+        git(&ws, &["commit", "-m", "four"]);
+        let status = next_status(&mut rx).await;
+        assert!(status.clean, "committed in recreated root: {status:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "native watcher should publish on debounce, took {:?}",
+            started.elapsed()
+        );
+        observation.unsubscribe().await;
+    }
+
+    #[tokio::test]
+    async fn observer_move_out_and_back_in_subtree() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        git(&ws, &["init", "-b", "main"]);
+        std::fs::write(ws.join("sub/tracked.txt"), "one\n").unwrap();
+        git(&ws, &["add", "sub/tracked.txt"]);
+        git(&ws, &["commit", "-m", "init"]);
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = ws.to_string_lossy().into_owned();
+        let observation = observe_workspace("ws-move".into(), cwd, bus);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err(), "baseline must not publish");
+
+        let outside = dir.path().join("sub-out");
+        std::fs::rename(ws.join("sub"), &outside).unwrap();
+        let status = next_status(&mut rx).await;
+        assert!(!status.clean, "moved-out subtree publishes deletion");
+
+        std::fs::write(outside.join("tracked.txt"), "two\n").unwrap();
+        // A new file too: deletion and edit both count as
+        // modified=1, so the untracked file is what makes the
+        // moved-back snapshot differ from the moved-out one.
+        std::fs::write(outside.join("new.txt"), "new\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(rx.try_recv().is_err(), "outside tree must stay silent");
+
+        std::fs::rename(&outside, ws.join("sub")).unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1, "moved back in, edited file");
+        assert_eq!(status.untracked_files, 1);
+
+        git(&ws, &["add", "sub"]);
+        git(&ws, &["commit", "-m", "two"]);
+        let status = next_status(&mut rx).await;
+        assert!(status.clean, "committed after move back: {status:?}");
         observation.unsubscribe().await;
     }
 
