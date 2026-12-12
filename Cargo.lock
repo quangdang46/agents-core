@@ -1006,8 +1006,6 @@ dependencies = [
  "agents-kernel-text",
  "agents-kernel-tools",
  "agents-kernel-workspace",
- "rusqlite",
- "serde",
  "serde_json",
 ]
 

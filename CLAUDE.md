@@ -43,7 +43,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-media` — audio utils, image dimensions, legacy usage icons, source row, usage presentation kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-identity` — project key, repository directory, resolve workspace id kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-compat` — legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform kernel helpers (split from the kernel, issue #4)
-- `crates/paseo-core-protocol` — Contract-tested pure kernels (timeline, queue, coalescer, cron, …); `agents-store` adapts them, it does not re-implement them
+- `crates/paseo-core-protocol` — Re-export shim over the split `agents-kernel-*` crates (issue #4 complete: no modules of its own left); hosts the kernel contract tests
 
 ## Docs
 

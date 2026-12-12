@@ -243,3 +243,12 @@ Clean audit (verified with rg + cargo check on both workspaces):
   and `rust/README.md` (stale prose, rewrite pending), GitHub issue/PR
   templates (TS-era content, rewrite pending), kernel dead-code
   warnings in spec modules (kept as contract spec).
+- Kernel-split completion cleanup (issue #4): after the last domain
+  split, `paseo-core-protocol` contains only `lib.rs` re-exports of
+  the `agents-kernel-*` crates plus contract tests. Removed its
+  unused `rusqlite` (bundled SQLite) and `serde` dependencies
+  (verified: no `rusqlite`/`serde::` use in its lib or tests;
+  `serde_json` moved to dev-dependencies) and nine unused
+  `agents-kernel-*` entries from root `[workspace.dependencies]`
+  (verified: no member crate references them via `workspace = true`;
+  cargo warned `unused workspace dependency` for each).
