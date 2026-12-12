@@ -30,8 +30,10 @@
 > physical link (`ssh -W 127.0.0.1:<daemonPort>`, BatchMode so no
 > password prompt can hang the link) and runs the same hello/auth
 > and allowlisted forwarding over the pipe; the process is killed
-> when the link dies. Multiplexed virtual sessions and relay below
-> remain later slices.
+> when the link dies. Forwarded calls intersect caller grants with the link
+> principal's grants locally before any frame is sent (the grant
+> half of multiplexing); destination-side virtual-session channel
+> admission and relay below remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

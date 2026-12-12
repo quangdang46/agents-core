@@ -136,7 +136,10 @@ SSH transport slice landed next: `ssh` target kind validated by
 the kernel URI parser at registration; the link spawns a fresh
 OpenSSH process per physical link (`-W` stdio forwarding,
 BatchMode) and runs hello/auth + allowlisted forwarding over the
-pipe, killing the process when the link dies. Multiplexing/relay
+pipe, killing the process when the link dies. Grant-intersection slice landed next: forwarded calls check the
+required permission against caller grants intersected with the
+link principal's `server_info` grants before sending any frame.
+Destination-side virtual-session channel admission and relay
 remain later slices.
 
 ## Kernel split (issue #4)

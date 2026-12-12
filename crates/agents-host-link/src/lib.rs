@@ -3,9 +3,16 @@
 //! credential, capability + pinned-identity checks, and forwarded
 //! dotted RPCs with request-id correlation.
 //!
-//! Authority is intersected twice: the caller session must hold the
-//! permission the forwarded RPC requires (allowlist below), and the
-//! destination enforces the link principal's own grants. A routed call
+//! Authority is intersected before forwarding: the caller session
+//! must hold the permission the forwarded RPC requires (allowlist
+//! below) and the link principal's grants reported by the
+//! destination in `server_info` must also contain it, so the
+//! effective grant is caller \u2229 link. The destination still
+//! enforces its own principal grants on arrival; the local check
+//! fails closed without sending a frame the destination would
+//! refuse, and it is the grant half of multiplexed virtual
+//! sessions (docs/connected-hosts.md) — channel admission on the
+//! destination remains a later slice. A routed call
 //! cannot select a second hop: `host.*` RPCs are not forwardable.
 //! Transient connect failures retry with capped exponential backoff;
 //! authentication, self, and changed-identity failures do not retry
@@ -101,6 +108,23 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Effective grants for a forwarded call: caller grants intersected
+/// with the link principal's grants. Attenuation only — neither side
+/// can widen the other. Sorted for stable reporting.
+pub fn intersect_grants(
+    caller_permissions: &HashSet<String>,
+    link_permissions: &[String],
+) -> Vec<String> {
+    let mut effective: Vec<String> = link_permissions
+        .iter()
+        .filter(|permission| caller_permissions.contains(*permission))
+        .cloned()
+        .collect();
+    effective.sort();
+    effective.dedup();
+    effective
 }
 
 struct Link {
@@ -522,6 +546,20 @@ impl HostLinkManager {
             ));
         }
         let link = self.link_for(registration_id).await?;
+        // Grant intersection: the link principal's authority bounds
+        // every routed scope sharing this physical link. A caller
+        // grant the link does not hold never reaches the wire.
+        let effective = intersect_grants(caller_permissions, &link.permissions);
+        if !effective.iter().any(|permission| permission == required) {
+            return Err(format!(
+                "permission_denied: link principal lacks '{required}' required by '{rpc}'                  (effective grants: {})",
+                if effective.is_empty() {
+                    "none".to_string()
+                } else {
+                    effective.join(", ")
+                }
+            ));
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         link.pending.lock().await.insert(request_id.clone(), tx);
@@ -727,6 +765,21 @@ mod tests {
                             Message::Pong(_) => {
                                 let _ = events.send("pong");
                             }
+                            Message::Text(text) => {
+                                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                                    if let Some(request_id) = value["requestId"].as_str() {
+                                        let _ = events.send("rpc");
+                                        let response = json!({
+                                            "type": "agent.list.response",
+                                            "requestId": request_id,
+                                            "payload": {"agents": []},
+                                        });
+                                        let _ = ws
+                                            .send(Message::Text(response.to_string().into()))
+                                            .await;
+                                    }
+                                }
+                            }
                             Message::Close(_) => break,
                             _ => {}
                         }
@@ -900,6 +953,57 @@ pump(sock, sys.stdout.buffer)
         assert!(argv.contains("BatchMode=yes"), "argv: {argv}");
         assert!(argv.ends_with("user@example.com"), "argv: {argv}");
         links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn forwarded_call_intersects_caller_and_link_grants() {
+        // Fake destination grants the link principal only
+        // workspace.read. A caller holding workspace.write still
+        // cannot forward a write RPC over this link, and the frame
+        // never reaches the destination; a read RPC in the
+        // intersection forwards normally.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, mut events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = links
+            .call(&registration_id, "agent.create", json!({}), &caller)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("permission_denied"), "unexpected: {err}");
+        assert!(err.contains("workspace.write"), "unexpected: {err}");
+        let result = links
+            .call(&registration_id, "agent.list", json!({}), &caller)
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
+        // Exactly one RPC frame reached the destination: the read.
+        let mut rpc_frames = 0;
+        while let Ok(event) = events.try_recv() {
+            if event == "rpc" {
+                rpc_frames += 1;
+            }
+        }
+        assert_eq!(rpc_frames, 1);
+        links.disconnect_all().await;
+    }
+
+    #[test]
+    fn intersect_grants_attenuates_only() {
+        let caller: HashSet<String> = ["workspace.read", "daemon.manage"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let link = vec![
+            "workspace.write".to_string(),
+            "workspace.read".to_string(),
+            "workspace.read".to_string(),
+        ];
+        assert_eq!(intersect_grants(&caller, &link), vec!["workspace.read"]);
+        assert!(intersect_grants(&HashSet::new(), &link).is_empty());
     }
 
     #[test]
