@@ -98,8 +98,15 @@ at initialize, host mints exposure ids and validates targets,
 `plugin.tunnel.status/open/close` return settled objects with
 host-stamped ids, caller and plugin grants both checked,
 daemon status RPC is `daemon.read` and open/close are
-`daemon.manage`. Not yet: provider/worktree contributions,
-registry install.
+`daemon.manage`. Worktree-manager contributions landed later:
+plugins declare `worktreeManager` capabilities at initialize,
+create always available and remove/restore gated on the
+advertised capability, request path validated before the
+call, caller and plugin grants both checked, daemon
+`plugin.worktree.*` RPCs are `daemon.manage`; the
+workspace-creation workflow does not route through plugin
+managers yet. Not yet: provider contributions, registry
+install.
 
 ## Skills controller (issue #5)
 

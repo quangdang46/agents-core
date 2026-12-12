@@ -2760,6 +2760,108 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.worktree.create.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.worktree.create requires 'pluginId' and 'request'",
+                );
+                return;
+            };
+            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .worktree_create(&plugin_id, request, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.worktree.create",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.worktree.remove.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.worktree.remove requires 'pluginId' and 'request'",
+                );
+                return;
+            };
+            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .worktree_remove(&plugin_id, request, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.worktree.remove",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
+        "plugin.worktree.restore.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.worktree.restore requires 'pluginId' and 'request'",
+                );
+                return;
+            };
+            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            match ctx
+                .plugins
+                .worktree_restore(&plugin_id, request, &caller)
+                .await
+            {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "plugin.worktree.restore",
+                        request_id,
+                        json!({ "result": result }),
+                    ),
+                ),
+                Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
+                    err(out, request_id, "permission_denied", &message)
+                }
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.restart.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
