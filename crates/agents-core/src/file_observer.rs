@@ -118,25 +118,38 @@ pub fn observe_workspace(
 async fn refresh(workspace_id: &str, cwd: &str) -> Option<WorkspaceGitStatus> {
     let id = workspace_id.to_string();
     let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || workspace_git_status_for(Some(id), &cwd).ok())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        // Watcher-triggered refreshes are background-lane git work.
+        crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
+            workspace_git_status_for(Some(id), &cwd).ok()
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn git_dirs(cwd: &str) -> Option<(PathBuf, PathBuf)> {
     let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || workspace_git_dirs(&cwd))
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
+            workspace_git_dirs(&cwd)
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn ignored_roots(cwd: &str) -> Vec<PathBuf> {
     let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || workspace_ignored_roots(&cwd))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
+            workspace_ignored_roots(&cwd)
+        })
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Record `status` as the last published snapshot; returns true
