@@ -96,6 +96,34 @@ pub fn workspace_ignored_roots(cwd: &str) -> Vec<PathBuf> {
     roots
 }
 
+/// The repository's git directory and common directory for `cwd`,
+/// absolute and canonicalized where possible. For a plain repository
+/// both are `<cwd>/.git`; for a linked worktree the git dir is
+/// `<main>/.git/worktrees/<name>` and the common dir `<main>/.git`;
+/// for a submodule both live under `<super>/.git/modules/<name>`.
+/// The file observer watches these roots so HEAD/index/ref changes
+/// made by other processes are observed even when they live outside
+/// the working tree. Non-git directories yield `None`.
+pub fn workspace_git_dirs(cwd: &str) -> Option<(PathBuf, PathBuf)> {
+    if !Path::new(cwd).is_dir() {
+        return None;
+    }
+    let raw = git_output(
+        cwd,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    )?;
+    let mut lines = raw.lines();
+    let git_dir = PathBuf::from(lines.next()?);
+    let common_raw = PathBuf::from(lines.next()?);
+    let common_dir = if common_raw.is_absolute() {
+        common_raw
+    } else {
+        Path::new(cwd).join(common_raw)
+    };
+    let canon = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+    Some((canon(git_dir), canon(common_dir)))
+}
+
 /// Read the git status snapshot for `cwd`. A non-git directory reports
 /// `is_git_repository: false`; a missing directory is an error, never
 /// a fabricated clean snapshot.

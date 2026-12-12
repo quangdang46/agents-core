@@ -260,11 +260,11 @@ pub fn classify_git_metadata_path(scope: GitMetadataScope, input_path: &str) -> 
         },
         "local-ref" => GitMetadataEffect::Ref {
             namespace: "local".to_string(),
-            r#ref: path[rule.path.len()..].to_string(),
+            r#ref: path.get(rule.path.len()..).unwrap_or("").to_string(),
         },
         "remote-ref" => GitMetadataEffect::Ref {
             namespace: "remote".to_string(),
-            r#ref: path[rule.path.len()..].to_string(),
+            r#ref: path.get(rule.path.len()..).unwrap_or("").to_string(),
         },
         _ => GitMetadataEffect::Ignore,
     }
@@ -285,4 +285,31 @@ pub fn get_pruned_git_metadata_paths(scope: GitMetadataScope) -> Vec<String> {
         .filter(|r| (r.scope == "both" || r.scope == s) && r.prune && r.match_kind == "prefix")
         .map(|r| r.path[..r.path.len() - 1].to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_ref_directory_does_not_panic() {
+        // Prefix rules also match the bare directory (`refs/heads`
+        // for pattern `refs/heads/`); extracting the ref name must
+        // not slice past the end. A watcher event for the directory
+        // itself reaches this path.
+        assert_eq!(
+            classify_git_metadata_path(GitMetadataScope::Common, "refs/heads"),
+            GitMetadataEffect::Ref {
+                namespace: "local".to_string(),
+                r#ref: String::new(),
+            }
+        );
+        assert_eq!(
+            classify_git_metadata_path(GitMetadataScope::Common, "refs/heads/main"),
+            GitMetadataEffect::Ref {
+                namespace: "local".to_string(),
+                r#ref: "main".to_string(),
+            }
+        );
+    }
 }
