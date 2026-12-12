@@ -16,7 +16,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
 - `crates/agents-plugins` — any-language process plugin runtime (stdio JSON-RPC, issue #2)
-- `crates/agents-kernel-store` — timeline/queue kernel store (split from the kernel, issue #4)
+- `crates/agents-kernel-store` — timeline/queue kernel store incl. source row (split from the kernel, issue #4)
 - `crates/agents-kernel-host` — connected-host/relay kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-fs` — atomic writes and path derivation (split from the kernel, issue #4); `agents-core` uses its atomic-write implementation directly
 - `crates/agents-kernel-forge` — git remote parsing, branch slugs, forge web hosts (split from the kernel, issue #4)
@@ -40,7 +40,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-kernel-activity` — ACP tool-call detail, activity curator, stream coalescer, timeline content, hook activity, handoff context, tool-call parser kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-session` — client message id, finish notification, message defaults, notification preferences, prompt attachments, retry/report/sequence/admission/subscription/system-prompt kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-config` — config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path, skill selection kernel helpers (split from the kernel, issue #4)
-- `crates/agents-kernel-media` — audio utils, image dimensions, legacy usage icons, source row, usage presentation kernel helpers (split from the kernel, issue #4)
+- `crates/agents-kernel-media` — audio utils, image dimensions, legacy usage icons, usage presentation kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-identity` — project key, repository directory, resolve workspace id kernel helpers (split from the kernel, issue #4)
 - `crates/agents-kernel-compat` — legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform kernel helpers (split from the kernel, issue #4)
 - `crates/paseo-core-protocol` — Re-export shim over the split `agents-kernel-*` crates (issue #4 complete: no modules of its own left); hosts the kernel contract tests

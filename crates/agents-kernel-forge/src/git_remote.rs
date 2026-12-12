@@ -27,6 +27,7 @@
 //!   (whitespace set + U+FEFF), hence the explicit predicate below.
 
 use agents_kernel_js::js_text::{decode_uri_component as percent_decode, js_trim};
+use agents_kernel_js::js_url::resolve_dot_segments;
 /// One parsed git remote (TS `GitRemoteLocation`). `port` is the explicit
 /// non-default port as a string, or `None` for default-port/scp remotes;
 /// it is omitted from JSON when `None`, matching TS `undefined`.
@@ -247,37 +248,6 @@ fn parse_port(port: &str) -> Option<Option<String>> {
         return None;
     }
     Some(Some(value.to_string()))
-}
-
-/// WHATWG dot-segment resolution on the raw (still percent-encoded)
-/// pathname: `.` segments drop out, `..` pops one segment, and the
-/// `%2e` spellings count as dots. A trailing dot segment leaves a
-/// trailing slash.
-fn resolve_dot_segments(path: &str) -> String {
-    if !path.starts_with('/') {
-        return path.to_string();
-    }
-    let segments: Vec<&str> = path.split('/').collect();
-    let last = segments.len() - 1;
-    let mut out: Vec<&str> = Vec::new();
-    for (i, segment) in segments.iter().enumerate().skip(1) {
-        let lower = segment.to_ascii_lowercase();
-        if matches!(lower.as_str(), ".." | ".%2e" | "%2e." | "%2e%2e") {
-            out.pop();
-            if i == last {
-                out.push("");
-            }
-        } else if matches!(lower.as_str(), "." | "%2e") {
-            if i == last {
-                out.push("");
-            }
-        } else {
-            out.push(segment);
-        }
-    }
-    let mut resolved = String::from("/");
-    resolved.push_str(&out.join("/"));
-    resolved
 }
 
 pub fn parse_git_hub_remote_url(remote_url: &str) -> Option<GitHubRemoteIdentity> {

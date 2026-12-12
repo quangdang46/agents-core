@@ -7,5 +7,4 @@
 pub mod audio_utils;
 pub mod image_dimensions;
 pub mod legacy_usage_icons;
-pub mod source_row;
 pub mod usage_presentation;

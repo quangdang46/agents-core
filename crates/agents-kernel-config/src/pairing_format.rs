@@ -10,6 +10,7 @@
 //! (first position kept, later duplicates dropped).
 
 use agents_kernel_js::js_text::{decode_form_component_lossy, js_len};
+use agents_kernel_js::js_url::resolve_dot_segments;
 
 /// Strip SGR sequences (`ESC [ [0-9;]* m`) — the TS `ANSI_PATTERN`.
 fn strip_sgr(s: &str) -> String {
@@ -116,37 +117,6 @@ fn encode_query(query: &str, special: bool) -> String {
 
 fn encode_fragment(fragment: &str) -> String {
     pct_encode(fragment, "")
-}
-
-/// WHATWG dot-segment resolution over `/`-split segments.
-fn resolve_dot_segments(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    let absolute = path.starts_with('/');
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "." => {}
-            ".." => {
-                segments.pop();
-            }
-            _ => segments.push(seg),
-        }
-    }
-    let mut joined = segments.join("/");
-    if absolute && !joined.starts_with('/') {
-        joined = format!("/{joined}");
-    }
-    if trailing_slash && !joined.ends_with('/') {
-        joined.push('/');
-    }
-    if joined.is_empty() && absolute {
-        "/".to_string()
-    } else {
-        joined
-    }
 }
 
 /// `application/x-www-form-urlencoded` serializer (URLSearchParams).

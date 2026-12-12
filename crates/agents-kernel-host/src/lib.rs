@@ -12,6 +12,7 @@ pub mod host_route;
 pub mod host_target;
 pub mod host_transport_budget;
 pub mod hostnames;
+pub mod loopback;
 pub mod service_tunnel;
 pub mod session_authorization;
 pub mod ssh_transport;
