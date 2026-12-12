@@ -36,13 +36,16 @@ owns business logic.
 | `crates/agents-daemon` | WebSocket daemon: session layer and dotted-namespace RPCs over the core. Loopback by default (`127.0.0.1:6767`) |
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
+| `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
 | `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/delete/inspect/status`, `agents daemon start`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls` |
-| `crates/paseo-core-protocol` | Contract-tested pure kernels (timeline, queue, coalescer, cron, …). `agents-store` adapts them; it does not re-implement them |
+| `crates/agents-kernel-*` | Contract-tested pure kernel domains split out of the protocol kernel one at a time (store, host, fs, forge, tasks, schedule, js, tools, plugin, cli, hub, provider, checkout, terminal, highlight, workspace, …) |
+| `crates/paseo-core-protocol` | Remaining contract-tested pure kernels. It re-exports the split kernel domains so contract tests keep compiling; `agents-store` adapts the kernels, it does not re-implement them |
 
 Dependency direction is one way: surfaces depend on `agents-core`,
 `agents-providers` implements the core's provider traits, and
-`agents-store` adapts the kernel crate for the core. Nothing depends on the
-CLI, daemon, or MCP crates.
+`agents-store` adapts the kernel crates for the core. Kernel leaf crates
+depend only on sibling leaves. Nothing depends on the CLI, daemon, or
+MCP crates.
 
 ## WebSocket protocol
 
@@ -53,10 +56,13 @@ handshake and message shapes stay compatible with earlier clients; see
 in `crates/agents-daemon/src/protocol.rs`; dispatch lives in
 `crates/agents-daemon/src/rpc.rs` and delegates every operation to the core.
 
-Implemented RPCs are the `agent.*` lifecycle set (`list`, `create`, `run`,
-`logs`, `stop`, `archive`, `delete`, `subscribe`/`unsubscribe`) plus
-`server.info`, each as a `.request`/`.response` pair. Stream events flow to
-subscribers while a turn runs.
+Implemented RPCs are dotted `.request`/`.response` pairs across the
+`agent.*` lifecycle and skills sets, `workspace.*`, `host.*` connected-host
+routing, `plugin.*` runtime and contribution surfaces, `forge.*`
+GitHub/GitLab/Gitea clients, `usage.*`, `daemon.auth.*`, and `server.info`.
+Every RPC and outbound fan-out is permission-gated; see
+[permissions.md](permissions.md). Stream events flow to subscribers while
+a turn runs.
 
 ## Agent lifecycle
 
@@ -78,20 +84,27 @@ message queues, with legacy JSONL timelines imported on migration). See
 
 ## Not in this repo
 
-These were part of the earlier TypeScript system and are not ported yet.
-Their design docs remain as the contract for the follow-up work, marked with
-their status at the top of each file:
+No UI of any kind: desktop, mobile, and web clients are consumers in
+their own repos. Terminal/PTY execution and browser-tab tools are UI
+concerns and are deliberately not ported; the pure terminal decision
+helpers live in `crates/agents-kernel-terminal` for consumers that need
+them.
 
-- Relay, connected hosts, and Hub transports
-  ([relay-endpoint-security.md](relay-endpoint-security.md),
-  [connected-hosts.md](connected-hosts.md), [hub.md](hub.md))
-- Plugin runtime — manifest validation and the plugin-process RPC boundary
-  types are ported (`crates/agents-core/src/plugins.rs`); the compiler,
-  supervisor, and session transport are not ([plugins.md](plugins.md))
-- Forge clients — the registry is ported
-  (`crates/agents-core/src/forge.rs`); the GitHub/GitLab/Gitea clients are
-  not ([forge-providers.md](forge-providers.md))
-- Terminal sessions and any UI
+Daemon authentication is required by default: per-run local credential,
+paired credentials, and an optional daemon password, with
+permission-gated RPCs and fail-closed non-loopback binds. Direct
+WebSocket is still plaintext, so prefer loopback or a tunnel; see
+[permissions.md](permissions.md) and [SECURITY.md](../SECURITY.md).
 
-Daemon authentication/pairing is also not ported yet; do not expose the
-daemon beyond loopback until it lands.
+Known gaps, tracked in `PORTING_STATUS.md`:
+
+- Relay/hub hosting is not settled in the docs, so no relay transport is
+  implemented; connected hosts work over direct WebSocket and SSH
+  ([connected-hosts.md](connected-hosts.md),
+  [relay-endpoint-security.md](relay-endpoint-security.md)).
+- Plugin registry install has no settled registry protocol or hosting;
+  directory and git plugin sources work ([plugins.md](plugins.md)).
+- Contributed plugin providers are an operator surface; they do not join
+  the built-in provider registry or agent lifecycle.
+- Interactive providers join the registry defaults only after proof
+  against an authenticated real CLI.
