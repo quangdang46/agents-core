@@ -43,8 +43,35 @@ everything the manifest requests. Restart the daemon to pick up config
 changes. A plugin that fails to start is logged and skipped; it never
 blocks the daemon.
 
-Registry and Git sources are not implemented. `source` values other
-than `directory` are rejected at startup with a log line.
+A `git` source clones the plugin on start:
+
+```json
+{
+  "version": 1,
+  "pluginsEnabled": true,
+  "plugins": {
+    "echo-python": {
+      "source": "git",
+      "url": "https://example.com/echo-python.git",
+      "ref": "v1.2.0",
+      "subdir": "plugins/echo-python",
+      "enabled": true,
+      "permissions": ["workspace.read"]
+    }
+  }
+}
+```
+
+The checkout lives at `$AGENTS_CORE_HOME/plugin-installs/<id>`.
+`ref` pins a branch, tag, or commit; omitting it tracks the remote
+default branch, fetched and checked out on each start. `subdir`
+names the plugin directory inside the repository. Git runs as argv
+with terminal prompts disabled; URLs with embedded credentials are
+rejected. An install whose origin URL no longer matches config, or
+with local modifications, fails to start instead of being reset —
+remove the install directory to reinstall. Registry sources are not
+implemented; unknown `source` values are rejected at startup with a
+log line.
 
 Check the setup without the daemon:
 
@@ -189,6 +216,6 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 ## Not implemented yet
 
 Provider, tunnel, worktree-manager, and usage-source contributions;
-registry/Git install. These were TypeScript
+registry install. These were TypeScript
 SDK surfaces. Each needs its own design on top of this protocol; do
 not fake them in a plugin.

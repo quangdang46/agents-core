@@ -208,6 +208,261 @@ impl PluginSettingsStore {
     }
 }
 
+fn valid_plugin_id(plugin_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && plugin_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && plugin_id
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase())
+}
+
+fn install_error(plugin_id: &str, message: String) -> PluginError {
+    PluginError::Io {
+        plugin: plugin_id.to_string(),
+        message,
+    }
+}
+
+/// Run one `git` argv (never a shell) with terminal prompts disabled
+/// so a credential prompt cannot hang daemon startup.
+fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim().lines().last().unwrap_or("git failed");
+        return Err(install_error(
+            plugin_id,
+            format!(
+                "git {} failed: {detail}",
+                args.first().copied().unwrap_or("")
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn validate_git_url(plugin_id: &str, url: &str) -> Result<()> {
+    let bad = url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control());
+    let scheme_ok = ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+        // scp-like `git@host:path` or a local path (tests, mirrors).
+        || url.contains('@') && url.contains(':')
+        || url.starts_with('/') || url.starts_with("./") || url.starts_with("../");
+    // Embedded credentials in an https URL would persist in the
+    // checkout's git config; refuse them.
+    let authority = url.split("://").nth(1).unwrap_or("");
+    let embedded_credentials =
+        (url.starts_with("https://") || url.starts_with("http://")) && authority.contains('@');
+    if bad || !scheme_ok || embedded_credentials {
+        return Err(install_error(
+            plugin_id,
+            format!("invalid git plugin url '{url}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_git_ref(plugin_id: &str, git_ref: &str) -> Result<()> {
+    let bad = git_ref.is_empty()
+        || git_ref.starts_with('-')
+        || git_ref.contains("..")
+        || !git_ref
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    if bad {
+        return Err(install_error(
+            plugin_id,
+            format!("invalid git plugin ref '{git_ref}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a configured plugin source to the directory holding its
+/// manifest. `directory` sources resolve `path` against the core
+/// home; `git` sources clone/fetch into
+/// `<core-home>/plugin-installs/<id>` and check out the configured
+/// ref (or the remote default branch). An existing install whose
+/// origin URL changed, or with local modifications, is an error —
+/// never silently deleted or reset. Registry sources remain
+/// unimplemented and error explicitly.
+pub fn resolve_plugin_source(
+    core_home: &Path,
+    plugin_id: &str,
+    entry: &agents_core::PluginSourceConfig,
+) -> Result<PathBuf> {
+    match entry.source.as_str() {
+        "directory" => {
+            if entry.path.is_empty() {
+                return Err(install_error(
+                    plugin_id,
+                    "directory plugin source requires 'path'".to_string(),
+                ));
+            }
+            let path = PathBuf::from(&entry.path);
+            Ok(if path.is_absolute() {
+                path
+            } else {
+                core_home.join(path)
+            })
+        }
+        "git" => install_git_plugin(core_home, plugin_id, entry),
+        other => Err(install_error(
+            plugin_id,
+            format!("plugin source '{other}' is not supported (use 'directory' or 'git')"),
+        )),
+    }
+}
+
+fn install_git_plugin(
+    core_home: &Path,
+    plugin_id: &str,
+    entry: &agents_core::PluginSourceConfig,
+) -> Result<PathBuf> {
+    if !valid_plugin_id(plugin_id) {
+        return Err(install_error(
+            plugin_id,
+            format!("invalid plugin id '{plugin_id}' for git install"),
+        ));
+    }
+    let url = entry.url.as_deref().unwrap_or("");
+    validate_git_url(plugin_id, url)?;
+    if let Some(git_ref) = entry.git_ref.as_deref() {
+        validate_git_ref(plugin_id, git_ref)?;
+    }
+    let subdir = entry.subdir.as_deref().unwrap_or("");
+    if Path::new(subdir).is_absolute()
+        || Path::new(subdir)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(install_error(
+            plugin_id,
+            format!("invalid git plugin subdir '{subdir}'"),
+        ));
+    }
+
+    let installs = core_home.join("plugin-installs");
+    let checkout = installs.join(plugin_id);
+    let checkout_str = checkout.display().to_string();
+    if checkout.join(".git").exists() {
+        let origin = run_git(
+            plugin_id,
+            &["-C", &checkout_str, "remote", "get-url", "origin"],
+        )?;
+        if origin != url {
+            return Err(install_error(
+                plugin_id,
+                format!(
+                    "installed plugin origin '{origin}' does not match configured url; \
+                     remove {} to reinstall",
+                    checkout.display()
+                ),
+            ));
+        }
+        let dirty = run_git(plugin_id, &["-C", &checkout_str, "status", "--porcelain"])?;
+        if !dirty.is_empty() {
+            return Err(install_error(
+                plugin_id,
+                format!(
+                    "installed plugin checkout {} has local modifications; \
+                     refusing to update it",
+                    checkout.display()
+                ),
+            ));
+        }
+        run_git(
+            plugin_id,
+            &["-C", &checkout_str, "fetch", "--tags", "--prune", "origin"],
+        )?;
+    } else if checkout.exists() {
+        return Err(install_error(
+            plugin_id,
+            format!(
+                "plugin install path {} exists and is not a git checkout",
+                checkout.display()
+            ),
+        ));
+    } else {
+        std::fs::create_dir_all(&installs)
+            .map_err(|e| install_error(plugin_id, format!("create plugin-installs: {e}")))?;
+        // Clone beside the target, then rename, so a failed clone
+        // never leaves a half-install that blocks the next start.
+        let staging = installs.join(format!(".{plugin_id}.clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staging);
+        let staging_str = staging.display().to_string();
+        let cloned = run_git(plugin_id, &["clone", "--quiet", url, &staging_str]);
+        if let Err(e) = cloned {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        std::fs::rename(&staging, &checkout).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            install_error(plugin_id, format!("install plugin checkout: {e}"))
+        })?;
+    }
+
+    // Check out the pinned ref, else the remote default branch.
+    // A bare branch name resolves to its remote-tracking ref so
+    // updates actually move; tags and commits resolve directly.
+    let target = match entry.git_ref.as_deref() {
+        Some(git_ref) => {
+            let remote_ref = format!("origin/{git_ref}");
+            let exists = run_git(
+                plugin_id,
+                &[
+                    "-C",
+                    &checkout_str,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{remote_ref}^{{commit}}"),
+                ],
+            )
+            .is_ok();
+            if exists {
+                remote_ref
+            } else {
+                git_ref.to_string()
+            }
+        }
+        None => "origin/HEAD".to_string(),
+    };
+    run_git(
+        plugin_id,
+        &[
+            "-C",
+            &checkout_str,
+            "checkout",
+            "--quiet",
+            "--detach",
+            &target,
+        ],
+    )?;
+
+    let directory = checkout.join(subdir);
+    if !directory.join(MANIFEST_FILENAME).is_file() {
+        return Err(install_error(
+            plugin_id,
+            format!(
+                "git plugin checkout has no {MANIFEST_FILENAME} at {}",
+                directory.display()
+            ),
+        ));
+    }
+    Ok(directory)
+}
+
 /// Host services a plugin may call back into. Implementations must
 /// assume the permission check already passed.
 #[async_trait::async_trait]
@@ -1205,6 +1460,82 @@ for line in sys.stdin:
         assert_eq!(info.status, PluginStatus::Running);
         assert_eq!(info.restart_count, 1);
         manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn git_source_installs_updates_and_validates() {
+        fn git(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        // A local repository holding the plugin in a subdir.
+        let repo = tempfile::tempdir().unwrap();
+        let plugin_dir = repo.path().join("plugins/test-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.py"), PLUGIN_PY).unwrap();
+        std::fs::write(
+            plugin_dir.join(MANIFEST_FILENAME),
+            json!({
+                "id": "test-plugin",
+                "command": ["python3", "plugin.py"],
+                "permissions": ["workspace.read"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo.path(), &["init", "--quiet", "-b", "main"]);
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "v1"]);
+        git(repo.path(), &["tag", "v1"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+            "source": "git",
+            "url": repo.path().display().to_string(),
+            "ref": "v1",
+            "subdir": "plugins/test-plugin",
+            "enabled": true
+        }))
+        .unwrap();
+        let directory = resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap();
+        assert!(directory.join(MANIFEST_FILENAME).is_file());
+        assert!(directory.starts_with(home.path().join("plugin-installs/test-plugin")));
+
+        // A new commit on main does not move a v1-pinned install,
+        // but an unpinned entry updates to it on the next resolve.
+        std::fs::write(plugin_dir.join("marker.txt"), "v2").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "v2"]);
+        let pinned = resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap();
+        assert!(!pinned.join("marker.txt").exists());
+        let mut unpinned = entry.clone();
+        unpinned.git_ref = None;
+        let updated = resolve_plugin_source(home.path(), "test-plugin", &unpinned).unwrap();
+        assert!(updated.join("marker.txt").exists());
+
+        // Validation: option-injection url, escaping subdir, and a
+        // changed origin are explicit errors, never a silent reset.
+        let mut bad = entry.clone();
+        bad.url = Some("--upload-pack=touch".to_string());
+        assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
+        let mut bad = entry.clone();
+        bad.subdir = Some("../escape".to_string());
+        assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
+        let mut bad = entry.clone();
+        bad.url = Some("https://example.invalid/other.git".to_string());
+        assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
+        let mut bad = entry.clone();
+        bad.source = "registry".to_string();
+        assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
     }
 
     #[tokio::test]
