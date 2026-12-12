@@ -12,16 +12,10 @@ use agents_mcp::core_mcp_server;
 use agents_providers::builtin_registry;
 use std::path::PathBuf;
 
-fn default_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".agents-core"))
-        .unwrap_or_else(|_| PathBuf::from(".agents-core"))
-}
-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut home = default_home();
+    let mut home = CoreConfig::default_home();
     while let Some(arg) = args.next() {
         if arg == "--home" {
             if let Some(value) = args.next() {

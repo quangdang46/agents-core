@@ -50,6 +50,17 @@ fn default_true() -> bool {
 }
 
 impl CoreConfig {
+    /// Canonical home resolution for every binary: `$AGENTS_CORE_HOME`
+    /// when set, else `~/.agents-core`. One implementation so the
+    /// daemon, CLI, and MCP server cannot drift (Docker sets
+    /// `AGENTS_CORE_HOME=/data`).
+    pub fn default_home() -> PathBuf {
+        home_from_env(
+            std::env::var("AGENTS_CORE_HOME").ok(),
+            std::env::var("HOME").ok(),
+        )
+    }
+
     pub fn new(home: impl Into<PathBuf>) -> Self {
         CoreConfig {
             home: home.into(),
@@ -67,17 +78,43 @@ impl CoreConfig {
 
 impl Default for CoreConfig {
     fn default() -> Self {
-        let home = std::env::var("AGENTS_CORE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| dirs_home().join(".agents-core"));
-        CoreConfig::new(home)
+        CoreConfig::new(CoreConfig::default_home())
     }
 }
 
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
+/// Pure home resolution (env values as parameters so tests do not
+/// mutate process env).
+fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> PathBuf {
+    if let Some(dir) = agents_core_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    match home.filter(|v| !v.is_empty()) {
+        Some(home) => PathBuf::from(home).join(".agents-core"),
+        None => PathBuf::from(".agents-core"),
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::home_from_env;
+    use std::path::PathBuf;
+
+    #[test]
+    fn agents_core_home_wins_over_home() {
+        assert_eq!(
+            home_from_env(Some("/data".into()), Some("/home/u".into())),
+            PathBuf::from("/data")
+        );
+        assert_eq!(
+            home_from_env(None, Some("/home/u".into())),
+            PathBuf::from("/home/u/.agents-core")
+        );
+        assert_eq!(home_from_env(None, None), PathBuf::from(".agents-core"));
+        assert_eq!(
+            home_from_env(Some(String::new()), Some("/home/u".into())),
+            PathBuf::from("/home/u/.agents-core")
+        );
+    }
 }
 
 /// Per-provider launch override, keyed by provider id in `config.json`

@@ -35,16 +35,10 @@ struct Cli {
     unsafe_disable_auth: bool,
 }
 
-fn default_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".agents-core"))
-        .unwrap_or_else(|_| PathBuf::from(".agents-core"))
-}
-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
-    let home = cli.home.unwrap_or_else(default_home);
+    let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
     let registry = builtin_registry();
     for id in registry.providers() {

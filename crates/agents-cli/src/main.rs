@@ -6,8 +6,8 @@
 //! JSON files, timelines are SQLite (`paseo.db`), so `ls`/`logs` work
 //! across processes.
 //! `run --detach` spawns a worker process; `stop` signals that worker by
-//! its pid file. A multi-process daemon with a WebSocket API is a
-//! follow-up (see `PORTING.md`).
+//! its pid file. `agents daemon start` runs the WebSocket daemon
+//! (`agents-daemon`) against the same home.
 
 use agents_core::{
     AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent, TimelineKind, WorkspaceKind,
@@ -229,12 +229,6 @@ enum ScheduleCommands {
     Ls,
 }
 
-fn default_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".agents-core"))
-        .unwrap_or_else(|_| PathBuf::from(".agents-core"))
-}
-
 async fn build_core(home: PathBuf) -> Result<AgentsCore, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
     let registry = builtin_registry();
@@ -256,7 +250,7 @@ fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let home = cli.home.clone().unwrap_or_else(default_home);
+    let home = cli.home.clone().unwrap_or_else(CoreConfig::default_home);
     let json_mode = cli.json;
     if let Err(e) = run(cli, home).await {
         if json_mode {
