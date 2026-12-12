@@ -141,6 +141,14 @@ pub struct ServerFeatures {
     /// Gitea forge RPCs (`forge.gitea.*`) are available.
     #[serde(default)]
     pub forge_gitea: bool,
+    /// Connected-host registrations + routed scopes are available.
+    #[serde(default)]
+    pub connected_hosts: bool,
+    /// Destination-side virtual-session channel admission over one
+    /// physical link (`{type:"session",channelId,message}` envelopes
+    /// with per-channel attenuated grants) is available.
+    #[serde(default)]
+    pub host_multiplexing: bool,
 }
 
 impl Default for ServerFeatures {
@@ -159,6 +167,8 @@ impl Default for ServerFeatures {
             forge_github: true,
             forge_gitlab: true,
             forge_gitea: true,
+            connected_hosts: true,
+            host_multiplexing: true,
         }
     }
 }

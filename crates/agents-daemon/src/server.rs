@@ -516,7 +516,22 @@ async fn serve_connection(
         writer.abort();
         let _ = writer.await;
     }
-    registry.lock().await.remove(&conn_id);
+    // Release any virtual channels admitted on this physical link
+    // so fan-out never targets a dead socket's scopes.
+    let channel_ids: Vec<Uuid> = session
+        .lock()
+        .await
+        .channels
+        .values()
+        .map(|channel| channel.registry_id)
+        .collect();
+    {
+        let mut conns = registry.lock().await;
+        conns.remove(&conn_id);
+        for channel_id in channel_ids {
+            conns.remove(&channel_id);
+        }
+    }
     let _ = addr;
     Ok(())
 }

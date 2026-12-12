@@ -144,8 +144,14 @@ BatchMode) and runs hello/auth + allowlisted forwarding over the
 pipe, killing the process when the link dies. Grant-intersection slice landed next: forwarded calls check the
 required permission against caller grants intersected with the
 link principal's `server_info` grants before sending any frame.
-Destination-side virtual-session channel admission and relay
-remain later slices.
+Destination-side virtual-session channel admission landed next:
+`connectedHosts` + `hostMultiplexing` feature flags, channel
+envelopes admitted as isolated virtual sessions under the physical
+principal with envelope-attenuated grants (64-channel cap, grant
+change closes the channel, explicit close releases it), channel
+replies/fan-out wrapped in the envelope, and the host link rides
+one channel per effective grant set when advertised. Relay
+remains a later slice.
 
 ## Kernel split (issue #4)
 

@@ -31,9 +31,18 @@
 > password prompt can hang the link) and runs the same hello/auth
 > and allowlisted forwarding over the pipe; the process is killed
 > when the link dies. Forwarded calls intersect caller grants with the link
-> principal's grants locally before any frame is sent (the grant
-> half of multiplexing); destination-side virtual-session channel
-> admission and relay below remain later slices.
+> principal's grants locally before any frame is sent.
+> Destination-side virtual-session channel admission landed next:
+> the destination advertises `connectedHosts` + `hostMultiplexing`,
+> admits `{type:"session",channelId,sessionPermissions,message}`
+> envelopes as isolated virtual sessions under the physical link
+> principal (grants attenuated by the envelope, capped channels,
+> grant change closes the channel, explicit `close:true` releases
+> it), wraps channel replies and fan-out in the same envelope, and
+> the host link rides one channel per effective grant set when the
+> destination advertises the flag (plain frames for older
+> destinations). Durable finish-notification observation and relay
+> below remain later slices.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
 Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable

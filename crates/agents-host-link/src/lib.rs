@@ -24,7 +24,10 @@
 //! forwarding to the destination daemon port, argv built by the
 //! contract-tested kernel helpers; BatchMode, so no password prompt
 //! can hang the link) and run the same WebSocket hello over the
-//! pipe. Multiplexed virtual sessions and relay are later slices.
+//! pipe. When the destination advertises `hostMultiplexing`,
+//! forwarded calls ride a virtual-session channel envelope scoped
+//! to the effective grant set; older destinations get plain frames.
+//! Relay is a later slice.
 //!
 //! This manager lives in its own crate below the daemon so both the
 //! daemon RPC layer and the MCP adapter (`serverId` routing) share
@@ -132,6 +135,8 @@ struct Link {
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     server_id: String,
     permissions: Vec<String>,
+    /// Destination admits virtual-session channel envelopes.
+    multiplexing: bool,
     alive: Mutex<bool>,
     /// SSH transport process for `ssh` targets; killed when the
     /// link dies so no orphan tunnel outlives its registration.
@@ -376,12 +381,14 @@ impl HostLinkManager {
                     .collect()
             })
             .unwrap_or_default();
+        let multiplexing = info["features"]["hostMultiplexing"] == true;
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let link = Arc::new(Link {
             tx,
             pending: Mutex::new(HashMap::new()),
             server_id,
             permissions,
+            multiplexing,
             alive: Mutex::new(true),
             transport_child,
         });
@@ -433,6 +440,14 @@ impl HostLinkManager {
                         let Ok(value) = serde_json::from_str::<Value>(&text) else {
                             continue;
                         };
+                        // Virtual-session channel envelope: the
+                        // correlated reply is the inner message.
+                        let value =
+                            if value["type"] == "session" && value.get("channelId").is_some() {
+                                value["message"].clone()
+                            } else {
+                                value
+                            };
                         let Some(request_id) = value["requestId"].as_str().map(str::to_string)
                         else {
                             continue;
@@ -572,9 +587,23 @@ impl HostLinkManager {
                 obj.insert(key.clone(), value.clone());
             }
         }
+        // Multiplexed destinations admit one virtual session per
+        // effective grant set on this physical link; the channel
+        // envelope carries the attenuated grants so the destination
+        // scopes the session to caller ∩ link, never wider.
+        let frame = if link.multiplexing {
+            json!({
+                "type": "session",
+                "channelId": format!("routed:{}", effective.join(",")),
+                "sessionPermissions": effective,
+                "message": message,
+            })
+        } else {
+            message
+        };
         if link
             .tx
-            .send(Message::Text(message.to_string().into()))
+            .send(Message::Text(frame.to_string().into()))
             .is_err()
         {
             link.pending.lock().await.remove(&request_id);
@@ -695,6 +724,7 @@ mod tests {
         DropFirst,
         RejectHello,
         Keepalive,
+        Multiplex,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -742,7 +772,10 @@ mod tests {
                         "message": {"payload": {
                             "status": "server_info",
                             "serverId": "dest-server",
-                            "features": {"dottedRpc": true},
+                            "features": {
+                                "dottedRpc": true,
+                                "hostMultiplexing": mode == FakeMode::Multiplex,
+                            },
                             "permissions": ["workspace.read"],
                         }}
                     });
@@ -767,7 +800,30 @@ mod tests {
                             }
                             Message::Text(text) => {
                                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                                    if let Some(request_id) = value["requestId"].as_str() {
+                                    if value["type"] == "session"
+                                        && value.get("channelId").is_some()
+                                    {
+                                        // Assert the admitted scope is
+                                        // exactly the attenuated grant set.
+                                        assert_eq!(
+                                            value["sessionPermissions"],
+                                            json!(["workspace.read"])
+                                        );
+                                        assert_eq!(value["channelId"], "routed:workspace.read");
+                                        let _ = events.send("channel");
+                                        let response = json!({
+                                            "type": "session",
+                                            "channelId": value["channelId"],
+                                            "message": {
+                                                "type": "agent.list.response",
+                                                "requestId": value["message"]["requestId"],
+                                                "payload": {"agents": []},
+                                            },
+                                        });
+                                        let _ = ws
+                                            .send(Message::Text(response.to_string().into()))
+                                            .await;
+                                    } else if let Some(request_id) = value["requestId"].as_str() {
                                         let _ = events.send("rpc");
                                         let response = json!({
                                             "type": "agent.list.response",
@@ -988,6 +1044,30 @@ pump(sock, sys.stdout.buffer)
             }
         }
         assert_eq!(rpc_frames, 1);
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn multiplexing_destination_gets_channel_envelope() {
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, mut events) = fake_host(FakeMode::Multiplex).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let result = links
+            .call(&registration_id, "agent.list", json!({}), &caller)
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
+        let mut saw_channel = false;
+        while let Ok(event) = events.try_recv() {
+            if event == "channel" {
+                saw_channel = true;
+            }
+        }
+        assert!(saw_channel, "call must ride a virtual channel");
         links.disconnect_all().await;
     }
 
