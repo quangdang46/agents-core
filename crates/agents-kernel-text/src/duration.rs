@@ -26,7 +26,7 @@ pub fn parse_duration_ms(value: &serde_json::Value, field_name: &str) -> Result<
             Ok(amount.trunc() as i64)
         }
         serde_json::Value::String(text) => {
-            let trimmed = crate::js_text::js_trim(text);
+            let trimmed = agents_kernel_js::js_text::js_trim(text);
             match parse_pattern(trimmed) {
                 Some((amount, multiplier)) => {
                     let total = amount * multiplier;

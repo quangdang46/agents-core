@@ -11,7 +11,7 @@ endorsement is claimed.
 
 `main` is the only branch and the single mainline. Every PR targets
 `main`; short-lived branches are deleted after merge. No UI, no
-TypeScript tree, no `rust/` folder: 29 crates under root `crates/`
+TypeScript tree, no `rust/` folder: 30 crates under root `crates/`
 (`agents-core`, `agents-cli`, `agents-daemon`, `agents-host-link`,
 `agents-mcp`,
 `agents-plugins`, `agents-providers`, `agents-store`,
@@ -273,7 +273,12 @@ split next into `crates/agents-kernel-agent` (15 modules:
 archive, attention, configuration, deep link, hook state,
 message, metrics, state bucket, title, create-agent, lifecycle;
 pure renames, JS/tools imports point at sibling leaves, contract
-count identical). Remaining domains split one at a time. Collection/data domain
+count identical). Remaining domains split one at a time. Text/data domain split
+next into `crates/agents-kernel-text` (10 modules: base64 codec,
+display model, duration, error utils, JS scanner, JSON
+render/sanitize, scan slice, text match, YAML stringify; pure
+renames, JS-text imports point at the JS leaf, contract count
+identical). Collection/data domain
 split next into `crates/agents-kernel-collection` (8 modules:
 collection query/reducer, versioned collection, sortable pager,
 pagination cursor, fetch page, record patch, shallow equal; pure

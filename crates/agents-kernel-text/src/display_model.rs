@@ -1,6 +1,6 @@
 //! Port of `packages/cli/src/commands/agent/display-model.ts`.
 
-use crate::js_text::js_trim;
+use agents_kernel_js::js_text::js_trim;
 
 /// `resolveDisplayModel`: a non-empty trimmed runtime model wins
 /// unconditionally; otherwise the trimmed saved model unless it is empty

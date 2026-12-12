@@ -29,6 +29,7 @@ members = [
     "crates/agents-kernel-agent",
     "crates/agents-kernel-frame",
     "crates/agents-kernel-collection",
+    "crates/agents-kernel-text",
     "crates/paseo-core-protocol",
 ]
 

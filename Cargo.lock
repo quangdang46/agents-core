@@ -227,6 +227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-kernel-text"
+version = "0.1.0"
+dependencies = [
+ "agents-kernel-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agents-kernel-tools"
 version = "0.1.0"
 dependencies = [
@@ -930,6 +939,7 @@ dependencies = [
  "agents-kernel-store",
  "agents-kernel-tasks",
  "agents-kernel-terminal",
+ "agents-kernel-text",
  "agents-kernel-tools",
  "agents-kernel-workspace",
  "rusqlite",
