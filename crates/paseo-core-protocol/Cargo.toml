@@ -30,6 +30,7 @@ agents-kernel-text = { path = "../agents-kernel-text" }
 agents-kernel-activity = { path = "../agents-kernel-activity" }
 agents-kernel-session = { path = "../agents-kernel-session" }
 agents-kernel-config = { path = "../agents-kernel-config" }
+agents-kernel-media = { path = "../agents-kernel-media" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

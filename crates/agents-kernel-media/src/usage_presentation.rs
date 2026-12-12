@@ -6,14 +6,14 @@ use serde_json::Value;
 fn value_of(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => "-".to_string(),
-        Some(x) => crate::js_text::js_value_to_string(x),
+        Some(x) => agents_kernel_js::js_text::js_value_to_string(x),
     }
 }
 
 fn percent_of(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => "-".to_string(),
-        Some(x) => format!("{}%", crate::js_text::js_value_to_string(x)),
+        Some(x) => format!("{}%", agents_kernel_js::js_text::js_value_to_string(x)),
     }
 }
 
@@ -40,7 +40,7 @@ fn problem_text(problem: &Value) -> String {
     }
     let status = problem
         .get("status")
-        .map(crate::js_text::js_value_to_string)
+        .map(agents_kernel_js::js_text::js_value_to_string)
         .unwrap_or_default();
     format!("Login rejected (HTTP {status}). {remedy}")
 }
