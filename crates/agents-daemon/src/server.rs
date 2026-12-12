@@ -56,6 +56,26 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// dropped (slowloris guard; same budget as hello admission).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Hard cap on simultaneous connections (admitted or not). Each
+/// connection holds a registry entry, a writer task, and up to
+/// the 64 MiB outbound budget, so unbounded accepts are a
+/// memory/fd exhaustion vector even before admission.
+pub const MAX_CONNECTIONS: usize = 256;
+
+/// Admitted connections get a server ping this often; a peer
+/// with no inbound frame (pong included) for `IDLE_TIMEOUT`
+/// is closed. Host-link keepalive already pings at this cadence.
+pub const IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn idle_expired(
+    admitted: bool,
+    last_inbound: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> bool {
+    admitted && now.duration_since(last_inbound) >= IDLE_TIMEOUT
+}
+
 /// Explicit WebSocket limits matching the settled 100 MiB message
 /// contract (docs/connected-hosts.md) instead of tungstenite's
 /// 64 MiB message / 16 MiB frame defaults, which cut valid routed
@@ -347,6 +367,7 @@ impl Daemon {
         });
 
         let handshake = Arc::new(self.handshake_policy());
+        let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -367,10 +388,21 @@ impl Daemon {
                             continue;
                         }
                     };
+                    let permit = match connection_slots.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            eprintln!(
+                                "daemon: connection cap {MAX_CONNECTIONS} reached; refusing {addr}"
+                            );
+                            drop(stream);
+                            continue;
+                        }
+                    };
                     let ctx = ctx.clone();
                     let registry = registry.clone();
                     let handshake = handshake.clone();
                     conns.spawn(async move {
+                        let _permit = permit;
                         if let Err(e) =
                             serve_connection(stream, addr, ctx, registry, handshake).await
                         {
@@ -700,6 +732,9 @@ async fn serve_connection(
                 Outbound::Pong(payload) => {
                     failed = sink.send(Message::Pong(payload.into())).await.is_err();
                 }
+                Outbound::Ping(payload) => {
+                    failed = sink.send(Message::Ping(payload.into())).await.is_err();
+                }
                 Outbound::Close(code, reason) => {
                     let frame = CloseFrame {
                         code: code.into(),
@@ -723,6 +758,11 @@ async fn serve_connection(
     // Reader loop: inbound frames -> RPC dispatch, with a hello deadline
     // until admission completes.
     let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let mut last_inbound = tokio::time::Instant::now();
+    let mut ping_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + IDLE_PING_INTERVAL,
+        IDLE_PING_INTERVAL,
+    );
     loop {
         let admitted = session.lock().await.authenticated;
         let msg = tokio::select! {
@@ -740,9 +780,23 @@ async fn serve_connection(
                 ));
                 break;
             }
+            _ = tokio::time::sleep_until(last_inbound + IDLE_TIMEOUT), if admitted => {
+                if idle_expired(admitted, last_inbound, tokio::time::Instant::now()) {
+                    let _ = tx.send(Outbound::Close(1001, "idle timeout".to_string()));
+                    break;
+                }
+                continue;
+            }
+            _ = ping_timer.tick(), if admitted => {
+                let _ = tx.send(Outbound::Ping(Vec::new()));
+                continue;
+            }
         };
         let msg = match msg {
-            Some(Ok(m)) => m,
+            Some(Ok(m)) => {
+                last_inbound = tokio::time::Instant::now();
+                m
+            }
             Some(Err(_)) => break,
             None => break,
         };
@@ -1096,6 +1150,20 @@ mod bind_policy_tests {
         let config = websocket_config();
         assert_eq!(config.max_message_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
         assert_eq!(config.max_frame_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+    }
+
+    #[test]
+    fn idle_deadline_only_for_admitted_sessions() {
+        let start = tokio::time::Instant::now();
+        assert!(!idle_expired(true, start, start + Duration::from_secs(89)));
+        assert!(idle_expired(true, start, start + IDLE_TIMEOUT));
+        // Pre-admission is the hello deadline's job, not idle.
+        assert!(!idle_expired(
+            false,
+            start,
+            start + Duration::from_secs(600)
+        ));
+        assert!(MAX_CONNECTIONS > 0);
     }
 
     #[test]
