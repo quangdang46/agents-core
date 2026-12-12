@@ -21,9 +21,7 @@ fn is_input_name(name: &str) -> bool {
 }
 
 fn has_whitespace(value: &str) -> bool {
-    value
-        .chars()
-        .any(agents_js::js_text::is_js_whitespace)
+    value.chars().any(agents_js::js_text::is_js_whitespace)
 }
 
 fn invalid_input(message: String) -> Value {
@@ -173,9 +171,7 @@ pub fn describe_inputs(trigger: &Value) -> String {
     let mut lines = vec![format!("Inputs of \"{name}\":")];
     for (flag, note) in &rows {
         let mut line = format!("  {}", flag);
-        line.push_str(
-            &" ".repeat(width.saturating_sub(agents_js::js_text::js_len(flag)) + 2),
-        );
+        line.push_str(&" ".repeat(width.saturating_sub(agents_js::js_text::js_len(flag)) + 2));
         line.push_str(note);
         // TS: `  ${flag.padEnd(width)}  ${note}`.trimEnd() — strip trailing whitespace only, keep leading.
         let trimmed_end = line

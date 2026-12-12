@@ -17,18 +17,14 @@ pub fn decode_binary_frame(bytes: &[u8]) -> Result<Option<Value>, String> {
     }
     let decoded = match first {
         Some(agents_host::host_route::HOST_ROUTE_OPCODE) => {
-            agents_host::host_route::decode_host_route_frame(bytes).map(
-                |(route_id, payload)| {
-                    json!({
-                        "kind": "host_route",
-                        "frame": {"routeId": route_id, "payload": payload},
-                    })
-                },
-            )
+            agents_host::host_route::decode_host_route_frame(bytes).map(|(route_id, payload)| {
+                json!({
+                    "kind": "host_route",
+                    "frame": {"routeId": route_id, "payload": payload},
+                })
+            })
         }
-        Some(op)
-            if agents_terminal::terminal_stream_frame::is_terminal_stream_opcode(op) =>
-        {
+        Some(op) if agents_terminal::terminal_stream_frame::is_terminal_stream_opcode(op) => {
             agents_terminal::terminal_stream_frame::decode_terminal_stream_frame(bytes)
                 .map(|frame| json!({"kind": "terminal", "frame": frame}))
         }

@@ -8,9 +8,7 @@
 //! before segment decoding. Build-side percent-encoding is JS
 //! `encodeURIComponent` (unescaped set `A-Za-z0-9-_.!~*'()`).
 
-use agents_js::js_text::{
-    decode_uri_component as percent_decode, encode_uri_component, js_trim,
-};
+use agents_js::js_text::{decode_uri_component as percent_decode, encode_uri_component, js_trim};
 /// `AgentDeepLinkTarget`: the routed `{ serverId, agentId }` pair.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentDeepLinkTarget {

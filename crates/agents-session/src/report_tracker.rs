@@ -9,8 +9,7 @@ pub fn is_send_agent_prompt_tool(name: &str) -> bool {
     if normalized == "send_agent_prompt" {
         return true;
     }
-    if agents_tools::tool_name_normalization::get_paseo_tool_leaf_name(&normalized)
-        .as_deref()
+    if agents_tools::tool_name_normalization::get_paseo_tool_leaf_name(&normalized).as_deref()
         == Some("send_agent_prompt")
     {
         return true;

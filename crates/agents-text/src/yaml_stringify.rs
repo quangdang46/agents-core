@@ -64,9 +64,7 @@ fn scalar(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        Value::Number(n) => {
-            agents_js::js_text::js_number_to_string(n.as_f64().unwrap_or(0.0))
-        }
+        Value::Number(n) => agents_js::js_text::js_number_to_string(n.as_f64().unwrap_or(0.0)),
         Value::String(s) => {
             if needs_quotes(s) {
                 double_quote(s)

@@ -9,9 +9,8 @@ pub const PLUGIN_FRAME_OPCODE_INPUT: u8 = 0x22;
 /// 2 + 0xff + 2 + 0xffff (opcode, id len, id, header len, header JSON).
 pub const MAX_PLUGIN_FRAME_HEADER_BYTES: usize = 2 + 0xff + 2 + 0xffff;
 /// `MAX_ROUTED_PAYLOAD_BYTES - MAX_PLUGIN_FRAME_HEADER_BYTES`.
-pub const MAX_PLUGIN_PAYLOAD_BYTES: i64 = agents_host::host_route::MAX_ROUTED_PAYLOAD_BYTES
-    as i64
-    - MAX_PLUGIN_FRAME_HEADER_BYTES as i64;
+pub const MAX_PLUGIN_PAYLOAD_BYTES: i64 =
+    agents_host::host_route::MAX_ROUTED_PAYLOAD_BYTES as i64 - MAX_PLUGIN_FRAME_HEADER_BYTES as i64;
 
 pub fn is_plugin_frame_opcode(value: Option<u8>) -> bool {
     matches!(

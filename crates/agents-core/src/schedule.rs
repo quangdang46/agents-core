@@ -158,8 +158,7 @@ impl ScheduleCadence {
                 // Kernel validation is the contract: month/day names
                 // and day-of-week 7 are invalid, matching the TS
                 // cron-expression parser.
-                match agents_schedule::cron_expression::validate_cron_expression(expression)
-                {
+                match agents_schedule::cron_expression::validate_cron_expression(expression) {
                     Some(message) => Err(AgentsError::InvalidConfig(message)),
                     None => Ok(()),
                 }
