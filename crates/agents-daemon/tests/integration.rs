@@ -2308,3 +2308,256 @@ async fn schedule_pause_resume_update_delete() {
     assert!(core.pause_schedule(&schedule.id).await.is_err());
     core.stop().await.unwrap();
 }
+
+/// Create a mock agent and run one turn; returns its id. The caller
+/// is not subscribed, so no stream frames interleave.
+async fn create_and_run(client: &mut Client, home: &tempfile::TempDir, prompt: &str) -> String {
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "r-fresh-create",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+            "title": "freshness agent",
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    run_agent(client, &agent_id, prompt).await;
+    agent_id
+}
+
+async fn run_agent(client: &mut Client, agent_id: &str, prompt: &str) {
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "r-fresh-run",
+            "agentId": agent_id,
+            "prompt": prompt,
+        }))
+        .await;
+    client.next_of_type("agent.run.response").await;
+}
+
+/// `agent.logs` cursor facts: (epoch, window.maxSeq, retirementCount).
+async fn logs_cursor(client: &mut Client, agent_id: &str) -> (String, i64, i64) {
+    client
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "r-fresh-logs",
+            "agentId": agent_id,
+        }))
+        .await;
+    let logs = client.next_of_type("agent.logs.response").await;
+    let payload = &logs["payload"];
+    assert!(!payload["items"].as_array().unwrap().is_empty());
+    let epoch = payload["epoch"].as_str().expect("logs epoch").to_string();
+    let max_seq = payload["window"]["maxSeq"].as_i64().expect("window.maxSeq");
+    assert!(payload["window"]["minSeq"].as_i64().unwrap() >= 1);
+    assert_eq!(payload["window"]["nextSeq"].as_i64().unwrap(), max_seq + 1);
+    let retirement_count = payload["retirementCount"]
+        .as_i64()
+        .expect("logs retirementCount");
+    (epoch, max_seq, retirement_count)
+}
+
+async fn freshness(client: &mut Client, subscriptions: Value) -> Value {
+    client
+        .send(json!({
+            "type": "agent.timeline.set_subscription.request",
+            "requestId": "r-freshness",
+            "subscriptions": subscriptions,
+        }))
+        .await;
+    let resp = client
+        .next_of_type("agent.timeline.set_subscription.response")
+        .await;
+    assert_eq!(resp["requestId"], "r-freshness");
+    assert_eq!(resp["payload"]["requestId"], "r-freshness");
+    resp["payload"]["results"].clone()
+}
+
+#[tokio::test]
+async fn timeline_freshness_current_behind_attach_and_validation() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut client, &daemon.home).await;
+    assert_eq!(info["features"]["timelineFreshnessCheck"], true);
+
+    let agent_id = create_and_run(&mut client, &daemon.home, "freshness hello").await;
+    let (epoch, seq, retirement_count) = logs_cursor(&mut client, &agent_id).await;
+    assert!(seq >= 1);
+
+    // At the head (live session loaded by the run): current, with the
+    // agent row and the head facts.
+    let results = freshness(
+        &mut client,
+        json!([{ "agentId": agent_id, "cursor": {
+            "epoch": epoch, "seq": seq, "retirementCount": retirement_count,
+        } }]),
+    )
+    .await;
+    assert_eq!(results[0]["agentId"], agent_id);
+    assert_eq!(results[0]["status"], "current", "{results}");
+    assert_eq!(results[0]["epoch"], epoch);
+    assert_eq!(results[0]["seq"], seq);
+    assert_eq!(results[0]["retirementCount"], retirement_count);
+    assert_eq!(results[0]["agent"]["id"], agent_id);
+
+    // Stale seq, wrong epoch, wrong retirementCount, null cursor and
+    // an unknown agent are all behind; only `current` carries `agent`.
+    let results = freshness(
+        &mut client,
+        json!([
+            { "agentId": agent_id, "cursor": { "epoch": epoch, "seq": seq - 1 } },
+            { "agentId": agent_id, "cursor": { "epoch": "no-such-epoch", "seq": seq } },
+            { "agentId": agent_id, "cursor": {
+                "epoch": epoch, "seq": seq, "retirementCount": retirement_count + 1,
+            } },
+            { "agentId": agent_id, "cursor": null },
+            { "agentId": "no-such-agent", "cursor": { "epoch": epoch, "seq": seq } },
+        ]),
+    )
+    .await;
+    for result in results.as_array().unwrap() {
+        assert_eq!(result["status"], "behind", "{result}");
+        assert!(result.get("agent").is_none(), "{result}");
+    }
+    assert_eq!(results[0]["epoch"], epoch);
+    assert!(results[4].get("epoch").is_none(), "unknown: {}", results[4]);
+
+    // Attach is real: a second client that only ran the freshness
+    // check (null cursor) receives the next turn's stream.
+    let mut watcher = Client::connect(&daemon.url).await;
+    hello_local(&mut watcher, &daemon.home).await;
+    let results = freshness(
+        &mut watcher,
+        json!([{ "agentId": agent_id, "cursor": null }]),
+    )
+    .await;
+    assert_eq!(results[0]["status"], "behind");
+    run_agent(&mut client, &agent_id, "second turn").await;
+    let stream = watcher.next_of_type("agent.stream.update").await;
+    assert_eq!(stream["payload"]["agentId"], agent_id);
+    watcher.close().await;
+
+    // Validation is atomic: one bad entry (or a batch past the
+    // 1024-subscription cap) rejects the whole request and attaches
+    // nothing, so the next turn streams nothing to this client.
+    let mut rejected = Client::connect(&daemon.url).await;
+    hello_local(&mut rejected, &daemon.home).await;
+    for subscriptions in [
+        json!([
+            { "agentId": agent_id, "cursor": null },
+            { "agentId": agent_id, "cursor": { "epoch": epoch, "seq": -1 } },
+        ]),
+        json!([{ "agentId": "x".repeat(257), "cursor": null }]),
+        json!([{ "agentId": agent_id, "cursor": { "epoch": "e".repeat(257), "seq": 0 } }]),
+        json!("not-an-array"),
+        Value::Array(
+            (0..1025)
+                .map(|i| json!({ "agentId": format!("bulk-{i}"), "cursor": null }))
+                .collect(),
+        ),
+    ] {
+        rejected
+            .send(json!({
+                "type": "agent.timeline.set_subscription.request",
+                "requestId": "r-freshness-bad",
+                "subscriptions": subscriptions,
+            }))
+            .await;
+        let err = rejected.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(err["requestId"], "r-freshness-bad");
+    }
+    run_agent(&mut client, &agent_id, "third turn").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rejected
+        .send(json!({ "type": "server.info.request", "requestId": "r-after-bad" }))
+        .await;
+    loop {
+        let frame = rejected.next().await;
+        assert_ne!(
+            frame["type"], "agent.stream.update",
+            "rejected request attached a subscription: {frame}"
+        );
+        if frame["type"] == "server.info.response" {
+            break;
+        }
+    }
+    rejected.close().await;
+
+    // Permission: daemon.read alone cannot attach or compare.
+    let (token, _principal_id, _credential_id) =
+        pair_via_rpc(&mut client, &daemon.url, json!(["daemon.read"])).await;
+    let mut viewer = Client::connect(&daemon.url).await;
+    hello_credential(&mut viewer, &token).await;
+    viewer
+        .send(json!({
+            "type": "agent.timeline.set_subscription.request",
+            "requestId": "r-freshness-denied",
+            "subscriptions": [{ "agentId": agent_id, "cursor": null }],
+        }))
+        .await;
+    let err = viewer.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "permission_denied", "{err}");
+    viewer.close().await;
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn timeline_freshness_restart_unloaded_is_behind() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    let agent_id = create_and_run(&mut client, &daemon.home, "before restart").await;
+    let (epoch, seq, retirement_count) = logs_cursor(&mut client, &agent_id).await;
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("first daemon stops");
+
+    // Same home, fresh core: the durable head survives but no live
+    // session is loaded, so the exact head cursor answers behind.
+    let core = AgentsCore::new(CoreConfig::new(daemon.home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core restarts");
+    let config = DaemonConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        server_id: "test-server".to_string(),
+        ..Default::default()
+    };
+    let daemon2 = Daemon::new(core, config);
+    let listener = daemon2.bind().await.expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("bound addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon2.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let mut client = Client::connect(&format!("ws://{addr}")).await;
+    hello_local(&mut client, &daemon.home).await;
+    let results = freshness(
+        &mut client,
+        json!([{ "agentId": agent_id, "cursor": {
+            "epoch": epoch, "seq": seq, "retirementCount": retirement_count,
+        } }]),
+    )
+    .await;
+    assert_eq!(results[0]["status"], "behind", "{results}");
+    assert_eq!(results[0]["epoch"], epoch);
+    assert_eq!(results[0]["seq"], seq);
+    assert!(results[0].get("agent").is_none());
+    // The head itself is still readable through agent.logs.
+    let (epoch2, seq2, _) = logs_cursor(&mut client, &agent_id).await;
+    assert_eq!((epoch2, seq2), (epoch, seq));
+
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("second daemon stops");
+}

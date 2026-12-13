@@ -124,7 +124,12 @@ this file keeps only facts that are still load-bearing.
   AppServer + OpenCode serve proven and registered (loop 3).
   Pi proven and registered (loop 4). Pending: Muse live
   streaming, provider-switch executor, provider-side rewind
-  beyond Pi fork, timeline freshness, idempotency receipts.
+  beyond Pi fork, idempotency receipts. Timeline freshness
+  landed: `features.timelineFreshnessCheck` +
+  `agent.timeline.set_subscription` (additive attach, exact
+  `current` only with a loaded live session at the SQLite head)
+  and additive `epoch`/`window`/`retirementCount` on
+  `agent.logs` (docs/timeline-sync.md).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions.

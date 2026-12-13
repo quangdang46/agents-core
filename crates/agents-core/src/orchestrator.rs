@@ -102,6 +102,23 @@ pub struct AgentSnapshot {
     pub children: usize,
 }
 
+/// SQLite timeline head plus live-session state, for the daemon's
+/// timeline freshness check (`docs/timeline-sync.md`). `seq` is the
+/// head source sequence (`next_seq - 1`); `min_seq` is 0 while the
+/// timeline holds no rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineHeadInfo {
+    pub epoch: String,
+    pub seq: i64,
+    pub min_seq: i64,
+    pub next_seq: i64,
+    pub retirement_count: i64,
+    /// A provider session for this agent is loaded in this process.
+    /// After a restart this is false until a turn loads one, even
+    /// though the durable head survives.
+    pub live_session_loaded: bool,
+}
+
 /// What `agents()` returns — mirrors the TS `core.agents` facade.
 pub struct AgentsHandle {
     core: AgentsCore,
@@ -1106,6 +1123,35 @@ impl AgentsCore {
             projection.append(item).clone()
         };
         let _ = self.inner.timelines.append(agent_id, &stored);
+    }
+
+    /// Timeline head for a freshness compare, reusing
+    /// `SqliteTimeline::head`. `None` when SQLite is unavailable in
+    /// this process or the agent has no stored timeline yet — the
+    /// caller must answer `behind`, never guess a cursor. This
+    /// never loads a provider session.
+    pub async fn timeline_head(&self, agent_id: &str) -> Option<TimelineHeadInfo> {
+        #[cfg(feature = "sqlite")]
+        {
+            let head = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                guard.as_ref()?.head(agent_id).ok()??
+            };
+            let live_session_loaded = self.inner.sessions.lock().await.contains_key(agent_id);
+            Some(TimelineHeadInfo {
+                epoch: head.epoch,
+                seq: head.seq,
+                min_seq: head.min_seq,
+                next_seq: head.next_seq,
+                retirement_count: head.retirement_count,
+                live_session_loaded,
+            })
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = agent_id;
+            None
+        }
     }
 
     /// Fetch a timeline page (authoritative catch-up). `after_seq` is a
