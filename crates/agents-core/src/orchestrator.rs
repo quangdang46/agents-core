@@ -813,8 +813,9 @@ impl AgentsCore {
     /// returns the last drain result. A switch that fails before
     /// the swap keeps its message in the held queue and the error
     /// surfaces here (and in the daemon log when it fails during a
-    /// background drain). The daemon RPC for this is pending; this
-    /// is the core admission API it will call.
+    /// background drain). This is the core admission API behind
+    /// `agent.provider.switch.request`, `agents switch`, and the
+    /// `switch_provider` MCP tool.
     pub async fn queue_provider_switch(
         &self,
         id: &str,

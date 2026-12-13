@@ -129,6 +129,7 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.archive"
         | "agent.delete"
         | "agent.permission.respond"
+        | "agent.provider.switch"
         | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")
@@ -1290,6 +1291,10 @@ pump(sock, sys.stdout.buffer)
         );
         assert_eq!(
             forwarded_rpc_permission("agent.prompt"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.provider.switch"),
             Some("workspace.write")
         );
         assert_eq!(forwarded_rpc_permission("host.call"), None);

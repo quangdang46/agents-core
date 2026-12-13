@@ -17,7 +17,8 @@
 //! is `rpc_error` code `permission_denied`.
 //!
 //! Permission mapping: `agent.list/logs/subscribe` and
-//! `agent.timeline.set_subscription` need `workspace.read|hub.execute`; `agent.create/run/stop/archive` need
+//! `agent.timeline.set_subscription` need `workspace.read|hub.execute`;
+//! `agent.create/run/prompt/provider.switch/stop/archive` need
 //! `workspace.write|hub.execute`; `agent.delete` needs `workspace.write`;
 //! `agent.unsubscribe` needs none; `ping` and `server.info` need
 //! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
@@ -2098,6 +2099,152 @@ async fn dispatch_admitted(
                     json!({ "agentId": agent_id, "accepted": true }),
                 ),
             );
+        }
+        "agent.provider.switch.request" => {
+            // Provider switch (docs/agent-lifecycle.md): stage the
+            // switch prompt as the queue divider through the core
+            // admission API and answer with its receipt
+            // (`accepted`/`queued`/`messageId`/`provider`). The
+            // prompt is required and non-empty — there is no default
+            // continuation prompt. `activeTurnBehavior` absent or
+            // `"direct"` inserts behind current-provider items,
+            // `"queue"` appends behind everything, `"interrupt"`
+            // admits direct then promotes (preflight, interrupt,
+            // dispatch in queue order); `"steer"` is invalid — a
+            // switch cannot enter a running turn. A client
+            // `messageId` is ignored: the core generates the queued
+            // message id and the response carries that id. On an
+            // idle agent admission dispatches synchronously, so the
+            // response can wait for the switch turn to settle and
+            // reports `queued: false`; mid-turn it acknowledges at
+            // once with `queued: true`. A pre-swap failure (unknown
+            // or unavailable target) is an `rpc_error` and the
+            // switch message stays in the held queue.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.provider.switch requires 'agentId'",
+                );
+                return;
+            };
+            let Some(provider) = req_str(body, "provider").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.provider.switch requires 'provider'",
+                );
+                return;
+            };
+            let Some(prompt) = req_str(body, "prompt")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| req_str(body, "message").filter(|v| !v.trim().is_empty()))
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.provider.switch requires a non-empty 'prompt' (or 'message')",
+                );
+                return;
+            };
+            let behavior = match body.get("activeTurnBehavior") {
+                None => Some((agents_core::ProviderSwitchBehavior::Direct, false)),
+                Some(Value::String(v)) => match v.as_str() {
+                    "direct" => Some((agents_core::ProviderSwitchBehavior::Direct, false)),
+                    "queue" => Some((agents_core::ProviderSwitchBehavior::Queue, false)),
+                    "interrupt" => Some((agents_core::ProviderSwitchBehavior::Direct, true)),
+                    _ => None,
+                },
+                Some(_) => None,
+            };
+            let Some((behavior, promote)) = behavior else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.provider.switch 'activeTurnBehavior' must be 'queue', 'direct' or 'interrupt' ('steer' cannot switch provider)",
+                );
+                return;
+            };
+            if ctx.core.snapshot(&agent_id).is_none() {
+                err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{agent_id}'"),
+                );
+                return;
+            }
+            let settings = agents_core::ProviderSwitchSettings {
+                model: req_str(body, "model").filter(|v| !v.trim().is_empty()),
+                mode_id: req_str(body, "modeId").filter(|v| !v.trim().is_empty()),
+                thinking_option_id: req_str(body, "thinkingOptionId")
+                    .filter(|v| !v.trim().is_empty()),
+            };
+            // Spawned like agent.run: a synchronous idle dispatch
+            // must not block this connection's other RPCs.
+            let core = ctx.core.clone();
+            let out = out.clone();
+            let request_id = request_id.map(str::to_string);
+            tokio::spawn(async move {
+                let receipt = match core
+                    .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
+                    .await
+                {
+                    Ok(receipt) if promote && receipt.queued => {
+                        core.promote_provider_switch(&agent_id, &receipt.message_id)
+                            .await
+                    }
+                    other => other,
+                };
+                match receipt {
+                    Ok(receipt) => send(
+                        &out,
+                        rpc_response(
+                            "agent.provider.switch",
+                            request_id.as_deref(),
+                            json!({
+                                "agentId": agent_id,
+                                "accepted": true,
+                                "queued": receipt.queued,
+                                "messageId": receipt.message_id,
+                                "provider": provider,
+                            }),
+                        ),
+                    ),
+                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_not_found",
+                        &format!("no agent '{id}'"),
+                    ),
+                    Err(agents_core::AgentsError::ProviderUnavailable(message)) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "provider_unavailable",
+                        &message,
+                    ),
+                    Err(e) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_provider_switch_failed",
+                        &e.to_string(),
+                    ),
+                }
+            });
         }
         "agent.logs.request" => {
             if !require_any(
