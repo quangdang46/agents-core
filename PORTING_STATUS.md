@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **772 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 at the end of the loop-8 stack). Kernel
+- Tests: **775 passed / 0 failed / 2 ignored** (772 measured
+  loop 8 + 3 new loop-9 tests; workspace suite green loop 9). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -243,7 +243,14 @@ this file keeps only facts that are still load-bearing.
   channels open forever; fixed with Weak child ownership, a
   closed flag checked under the pending lock, and pending
   cleanup on send-error/timeout. Provider config now parses
-  `models` object form and `enabled: false`. Remaining: Muse live streaming
+  `models` object form and `enabled: false`. Loop 9: one-shot stdin writer concurrent (large-prompt
+  deadlock + unreachable interrupt fixed), CLI schedule
+  create/update parity, `options.rpcTimeoutMs` plumbed into
+  Pi RPC deadline, OpenCode event-stream open bounded +
+  reader abort + close unblocks (stall/total-turn deadline
+  value is an owner policy decision, not invented), Gitea
+  Actions runs above, file-observation health above.
+  Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
@@ -265,7 +272,9 @@ this file keeps only facts that are still load-bearing.
 - Forge: glab/tea explicit-host pinning and self-hosted/GHES
   probe+pin need real authenticated CLIs (explicit hosts
   fail closed today except pinned `github.com`). Gitea checks read combined commit status;
-  Actions run-level detail is not read.
+  Actions run-level detail (`actionRuns` in PR facts, filtered
+  to head sha) is mock-proven via `tea api` (Gitea >= 1.25;
+  older instances degrade to `actionRunsError`).
 - `wss://` private-CA/self-signed support and SPKI pinning:
   credentials are sent in the hello before identity pin-check,
   so accept-any TLS is never acceptable.
@@ -276,8 +285,10 @@ this file keeps only facts that are still load-bearing.
   are already neutralized, and inherited `GIT_*` env is
   stripped.)
 - File observation deferred: macOS/Windows native inventory,
-  git-dir canary, health metrics, setup-timeout ladder, 250k
-  inventory cap.
+  git-dir canary (canary path must round-trip the git-metadata
+  classifier; unknown paths are ignored today), setup-timeout
+  ladder, 250k inventory cap. Health metrics landed loop 9
+  (`ObservationHealth` counters, no path lists).
 - Policy values not settled: timeline retention,
   agent/workspace count caps, plugin clone disk cap.
 - Owner decisions: Discord link for templates; whether the
