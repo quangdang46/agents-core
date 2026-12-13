@@ -89,7 +89,8 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
         }],
-        "assistant" | "user" => parse_message_blocks(&value),
+        "assistant" => parse_message_blocks(&value, false),
+        "user" => parse_message_blocks(&value, true),
         "result" => vec![ClaudeStreamEvent::TurnResult {
             session_id: value
                 .get("session_id")
@@ -136,7 +137,7 @@ fn parse_usage(value: &Value) -> Option<AgentUsage> {
     })
 }
 
-fn parse_message_blocks(value: &Value) -> Vec<ClaudeStreamEvent> {
+fn parse_message_blocks(value: &Value, user: bool) -> Vec<ClaudeStreamEvent> {
     let mut out = Vec::new();
     let Some(blocks) = value
         .get("message")
@@ -150,6 +151,9 @@ fn parse_message_blocks(value: &Value) -> Vec<ClaudeStreamEvent> {
             continue;
         };
         match block_type {
+            // User text blocks are prompt echoes (interactive
+            // interrupt emits one); only tool results are events.
+            "text" if user => {}
             "text" => {
                 if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
                     out.push(ClaudeStreamEvent::AssistantText {
@@ -261,6 +265,7 @@ pub struct ClaudeLineMapper {
     usage: Option<AgentUsage>,
     is_error: bool,
     error_text: Option<String>,
+    saw_result: bool,
 }
 
 impl ClaudeLineMapper {
@@ -271,7 +276,21 @@ impl ClaudeLineMapper {
             usage: None,
             is_error: false,
             error_text: None,
+            saw_result: false,
         }
+    }
+
+    pub fn saw_result(&self) -> bool {
+        self.saw_result
+    }
+
+    /// Clear per-turn accumulation for a queued steer turn in the
+    /// same process; session id and usage carry over.
+    pub fn reset_turn(&mut self) {
+        self.final_text.clear();
+        self.is_error = false;
+        self.error_text = None;
+        self.saw_result = false;
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -364,6 +383,7 @@ impl ClaudeLineMapper {
                     usage,
                     ..
                 } => {
+                    self.saw_result = true;
                     if session_id.is_some() {
                         self.session_id = session_id;
                     }
@@ -393,6 +413,562 @@ fn timeline_event(provider: &str, turn_id: &str, kind: TimelineKind) -> AgentStr
         turn_id: Some(turn_id.to_string()),
         timestamp: None,
         turn_metrics: None,
+    }
+}
+
+/// Argv for a persistent interactive Claude session: print mode with
+/// stream-json in both directions. Proven real 2026-12-13 against
+/// Claude Code 2.1.346 + custom Anthropic-compatible endpoint, model
+/// `xxx`: multi-turn in one process, codeword recall, steer queued
+/// as the next turn, `control_request` interrupt (terminal result
+/// `is_error`, session stays alive), `--resume` in a new process.
+pub fn interactive_args(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+) -> Vec<String> {
+    let mut args = print_args(resume_session_id, model, mode);
+    args.extend(["--input-format".to_string(), "stream-json".to_string()]);
+    args
+}
+
+use agents_core::provider::{
+    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, ProviderCatalog,
+};
+use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
+
+fn claude_caps() -> &'static AgentCapabilityFlags {
+    static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| AgentCapabilityFlags {
+        supports_session_persistence: true,
+        supports_reasoning_stream: true,
+        supports_rewind_conversation: Some(false),
+        ..Default::default()
+    })
+}
+
+/// Interactive Claude Code client: one persistent
+/// `--input-format stream-json` process per session.
+pub struct ClaudeClient {
+    id: String,
+    binary: Option<PathBuf>,
+    binary_name: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    models: Vec<AgentModelDefinition>,
+    modes: Vec<AgentMode>,
+}
+
+impl ClaudeClient {
+    pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
+        ClaudeClient {
+            id: spec.id.to_string(),
+            binary: crate::process::find_binary(spec.binary),
+            binary_name: spec.binary.to_string(),
+            args: spec.extra_args.clone(),
+            env: spec.env.clone(),
+            models: spec.models.clone(),
+            modes: spec.modes.clone(),
+        }
+    }
+
+    pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
+        ClaudeClient {
+            id: "claude".to_string(),
+            binary_name: binary.to_string_lossy().to_string(),
+            binary: Some(binary),
+            args,
+            env: HashMap::new(),
+            models: Vec::new(),
+            modes: Vec::new(),
+        }
+    }
+
+    fn make_session(
+        &self,
+        config: &AgentSessionConfig,
+        resume: Option<String>,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.id, self.binary_name
+            ))
+        })?;
+        Ok(Arc::new(ClaudeSession {
+            provider_id: self.id.clone(),
+            binary,
+            extra_args: self.args.clone(),
+            env: self.env.clone(),
+            modes: self.modes.clone(),
+            cwd: config.cwd.clone(),
+            mcp_servers: config.mcp_servers.clone(),
+            stdin: tokio::sync::Mutex::new(None),
+            child: Mutex::new(None),
+            lines: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            respawn_needed: AtomicBool::new(false),
+            pending_steers: AtomicU64::new(0),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(config.model.clone()),
+            mode: Mutex::new(
+                config
+                    .mode_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+            session_id: Mutex::new(resume),
+        }))
+    }
+}
+
+#[async_trait]
+impl AgentClient for ClaudeClient {
+    fn provider(&self) -> &str {
+        &self.id
+    }
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        claude_caps()
+    }
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.make_session(config, None)
+    }
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        overrides: &AgentSessionConfig,
+    ) -> Result<Arc<dyn AgentSession>> {
+        if handle.provider != self.id && handle.provider != "claude" {
+            return Err(AgentsError::ProviderUnavailable(format!(
+                "Claude cannot resume a '{}' session handle",
+                handle.provider
+            )));
+        }
+        let id = handle
+            .native_handle
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| handle.session_id.clone());
+        if id.trim().is_empty() {
+            return Err(AgentsError::ProviderUnavailable(
+                "Claude resume handle is empty; start a fresh session".to_string(),
+            ));
+        }
+        self.make_session(overrides, Some(id))
+    }
+    async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        Ok(ProviderCatalog {
+            incomplete: Some(self.models.is_empty()),
+            models: self.models.clone(),
+            modes: self.modes.clone(),
+            default_mode_id: Some("default".into()),
+        })
+    }
+    async fn is_available(&self) -> bool {
+        self.binary.is_some()
+    }
+}
+
+pub struct ClaudeSession {
+    provider_id: String,
+    binary: PathBuf,
+    extra_args: Vec<String>,
+    env: HashMap<String, String>,
+    modes: Vec<AgentMode>,
+    cwd: String,
+    mcp_servers: Option<HashMap<String, agents_core::provider::McpServerConfig>>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    lines: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    cancelled: AtomicBool,
+    closed: AtomicBool,
+    running: AtomicBool,
+    respawn_needed: AtomicBool,
+    pending_steers: AtomicU64,
+    turn_counter: AtomicU64,
+    model: Mutex<Option<String>>,
+    mode: Mutex<String>,
+    session_id: Mutex<Option<String>>,
+}
+
+impl ClaudeSession {
+    async fn ensure_process(&self) -> Result<()> {
+        if self.stdin.lock().await.is_some() && !self.respawn_needed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.kill_child().await;
+        let resume = self.session_id.lock().unwrap().clone();
+        let mut argv = interactive_args(
+            resume.as_deref(),
+            self.model.lock().unwrap().as_deref(),
+            Some(&self.mode.lock().unwrap().clone()),
+        );
+        argv.extend(self.extra_args.iter().cloned());
+        if let Some(servers) = &self.mcp_servers {
+            if !servers.is_empty() {
+                argv.push("--mcp-config".to_string());
+                argv.push(agents_core::provider::mcp_servers_claude_json(servers));
+            }
+        }
+        let env = crate::process::launch_env(&self.env);
+        let mut child = crate::process::spawn_retrying_etxtbsy(|| {
+            let mut cmd = Command::new(&self.binary);
+            cmd.args(&argv)
+                .current_dir(&self.cwd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for (k, v) in &env {
+                cmd.env(k, v);
+            }
+            crate::process::configure_provider_child(&mut cmd);
+            cmd
+        })
+        .await
+        .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
+        crate::process::drain_child_stderr(&mut child);
+        let stdin = child.stdin.take().ok_or_else(|| {
+            AgentsError::provider(self.provider_id.clone(), "no stdin on Claude process")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            AgentsError::provider(self.provider_id.clone(), "no stdout on Claude process")
+        })?;
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(agents_core::line_reader::BoundedLine::Line(line)) =
+                agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+                )
+                .await
+            {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        *self.stdin.lock().await = Some(stdin);
+        *self.child.lock().unwrap() = Some(child);
+        *self.lines.lock().unwrap() = Some(rx);
+        self.respawn_needed.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn kill_child(&self) {
+        *self.stdin.lock().await = None;
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            crate::process::kill_child_group(&mut child);
+        }
+        *self.lines.lock().unwrap() = None;
+    }
+
+    async fn send_line(&self, value: serde_json::Value) -> Result<()> {
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            AgentsError::provider(self.provider_id.clone(), "Claude process not running")
+        })?;
+        stdin
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))
+    }
+
+    fn user_message(prompt: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            "parent_tool_use_id": null,
+        })
+    }
+}
+
+#[async_trait]
+impl AgentSession for ClaudeSession {
+    fn provider(&self) -> &str {
+        &self.provider_id
+    }
+    fn id(&self) -> Option<String> {
+        self.session_id.lock().unwrap().clone()
+    }
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        claude_caps()
+    }
+
+    async fn run(
+        &self,
+        prompt: &str,
+        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<AgentRunResult> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "session is closed",
+            ));
+        }
+        self.ensure_process().await?;
+        self.cancelled.store(false, Ordering::SeqCst);
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = crate::unique_turn_id(&self.provider_id, turn_no);
+        let _ = events.send(AgentStreamEvent::TurnStarted {
+            provider: self.provider_id.clone(),
+            turn_id: Some(turn_id.clone()),
+        });
+        let mut lines = self.lines.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider(
+                self.provider_id.clone(),
+                "Claude session already has a running turn",
+            )
+        })?;
+        self.running.store(true, Ordering::SeqCst);
+        let outcome = async {
+            self.send_line(Self::user_message(prompt)).await?;
+            let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone());
+            let mut segments: Vec<String> = Vec::new();
+            let mut interrupt_sent = false;
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+            // Steer messages queue as their own Claude turns; fold
+            // their results into this run so the next prompt does
+            // not consume a steer reply as its own.
+            let mut results_left = 1u64;
+            loop {
+                if self.cancelled.load(Ordering::SeqCst) && !interrupt_sent {
+                    interrupt_sent = true;
+                    let _ = self
+                        .send_line(serde_json::json!({
+                            "type": "control_request",
+                            "request_id": format!("interrupt-{turn_no}"),
+                            "request": {"subtype": "interrupt"},
+                        }))
+                        .await;
+                }
+                tokio::select! {
+                    line = lines.recv() => {
+                        let Some(line) = line else {
+                            return Err(AgentsError::provider(
+                                self.provider_id.clone(),
+                                "Claude process ended mid-turn",
+                            ));
+                        };
+                        for event in mapper.feed(&line, &self.provider_id, &turn_id) {
+                            let _ = events.send(event);
+                        }
+                        if mapper.saw_result() {
+                            segments.push(mapper.final_text().to_string());
+                            if self.cancelled.load(Ordering::SeqCst) {
+                                // Interrupt result is is_error; a
+                                // success result means the turn beat
+                                // the interrupt, whose error result
+                                // may still follow -- drain briefly
+                                // so it cannot poison the next turn.
+                                if mapper.error().is_some()
+                                    || drain_deadline.is_some()
+                                {
+                                    break;
+                                }
+                                drain_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_millis(500),
+                                );
+                                mapper.reset_turn();
+                                continue;
+                            }
+                            results_left -= 1;
+                            if results_left == 0 {
+                                let steers = self.pending_steers.swap(0, Ordering::SeqCst);
+                                if steers == 0 {
+                                    break;
+                                }
+                                results_left = steers;
+                            }
+                            mapper.reset_turn();
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                        if drain_deadline
+                            .map(|d| tokio::time::Instant::now() >= d)
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok::<_, AgentsError>((mapper, segments))
+        }
+        .await;
+        self.running.store(false, Ordering::SeqCst);
+        *self.lines.lock().unwrap() = Some(lines);
+        let (mapper, segments) = match outcome {
+            Ok(pair) => pair,
+            Err(e) => {
+                // A dead process must not be reused for the next turn.
+                self.kill_child().await;
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.provider_id.clone(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                return Err(e);
+            }
+        };
+        if let Some(captured) = mapper.session_id().map(str::to_string) {
+            *self.session_id.lock().unwrap() = Some(captured);
+        }
+        let final_text = segments
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
+        if self.cancelled.load(Ordering::SeqCst) {
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id,
+                final_text,
+                usage: mapper.usage(),
+                timeline: Vec::new(),
+                canceled: true,
+            });
+        }
+        if let Some(error) = mapper.error().map(str::to_string) {
+            let _ = events.send(AgentStreamEvent::TurnFailed {
+                provider: self.provider_id.clone(),
+                error: error.clone(),
+                code: None,
+                turn_id: Some(turn_id),
+            });
+            return Err(AgentsError::provider(self.provider_id.clone(), error));
+        }
+        let _ = events.send(AgentStreamEvent::TurnCompleted {
+            provider: self.provider_id.clone(),
+            usage: mapper.usage(),
+            turn_id: Some(turn_id),
+            metrics: None,
+        });
+        Ok(AgentRunResult {
+            session_id,
+            final_text,
+            usage: mapper.usage(),
+            timeline: Vec::new(),
+            canceled: false,
+        })
+    }
+
+    async fn start_turn(&self, _prompt: &str) -> Result<String> {
+        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(crate::unique_turn_id(&self.provider_id, turn_no))
+    }
+
+    async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        // Claude queues a user message sent mid-turn as the next
+        // turn (proven real); the run loop folds its result in.
+        self.pending_steers.fetch_add(1, Ordering::SeqCst);
+        match self.send_line(Self::user_message(prompt)).await {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                self.pending_steers.fetch_sub(1, Ordering::SeqCst);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        // Closing stdin lets Claude exit cleanly (proven); kill the
+        // group as backstop so no child leaks.
+        self.kill_child().await;
+        Ok(())
+    }
+
+    async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            provider: self.provider_id.clone(),
+            session_id: self.session_id.lock().unwrap().clone(),
+            model: self.model.lock().unwrap().clone(),
+            thinking_option_id: None,
+            mode_id: Some(self.mode.lock().unwrap().clone()),
+            extra: None,
+        })
+    }
+
+    async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        Ok(self.modes.clone())
+    }
+
+    async fn get_current_mode(&self) -> Result<Option<String>> {
+        Ok(Some(self.mode.lock().unwrap().clone()))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        *self.mode.lock().unwrap() = mode_id.to_string();
+        // Mode is launch argv; respawn with --resume on next turn.
+        if self.stdin.lock().await.is_some() {
+            self.respawn_needed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        if self.stdin.lock().await.is_some() {
+            self.respawn_needed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
+        Vec::new()
+    }
+
+    async fn respond_to_permission(
+        &self,
+        _request_id: &str,
+        _response: AgentPermissionResponse,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn describe_persistence(&self) -> Option<PersistenceHandle> {
+        self.session_id
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|session_id| PersistenceHandle {
+                provider: self.provider_id.clone(),
+                session_id,
+                native_handle: None,
+                metadata: None,
+            })
     }
 }
 
@@ -562,5 +1138,99 @@ mod tests {
         );
         assert!(events.is_empty());
         assert_eq!(mapper.final_text(), "Hi there");
+    }
+
+    #[tokio::test]
+    async fn interactive_session_turn_steer_interrupt_resume_mock() {
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-mock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        let argv_log = dir.join("argv.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> {}
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"interrupt"'*|*'"subtype": "interrupt"'*)
+      echo '{{"type":"control_response","response":{{"subtype":"success"}}}}'
+      echo '{{"type":"result","subtype":"error","is_error":true,"result":"","session_id":"sess-7"}}'
+      ;;
+    *slow*)
+      sleep 1
+      echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"slow-done"}}]}}}}'
+      echo '{{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-7"}}'
+      ;;
+    *steered*)
+      echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"steered"}}]}}}}'
+      echo '{{"type":"result","subtype":"success","is_error":false,"result":"steered","session_id":"sess-7"}}'
+      ;;
+    *)
+      echo '{{"type":"system","subtype":"init","session_id":"sess-7"}}'
+      echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello"}}]}}}}'
+      echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-7"}}'
+      ;;
+  esac
+done
+"#,
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        assert_eq!(result.session_id, "sess-7");
+        assert_eq!(session.describe_persistence().unwrap().session_id, "sess-7");
+
+        // Steer folds the queued turn into the running one.
+        let steer_session = session.clone();
+        let run_fut = session.run("slow please", &tx);
+        let steer_fut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            steer_session.steer_active_turn("steered", "t").await
+        };
+        let (result, steered) = tokio::join!(run_fut, steer_fut);
+        assert!(steered.unwrap());
+        assert_eq!(result.unwrap().final_text, "slow-done\nsteered");
+
+        // Interrupt: control_request ends the turn as canceled,
+        // session stays usable.
+        let int_session = session.clone();
+        let run_fut = session.run("slow again", &tx);
+        let int_fut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            int_session.interrupt().await
+        };
+        let (result, _) = tokio::join!(run_fut, int_fut);
+        assert!(result.unwrap().canceled);
+        let result = session.run("hi again", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        session.close().await.unwrap();
+
+        // Resume spawns with --resume <id> + input-format.
+        let handle = session.describe_persistence().unwrap();
+        let resumed = client.resume_session(&handle, &config).await.unwrap();
+        let result = resumed.run("hi", &tx).await.unwrap();
+        assert_eq!(result.session_id, "sess-7");
+        resumed.close().await.unwrap();
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(logged.contains("--input-format stream-json"), "{logged}");
+        assert!(logged.contains("--resume sess-7"), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

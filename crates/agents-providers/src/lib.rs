@@ -31,7 +31,7 @@ pub mod process;
 pub mod registry;
 
 pub use acp::{AcpClient, AcpSession, AcpSpec, AcpTransport};
-pub use claude::{ClaudeLineMapper, ClaudeStreamEvent};
+pub use claude::{ClaudeClient, ClaudeLineMapper, ClaudeSession, ClaudeStreamEvent};
 pub use cli::{CliProviderClient, CliSession, ProviderSpec};
 pub use codex::CodexClient;
 pub use jsonrpc::{JsonRpcIncoming, JsonRpcTransport};

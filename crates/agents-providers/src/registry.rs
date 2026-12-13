@@ -2,6 +2,7 @@
 //! plus custom providers from `agents.providers` in config.json.
 
 use crate::acp::{builtin_acp_specs, AcpClient, AcpSpec};
+use crate::claude::ClaudeClient;
 use crate::cli::{builtin_specs, CliProviderClient};
 use crate::codex::CodexClient;
 use crate::mock::MockClient;
@@ -58,6 +59,11 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             // Serve is the registered OpenCode driver (per-spawn
             // password, HTTP prompt body; proven real loop 3).
             registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
+        } else if spec.base_id == "claude" {
+            // Interactive stream-json is the registered Claude
+            // driver (turn/steer-queue/interrupt/resume proven
+            // real, dogfood loop 7); one-shot stays in cli.rs.
+            registry.register(Arc::new(ClaudeClient::from_spec(spec)));
         } else if spec.base_id == "pi" {
             // Pi RPC is the registered Pi driver (turn/steer/
             // abort/resume/fork proven real, dogfood loop 4).
@@ -129,6 +135,11 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             registry.register(Arc::new(CodexClient::from_spec(spec)));
         } else if spec.base_id == "opencode" {
             registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
+        } else if spec.base_id == "claude" {
+            // Interactive stream-json is the registered Claude
+            // driver (turn/steer-queue/interrupt/resume proven
+            // real, dogfood loop 7); one-shot stays in cli.rs.
+            registry.register(Arc::new(ClaudeClient::from_spec(spec)));
         } else if spec.base_id == "pi" {
             registry.register(Arc::new(PiClient::from_spec(spec)));
         } else {
