@@ -484,6 +484,7 @@ impl AcpClient {
         Arc<AcpTransport>,
         mpsc::UnboundedReceiver<AcpIncoming>,
         bool,
+        bool,
     )> {
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
@@ -508,13 +509,16 @@ impl AcpClient {
                 }),
             )
             .await?;
-        let supports_close = initialized
+        let session_caps = initialized
             .get("agentCapabilities")
             .or_else(|| initialized.get("capabilities"))
-            .and_then(|caps| caps.get("sessionCapabilities"))
-            .and_then(|caps| caps.get("close"))
-            .is_some_and(|close| close.is_object() || close.as_bool() == Some(true));
-        Ok((transport, incoming, supports_close))
+            .and_then(|caps| caps.get("sessionCapabilities"));
+        let advertised = |name: &str| {
+            session_caps
+                .and_then(|caps| caps.get(name))
+                .is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+        };
+        Ok((transport, incoming, advertised("close"), advertised("fork")))
     }
 
     /// Test constructor with an explicit binary path.
@@ -533,6 +537,7 @@ impl AcpClient {
         transport: Arc<AcpTransport>,
         incoming: mpsc::UnboundedReceiver<AcpIncoming>,
         supports_close: bool,
+        supports_fork: bool,
         config_options: Vec<AcpConfigOption>,
     ) -> Arc<AcpSession> {
         let session = Arc::new(AcpSession {
@@ -544,9 +549,14 @@ impl AcpClient {
             cancel_notified: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             supports_close,
+            supports_fork,
             config_options: Mutex::new(config_options),
             catalog_cache: self.catalog_cache.clone(),
-            capabilities: acp_capabilities(),
+            capabilities: {
+                let mut caps = acp_capabilities();
+                caps.supports_fork_current = Some(supports_fork);
+                caps
+            },
             pending_permissions: Mutex::new(Vec::new()),
             server_requests: Mutex::new(HashMap::new()),
             turn_counter: AtomicU64::new(0),
@@ -567,7 +577,8 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let (transport, incoming, supports_close) = self.spawn_initialized(config).await?;
+        let (transport, incoming, supports_close, supports_fork) =
+            self.spawn_initialized(config).await?;
         let new_session = transport
             .request(
                 "session/new",
@@ -593,6 +604,7 @@ impl AgentClient for AcpClient {
             transport,
             incoming,
             supports_close,
+            supports_fork,
             parse_config_options(&new_session),
         );
         // Requested model/mode apply through set_config_option; a
@@ -624,7 +636,8 @@ impl AgentClient for AcpClient {
                 "ACP resume handle has no session id",
             ));
         }
-        let (transport, incoming, supports_close) = self.spawn_initialized(overrides).await?;
+        let (transport, incoming, supports_close, supports_fork) =
+            self.spawn_initialized(overrides).await?;
         let loaded = transport
             .request(
                 "session/load",
@@ -644,6 +657,7 @@ impl AgentClient for AcpClient {
             transport,
             incoming,
             supports_close,
+            supports_fork,
             parse_config_options(&loaded),
         );
         if let Err(e) = session.apply_config(overrides).await {
@@ -702,6 +716,7 @@ pub struct AcpSession {
     cancel_notified: AtomicBool,
     closed: AtomicBool,
     supports_close: bool,
+    supports_fork: bool,
     config_options: Mutex<Vec<AcpConfigOption>>,
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
     capabilities: AgentCapabilityFlags,
@@ -1257,6 +1272,31 @@ impl AgentSession for AcpSession {
         Some(crate::common::persistence_handle(
             self.provider.clone(),
             self.session_id.clone(),
+        ))
+    }
+
+    async fn fork_current(&self) -> Result<PersistenceHandle> {
+        if !self.supports_fork {
+            return Err(AgentsError::ForkUnsupported {
+                provider: self.provider.clone(),
+            });
+        }
+        // `session/fork` clones at the current position; the new
+        // session is resumed via `session/load` in its own process.
+        let forked = self
+            .transport
+            .request("session/fork", json!({ "sessionId": self.session_id }))
+            .await?;
+        let session_id = forked
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AgentsError::provider(&self.provider, "ACP session/fork gave no sessionId")
+            })?
+            .to_string();
+        Ok(crate::common::persistence_handle(
+            self.provider.clone(),
+            session_id,
         ))
     }
 }

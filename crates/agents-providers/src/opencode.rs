@@ -917,6 +917,7 @@ impl AgentClient for OpenCodeClient {
             supports_reasoning_stream: true,
             supports_mcp_servers: false,
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }
@@ -1234,6 +1235,7 @@ impl AgentSession for OpenCodeSession {
             supports_mcp_servers: false,
             supports_reasoning_stream: true,
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }

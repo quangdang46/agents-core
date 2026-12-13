@@ -2563,6 +2563,76 @@ async fn dispatch_admitted(
                 }
             });
         }
+        "agent.fork.request" => {
+            // Fork at current context, native provider fork only
+            // (docs/timeline-sync.md). Gate on `features.agentFork`.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.fork requires 'agentId'",
+                );
+                return;
+            };
+            if ctx.core.snapshot(&agent_id).is_none() {
+                err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{agent_id}'"),
+                );
+                return;
+            }
+            let title = req_str(body, "title").map(|v| v.to_string());
+            let core = ctx.core.clone();
+            let out = out.clone();
+            let request_id = request_id.map(str::to_string);
+            tokio::spawn(async move {
+                match core.fork_agent(&agent_id, title).await {
+                    Ok(forked) => send(
+                        &out,
+                        rpc_response(
+                            "agent.fork",
+                            request_id.as_deref(),
+                            json!({
+                                "agentId": forked.id,
+                                "sourceAgentId": agent_id,
+                                "agent": forked,
+                            }),
+                        ),
+                    ),
+                    Err(e @ agents_core::AgentsError::ForkUnsupported { .. }) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "fork_unsupported",
+                        &e.to_string(),
+                    ),
+                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_not_found",
+                        &format!("no agent '{id}'"),
+                    ),
+                    Err(e) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_fork_failed",
+                        &e.to_string(),
+                    ),
+                }
+            });
+        }
         "agent.logs.request" => {
             if !require_any(
                 session,

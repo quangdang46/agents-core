@@ -215,6 +215,7 @@ impl CliProviderClient {
             // One-shot CLIs (Claude included) have no wired
             // conversation rewind.
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         };
         CliProviderClient {
@@ -589,6 +590,7 @@ impl AgentSession for CliSession {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }

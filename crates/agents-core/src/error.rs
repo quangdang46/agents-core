@@ -93,6 +93,13 @@ pub enum AgentsError {
     #[error("provider '{provider}' does not support conversation rewind")]
     RewindUnsupported { provider: String },
 
+    /// The agent's provider has no native current-context fork;
+    /// handoff-seed fork is an owner design decision, so the core
+    /// refuses rather than faking continuity. Wire code
+    /// `fork_unsupported`.
+    #[error("provider '{provider}' does not support native fork")]
+    ForkUnsupported { provider: String },
+
     /// No active timeline row carries the rewind target id.
     #[error("rewind target message not found: {message_id}")]
     RewindMessageNotFound { message_id: String },

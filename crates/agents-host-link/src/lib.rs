@@ -132,6 +132,7 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.permission.respond"
         | "agent.provider.switch"
         | "agent.timeline.rewind"
+        | "agent.fork"
         | "agent.detach"
         | "agent.attention.acknowledge"
         | "agent.mode.set"

@@ -352,6 +352,7 @@ impl AgentClient for CodexClient {
             // against codex-cli 0.164 on 2026-12-13 (alpha kept,
             // beta cut; first-turn cut forks an empty thread).
             supports_rewind_conversation: Some(true),
+            supports_fork_current: Some(true),
             ..Default::default()
         })
     }
@@ -447,6 +448,7 @@ impl AgentSession for CodexSession {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_rewind_conversation: Some(true),
+            supports_fork_current: Some(true),
             ..Default::default()
         })
     }
@@ -928,6 +930,85 @@ impl AgentSession for CodexSession {
             self.provider_id.clone(),
             new_thread_id,
         )))
+    }
+    async fn fork_current(&self) -> Result<PersistenceHandle> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
+        }
+        if self.active_turn_id.lock().unwrap().is_some() {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "cannot fork while a turn is running",
+            ));
+        }
+        let thread_id = self.thread_id.lock().unwrap().clone();
+        let read = timeout(
+            Duration::from_secs(30),
+            self.transport.request(
+                "thread/read",
+                json!({ "threadId": thread_id, "includeTurns": true }),
+            ),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+        let turns = thread_turn_user_texts(&read);
+        // No `beforeTurnId`: clone the whole thread. The parent
+        // session keeps its thread; verify the fork history equals
+        // the full history before handing out its handle.
+        let (approval, sandbox) = mode_policy(Some(&self.mode.lock().unwrap().clone()));
+        let mut params = json!({
+            "threadId": thread_id,
+            "cwd": self.cwd,
+            "approvalPolicy": approval,
+            "sandbox": sandbox,
+            "ephemeral": false,
+        });
+        if let Some(model) = self.model.lock().unwrap().clone() {
+            params["model"] = json!(model);
+        }
+        let forked = timeout(
+            Duration::from_secs(30),
+            self.transport.request("thread/fork", params),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+        let new_thread_id = forked
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
+            })?
+            .to_string();
+        let verify = timeout(
+            Duration::from_secs(30),
+            self.transport.request(
+                "thread/read",
+                json!({ "threadId": new_thread_id, "includeTurns": true }),
+            ),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+        let fork_turns = thread_turn_user_texts(&verify);
+        let texts = |turns: &[(String, Vec<String>)]| -> Vec<String> {
+            turns
+                .iter()
+                .map(|(_, t)| t.first().cloned().unwrap_or_default())
+                .collect()
+        };
+        if texts(&fork_turns) != texts(&turns) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "thread/fork history does not match the source thread",
+            ));
+        }
+        Ok(crate::common::persistence_handle(
+            self.provider_id.clone(),
+            new_thread_id,
+        ))
     }
 }
 

@@ -136,6 +136,13 @@ enum Commands {
         agent_id: String,
         message_id: String,
     },
+    /// Fork an agent at its current context (native provider
+    /// fork only; unsupported providers refuse).
+    Fork {
+        agent_id: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
     /// Delete an agent entirely.
     Delete { agent_id: String },
     /// Inspect one agent in detail.
@@ -975,6 +982,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 );
             } else {
                 println!("rewound agent {agent_id}: {retired} timeline rows retired");
+            }
+            Ok(())
+        }
+        Commands::Fork { agent_id, title } => {
+            let core = build_core(home).await?;
+            let forked = core.fork_agent(&agent_id, title).await?;
+            if json_mode {
+                print_json(
+                    true,
+                    &serde_json::json!({
+                        "agentId": forked.id,
+                        "sourceAgentId": agent_id,
+                        "agent": forked,
+                    }),
+                );
+            } else {
+                println!("forked agent {agent_id} -> {}", forked.id);
             }
             Ok(())
         }

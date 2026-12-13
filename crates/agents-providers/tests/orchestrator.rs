@@ -1180,3 +1180,30 @@ async fn workspace_archive_undo_lane_latest_intent_wins() {
     core.restore_workspace(&ws.workspace_id).await.unwrap();
     assert_eq!(core.list_workspaces(false).await.len(), 1);
 }
+
+#[tokio::test]
+async fn fork_agent_copies_timeline_without_parent_stamp() {
+    let (core, _dir) = started_core().await;
+    let agent = core
+        .agents()
+        .create(AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp/work".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    core.run_agent(&agent.id, "remember alpha").await.unwrap();
+    let forked = core
+        .fork_agent(&agent.id, Some("fork title".into()))
+        .await
+        .unwrap();
+    assert_ne!(forked.id, agent.id);
+    assert_eq!(forked.title.as_deref(), Some("fork title"));
+    assert!(!forked.labels.contains_key("paseo.parent-agent-id"));
+    assert!(forked.persistence.is_some());
+    let rows = core.fetch_timeline(&forked.id, 0, 200).await;
+    assert!(rows.len() >= 2, "fork timeline copied: {}", rows.len());
+    // Source untouched and still runnable.
+    core.run_agent(&agent.id, "still here").await.unwrap();
+}

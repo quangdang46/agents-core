@@ -331,6 +331,7 @@ impl AgentClient for MspClient {
             supports_session_persistence: true,
             supports_dynamic_modes: true,
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }
@@ -630,6 +631,7 @@ impl AgentSession for MspSession {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_rewind_conversation: Some(false),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }
