@@ -1020,6 +1020,20 @@ pub fn core_mcp_server(core: AgentsCore) -> McpServer {
     McpServer::new(Arc::new(CoreToolExecutor::new(core)))
 }
 
+/// Server whose catalog is filtered by the resolved core-tool
+/// policy (`daemon.tools` ∩ provider `paseoTools`): disabled
+/// tools are absent from `tools/list` and rejected by
+/// `tools/call` as unknown.
+pub fn core_mcp_server_with_policy(
+    core: AgentsCore,
+    policy: &agents_core::tools::ToolPolicy,
+) -> McpServer {
+    McpServer::with_catalog(
+        agents_core::tools::builtin_tool_catalog().filtered_catalog(policy),
+        Arc::new(CoreToolExecutor::new(core)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

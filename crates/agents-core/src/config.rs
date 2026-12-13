@@ -301,6 +301,34 @@ pub struct DaemonSettings {
     /// Browser-origin allowlist for the WebSocket upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors: Option<CorsSettings>,
+    /// `daemon.tools` global core-tool policy (docs/data-model.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<DaemonToolsConfig>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `daemon.tools`: global override over per-provider `paseoTools`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonToolsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<DaemonToolGroups>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonToolGroups {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_requests: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -329,6 +357,7 @@ impl Default for DaemonSettings {
             append_system_prompt: None,
             hostnames: None,
             cors: None,
+            tools: None,
             extra: Default::default(),
         }
     }

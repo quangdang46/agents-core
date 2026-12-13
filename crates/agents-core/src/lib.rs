@@ -69,7 +69,8 @@ pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
 pub use config::{
-    CoreConfig, CorsSettings, DaemonConfig, PluginSourceConfig, ProviderOverride, SkillsSettings,
+    CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig,
+    PluginSourceConfig, ProviderOverride, SkillsSettings, ToolPolicyConfig,
 };
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
