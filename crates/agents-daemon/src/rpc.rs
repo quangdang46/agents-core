@@ -2922,9 +2922,23 @@ async fn dispatch_admitted(
                     }
                 },
                 _ => {
-                    // modelId absent/null clears the model override.
-                    let model = req_str(body, "modelId");
-                    ctx.core.set_model(&agent_id, model.as_deref()).await
+                    // modelId absent/null clears the model override;
+                    // a non-string modelId is invalid, not a clear.
+                    match body.get("modelId") {
+                        None | Some(Value::Null) => ctx.core.set_model(&agent_id, None).await,
+                        Some(Value::String(model)) if !model.trim().is_empty() => {
+                            ctx.core.set_model(&agent_id, Some(model)).await
+                        }
+                        Some(_) => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "agent.model.set 'modelId' must be a non-empty string or null",
+                            );
+                            return;
+                        }
+                    }
                 }
             };
             match result {

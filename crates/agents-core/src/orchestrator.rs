@@ -3635,8 +3635,49 @@ impl AgentsCore {
     }
 
     /// Set the agent's mode (live session when attached).
+    /// Unknown agent is `AgentNotFound` before any provider call.
+    /// When the mode catalog is known (live session modes, else a
+    /// successfully fetched provider catalog with modes), a mode
+    /// outside it is refused instead of persisted as fiction.
     pub async fn set_mode(&self, id: &str, mode_id: &str) -> Result<()> {
-        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
+        if mode_id.trim().is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "modeId must not be empty".into(),
+            ));
+        }
+        let provider = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .get(id)
+                .map(|r| r.provider.clone())
+                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
+        };
+        let session = self.inner.sessions.lock().await.get(id).cloned();
+        let known_modes: Vec<String> = match &session {
+            Some(session) => session
+                .get_available_modes()
+                .await
+                .map(|modes| modes.into_iter().map(|m| m.id).collect())
+                .unwrap_or_default(),
+            None => {
+                let client = self.inner.providers.read().await.get(&provider);
+                match client {
+                    Some(client) => client
+                        .fetch_catalog()
+                        .await
+                        .map(|c| c.modes.into_iter().map(|m| m.id).collect())
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            }
+        };
+        if !known_modes.is_empty() && !known_modes.iter().any(|m| m == mode_id) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "unknown mode '{mode_id}' for provider '{provider}' (known: {})",
+                known_modes.join(", ")
+            )));
+        }
+        if let Some(session) = session {
             session.set_mode(mode_id).await?;
         }
         let mut registry = self.inner.registry.write().await;
@@ -3644,17 +3685,48 @@ impl AgentsCore {
             .get_mut(id)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         record.last_mode_id = Some(mode_id.to_string());
+        record.config.get_or_insert_with(Default::default).mode_id = Some(mode_id.to_string());
+        if let Some(info) = &mut record.runtime_info {
+            info.mode_id = Some(mode_id.to_string());
+        }
         record.touch();
         let snapshot = record.clone();
         registry.save(&snapshot)?;
         Ok(())
     }
 
-    /// Set the agent's model (live session when attached).
+    /// Set the agent's model (live session when attached) and
+    /// persist it in `record.config.model` so a restart resumes
+    /// with the chosen model. Unknown agent is `AgentNotFound`
+    /// (never a silent success); `None` clears the override.
     pub async fn set_model(&self, id: &str, model_id: Option<&str>) -> Result<()> {
+        if let Some(model) = model_id {
+            if model.trim().is_empty() {
+                return Err(AgentsError::InvalidConfig(
+                    "modelId must not be empty".into(),
+                ));
+            }
+        }
+        {
+            let registry = self.inner.registry.read().await;
+            if registry.get(id).is_none() {
+                return Err(AgentsError::AgentNotFound(id.to_string()));
+            }
+        }
         if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
             session.set_model(model_id).await?;
         }
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        record.config.get_or_insert_with(Default::default).model = model_id.map(str::to_string);
+        if let Some(info) = &mut record.runtime_info {
+            info.model = model_id.map(str::to_string);
+        }
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
         Ok(())
     }
 
@@ -5172,7 +5244,17 @@ mod idle_collection_tests {
             })
         }
         async fn get_available_modes(&self) -> Result<Vec<crate::AgentMode>> {
-            Ok(vec![])
+            Ok(["default", "plan"]
+                .into_iter()
+                .map(|id| crate::AgentMode {
+                    id: id.into(),
+                    label: id.into(),
+                    description: None,
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: None,
+                })
+                .collect())
         }
         async fn get_current_mode(&self) -> Result<Option<String>> {
             Ok(None)
@@ -5217,7 +5299,20 @@ mod idle_collection_tests {
             Ok(Arc::new(FakeSession(self.0.clone())))
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
-            Ok(Default::default())
+            Ok(crate::provider::ProviderCatalog {
+                modes: ["default", "plan"]
+                    .into_iter()
+                    .map(|id| crate::AgentMode {
+                        id: id.into(),
+                        label: id.into(),
+                        description: None,
+                        icon: None,
+                        color_tier: None,
+                        is_unattended: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
         }
         async fn is_available(&self) -> bool {
             true
@@ -5264,6 +5359,66 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn model_and_mode_set_persist_across_restart_and_validate() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient(Default::default())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Unknown agent: typed not-found, never silent success.
+        assert!(matches!(
+            core.set_model("nope", Some("m1")).await,
+            Err(AgentsError::AgentNotFound(_))
+        ));
+        assert!(matches!(
+            core.set_mode("nope", "plan").await,
+            Err(AgentsError::AgentNotFound(_))
+        ));
+        // Known catalog: bogus mode refused, real mode accepted.
+        assert!(core.set_mode(&record.id, "bogus").await.is_err());
+        core.set_mode(&record.id, "plan").await.unwrap();
+        core.set_model(&record.id, Some("mock-9")).await.unwrap();
+        let snap = core.snapshot(&record.id).unwrap();
+        assert_eq!(
+            snap.record.config.as_ref().and_then(|c| c.model.as_deref()),
+            Some("mock-9")
+        );
+        core.stop().await.unwrap();
+        // Restart on the same home: model + mode survive.
+        let core2 = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core2
+            .register_provider(Arc::new(FakeClient(Default::default())))
+            .await;
+        core2.start().await.unwrap();
+        let snap = core2.snapshot(&record.id).unwrap();
+        assert_eq!(
+            snap.record.config.as_ref().and_then(|c| c.model.as_deref()),
+            Some("mock-9")
+        );
+        assert_eq!(snap.record.last_mode_id.as_deref(), Some("plan"));
+        // Clearing the model persists as cleared.
+        core2.set_model(&record.id, None).await.unwrap();
+        assert_eq!(
+            core2
+                .snapshot(&record.id)
+                .unwrap()
+                .record
+                .config
+                .and_then(|c| c.model),
+            None
+        );
+        core2.stop().await.unwrap();
     }
 }
 

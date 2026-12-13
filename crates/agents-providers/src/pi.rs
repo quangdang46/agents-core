@@ -582,6 +582,26 @@ pub struct PiSession {
     rpc_timeout: Duration,
 }
 
+/// Resolve a `set_model` argument to Pi's `(provider, modelId)`
+/// pair. `None` (clear override) forwards nothing; a bare id or
+/// an empty side is a typed error.
+fn pi_set_model_target(model_id: Option<&str>) -> Result<Option<(&str, &str)>> {
+    match model_id {
+        None => Ok(None),
+        Some(id) => match id.split_once('/') {
+            Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+                Ok(Some((provider, model)))
+            }
+            _ => Err(AgentsError::provider(
+                "pi",
+                format!(
+                    "model '{id}' must be 'provider/model' for Pi set_model; bare model ids are not forwarded"
+                ),
+            )),
+        },
+    }
+}
+
 impl PiSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
@@ -928,24 +948,31 @@ impl AgentSession for PiSession {
         Ok(Some("default".into()))
     }
 
-    async fn set_mode(&self, _mode_id: &str) -> Result<()> {
-        Ok(())
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        // Pi RPC has no mode switch; only the default mode this
+        // session actually runs in is accepted. Anything else is
+        // a typed refusal, not a silent no-op success.
+        if mode_id == "default" {
+            return Ok(());
+        }
+        Err(AgentsError::provider(
+            "pi",
+            format!("mode '{mode_id}' is not supported by Pi (only 'default')"),
+        ))
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        if let Some(model_id) = model_id {
-            // Pi set_model wants provider + modelId separately;
-            // catalog ids are "provider/model" or bare model ids
-            // (bare keeps the current provider, so only forward
-            // the split form Pi can resolve unambiguously).
-            if let Some((provider, model)) = model_id.split_once('/') {
-                self.transport
-                    .request(
-                        json!({ "type": "set_model", "provider": provider, "modelId": model }),
-                        Some(self.rpc_timeout),
-                    )
-                    .await?;
-            }
+        // Pi set_model wants provider + modelId separately. A bare
+        // model id cannot be resolved unambiguously, so refuse it
+        // typed instead of reporting success while Pi keeps the
+        // old model. The local model only moves after Pi acks.
+        if let Some((provider, model)) = pi_set_model_target(model_id)? {
+            self.transport
+                .request(
+                    json!({ "type": "set_model", "provider": provider, "modelId": model }),
+                    Some(self.rpc_timeout),
+                )
+                .await?;
         }
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
@@ -1060,6 +1087,18 @@ mod tests {
         );
         spec.rpc_timeout_ms = Some(0);
         assert_eq!(PiClient::from_spec(spec).rpc_timeout, DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn bare_model_id_is_typed_error_not_silent_success() {
+        assert!(pi_set_model_target(Some("bare-model")).is_err());
+        assert!(pi_set_model_target(Some("/model")).is_err());
+        assert!(pi_set_model_target(Some("provider/")).is_err());
+        assert_eq!(
+            pi_set_model_target(Some("openai/gpt-x")).unwrap(),
+            Some(("openai", "gpt-x"))
+        );
+        assert_eq!(pi_set_model_target(None).unwrap(), None);
     }
 
     #[test]
