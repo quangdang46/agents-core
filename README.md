@@ -151,7 +151,7 @@ embedded mode binds no public listener), `providers`, the feature gates
 | Path | Role |
 | ---- | ---- |
 | `crates/agents-core` | Orchestration library: lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules, forge registry, plugin boundary types, skill selection |
-| `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Codex AppServer, OpenCode serve, and Pi RPC are the registered drivers; the Muse MSP client is library-only |
+| `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Claude interactive stream-json, Codex AppServer, OpenCode serve, and Pi RPC are the registered drivers; the Muse MSP client is library-only |
 | `crates/agents-cli` | Thin headless CLI (`agents` binary, incl. `agents daemon start`) |
 | `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon) |
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
@@ -183,8 +183,9 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   tools, schedules, provider contract, CLI), plus the WebSocket daemon,
   the MCP server, and SQLite timeline/queue storage. Interactive
   Muse MSP client is ported as library code but not wired as a
-  registry default pending authenticated proof; Codex AppServer,
-  OpenCode serve, and Pi RPC are wired and proven. See [PORTING.md](PORTING.md) for the port layout and
+  registry default pending authenticated proof; Claude
+  interactive, Codex AppServer, OpenCode serve, and Pi RPC
+  are wired and proven. See [PORTING.md](PORTING.md) for the port layout and
   deliberate behaviour deltas.
 - Timeline storage is SQLite (`paseo.db`) for new and existing homes:
   JSONL timelines are imported once, and the orchestrator writes

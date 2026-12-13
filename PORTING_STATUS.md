@@ -124,9 +124,9 @@ this file keeps only facts that are still load-bearing.
   (`get_fork_messages` + `fork {entryId}` resolved by exact user
   text + ordinal, duplicate text without disambiguation refused,
   `get_state` refreshes session id/file into the record
-  persistence handle), mock trivially true, Codex/Claude/
-  OpenCode/ACP/Muse `supportsRewindConversation: false` (Codex
-  `thread/fork` not wired or proven). Core gate/unknown-message
+  persistence handle), mock trivially true, Claude/
+  OpenCode/ACP/Muse `supportsRewindConversation: false`
+  (Codex `thread/fork` rewind wired + proven in loop 6, below). Core gate/unknown-message
   typed errors, interrupt-first with rejected interrupt blocking,
   provider cut before row retirement, children at/after the cut
   retire with it, queue left as found. Surface:
@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **768 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 at the end of the loop-7 stack). Kernel
+- Tests: **769 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 at the end of the loop-8 stack). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -228,10 +228,18 @@ this file keeps only facts that are still load-bearing.
   `COMPAT(timelineRewindOperations)`; the wire-epoch shim
   stays unimplemented — hello has no client capability
   declaration); Claude stream-json result usage / `is_error`
-  / thinking blocks / captured session id. Remaining: Muse
-  live streaming; Claude interactive `--input-format
-  stream-json` registration pending real turn/steer/
-  interrupt/resume proof with an authenticated CLI.
+  / thinking blocks / captured session id. Loop 7: Claude
+  interactive `--input-format stream-json` proven real
+  (turn/steer/interrupt/resume) and registered as the
+  `claude` default; Gitea checks read combined commit status;
+  forge runner/checks converged. Loop 8: provider session
+  boilerplate converged onto shared helpers and Pi/JSON-RPC
+  spawn onto `process::spawn_piped`; final GOAL audit +
+  4-provider dogfood smoke (all reply ok; the smoke found
+  custom providers leaking the CLI-default model to a custom
+  endpoint, fixed by flagging the first configured model as
+  the session default). Remaining: Muse live streaming
+  (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions
