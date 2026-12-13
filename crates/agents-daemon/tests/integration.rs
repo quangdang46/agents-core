@@ -2192,3 +2192,55 @@ async fn virtual_channel_admission_attenuates_and_grant_change_closes() {
     let _ = daemon.shutdown.send(());
     daemon.serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn schedule_tick_fires_due_schedule_and_records_run() {
+    use agents_core::{ScheduleCadence, ScheduleRunStatus, ScheduleTarget};
+    let home = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.unwrap();
+    let schedule = core
+        .create_schedule(
+            "scheduled hello".to_string(),
+            ScheduleCadence::Every { every_ms: 1000 },
+            ScheduleTarget::NewAgent {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                model: None,
+                mode_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    core.tick_schedules(schedule.created_at).await;
+    assert!(core
+        .get_schedule(&schedule.id)
+        .await
+        .unwrap()
+        .runs
+        .is_empty());
+    core.tick_schedules(schedule.created_at + chrono::Duration::seconds(2))
+        .await;
+    let mut recorded = None;
+    for _ in 0..50 {
+        let s = core.get_schedule(&schedule.id).await.unwrap();
+        if s.runs
+            .first()
+            .map(|r| r.status == ScheduleRunStatus::Succeeded)
+            .unwrap_or(false)
+        {
+            recorded = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let recorded = recorded.expect("schedule run succeeded");
+    assert_eq!(recorded.runs.len(), 1);
+    assert!(recorded.runs[0].agent_id.is_some());
+    assert!(recorded.last_run_at.is_some());
+    core.tick_schedules(schedule.created_at + chrono::Duration::seconds(2))
+        .await;
+    assert_eq!(core.get_schedule(&schedule.id).await.unwrap().runs.len(), 1);
+    core.stop().await.unwrap();
+}

@@ -122,6 +122,7 @@ dependencies = [
  "agents-text",
  "async-trait",
  "bcrypt",
+ "chrono",
  "clap",
  "futures-util",
  "serde",
