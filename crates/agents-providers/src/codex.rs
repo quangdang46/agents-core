@@ -28,22 +28,25 @@
 //! status, rate-limit usage, and the `exec`/`fileChange` output deltas
 //! (ignored here; they are command output, not assistant text).
 //!
-//! The one-shot `codex exec` path stays in `cli.rs`; this AppServer
-//! client is the interactive one and is NOT registered in
-//! `builtin_registry` yet — it becomes the default for `codex` once it
-//! has proven itself against the real CLI (the registry currently keeps
-//! the one-shot client).
+//! This AppServer client is the registered default for `codex`
+//! (and custom providers extending it): turn, steer, interrupt and
+//! cross-process resume were proven against codex-cli 0.164 with a
+//! custom provider endpoint on 2026-12-13 (dogfood loop 3). The
+//! one-shot `codex exec` path in `cli.rs` remains as the spec /
+//! catalog source and fallback code, no longer the registry entry.
 
+use crate::cli::ProviderSpec;
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use crate::process::find_binary;
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
+    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage,
     ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,11 +70,78 @@ pub fn initialize_params() -> Value {
 /// form: model + cwd; approval policy / sandbox come from the mode preset
 /// in the full TS agent and are a follow-up here).
 pub fn thread_start_params(model: Option<&str>, cwd: &str) -> Value {
-    let mut params = json!({ "cwd": cwd });
+    thread_start_params_for_mode(model, cwd, None)
+}
+
+/// Mode -> (approvalPolicy, sandbox), matching the one-shot argv
+/// mapping in `cli::one_shot_extra_args`: the registered behaviour
+/// before AppServer was non-interactive approval (`never`) with the
+/// sandbox carrying the safety boundary, so registration does not
+/// silently change what a mode permits. Server approval requests
+/// are still surfaced as pending permissions when they occur
+/// (e.g. elicitation), never auto-accepted.
+pub fn mode_policy(mode: Option<&str>) -> (&'static str, &'static str) {
+    match mode {
+        Some("plan") => ("never", "read-only"),
+        Some("full-access") => ("never", "danger-full-access"),
+        _ => ("never", "workspace-write"),
+    }
+}
+
+pub fn thread_start_params_for_mode(model: Option<&str>, cwd: &str, mode: Option<&str>) -> Value {
+    let (approval, sandbox) = mode_policy(mode);
+    let mut params = json!({
+        "cwd": cwd,
+        "approvalPolicy": approval,
+        "sandbox": sandbox,
+    });
     if let Some(model) = model {
         params["model"] = json!(model);
     }
     params
+}
+
+/// Approval-style server requests the client can surface as a
+/// pending permission instead of declining outright.
+pub fn is_approval_request(method: &str) -> bool {
+    matches!(
+        method,
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "execCommandApproval"
+            | "applyPatchApproval"
+    )
+}
+
+/// Final assistant text from a turn/completed payload's items, used
+/// when no agentMessage deltas were streamed.
+pub fn completed_turn_text(params: &Value) -> String {
+    let mut text = String::new();
+    if let Some(items) = params
+        .get("turn")
+        .and_then(|t| t.get("items"))
+        .and_then(|i| i.as_array())
+    {
+        for item in items {
+            if item.get("type").and_then(|v| v.as_str()) == Some("agentMessage") {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    text
+}
+
+/// Usage from a thread/tokenUsage/updated notification (`last`).
+pub fn usage_from_token_notification(params: &Value) -> Option<AgentUsage> {
+    let last = params.get("tokenUsage")?.get("last")?;
+    Some(AgentUsage {
+        input_tokens: last.get("inputTokens").and_then(|v| v.as_u64()),
+        cached_input_tokens: last.get("cachedInputTokens").and_then(|v| v.as_u64()),
+        output_tokens: last.get("outputTokens").and_then(|v| v.as_u64()),
+        ..Default::default()
+    })
 }
 
 /// Build the `turn/start` params (TS `buildTurnStartParams`, minimal form).
@@ -126,27 +196,55 @@ pub fn turn_failure(params: &Value) -> Option<String> {
     )
 }
 
-/// A Codex AppServer client.
+/// A Codex AppServer client. Built from the CLI `ProviderSpec` so
+/// custom providers extending `codex` keep their id, binary,
+/// extra args (global codex options, placed before `app-server`),
+/// env (e.g. CODEX_HOME) and model catalog.
 pub struct CodexClient {
+    id: String,
     binary: Option<PathBuf>,
+    binary_name: String,
     args: Vec<String>,
+    env: HashMap<String, String>,
+    models: Vec<agents_core::provider::AgentModelDefinition>,
+    modes: Vec<AgentMode>,
 }
 
 impl CodexClient {
     // new() scans PATH/env for the provider binary; Default would hide that.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        let spec = crate::cli::builtin_specs()
+            .into_iter()
+            .find(|s| s.base_id == "codex")
+            .expect("codex spec exists");
+        Self::from_spec(spec)
+    }
+
+    pub fn from_spec(spec: ProviderSpec) -> Self {
+        let mut args = spec.extra_args.clone();
+        args.push("app-server".to_string());
         CodexClient {
-            binary: find_binary("codex"),
-            args: vec!["app-server".to_string()],
+            id: spec.id.to_string(),
+            binary: find_binary(spec.binary),
+            binary_name: spec.binary.to_string(),
+            args,
+            env: spec.env.clone(),
+            models: spec.models.clone(),
+            modes: spec.modes.clone(),
         }
     }
 
     /// Build a client around an explicit command (tests use a mock script).
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         CodexClient {
+            id: "codex".to_string(),
+            binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
             args,
+            env: HashMap::new(),
+            models: Vec::new(),
+            modes: Vec::new(),
         }
     }
 
@@ -162,12 +260,14 @@ impl CodexClient {
         mpsc::UnboundedReceiver<JsonRpcIncoming>,
     )> {
         let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(
-                "provider 'codex' CLI binary 'codex' not found on PATH".to_string(),
-            )
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.id, self.binary_name
+            ))
         })?;
         let (transport, incoming) =
-            JsonRpcTransport::spawn(&binary, &self.args, &config.cwd, "codex").await?;
+            JsonRpcTransport::spawn_with_env(&binary, &self.args, &config.cwd, &self.id, &self.env)
+                .await?;
         transport.request("initialize", initialize_params()).await?;
         // Real AppServer (verified codex-cli 0.164) expects the
         // `initialized` notification before thread/* requests.
@@ -183,6 +283,8 @@ impl CodexClient {
         incoming: mpsc::UnboundedReceiver<JsonRpcIncoming>,
     ) -> Arc<CodexSession> {
         Arc::new(CodexSession {
+            provider_id: self.id.clone(),
+            modes: self.modes.clone(),
             thread_id: Mutex::new(thread_id),
             transport,
             incoming: Mutex::new(Some(incoming)),
@@ -192,13 +294,9 @@ impl CodexClient {
             native_turn_id: Mutex::new(None),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(config.model.clone()),
-            mode: Mutex::new(
-                config
-                    .mode_id
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
-            ),
+            mode: Mutex::new(config.mode_id.clone().unwrap_or_else(|| "auto".to_string())),
             cwd: config.cwd.clone(),
+            pending_permissions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -207,7 +305,11 @@ impl CodexClient {
         let started = transport
             .request(
                 "thread/start",
-                thread_start_params(config.model.as_deref(), &config.cwd),
+                thread_start_params_for_mode(
+                    config.model.as_deref(),
+                    &config.cwd,
+                    config.mode_id.as_deref(),
+                ),
             )
             .await?;
         let thread_id = started
@@ -215,7 +317,7 @@ impl CodexClient {
             .and_then(|t| t.get("id"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                AgentsError::provider("codex", "AppServer thread/start gave no thread id")
+                AgentsError::provider(&self.id, "AppServer thread/start gave no thread id")
             })?
             .to_string();
         Ok(self.session(config, thread_id, transport, incoming))
@@ -225,7 +327,7 @@ impl CodexClient {
 #[async_trait]
 impl AgentClient for CodexClient {
     fn provider(&self) -> &str {
-        "codex"
+        &self.id
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -267,46 +369,9 @@ impl AgentClient for CodexClient {
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
         Ok(ProviderCatalog {
-            models: vec![AgentModelDefinition {
-                provider: "codex".to_string(),
-                id: "gpt-5".to_string(),
-                aliases: None,
-                is_selectable: Some(true),
-                label: "GPT-5".to_string(),
-                description: None,
-                is_default: Some(true),
-                context_window_max_tokens: None,
-                thinking_options: None,
-                default_thinking_option_id: None,
-                legacy: None,
-            }],
-            modes: vec![
-                AgentMode {
-                    id: "default".into(),
-                    label: "Default".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "plan".into(),
-                    label: "Plan".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "full-access".into(),
-                    label: "Full access".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-            ],
-            default_mode_id: Some("default".into()),
+            models: self.models.clone(),
+            modes: self.modes.clone(),
+            default_mode_id: Some("auto".into()),
             incomplete: Some(false),
         })
     }
@@ -318,6 +383,8 @@ impl AgentClient for CodexClient {
 
 /// One Codex AppServer session (one thread).
 pub struct CodexSession {
+    provider_id: String,
+    modes: Vec<AgentMode>,
     thread_id: Mutex<String>,
     transport: Arc<JsonRpcTransport>,
     incoming: Mutex<Option<mpsc::UnboundedReceiver<JsonRpcIncoming>>>,
@@ -329,13 +396,16 @@ pub struct CodexSession {
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
     cwd: String,
+    /// Server approval requests awaiting respond_to_permission,
+    /// keyed by the permission request id we surface.
+    pending_permissions: Mutex<HashMap<String, (Value, AgentPermissionRequest)>>,
 }
 
 impl CodexSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         AgentStreamEvent::Timeline {
             item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: "codex".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.to_string()),
             timestamp: None,
             turn_metrics: None,
@@ -346,7 +416,7 @@ impl CodexSession {
 #[async_trait]
 impl AgentSession for CodexSession {
     fn provider(&self) -> &str {
-        "codex"
+        &self.provider_id
     }
 
     fn id(&self) -> Option<&str> {
@@ -365,7 +435,10 @@ impl AgentSession for CodexSession {
         events: &mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("codex", "session is closed"));
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
         }
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -373,11 +446,14 @@ impl AgentSession for CodexSession {
         *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
         *self.native_turn_id.lock().unwrap() = None;
         let _ = events.send(AgentStreamEvent::TurnStarted {
-            provider: "codex".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
         let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
-            AgentsError::provider("codex", "AppServer session already has a running turn")
+            AgentsError::provider(
+                &self.provider_id,
+                "AppServer session already has a running turn",
+            )
         })?;
         let thread_id = self.thread_id.lock().unwrap().clone();
         let model = self.model.lock().unwrap().clone();
@@ -394,6 +470,7 @@ impl AgentSession for CodexSession {
             *self.native_turn_id.lock().unwrap() = Some(native);
         }
         let mut final_text = String::new();
+        let mut usage: Option<AgentUsage> = None;
         let mut outcome: Result<()> = Ok(());
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
@@ -407,7 +484,28 @@ impl AgentSession for CodexSession {
                         )
                         .await;
                 }
-                outcome = Err(AgentsError::provider("codex", "turn interrupted"));
+                // Drain until the interrupted turn's turn/completed
+                // so it cannot terminate the *next* turn early.
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
+                        Ok(Some(JsonRpcIncoming::Notification { method, .. }))
+                            if method == "turn/completed" =>
+                        {
+                            break;
+                        }
+                        Ok(Some(JsonRpcIncoming::Request { id, .. })) => {
+                            let _ = self
+                                .transport
+                                .respond(&id, json!({ "decision": "decline" }))
+                                .await;
+                        }
+                        Ok(None) => break,
+                        _ if tokio::time::Instant::now() >= drain_deadline => break,
+                        _ => {}
+                    }
+                }
+                outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
                 break;
             }
             match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
@@ -450,32 +548,73 @@ impl AgentSession for CodexSession {
                             }
                         }
                         "turn/completed" => {
+                            if final_text.is_empty() {
+                                final_text = completed_turn_text(&params);
+                            }
                             if let Some(message) = turn_failure(&params) {
-                                outcome = Err(AgentsError::provider("codex", message));
+                                outcome = Err(AgentsError::provider(&self.provider_id, message));
                             }
                             break;
                         }
+                        "thread/tokenUsage/updated" => {
+                            if let Some(u) = usage_from_token_notification(&params) {
+                                usage = Some(u);
+                            }
+                        }
                         // turn/plan/updated, turn/diff/updated,
-                        // thread/tokenUsage/updated, thread/compacted,
-                        // mcpServer/startupStatus/updated,
+                        // thread/compacted, mcpServer/startupStatus/updated,
                         // item/commandExecution/outputDelta,
                         // item/fileChange/outputDelta: not mapped in v1.
                         _ => {}
                     }
                 }
-                Ok(Some(JsonRpcIncoming::Request { id, method, .. })) => {
-                    // The AppServer asks the client things (e.g. approval
-                    // requests) on some flows; v1 declines what it cannot
-                    // answer instead of hanging the turn.
-                    let _ = method;
-                    let _ = self
-                        .transport
-                        .respond_error(&id, -32601, "method not supported by agents-core")
-                        .await;
+                Ok(Some(JsonRpcIncoming::Request { id, method, params })) => {
+                    if is_approval_request(&method) {
+                        // Surface as a pending permission; the turn
+                        // waits until respond_to_permission answers
+                        // with {decision: accept|decline}. Never
+                        // auto-accept.
+                        let request_id = format!(
+                            "codex-approval-{}",
+                            params
+                                .get("itemId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                        );
+                        let title = params
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| params.get("reason").and_then(|v| v.as_str()))
+                            .map(str::to_string);
+                        let request = AgentPermissionRequest {
+                            id: request_id.clone(),
+                            provider: self.provider_id.clone(),
+                            name: method.clone(),
+                            kind: "tool".into(),
+                            title,
+                            description: None,
+                            input: None,
+                            detail: None,
+                        };
+                        self.pending_permissions
+                            .lock()
+                            .unwrap()
+                            .insert(request_id, (id, request.clone()));
+                        let _ = events.send(AgentStreamEvent::PermissionRequested {
+                            provider: self.provider_id.clone(),
+                            request,
+                            turn_id: Some(turn_id.clone()),
+                        });
+                    } else {
+                        let _ = self
+                            .transport
+                            .respond_error(&id, -32601, "method not supported by agents-core")
+                            .await;
+                    }
                 }
                 Ok(None) => {
                     outcome = Err(AgentsError::provider(
-                        "codex",
+                        &self.provider_id,
                         "AppServer process ended mid-turn",
                     ));
                     break;
@@ -489,22 +628,22 @@ impl AgentSession for CodexSession {
         match outcome {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
-                    provider: "codex".to_string(),
-                    usage: None,
+                    provider: self.provider_id.clone(),
+                    usage: usage.clone(),
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
                 Ok(AgentRunResult {
                     session_id: thread_id,
                     final_text,
-                    usage: None,
+                    usage,
                     timeline: Vec::new(),
                     canceled: false,
                 })
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
-                    provider: "codex".to_string(),
+                    provider: self.provider_id.clone(),
                     error: e.to_string(),
                     code: None,
                     turn_id: Some(turn_id),
@@ -553,12 +692,13 @@ impl AgentSession for CodexSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        self.transport.kill_child();
         Ok(())
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
-            provider: "codex".to_string(),
+            provider: self.provider_id.clone(),
             session_id: Some(self.thread_id.lock().unwrap().clone()),
             model: self.model.lock().unwrap().clone(),
             thinking_option_id: None,
@@ -568,32 +708,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        Ok(vec![
-            AgentMode {
-                id: "default".into(),
-                label: "Default".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "plan".into(),
-                label: "Plan".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "full-access".into(),
-                label: "Full access".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-        ])
+        Ok(self.modes.clone())
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
@@ -611,20 +726,35 @@ impl AgentSession for CodexSession {
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
-        Vec::new()
+        self.pending_permissions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 
     async fn respond_to_permission(
         &self,
-        _request_id: &str,
-        _response: AgentPermissionResponse,
+        request_id: &str,
+        response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
+        let entry = self.pending_permissions.lock().unwrap().remove(request_id);
+        if let Some((id, _)) = entry {
+            let decision = match response {
+                AgentPermissionResponse::Allow { .. } => "accept",
+                AgentPermissionResponse::Deny { .. } => "decline",
+            };
+            self.transport
+                .respond(&id, json!({ "decision": decision }))
+                .await?;
+        }
         Ok(None)
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         Some(PersistenceHandle {
-            provider: "codex".to_string(),
+            provider: self.provider_id.clone(),
             session_id: self.thread_id.lock().unwrap().clone(),
             native_handle: None,
             metadata: None,
@@ -673,6 +803,35 @@ mod tests {
             .as_deref(),
             Some("not logged in")
         );
+    }
+
+    #[test]
+    fn mode_policy_and_approval_helpers() {
+        assert_eq!(mode_policy(Some("plan")), ("never", "read-only"));
+        assert_eq!(
+            mode_policy(Some("full-access")),
+            ("never", "danger-full-access")
+        );
+        assert_eq!(mode_policy(Some("auto")), ("never", "workspace-write"));
+        assert_eq!(mode_policy(None), ("never", "workspace-write"));
+        let params = thread_start_params_for_mode(Some("xxx"), "/w", Some("plan"));
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "read-only");
+        assert!(is_approval_request("item/commandExecution/requestApproval"));
+        assert!(is_approval_request("applyPatchApproval"));
+        assert!(!is_approval_request("item/tool/requestUserInput"));
+        assert_eq!(
+            completed_turn_text(&json!({"turn":{"items":[
+                {"type":"agentMessage","text":"A"},
+                {"type":"commandExecution","text":"x"},
+                {"type":"agentMessage","text":"B"}]}})),
+            "AB"
+        );
+        let usage = usage_from_token_notification(&json!({"tokenUsage":{"last":{
+            "inputTokens":10,"cachedInputTokens":4,"outputTokens":2}}}))
+        .unwrap();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(2));
     }
 
     /// Full AppServer loop against a mock `codex` (shell script speaking
