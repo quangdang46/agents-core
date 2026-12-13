@@ -25,6 +25,34 @@ pub const CHECK_TRAIT_MANUAL: &str = "manual";
 pub const CHECK_TRAIT_ACTION_REQUIRED: &str = "action_required";
 pub const CHECK_TRAIT_WARNING: &str = "warning";
 
+/// One check result normalized to the forge-neutral shape
+/// (docs/forge-providers.md): stable `status` for aggregation, open
+/// `traits` refinements, provider-native detail in `raw_status`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedCheck {
+    pub name: String,
+    pub status: String,
+    pub traits: Vec<String>,
+    pub raw_status: String,
+    pub link: Option<String>,
+}
+
+/// Aggregate normalized checks: any failure wins, then any pending,
+/// then success; no checks is `none`, never a fabricated pass.
+pub fn aggregate_checks(checks: &[NormalizedCheck]) -> &'static str {
+    if checks.is_empty() {
+        return "none";
+    }
+    if checks.iter().any(|c| c.status == "failure") {
+        return "failure";
+    }
+    if checks.iter().any(|c| c.status == "pending") {
+        return "pending";
+    }
+    "success"
+}
+
 /// Injectable forge CLI runner (argv only, never a shell).
 pub type ForgeCliRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
 /// Same, in a working directory (checkout).

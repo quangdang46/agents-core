@@ -86,24 +86,13 @@ pub struct GitHubCheck {
     pub link: Option<String>,
 }
 
-/// One check result normalized to the forge-neutral shape
-/// (docs/forge-providers.md): stable `status` for aggregation, open
-/// `traits` refinements, provider-native detail in `raw_status`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NormalizedCheck {
-    pub name: String,
-    pub status: String,
-    pub traits: Vec<String>,
-    pub raw_status: String,
-    pub link: Option<String>,
-}
-
 /// Normalize one `gh pr checks` row. Bucket wins when present;
 /// `ACTION_REQUIRED` aggregates as failure with the
 /// `action_required` trait, a manual gate aggregates as pending
 /// with the `manual` trait. Unknown states stay `pending` with the
 /// raw value preserved rather than failing the whole facts read.
+pub use crate::forge::{aggregate_checks, NormalizedCheck};
+
 pub fn normalize_check(check: &GitHubCheck) -> NormalizedCheck {
     use crate::forge::{CHECK_TRAIT_ACTION_REQUIRED, CHECK_TRAIT_MANUAL, CHECK_TRAIT_WARNING};
     let raw = check.state.clone();
@@ -136,21 +125,6 @@ pub fn normalize_check(check: &GitHubCheck) -> NormalizedCheck {
         raw_status: raw,
         link: check.link.clone(),
     }
-}
-
-/// Aggregate normalized checks: any failure wins, then any pending,
-/// then success; no checks is `none`, never a fabricated pass.
-pub fn aggregate_checks(checks: &[NormalizedCheck]) -> &'static str {
-    if checks.is_empty() {
-        return "none";
-    }
-    if checks.iter().any(|c| c.status == "failure") {
-        return "failure";
-    }
-    if checks.iter().any(|c| c.status == "pending") {
-        return "pending";
-    }
-    "success"
 }
 
 /// One retained change-request target for a poll wave.
