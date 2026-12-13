@@ -4,17 +4,23 @@ This guide is here to save us both time and help you find a useful way to contri
 
 agents-core grows through bug reports, testing, workflow discussions, documentation, and people helping each other. The sections below explain where each contribution belongs and what to expect.
 
+Maintainer: quangdang46. agents-core is a derivative work whose
+origin source is Paseo, ported from TypeScript to Rust and split
+into the `crates/` workspace; it is licensed under Apache License
+2.0, and contributions must keep the Paseo copyright and
+attribution notices in LICENSE and NOTICE intact.
+
 This repo is the headless Rust core only — no UI lives here. See `PORTING.md` for the port layout and behaviour deltas and `CLAUDE.md` for the dev workflow (`cargo build/test/fmt`).
 
 ## Philosophy
 
 **agents-core has a lean, opinionated core built to be extended.**
 
-The goal is a low floor and a high ceiling: a polished default experience that is easy to understand, with the flexibility to choose your providers, run on your own infrastructure, and build your own workflows. Paseo should remain self-hosted and respectful of your privacy and control.
+The goal is a low floor and a high ceiling: a polished default experience that is easy to understand, with the flexibility to choose your providers, run on your own infrastructure, and build your own workflows. agents-core should remain self-hosted and respectful of your privacy and control.
 
 The core continues to evolve through improvements to the shared experience. Specialized workflows and integrations belong in the extension ecosystem. Product, design, architecture, and workflow decisions remain with the maintainer.
 
-Read the [product philosophy](docs/product.md) for the reasoning behind these choices and how Paseo develops.
+Read the [product philosophy](docs/product.md) for the reasoning behind these choices and how agents-core develops.
 
 ## Build on top of the core
 
