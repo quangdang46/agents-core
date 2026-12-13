@@ -87,16 +87,16 @@ actually wires today:
 | Provider | Path today |
 | --- | --- |
 | `mock` | In-process mock, no CLI needed |
-| `claude` | `claude --print` stream-json, prompt on stdin, `--resume` |
+| `claude` | Interactive `claude --print --input-format stream-json` (multi-turn one process, steer/interrupt, `--resume` recall) |
 | `codex` | `codex app-server` JSON-RPC (turn/steer/interrupt/resume) |
 | `opencode` | `opencode serve` HTTP+SSE, per-spawn password, prompt in body |
 | `copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae`, `opencode-acp` | ACP sessions (`opencode` itself stays on serve) |
 | `pi` | `pi --mode rpc` JSONL (turn/steer/abort/resume/fork) |
 | `muse` | Catalog/availability only; `run` returns `ProviderUnavailable` |
 
-Codex AppServer, OpenCode serve, and Pi RPC are the registered
-drivers (turn/steer/interrupt/resume proven against real CLIs,
-2026-12-13). The Muse MSP client exists in `agents-providers` as
+Claude interactive, Codex AppServer, OpenCode serve, and Pi RPC are
+the registered drivers (turn/steer/interrupt/resume proven against
+real CLIs, 2026-12-13). The Muse MSP client exists in `agents-providers` as
 library code but is not in the registry yet: it becomes a default
 only after authenticated real-CLI proof. Custom providers
 (`agents.providers`, `extends` a built-in or `acp`) are instantiated

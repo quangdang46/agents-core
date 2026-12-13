@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **787 passed / 0 failed / 2 ignored** measured loop 12
-  (782 loop 11 expected + 5 loop 12 tests). Kernel
+- Tests: **819 passed / 0 failed / 2 ignored** measured loop 13
+  (787 loop 12 + 32 loop 13 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -303,7 +303,37 @@ this file keeps only facts that are still load-bearing.
   (schema captured from serve `/doc`: `session.created`
   `info.parentID` linkage only, descriptor/timeline/
   permission surfacing, foreign sessions dropped). Pi/OMP
-  subagents need an OMP adapter first.
+  subagents need an OMP adapter first. Loop 13 (deep
+  docs-vs-code + security + dogfood audit, stacked units):
+  provider spawn strips inherited secret env before explicit
+  env; CLI daemon URL rejects userinfo and credential reads are
+  capped; schedule ids validated, `everyMs` bounded, persist
+  errors propagated; session envelope unwrap depth capped at 2;
+  verified queue/background/hub/selective feature flags
+  advertised; model set persisted, mode validated, Pi
+  set_model/set_mode honest; `provider.list` catalog RPC + CLI
+  provider catalog; MCP browser tools dropped, unknown args
+  rejected, schedule/permission/routing honest; `agent.logs`
+  wired to the store fetch (`direction`/`cursor`/`wholeTurns`,
+  additive `rows`/`epoch`/`reset`/`staleCursor`/`gap`/`window`/
+  `hasOlder`/`hasNewer`/`startSeq`/`endSeq`, legacy `items`
+  kept, `features.wholeTurnTimeline`); config consumers fixed
+  (`daemon.appendSystemPrompt` reaches session system prompts,
+  `daemon.listen` used when CLI host/port are not explicit,
+  `PASEO_SERVER_ID` override, `daemon.mcp.enabled: false`
+  disables injection even with `daemon.tools` present,
+  `daemon.tools.groups.browser: false` filters the — currently
+  empty, browser tools removed — browser group); subprocess
+  drain deadline (`run_bounded` + MCP `run_script` snapshot
+  pipe output instead of joining drains a detached grandchild
+  can hold past the timeout); state caps + host-link
+  invalidation (pairing label and host registration fields
+  capped before save, used/expired invitations pruned after a
+  24h retention window, live invitations capped, host
+  add/update/remove/disable invalidates the cached link and a
+  cached link is only reused while the saved registration is
+  enabled and unchanged, connect gates only for existing
+  registrations and bounded by the registration cap).
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin

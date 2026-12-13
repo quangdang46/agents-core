@@ -44,11 +44,14 @@
 > yet (no parent watch, so a late recreate recovers on poll
 > cadence, not immediately).
 >
-> Still deferred from this contract: macOS/Windows native
-> inventory, the git-directory canary, health metrics, the
-> setup-timeout recovery ladder, and the 250k-entry inventory cap
-> (the Linux slice caps watches instead). Do not claim the full
-> contract ported until those land.
+> Health: each observation exposes aggregate `ObservationHealth`
+> counters (`native_active`/`polling`, signals, refreshes,
+> publishes, restarts, refresh failures; no path lists) via
+> `WorkspaceObservation::health()`. Still deferred from this
+> contract: macOS/Windows native inventory, the git-directory
+> canary, the setup-timeout recovery ladder, and the 250k-entry
+> inventory cap (the Linux slice caps watches instead). Do not
+> claim the full contract ported until those land.
 
 Recursive filesystem observation goes through one observer service in the core. Create one observer service at the owning service boundary, subscribe roots through it, and close it during owner shutdown. Keep platform watchers, directory discovery, exclusion reconciliation, event batching, failure cleanup, diagnostics, and teardown inside the module. A consumer supplies a root and excluded subtrees; it must not branch on the platform or manage child watchers.
 

@@ -68,7 +68,7 @@ The authenticated producer owns its source key. Repeating an unchanged add retur
 including a user's disabled state. Changed input requires an explicit update. Display labels and
 access can be changed by users with `tunnel.manage`; connection and metadata changes require the
 producer or `access.manage`. Removing a producer-managed entry allows that producer to add it again.
-Disabling retains the opt-out.
+Disabling retains the opt-out. Registration fields are length-capped before save (producer/source key/label/server id 256 bytes, URL 2048, credential 4096). Host add/update/remove/disable invalidates the cached physical link, and a cached link is only reused while the saved registration is still enabled and unchanged, so an edit made behind the link manager's back never rides a stale connection.
 
 Each enabled registration owns one physical daemon link, shared by status monitoring and every
 routed API scope. Each scope owns an isolated virtual session on B. A derives its identity from the
