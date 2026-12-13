@@ -94,15 +94,21 @@ this file keeps only facts that are still load-bearing.
   `commit_provider_switch`) + record/session swap with the old
   session closed, pre-swap failures held in queue with the old
   provider untouched, per-agent operation lock against
-  run/archive. Core admission API only
-  (`queue_provider_switch`/`promote_provider_switch`); the
-  `agent.provider.switch.request` daemon RPC is still pending,
-  so no client can stage a switch yet.
+  run/archive. Client surface landed on top:
+  `features.providerSwitch` + `agent.provider.switch.request`
+  (`workspace.write|hub.execute`, required non-empty
+  `prompt`/`message`, absent/`direct`|`queue`|`interrupt`
+  behaviors with `steer` rejected, receipt response
+  `{agentId, accepted, queued, messageId, provider}` with a
+  core-generated message id), host-link forwardable under
+  `workspace.write`, `agents switch` CLI, and the
+  `switch_provider` MCP tool with `serverId` routing
+  (docs/agent-lifecycle.md).
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **744 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 on the provider-switch core branch stacked on
-  `opencode-acp` + timeline freshness). Kernel
+- Tests: **746 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 on the provider-switch RPC branch stacked on the
+  provider-switch core branch). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -148,8 +154,8 @@ this file keeps only facts that are still load-bearing.
   authenticated CLI (turn/steer/interrupt/resume). Codex
   AppServer + OpenCode serve proven and registered (loop 3).
   Pi proven and registered (loop 4). Pending: Muse live
-  streaming, provider-switch daemon RPC (core executor landed),
-  provider-side rewind beyond Pi fork, idempotency receipts. Timeline freshness
+  streaming, provider-side rewind beyond Pi fork, idempotency
+  receipts. Provider-switch RPC/CLI/MCP landed (above). Timeline freshness
   landed: `features.timelineFreshnessCheck` +
   `agent.timeline.set_subscription` (additive attach, exact
   `current` only with a loaded live session at the SQLite head)

@@ -93,6 +93,28 @@ enum Commands {
     Stop { agent_id: String },
     /// Archive an agent (soft delete; cascades to managed children).
     Archive { agent_id: String },
+    /// Switch an agent to another provider with a prompt (the
+    /// switch prompt runs on the target; see
+    /// docs/agent-lifecycle.md). The prompt is required.
+    Switch {
+        agent_id: String,
+        /// Target provider id.
+        provider: String,
+        /// Non-empty prompt to run on the target provider.
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        thinking: Option<String>,
+        /// queue appends behind queued items; direct (default)
+        /// inserts behind current-provider items; interrupt admits
+        /// direct then promotes. Steer cannot switch provider.
+        #[arg(long, default_value = "direct", value_parser = ["queue", "direct", "interrupt"])]
+        behavior: String,
+    },
     /// Delete an agent entirely.
     Delete { agent_id: String },
     /// Inspect one agent in detail.
@@ -554,6 +576,67 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &record);
             } else {
                 println!("archived {}", record.id);
+            }
+            Ok(())
+        }
+        Commands::Switch {
+            agent_id,
+            provider,
+            prompt,
+            model,
+            mode,
+            thinking,
+            behavior,
+        } => {
+            if prompt.trim().is_empty() {
+                return Err(agents_core::AgentsError::Other(
+                    "--prompt must be non-empty".to_string(),
+                ));
+            }
+            let core = build_core(home).await?;
+            let (behavior, promote) = match behavior.as_str() {
+                "queue" => (agents_core::ProviderSwitchBehavior::Queue, false),
+                "interrupt" => (agents_core::ProviderSwitchBehavior::Direct, true),
+                _ => (agents_core::ProviderSwitchBehavior::Direct, false),
+            };
+            let settings = agents_core::ProviderSwitchSettings {
+                model,
+                mode_id: mode,
+                thinking_option_id: thinking,
+            };
+            let receipt = core
+                .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
+                .await?;
+            let receipt = if promote && receipt.queued {
+                core.promote_provider_switch(&agent_id, &receipt.message_id)
+                    .await?
+            } else {
+                receipt
+            };
+            if json_mode {
+                print_json(
+                    true,
+                    &serde_json::json!({
+                        "agentId": agent_id,
+                        "accepted": true,
+                        "queued": receipt.queued,
+                        "messageId": receipt.message_id,
+                        "provider": provider,
+                        "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                    }),
+                );
+            } else if receipt.queued {
+                println!(
+                    "provider switch to {provider} queued for agent {agent_id} ({})",
+                    receipt.message_id
+                );
+            } else {
+                println!("agent {agent_id} switched to {provider}");
+                if let Some(result) = &receipt.result {
+                    if !result.final_text.is_empty() {
+                        println!("{}", result.final_text);
+                    }
+                }
             }
             Ok(())
         }

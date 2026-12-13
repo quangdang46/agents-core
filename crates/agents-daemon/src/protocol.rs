@@ -176,6 +176,10 @@ pub struct ServerFeatures {
     /// (`docs/timeline-sync.md`): attach + `current`/`behind` per cursor.
     #[serde(default)]
     pub timeline_freshness_check: bool,
+    /// `agent.provider.switch.request` provider switch
+    /// (`docs/agent-lifecycle.md`).
+    #[serde(default)]
+    pub provider_switch: bool,
 }
 
 impl Default for ServerFeatures {
@@ -204,6 +208,7 @@ impl Default for ServerFeatures {
             metadata_update: true,
             agent_permission_respond: true,
             timeline_freshness_check: true,
+            provider_switch: true,
         }
     }
 }
@@ -329,6 +334,7 @@ mod tests {
         assert_eq!(payload["protocolVersion"], 1);
         assert_eq!(payload["features"]["dottedRpc"], true);
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);
+        assert_eq!(payload["features"]["providerSwitch"], true);
         // Unknown fields are ignored on read (compat rule).
         let hello: HelloMessage =
             serde_json::from_value(json!({"clientId": "c", "futureField": 1})).unwrap();

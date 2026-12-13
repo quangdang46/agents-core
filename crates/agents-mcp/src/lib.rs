@@ -220,6 +220,30 @@ impl CoreToolExecutor {
                         "prompt": required_arg(args, "message")?,
                     }),
                 ),
+                // Remote switch forwards agent.provider.switch; the
+                // destination answers with the admission receipt.
+                "switch_provider" => {
+                    // Validate behavior/prompt locally so a steer or
+                    // empty prompt fails before any frame is sent.
+                    switch_behavior(args)?;
+                    let prompt = arg(args, "prompt")
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| arg(args, "message").filter(|v| !v.trim().is_empty()))
+                        .ok_or_else(|| {
+                            ToolCallError("'prompt' is required and must be non-empty".to_string())
+                        })?;
+                    let mut params = json!({
+                        "agentId": required_arg(args, "agentId")?,
+                        "provider": required_arg(args, "provider")?,
+                        "prompt": prompt,
+                    });
+                    for field in ["model", "modeId", "thinkingOptionId", "activeTurnBehavior"] {
+                        if let Some(value) = arg(args, field) {
+                            params[field] = json!(value);
+                        }
+                    }
+                    ("agent.provider.switch", params)
+                }
                 "list_workspaces" => ("workspace.list", json!({})),
                 "workspace_status" => (
                     "workspace.git.status",
@@ -368,6 +392,14 @@ impl CoreToolExecutor {
                         }
                         out
                     }
+                    "switch_provider" => json!({
+                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
+                        "accepted": payload["accepted"].as_bool().unwrap_or(false),
+                        "queued": payload["queued"].as_bool().unwrap_or(false),
+                        "messageId": payload["messageId"].as_str().unwrap_or_default(),
+                        "provider": payload["provider"].as_str().unwrap_or_default(),
+                        "serverId": server_id,
+                    }),
                     "workspace_status" => {
                         let mut out = payload["status"].clone();
                         out["serverId"] = json!(server_id);
@@ -384,6 +416,32 @@ impl CoreToolExecutor {
             }
             .await,
         )
+    }
+}
+
+/// Map the wire `activeTurnBehavior` for a provider switch, shared
+/// by the local executor and `serverId` routing so both reject the
+/// same values: absent/`direct` inserts behind current-provider
+/// items, `queue` appends, `interrupt` admits direct then promotes,
+/// `steer` is invalid (a switch cannot enter a running turn).
+fn switch_behavior(
+    args: &Value,
+) -> Result<(agents_core::ProviderSwitchBehavior, bool), ToolCallError> {
+    match args.get("activeTurnBehavior") {
+        None => Ok((agents_core::ProviderSwitchBehavior::Direct, false)),
+        Some(Value::String(v)) => match v.as_str() {
+            "direct" => Ok((agents_core::ProviderSwitchBehavior::Direct, false)),
+            "queue" => Ok((agents_core::ProviderSwitchBehavior::Queue, false)),
+            "interrupt" => Ok((agents_core::ProviderSwitchBehavior::Direct, true)),
+            _ => Err(ToolCallError(
+                "activeTurnBehavior must be 'queue', 'direct' or 'interrupt' ('steer' cannot switch provider)"
+                    .to_string(),
+            )),
+        },
+        Some(_) => Err(ToolCallError(
+            "activeTurnBehavior must be 'queue', 'direct' or 'interrupt' ('steer' cannot switch provider)"
+                .to_string(),
+        )),
     }
 }
 
@@ -492,6 +550,52 @@ impl ToolExecutor for CoreToolExecutor {
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "agentId": record.id, "archived": true }))
+            }
+            "switch_provider" => {
+                let agent_id = required_arg(&args, "agentId")?.to_string();
+                let provider = required_arg(&args, "provider")?.to_string();
+                if provider.trim().is_empty() {
+                    return Err(ToolCallError("'provider' must be non-empty".to_string()));
+                }
+                let prompt = arg(&args, "prompt")
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| arg(&args, "message").filter(|v| !v.trim().is_empty()))
+                    .ok_or_else(|| {
+                        ToolCallError("'prompt' is required and must be non-empty".to_string())
+                    })?
+                    .to_string();
+                let (behavior, promote) = switch_behavior(&args)?;
+                let settings = agents_core::ProviderSwitchSettings {
+                    model: arg(&args, "model")
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string),
+                    mode_id: arg(&args, "modeId")
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string),
+                    thinking_option_id: arg(&args, "thinkingOptionId")
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string),
+                };
+                let receipt = self
+                    .core
+                    .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                let receipt = if promote && receipt.queued {
+                    self.core
+                        .promote_provider_switch(&agent_id, &receipt.message_id)
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?
+                } else {
+                    receipt
+                };
+                Ok(json!({
+                    "agentId": agent_id,
+                    "accepted": true,
+                    "queued": receipt.queued,
+                    "messageId": receipt.message_id,
+                    "provider": provider,
+                }))
             }
             "create_workspace" => {
                 let cwd = required_arg(&args, "cwd")?;
@@ -883,6 +987,19 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId"],
         ),
+        "switch_provider" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "provider": { "type": "string", "description": "Target provider id" },
+                "prompt": { "type": "string", "description": "Non-empty prompt run on the target provider after the switch" },
+                "model": { "type": "string" },
+                "modeId": { "type": "string" },
+                "thinkingOptionId": { "type": "string" },
+                "activeTurnBehavior": { "type": "string", "enum": ["queue", "direct", "interrupt"], "description": "Absent/direct inserts behind current-provider items; queue appends; interrupt promotes after admission" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId", "provider", "prompt"],
+        ),
         "create_workspace" => object(
             json!({
                 "projectId": { "type": "string" },
@@ -1190,6 +1307,7 @@ mod tests {
             "send_agent_message",
             "cancel_agent",
             "archive_agent",
+            "switch_provider",
             "create_workspace",
             "list_workspaces",
             "schedule_create",
@@ -1509,5 +1627,69 @@ mod tests {
         let child = core.snapshot(child_id).unwrap().record;
         assert_eq!(child.parent_agent_id(), Some(parent.id.as_str()));
         assert_eq!(child.workspace_id.as_deref(), Some("ws-parent"));
+    }
+
+    #[tokio::test]
+    async fn switch_provider_tool_switches_and_rejects_steer() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::with_provider(
+            "mock",
+        )))
+        .await;
+        core.register_provider(Arc::new(agents_providers::MockClient::with_provider(
+            "mock2",
+        )))
+        .await;
+        core.start().await.unwrap();
+        let agent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+        // Steer and an empty prompt fail before admission.
+        for args in [
+            json!({ "agentId": agent.id, "provider": "mock2", "prompt": "go", "activeTurnBehavior": "steer" }),
+            json!({ "agentId": agent.id, "provider": "mock2", "prompt": "  " }),
+        ] {
+            let err = executor.call("switch_provider", args).await.unwrap_err();
+            assert!(
+                err.0.contains("steer") || err.0.contains("non-empty"),
+                "{}",
+                err.0
+            );
+        }
+        assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock");
+        let out = executor
+            .call(
+                "switch_provider",
+                json!({
+                    "agentId": agent.id,
+                    "provider": "mock2",
+                    "prompt": "continue on mock2",
+                    "activeTurnBehavior": "queue",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["agentId"], agent.id);
+        assert_eq!(out["accepted"], true);
+        assert_eq!(out["queued"], false);
+        assert_eq!(out["provider"], "mock2");
+        assert!(out["messageId"].as_str().unwrap().starts_with("switch-"));
+        assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock2");
+        // Schema pins the required fields and the behavior enum.
+        let schema = tool_input_schema("switch_provider");
+        assert_eq!(schema["required"], json!(["agentId", "provider", "prompt"]));
+        assert_eq!(
+            schema["properties"]["activeTurnBehavior"]["enum"],
+            json!(["queue", "direct", "interrupt"])
+        );
+        assert_eq!(schema["properties"]["serverId"]["type"], "string");
     }
 }

@@ -210,6 +210,12 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
         ),
         ("archive_agent", "Archive an agent", "orchestration", true),
         (
+            "switch_provider",
+            "Switch an agent to another provider with a prompt",
+            "orchestration",
+            true,
+        ),
+        (
             "create_workspace",
             "Create a workspace",
             "orchestration",

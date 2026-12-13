@@ -2561,3 +2561,230 @@ async fn timeline_freshness_restart_unloaded_is_behind() {
     let _ = shutdown_tx.send(());
     serve.await.expect("second daemon stops");
 }
+
+#[tokio::test]
+async fn provider_switch_rpc_mock_to_mock2_and_gates() {
+    // Two parameterized mocks: the daemon registry is not limited to
+    // the single built-in `mock` id, so the cross-provider path runs
+    // end to end over the wire.
+    let home = tempfile::tempdir().expect("temp home");
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    let mock = MockClient::with_provider("mock");
+    let mock_recorder = mock.recorder();
+    let mock2 = MockClient::with_provider("mock2");
+    let mock2_recorder = mock2.recorder();
+    core.register_provider(Arc::new(mock)).await;
+    core.register_provider(Arc::new(mock2)).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core.clone(),
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("bound addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut client = Client::connect(&url).await;
+    let info = hello_local(&mut client, &home).await;
+    assert_eq!(info["features"]["providerSwitch"], true);
+
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "sw-create",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "sw-run",
+            "agentId": agent_id,
+            "prompt": "first turn",
+        }))
+        .await;
+    client.next_of_type("agent.run.response").await;
+
+    // Steer cannot switch provider; the prompt is required and
+    // non-empty (no default continuation prompt).
+    for (request_id, extra) in [
+        (
+            "sw-steer",
+            json!({ "prompt": "go", "activeTurnBehavior": "steer" }),
+        ),
+        ("sw-empty", json!({ "prompt": "   " })),
+        ("sw-missing", json!({})),
+    ] {
+        let mut frame = json!({
+            "type": "agent.provider.switch.request",
+            "requestId": request_id,
+            "agentId": agent_id,
+            "provider": "mock2",
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(err["requestId"], request_id);
+    }
+
+    // Cross-provider switch, queue behavior. A client messageId is
+    // ignored: the response carries the core-generated queued id.
+    client
+        .send(json!({
+            "type": "agent.provider.switch.request",
+            "requestId": "sw-1",
+            "agentId": agent_id,
+            "provider": "mock2",
+            "model": "mock-1",
+            "modeId": "plan",
+            "prompt": "continue on mock2",
+            "activeTurnBehavior": "queue",
+            "messageId": "client-supplied-id",
+        }))
+        .await;
+    let switched = client.next_of_type("agent.provider.switch.response").await;
+    assert_eq!(switched["requestId"], "sw-1");
+    assert_eq!(switched["payload"]["requestId"], "sw-1");
+    assert_eq!(switched["payload"]["agentId"], agent_id);
+    assert_eq!(switched["payload"]["accepted"], true);
+    assert_eq!(switched["payload"]["queued"], false);
+    assert_eq!(switched["payload"]["provider"], "mock2");
+    let message_id = switched["payload"]["messageId"].as_str().unwrap();
+    assert!(message_id.starts_with("switch-"), "{message_id}");
+    assert_ne!(message_id, "client-supplied-id");
+    assert_eq!(core.snapshot(&agent_id).unwrap().record.provider, "mock2");
+    assert!(mock_recorder
+        .prompts()
+        .iter()
+        .any(|p| p.contains("first turn")));
+    assert!(mock2_recorder
+        .prompts()
+        .iter()
+        .any(|p| p.contains("continue on mock2")));
+    client
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "sw-logs",
+            "agentId": agent_id,
+        }))
+        .await;
+    let logs = client.next_of_type("agent.logs.response").await;
+    let items = logs["payload"]["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["type"] == "provider_switch"
+            && i["fromProvider"] == "mock"
+            && i["toProvider"] == "mock2"),
+        "provider_switch marker in {items:?}"
+    );
+
+    // Same-provider switch via the `message` alias, absent behavior
+    // (direct), from a hub.execute-only principal.
+    let (hub_token, _, _) = pair_via_rpc(&mut client, &url, json!(["hub.execute"])).await;
+    let mut hub = Client::connect(&url).await;
+    hello_credential(&mut hub, &hub_token).await;
+    hub.send(json!({
+        "type": "agent.provider.switch.request",
+        "requestId": "sw-same",
+        "agentId": agent_id,
+        "provider": "mock2",
+        "message": "same provider, new settings",
+        "modeId": "default",
+    }))
+    .await;
+    let same = hub.next_of_type("agent.provider.switch.response").await;
+    assert_eq!(same["payload"]["accepted"], true);
+    assert_eq!(same["payload"]["queued"], false);
+    assert_eq!(same["payload"]["provider"], "mock2");
+    hub.close().await;
+
+    // Interrupt behavior on an idle agent dispatches at once
+    // (promote only applies while the switch is still queued).
+    client
+        .send(json!({
+            "type": "agent.provider.switch.request",
+            "requestId": "sw-interrupt",
+            "agentId": agent_id,
+            "provider": "mock",
+            "prompt": "back to mock",
+            "activeTurnBehavior": "interrupt",
+        }))
+        .await;
+    let back = client.next_of_type("agent.provider.switch.response").await;
+    assert_eq!(back["payload"]["accepted"], true);
+    assert_eq!(back["payload"]["queued"], false);
+    assert_eq!(core.snapshot(&agent_id).unwrap().record.provider, "mock");
+
+    // Unknown target: provider_unavailable, the switch message is
+    // held in the queue, and the agent stays on its provider.
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "sw-create-2",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+        }))
+        .await;
+    let created2 = client.next_of_type("agent.create.response").await;
+    let agent2_id = created2["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.provider.switch.request",
+            "requestId": "sw-unknown",
+            "agentId": agent2_id,
+            "provider": "no-such-provider",
+            "prompt": "switch nowhere",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "provider_unavailable", "{err}");
+    assert_eq!(core.snapshot(&agent2_id).unwrap().record.provider, "mock");
+    let queued = core.queued_messages(&agent2_id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].provider_switch.as_ref().unwrap().target_provider,
+        "no-such-provider"
+    );
+
+    // A read-only principal cannot switch.
+    let (viewer_token, _, _) =
+        pair_via_rpc(&mut client, &url, json!(["daemon.read", "workspace.read"])).await;
+    let mut viewer = Client::connect(&url).await;
+    hello_credential(&mut viewer, &viewer_token).await;
+    viewer
+        .send(json!({
+            "type": "agent.provider.switch.request",
+            "requestId": "sw-denied",
+            "agentId": agent_id,
+            "provider": "mock2",
+            "prompt": "viewer switch",
+        }))
+        .await;
+    let denied = viewer.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+    viewer.close().await;
+
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}

@@ -170,11 +170,23 @@ A command the provider accepts out of band is the one exception to admission ord
 
 One provider prompt has one session mode. A batch released by a steer, an interrupt, or a person's prompt uses the latest explicit choice in it, the person's own first. Queued messages with conflicting choices keep separate ordered dispatches.
 
-**Core implemented, daemon RPC pending:** the switch executor and admission API
-(`AgentsCore::queue_provider_switch` / `promote_provider_switch`) are in `agents-core`; there is no
-`agent.provider.switch.request` RPC yet, so no client can stage a switch until that lands. A provider
-switch can wait in the queue too (`activeTurnBehavior: "queue"` in the planned RPC). The message
-carries the target provider and settings (model, mode, thinking option; an absent setting drops the
+**Provider switch wire:** gate on `server_info.features.providerSwitch`. The request is
+`agent.provider.switch.request` with top-level `agentId`, `provider`, a required non-empty
+`prompt` (or `message`; there is no default continuation prompt), and optional `model`, `modeId`,
+and `thinkingOptionId`. It needs `workspace.write|hub.execute`. `activeTurnBehavior` absent or
+`"direct"` inserts the switch behind items queued for the current provider, `"queue"` appends
+behind everything already queued, and `"interrupt"` admits direct then promotes the switch
+(preflight, interrupt the running turn, dispatch in queue order); `"steer"` and any other value
+are `invalid_request`, because a switch cannot enter a running turn. A client-supplied
+`messageId` is ignored — the core generates the queued message id. The response is
+`agent.provider.switch.response` with `payload: {agentId, accepted: true, queued, messageId,
+provider, requestId}`. Mid-turn admission acknowledges at once with `queued: true`; on an idle
+agent admission dispatches synchronously, so the response can wait for the switch turn to settle
+and reports `queued: false`. A pre-swap failure (unknown or unavailable target) answers
+`rpc_error` code `provider_unavailable` and the switch message stays in the held queue. The same
+operation is `agents switch <agent-id> <provider> --prompt <text>` on the CLI and the
+`switch_provider` MCP tool (which also accepts `serverId` routing; the RPC is host-link
+forwardable under `workspace.write`). The switch message carries the target provider and settings (model, mode, thinking option; an absent setting drops the
 current provider's value instead of carrying it across), shares a prompt with nothing, and divides
 the queue: what is ahead of it goes to the current provider, and it and what follows go to the
 target. A direct provider switch queues right behind any items queued for the current provider so

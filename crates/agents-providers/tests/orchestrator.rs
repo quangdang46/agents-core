@@ -469,7 +469,7 @@ async fn restart_recovery_resends_resume_prompt() {
 }
 
 // ---------------------------------------------------------------------------
-// Provider switch (core executor; daemon RPC pending)
+// Provider switch (core executor; daemon RPC in agents-daemon)
 // ---------------------------------------------------------------------------
 
 use agents_core::{ProviderSwitchBehavior, ProviderSwitchSettings};
