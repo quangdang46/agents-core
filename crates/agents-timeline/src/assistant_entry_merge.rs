@@ -237,18 +237,6 @@ fn merge_seq_ranges(existing: Vec<(i64, i64)>, incoming: Vec<(i64, i64)>) -> Vec
     merged
 }
 
-/// `appendSeqToRanges`: extend the last range to cover `seq` when it is at most
-/// one past the range's end, otherwise start a new trailing range.
-fn append_seq_to_ranges(ranges: &mut Vec<(i64, i64)>, seq: i64) {
-    match ranges.last_mut() {
-        None => ranges.push((seq, seq)),
-        Some(last) if seq <= last.1.saturating_add(1) => {
-            last.1 = last.1.max(seq);
-        }
-        Some(_) => ranges.push((seq, seq)),
-    }
-}
-
 #[cfg(test)]
 mod seq_range_tests {
     use super::merge_seq_ranges;
