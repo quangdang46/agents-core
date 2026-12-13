@@ -23,7 +23,7 @@ use crate::schedule::{
     Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
     ScheduleUpdate,
 };
-use crate::session::ManagedAgent;
+use crate::session::{IdleCollectionPolicy, ManagedAgent};
 use crate::stream_coalescer::StreamCoalescerHost;
 use crate::tasks::{
     ActiveTurnBehavior, MessageQueue, MessageSenderKind, ProviderSwitch, ProviderSwitchBehavior,
@@ -590,6 +590,22 @@ impl AgentsCore {
                         break;
                     }
                     core.tick_schedules(Utc::now()).await;
+                }
+            });
+        }
+        // Idle-runtime collection (docs/agent-lifecycle.md): sweep
+        // once a minute; the toggle is re-read from config each
+        // sweep so `agents.idleRuntimeCleanup: false` applies on
+        // reload without restart.
+        {
+            let core = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    if !core.is_started() {
+                        break;
+                    }
+                    core.collect_idle_runtimes(Utc::now()).await;
                 }
             });
         }
@@ -3277,6 +3293,71 @@ impl AgentsCore {
         }
     }
 
+    /// Collect idle runtimes (docs/agent-lifecycle.md): release the
+    /// provider process of agents idle for at least the policy
+    /// timeout, preserving record/conversation/session for resume.
+    /// Protected work — queued messages, pending permissions, a
+    /// running managed child, a pending wakeup, or a provider
+    /// `can_stop_runtime` veto/error — always wins. Returns the
+    /// collected agent ids.
+    pub async fn collect_idle_runtimes(&self, now: DateTime<Utc>) -> Vec<String> {
+        if !self.is_started() {
+            return Vec::new();
+        }
+        let enabled = self
+            .load_daemon_config()
+            .map(|c| c.agents.idle_runtime_cleanup.unwrap_or(true))
+            .unwrap_or(true);
+        if !enabled {
+            return Vec::new();
+        }
+        let policy = IdleCollectionPolicy::default();
+        let live: Vec<String> = self.inner.sessions.lock().await.keys().cloned().collect();
+        let mut collected = Vec::new();
+        for id in live {
+            let (status, idle_secs, running_child) = {
+                let registry = self.inner.registry.read().await;
+                let Some(record) = registry.get(&id) else {
+                    continue;
+                };
+                if record.archived_at.is_some() {
+                    continue;
+                }
+                let last = record.last_activity_at.unwrap_or(record.updated_at);
+                let idle_secs = (now - last).num_seconds().max(0) as u64;
+                let running_child = registry.list(true, true).iter().any(|r| {
+                    r.last_status == AgentStatus::Running
+                        && r.labels
+                            .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
+                            .is_some_and(|parent| parent == &id)
+                });
+                (record.last_status, idle_secs, running_child)
+            };
+            let queued = !self.queued_messages(&id).await.is_empty();
+            let pending_permission = self
+                .inner
+                .pending_permissions
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|list| !list.is_empty());
+            let session = self.inner.sessions.lock().await.get(&id).cloned();
+            let Some(session) = session else { continue };
+            let provider_veto = session.has_pending_wakeup()
+                || !matches!(session.can_stop_runtime().await, Ok(true));
+            if policy.is_collectible(
+                status,
+                idle_secs,
+                provider_veto,
+                queued || pending_permission || running_child,
+            ) && self.close_agent(&id).await.is_ok()
+            {
+                collected.push(id);
+            }
+        }
+        collected
+    }
+
     /// Close the live runtime, keeping the durable record (resumable).
     pub async fn close_agent(&self, id: &str) -> Result<()> {
         self.require_started()?;
@@ -4317,4 +4398,151 @@ fn normalize_cwd(cwd: &str) -> String {
         }
     }
     out.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod idle_collection_tests {
+    use super::*;
+
+    struct FakeSession(crate::provider::AgentCapabilityFlags);
+    #[async_trait::async_trait]
+    impl AgentSession for FakeSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("fake".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.0
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+        ) -> Result<AgentRunResult> {
+            Ok(AgentRunResult {
+                session_id: "fake".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<crate::AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+    struct FakeClient(crate::provider::AgentCapabilityFlags);
+    #[async_trait::async_trait]
+    impl AgentClient for FakeClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.0
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(FakeSession(self.0.clone())))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(FakeSession(self.0.clone())))
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_runtime_collected_after_timeout_and_toggle_disables() {
+        let home = std::env::temp_dir().join(format!("agents-idle-{}", new_agent_id()));
+        let core = AgentsCore::new(CoreConfig::new(home.clone()));
+        core.register_provider(Arc::new(FakeClient(Default::default())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        // Fresh activity: not collectible yet.
+        assert!(core.collect_idle_runtimes(Utc::now()).await.is_empty());
+        // Backdate activity past the 1h policy.
+        {
+            let mut registry = core.inner.registry.write().await;
+            let r = registry.get_mut(&record.id).unwrap();
+            r.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
+            r.updated_at = Utc::now() - chrono::Duration::hours(2);
+        }
+        // Toggle off prevents collection.
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"agents":{"idleRuntimeCleanup":false}}"#,
+        )
+        .unwrap();
+        assert!(core.collect_idle_runtimes(Utc::now()).await.is_empty());
+        std::fs::remove_file(home.join("config.json")).unwrap();
+        let collected = core.collect_idle_runtimes(Utc::now()).await;
+        assert_eq!(collected, vec![record.id.clone()]);
+        assert!(!core.inner.sessions.lock().await.contains_key(&record.id));
+        // Record preserved for resume.
+        assert!(core.snapshot(&record.id).is_some());
+        core.stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
