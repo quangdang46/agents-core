@@ -217,12 +217,21 @@ fn collapsed_kinds(value: Option<&Value>) -> Vec<String> {
 /// ranges, coalescing with the last range when the seq is at most one past its
 /// end. Existing ranges are kept as-is (not re-sorted or re-coalesced).
 fn merge_seq_ranges(existing: Vec<(i64, i64)>, incoming: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    // Closed form of appending every seq in each incoming range: a
+    // contiguous range either coalesces with the last range (when its
+    // start is at most one past that end) or becomes a new trailing
+    // range. Per-seq iteration hung on huge/hostile ranges and
+    // overflowed at i64::MAX.
     let mut merged = existing;
     for (start_seq, end_seq) in incoming {
-        let mut seq = start_seq;
-        while seq <= end_seq {
-            append_seq_to_ranges(&mut merged, seq);
-            seq += 1;
+        if start_seq > end_seq {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start_seq <= last.1.saturating_add(1) => {
+                last.1 = last.1.max(end_seq);
+            }
+            _ => merged.push((start_seq, end_seq)),
         }
     }
     merged
@@ -233,9 +242,36 @@ fn merge_seq_ranges(existing: Vec<(i64, i64)>, incoming: Vec<(i64, i64)>) -> Vec
 fn append_seq_to_ranges(ranges: &mut Vec<(i64, i64)>, seq: i64) {
     match ranges.last_mut() {
         None => ranges.push((seq, seq)),
-        Some(last) if seq <= last.1 + 1 => {
+        Some(last) if seq <= last.1.saturating_add(1) => {
             last.1 = last.1.max(seq);
         }
         Some(_) => ranges.push((seq, seq)),
+    }
+}
+
+#[cfg(test)]
+mod seq_range_tests {
+    use super::merge_seq_ranges;
+
+    #[test]
+    fn huge_and_max_ranges_do_not_iterate_or_overflow() {
+        assert_eq!(
+            merge_seq_ranges(vec![], vec![(0, i64::MAX)]),
+            vec![(0, i64::MAX)]
+        );
+        assert_eq!(
+            merge_seq_ranges(vec![(0, i64::MAX - 1)], vec![(i64::MAX, i64::MAX)]),
+            vec![(0, i64::MAX)]
+        );
+        // Inverted range is a no-op; existing ranges are not re-sorted.
+        assert_eq!(
+            merge_seq_ranges(vec![(10, 12), (0, 1)], vec![(5, 3), (20, 25)]),
+            vec![(10, 12), (0, 1), (20, 25)]
+        );
+        // Adjacent coalesces, gap starts a new range.
+        assert_eq!(
+            merge_seq_ranges(vec![(0, 2)], vec![(3, 5), (9, 9)]),
+            vec![(0, 5), (9, 9)]
+        );
     }
 }

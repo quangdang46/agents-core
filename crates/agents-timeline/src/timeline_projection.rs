@@ -775,12 +775,21 @@ fn push_kind(kinds: &mut Vec<String>, kind: &str) {
 /// existing ranges, coalescing with the last range when the seq is at most
 /// one past its end.
 fn merge_seq_ranges(existing: Vec<(i64, i64)>, incoming: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    // Closed form of appending every seq in each incoming range: a
+    // contiguous range either coalesces with the last range (when its
+    // start is at most one past that end) or becomes a new trailing
+    // range. Per-seq iteration hung on huge/hostile ranges and
+    // overflowed at i64::MAX.
     let mut merged = existing;
     for (start_seq, end_seq) in incoming {
-        let mut seq = start_seq;
-        while seq <= end_seq {
-            append_seq_to_ranges(&mut merged, seq);
-            seq += 1;
+        if start_seq > end_seq {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start_seq <= last.1.saturating_add(1) => {
+                last.1 = last.1.max(end_seq);
+            }
+            _ => merged.push((start_seq, end_seq)),
         }
     }
     merged
@@ -791,7 +800,7 @@ fn merge_seq_ranges(existing: Vec<(i64, i64)>, incoming: Vec<(i64, i64)>) -> Vec
 fn append_seq_to_ranges(ranges: &mut Vec<(i64, i64)>, seq: i64) {
     match ranges.last_mut() {
         None => ranges.push((seq, seq)),
-        Some(last) if seq <= last.1 + 1 => {
+        Some(last) if seq <= last.1.saturating_add(1) => {
             last.1 = last.1.max(seq);
         }
         Some(_) => ranges.push((seq, seq)),
