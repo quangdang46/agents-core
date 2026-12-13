@@ -470,6 +470,14 @@ fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallErr
 #[async_trait]
 impl ToolExecutor for CoreToolExecutor {
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        // Attachment honesty, before routing rebuilds params from
+        // a whitelist and would drop the field silently.
+        if matches!(
+            name,
+            "create_agent" | "send_agent_message" | "switch_provider"
+        ) {
+            agents_core::provider::reject_nonempty_attachments(&args).map_err(ToolCallError)?;
+        }
         if let Some(routed) = self.routed_call(name, &args).await {
             return routed;
         }

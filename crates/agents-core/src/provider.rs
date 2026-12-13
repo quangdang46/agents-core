@@ -644,6 +644,32 @@ pub trait AgentClient: Send + Sync {
     }
 }
 
+/// Native image/file attachments are not wired end to end yet:
+/// attachment storage (uploads the queue references) is an owner
+/// design decision, and provider sessions take text prompts.
+/// Until then a non-empty `images`/`attachments` field on a
+/// prompt-bearing request must be refused explicitly instead of
+/// silently dropped while the text runs (clients would believe
+/// the attachment was delivered). Absent, `null`, and empty
+/// arrays stay compatible.
+pub fn reject_nonempty_attachments(body: &Value) -> std::result::Result<(), String> {
+    for field in ["images", "attachments"] {
+        match body.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) if items.is_empty() => {}
+            Some(Value::Array(_)) => {
+                return Err(format!(
+                    "'{field}' attachments are not supported by this host yet; send a text-only prompt"
+                ));
+            }
+            Some(_) => {
+                return Err(format!("'{field}' must be an array"));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,5 +725,19 @@ mod tests {
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["type"], "stdio");
         assert_eq!(json["command"], "npx");
+    }
+
+    #[test]
+    fn nonempty_attachments_rejected_empty_ok() {
+        assert!(reject_nonempty_attachments(&serde_json::json!({})).is_ok());
+        assert!(reject_nonempty_attachments(
+            &serde_json::json!({"images": [], "attachments": null})
+        )
+        .is_ok());
+        assert!(
+            reject_nonempty_attachments(&serde_json::json!({"images": [{"data": "x"}]})).is_err()
+        );
+        assert!(reject_nonempty_attachments(&serde_json::json!({"attachments": [{}]})).is_err());
+        assert!(reject_nonempty_attachments(&serde_json::json!({"images": "x"})).is_err());
     }
 }
