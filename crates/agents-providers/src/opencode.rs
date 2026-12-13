@@ -989,6 +989,9 @@ impl AgentClient for OpenCodeClient {
     }
 }
 
+/// Admitted child sessions: child id -> (parent subagent id, title).
+type ChildSessions = HashMap<String, (Option<String>, Option<String>)>;
+
 /// One OpenCode session.
 pub struct OpenCodeSession {
     provider_id: String,
@@ -1008,7 +1011,7 @@ pub struct OpenCodeSession {
     /// title). Admission requires `session.created` linkage
     /// (`info.parentID` is this session or an admitted child);
     /// foreign sessions on the shared server are never admitted.
-    children: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
+    children: Mutex<ChildSessions>,
 }
 
 impl OpenCodeSession {
@@ -1019,7 +1022,6 @@ impl OpenCodeSession {
     /// Map one bus event to core events, accumulating assistant text.
     /// Returns true when the turn is over (`session.idle` for this
     /// session).
-
     fn map_child_event(
         &self,
         event: &OpenCodeEvent,
