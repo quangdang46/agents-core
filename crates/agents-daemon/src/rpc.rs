@@ -2015,6 +2015,44 @@ async fn dispatch_admitted(
         "daemon.auth.password.set.request" => {
             handle_password_set(ctx, session, out, request_id, body).await
         }
+        "provider.list.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            // Optional providerId narrows to one catalog; an
+            // unknown/disabled id is provider_unavailable, a
+            // failing catalog fetch degrades per-provider.
+            let provider_id = match body.get("providerId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "provider.list 'providerId' must be a non-empty string",
+                    );
+                    return;
+                }
+            };
+            match ctx.core.provider_catalogs(provider_id.as_deref()).await {
+                Ok(providers) => send(
+                    out,
+                    rpc_response(
+                        "provider.list",
+                        request_id,
+                        json!({ "providers": providers }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::ProviderUnavailable(id)) => err(
+                    out,
+                    request_id,
+                    "provider_unavailable",
+                    &format!("no provider '{id}'"),
+                ),
+                Err(e) => err(out, request_id, "provider_catalog_failed", &e.to_string()),
+            }
+        }
         "agent.list.request" => {
             if !require_any(
                 session,

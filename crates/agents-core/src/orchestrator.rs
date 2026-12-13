@@ -9,7 +9,9 @@
 //! event bus. Transports (WebSocket daemon, MCP server, HTTP) are adapters
 //! built on top — see `PORTING.md`.
 
-use crate::agent::{AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig};
+use crate::agent::{
+    AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
+};
 use crate::config::{CoreConfig, DaemonConfig};
 use crate::error::{AgentsError, Result};
 use crate::events::{CoreEvent, EventBus};
@@ -32,6 +34,7 @@ use crate::tasks::{
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
 use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +101,26 @@ impl ProviderRegistry {
         ids.sort();
         ids
     }
+}
+
+/// One provider's catalog entry (`provider.list.request`):
+/// models, modes, availability, and a per-provider `error`
+/// when the catalog fetch degraded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCatalogEntry {
+    pub provider: String,
+    pub available: bool,
+    #[serde(default)]
+    pub models: Vec<crate::provider::AgentModelDefinition>,
+    #[serde(default)]
+    pub modes: Vec<AgentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Point-in-time view of an agent (record + live state).
@@ -471,6 +494,57 @@ impl AgentsCore {
 
     pub async fn providers(&self) -> Vec<String> {
         self.inner.providers.read().await.providers()
+    }
+
+    /// Catalog (models/modes/availability) for every registered
+    /// provider, or one `provider_id`. A provider whose catalog
+    /// fetch fails degrades to an entry with empty models/modes
+    /// and `error` set — it never fails the whole list. An
+    /// unknown/disabled single id is `ProviderUnavailable`.
+    pub async fn provider_catalogs(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<Vec<ProviderCatalogEntry>> {
+        let clients: Vec<(String, Arc<dyn AgentClient>)> = {
+            let registry = self.inner.providers.read().await;
+            match provider_id {
+                Some(id) => match registry.get(id) {
+                    Some(client) => vec![(id.to_string(), client)],
+                    None => return Err(AgentsError::ProviderUnavailable(id.to_string())),
+                },
+                None => registry
+                    .providers()
+                    .into_iter()
+                    .filter_map(|id| registry.get(&id).map(|c| (id, c)))
+                    .collect(),
+            }
+        };
+        let mut entries = Vec::with_capacity(clients.len());
+        for (id, client) in clients {
+            let available = client.is_available().await;
+            let entry = match client.fetch_catalog().await {
+                Ok(catalog) => ProviderCatalogEntry {
+                    provider: id,
+                    available,
+                    models: catalog.models,
+                    modes: catalog.modes,
+                    default_mode_id: catalog.default_mode_id,
+                    incomplete: catalog.incomplete,
+                    error: None,
+                },
+                Err(e) => ProviderCatalogEntry {
+                    provider: id,
+                    available,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    default_mode_id: None,
+                    incomplete: Some(true),
+                    error: Some(e.to_string()),
+                },
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
     }
 
     /// Subscribe to all core events.
@@ -5359,6 +5433,58 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    struct FailingCatalogClient;
+    #[async_trait::async_trait]
+    impl AgentClient for FailingCatalogClient {
+        fn provider(&self) -> &str {
+            "failing"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            // Leaked once for the test process; flags are inert.
+            static FLAGS: std::sync::OnceLock<crate::provider::AgentCapabilityFlags> =
+                std::sync::OnceLock::new();
+            FLAGS.get_or_init(Default::default)
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable("failing".into()))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable("failing".into()))
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Err(AgentsError::provider("failing", "catalog boom"))
+        }
+        async fn is_available(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_catalogs_degrade_per_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient(Default::default())))
+            .await;
+        core.register_provider(Arc::new(FailingCatalogClient)).await;
+        let entries = core.provider_catalogs(None).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        let failing = entries.iter().find(|e| e.provider == "failing").unwrap();
+        assert!(!failing.available);
+        assert!(failing.models.is_empty() && failing.modes.is_empty());
+        assert!(failing.error.as_deref().unwrap().contains("catalog boom"));
+        let mock = entries.iter().find(|e| e.provider == "mock").unwrap();
+        assert!(mock.error.is_none());
+        assert!(mock.modes.iter().any(|m| m.id == "plan"));
+        assert!(matches!(
+            core.provider_catalogs(Some("disabled-or-unknown")).await,
+            Err(AgentsError::ProviderUnavailable(_))
+        ));
     }
 
     #[tokio::test]
