@@ -1088,90 +1088,30 @@ fn run_workspace_script_timeout(
         .as_str()
         .ok_or_else(|| ToolCallError(format!("no script '{script}' in package.json")))?
         .to_string();
-    let mut builder = std::process::Command::new("sh");
-    builder
-        .arg("-c")
-        .arg(&command)
-        .current_dir(cwd)
-        // Never inherit the MCP server's stdin: a script reading it
-        // would consume JSON-RPC frames.
-        .stdin(std::process::Stdio::null());
-    for key in agents_core::SECRET_ENV_KEYS {
-        builder.env_remove(key);
-    }
-    for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
-        builder.env_remove(key);
-    }
-    builder
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Own process group so timeout kills the whole tree, not
-        // just `sh`.
-        builder.process_group(0);
-    }
-    let mut child = builder
-        .spawn()
-        .map_err(|e| ToolCallError(format!("spawn script: {e}")))?;
-    // Drain both pipes concurrently with a stored-output cap: a
-    // script printing more than the pipe buffer must not deadlock
-    // against a parent that only reads after exit.
-    fn drain<R: std::io::Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut stored = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stored.len() < 65536 {
-                            let take = (65536 - stored.len()).min(n);
-                            stored.extend_from_slice(&buf[..take]);
-                        }
-                    }
-                }
-            }
-            stored
-        })
-    }
-    let stdout_thread = child.stdout.take().map(drain);
-    let stderr_thread = child.stderr.take().map(drain);
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() > deadline {
-                    #[cfg(unix)]
-                    {
-                        let _ = std::process::Command::new("kill")
-                            .arg("-KILL")
-                            .arg(format!("-{}", child.id()))
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ToolCallError(format!(
-                        "script '{script}' timed out after {}s",
-                        timeout.as_secs()
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => return Err(ToolCallError(format!("wait script: {e}"))),
+    // Shared bounded runner: stdin null (a script reading it
+    // would consume JSON-RPC frames), secret env stripped, own
+    // process group killed on timeout, pipes drained with caps
+    // and a drain deadline so a detached grandchild holding a
+    // pipe cannot stretch the call past the timeout.
+    let mut cmd =
+        agents_core::subprocess::BoundedCommand::new("sh", &["-c".to_string(), command.clone()]);
+    cmd.cwd = Some(std::path::PathBuf::from(cwd));
+    cmd.timeout = timeout;
+    cmd.stdout_cap = 65536;
+    cmd.stderr_cap = 65536;
+    let output = agents_core::subprocess::run_bounded(cmd).map_err(|e| match e {
+        agents_core::subprocess::BoundedError::Timeout(_) => ToolCallError(format!(
+            "script '{script}' timed out after {}s",
+            timeout.as_secs()
+        )),
+        agents_core::subprocess::BoundedError::Spawn(e) => {
+            ToolCallError(format!("spawn script: {e}"))
         }
-    };
-    let stdout = stdout_thread
-        .and_then(|thread| thread.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|thread| thread.join().ok())
-        .unwrap_or_default();
+        agents_core::subprocess::BoundedError::Io(e) => ToolCallError(format!("wait script: {e}")),
+    })?;
+    let status = output.status;
+    let stdout = output.stdout;
+    let stderr = output.stderr;
     let cap = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes);
         if text.len() >= 65536 {
@@ -1799,6 +1739,27 @@ mod tests {
         let result =
             run_workspace_script_timeout(&cwd, "read", std::time::Duration::from_secs(10)).unwrap();
         assert!(result["stdout"].as_str().unwrap().contains("read-done"));
+    }
+
+    #[test]
+    fn run_script_detached_grandchild_returns_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"bg":"echo started; sleep 30 &"}}"#,
+        )
+        .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let started = std::time::Instant::now();
+        let result =
+            run_workspace_script_timeout(&cwd, "bg", std::time::Duration::from_secs(10)).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "grandchild pipe stretched run_script: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result["success"], true);
+        assert!(result["stdout"].as_str().unwrap().contains("started"));
     }
 
     #[tokio::test]
