@@ -519,11 +519,16 @@ impl AgentSession for CodexSession {
         Ok(format!("codex-turn-{turn_no}"))
     }
 
-    async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool> {
+    async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        // The orchestrator passes its own turn id
+        // (`turn-<agent>-<gen>`), never this session's native id;
+        // comparing them made steer always miss and fall back to
+        // the queue (provider audit 2026-12-13). An active turn
+        // here is the turn to steer.
         let active = self.active_turn_id.lock().unwrap().clone();
         let native = self.native_turn_id.lock().unwrap().clone();
         match (active, native) {
-            (Some(active), Some(native)) if active == expected_turn_id => {
+            (Some(_active), Some(native)) => {
                 let thread_id = self.thread_id.lock().unwrap().clone();
                 self.transport
                     .request(

@@ -197,14 +197,15 @@ pub struct CliProviderClient {
 impl CliProviderClient {
     pub fn new(spec: ProviderSpec) -> Self {
         let binary_path = find_binary(spec.binary);
+        let capabilities = AgentCapabilityFlags {
+            supports_session_persistence: matches!(spec.id, "claude" | "codex"),
+            supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
+            supports_reasoning_stream: spec.id == "claude",
+            ..Default::default()
+        };
         CliProviderClient {
             spec,
-            capabilities: AgentCapabilityFlags {
-                supports_session_persistence: true,
-                supports_dynamic_modes: true,
-                supports_reasoning_stream: true,
-                ..Default::default()
-            },
+            capabilities,
             binary_path,
         }
     }
