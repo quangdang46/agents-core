@@ -56,8 +56,8 @@ deleting the agent, or a provider removing one of its own children, deletes hist
 
 `AgentTimeline` serializes every operation of one agent, child scopes included, and keeps its
 state in an `AgentTimelineBackend`: the sequence, the rows and retirements, prompt identities, the
-open rewind, and the children. The backend contract suite is `agent-timeline.test.ts`, run over
-`TIMELINE_CONTRACT_BACKENDS` in `timeline/testing.ts`. The daemon uses the SQLite backend in the
+open rewind, and the children. The backend contract is pinned by the kernel contract tests in
+`crates/paseo-core-protocol`. The daemon uses the SQLite backend in the
 [daemon database](data-model.md#daemon-database). History, retirements, the open rewind, and
 provider children survive a daemon restart in the same epoch, so clients keep their cursors. A
 closed or archived agent holds no history in memory. Each fetch reads the page from the database
@@ -237,7 +237,7 @@ In the Rust daemon clients learn of a retirement live through `agent.timeline.re
 drops the rows it holds in that range; rows without a timeline position are unechoed local sends
 and stay. Retired ranges and the retirement's `seq` count as covered, so forward cursors advance
 through them. Tail, before and prompt-jump pages are served from active rows, so one served before
-a retirement the client already applied is stale and is refetched (`viewed-timeline-sync.ts`).
+a retirement the client already applied is stale and is refetched.
 
 There is no `timeline_rewind_operations` feature or wire-epoch shim in the Rust daemon yet. Target contract: clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
 a wire epoch that changes with each retirement, so they take the destructive replacement they
@@ -332,7 +332,7 @@ The app chooses one delivery policy from `server_info.features.selectiveAgentTim
 - Legacy daemons keep globally streaming agent timelines. Visibility still triggers the existing
   authoritative catch-up, but the app does not issue selective-subscription RPCs.
 
-This policy is owned by `viewed-timeline-sync.ts`; downstream reducers do not branch on daemon
+This policy is owned by the client replica; downstream reducers do not branch on daemon
 version.
 
 ## Projected pages reconcile with live presentation
