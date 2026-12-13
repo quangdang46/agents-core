@@ -512,6 +512,8 @@ impl CliSession {
             *self.session_id.lock().unwrap() = Some(captured);
         }
         let final_text = mapper.final_text().to_string();
+        let usage = mapper.usage();
+        let result_error = mapper.error().map(str::to_string);
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
             let _ = events.send(AgentStreamEvent::TurnCanceled {
@@ -522,23 +524,37 @@ impl CliSession {
             return Ok(AgentRunResult {
                 session_id,
                 final_text,
-                usage: None,
+                usage,
                 timeline: Vec::new(),
                 canceled: true,
             });
         }
+        // A terminal result with is_error fails the turn even
+        // when the process exits 0.
+        let status = match (status, result_error) {
+            (Ok(status), Some(error)) if status.success() => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: error.clone(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                return Err(AgentsError::provider(self.spec.id, error));
+            }
+            (status, _) => status,
+        };
         match status {
             Ok(status) if status.success() => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
                     provider: self.spec.id.to_string(),
-                    usage: None,
+                    usage: usage.clone(),
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
                 Ok(AgentRunResult {
                     session_id,
                     final_text,
-                    usage: None,
+                    usage,
                     timeline: Vec::new(),
                     canceled: false,
                 })
@@ -573,7 +589,9 @@ impl AgentSession for CliSession {
     }
 
     fn id(&self) -> Option<String> {
-        None // one-shot CLIs mint no stable session id in v1
+        // Captured provider session id (Claude stream-json,
+        // Codex thread, OpenCode session) once a turn ran.
+        self.session_id.lock().unwrap().clone()
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {

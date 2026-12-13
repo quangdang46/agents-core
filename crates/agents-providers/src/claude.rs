@@ -33,7 +33,7 @@
 //! `providers/claude/agent.ts` (resume via SDK `Options.resume`,
 //! `tool-call-mapper.ts` for the `assistant` message shapes).
 
-use agents_core::provider::AgentStreamEvent;
+use agents_core::provider::{AgentStreamEvent, AgentUsage};
 use agents_core::{TimelineItem, TimelineKind};
 use serde_json::Value;
 
@@ -44,6 +44,9 @@ pub enum ClaudeStreamEvent {
         session_id: Option<String>,
     },
     AssistantText {
+        text: String,
+    },
+    Thinking {
         text: String,
     },
     ToolUse {
@@ -66,6 +69,7 @@ pub enum ClaudeStreamEvent {
         is_error: bool,
         num_turns: Option<u64>,
         total_cost_usd: Option<f64>,
+        usage: Option<AgentUsage>,
     },
 }
 
@@ -101,10 +105,35 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
                 .unwrap_or(false),
             num_turns: value.get("num_turns").and_then(|v| v.as_u64()),
             total_cost_usd: value.get("total_cost_usd").and_then(|v| v.as_f64()),
+            usage: parse_usage(&value),
         }],
         "stream_event" => parse_partial_event(&value),
         _ => Vec::new(),
     }
+}
+
+/// `result.usage` (`input_tokens`, `cache_read_input_tokens`,
+/// `cache_creation_input_tokens`, `output_tokens`) plus
+/// `total_cost_usd` into core usage. Cached input counts both
+/// cache reads and creations, matching the Codex mapping.
+fn parse_usage(value: &Value) -> Option<AgentUsage> {
+    let usage = value.get("usage")?;
+    let get = |k: &str| usage.get(k).and_then(|v| v.as_u64());
+    let cached = match (
+        get("cache_read_input_tokens"),
+        get("cache_creation_input_tokens"),
+    ) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+    };
+    Some(AgentUsage {
+        input_tokens: get("input_tokens"),
+        cached_input_tokens: cached,
+        output_tokens: get("output_tokens"),
+        total_cost_usd: value.get("total_cost_usd").and_then(|v| v.as_f64()),
+        context_window_max_tokens: None,
+        context_window_used_tokens: None,
+    })
 }
 
 fn parse_message_blocks(value: &Value) -> Vec<ClaudeStreamEvent> {
@@ -126,6 +155,15 @@ fn parse_message_blocks(value: &Value) -> Vec<ClaudeStreamEvent> {
                     out.push(ClaudeStreamEvent::AssistantText {
                         text: text.to_string(),
                     });
+                }
+            }
+            "thinking" => {
+                if let Some(text) = block.get("thinking").and_then(|t| t.as_str()) {
+                    if !text.is_empty() {
+                        out.push(ClaudeStreamEvent::Thinking {
+                            text: text.to_string(),
+                        });
+                    }
                 }
             }
             "tool_use" => {
@@ -220,6 +258,9 @@ pub fn print_args(
 pub struct ClaudeLineMapper {
     session_id: Option<String>,
     final_text: String,
+    usage: Option<AgentUsage>,
+    is_error: bool,
+    error_text: Option<String>,
 }
 
 impl ClaudeLineMapper {
@@ -227,6 +268,9 @@ impl ClaudeLineMapper {
         ClaudeLineMapper {
             session_id: resume_session_id,
             final_text: String::new(),
+            usage: None,
+            is_error: false,
+            error_text: None,
         }
     }
 
@@ -236,6 +280,20 @@ impl ClaudeLineMapper {
 
     pub fn final_text(&self) -> &str {
         &self.final_text
+    }
+
+    pub fn usage(&self) -> Option<AgentUsage> {
+        self.usage.clone()
+    }
+
+    /// The terminal `result` said `is_error` (exit status can
+    /// still be 0); the caller fails the turn with this text.
+    pub fn error(&self) -> Option<&str> {
+        if self.is_error {
+            Some(self.error_text.as_deref().unwrap_or("claude result error"))
+        } else {
+            None
+        }
     }
 
     /// Map one stdout line to core events.
@@ -258,6 +316,13 @@ impl ClaudeLineMapper {
                             message_id: format!("{turn_id}-msg"),
                             text,
                         },
+                    ));
+                }
+                ClaudeStreamEvent::Thinking { text } => {
+                    out.push(timeline_event(
+                        provider,
+                        turn_id,
+                        TimelineKind::Reasoning { text },
                     ));
                 }
                 ClaudeStreamEvent::ToolUse { id, name, input } => {
@@ -293,10 +358,21 @@ impl ClaudeLineMapper {
                     ));
                 }
                 ClaudeStreamEvent::TurnResult {
-                    session_id, text, ..
+                    session_id,
+                    text,
+                    is_error,
+                    usage,
+                    ..
                 } => {
                     if session_id.is_some() {
                         self.session_id = session_id;
+                    }
+                    if usage.is_some() {
+                        self.usage = usage;
+                    }
+                    self.is_error = is_error;
+                    if is_error {
+                        self.error_text = text.clone();
                     }
                     // The result event carries the complete final answer;
                     // it supersedes the accumulated deltas.
@@ -382,8 +458,40 @@ mod tests {
                 is_error: false,
                 num_turns: Some(2),
                 total_cost_usd: Some(0.01),
+                usage: None,
             }]
         );
+    }
+
+    #[test]
+    fn result_usage_and_error_and_thinking_parse() {
+        let events = parse_stream_json_line(
+            r#"{"type":"result","subtype":"success","session_id":"s","result":"done","is_error":false,"total_cost_usd":0.5,"usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":7}}"#,
+        );
+        let ClaudeStreamEvent::TurnResult { usage, .. } = &events[0] else {
+            panic!("{events:?}");
+        };
+        let usage = usage.clone().unwrap();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.total_cost_usd, Some(0.5));
+
+        let mut mapper = ClaudeLineMapper::new(None);
+        let events = mapper.feed(
+            &assistant_line(
+                r#"[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"hi"}]"#,
+            ),
+            "claude",
+            "t-1",
+        );
+        assert_eq!(events.len(), 2);
+        mapper.feed(
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#,
+            "claude",
+            "t-1",
+        );
+        assert_eq!(mapper.error(), Some("boom"));
     }
 
     #[test]
