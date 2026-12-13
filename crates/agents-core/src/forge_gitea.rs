@@ -117,7 +117,7 @@ impl GiteaClient {
         &self,
         repo: &str,
         sha: &str,
-    ) -> crate::Result<Vec<crate::forge_github::NormalizedCheck>> {
+    ) -> crate::Result<Vec<crate::forge::NormalizedCheck>> {
         // Path-injection guard: repo/sha are embedded in the API
         // path, so both must be plain owner/name + hex.
         let mut parts = repo.split('/');
@@ -179,7 +179,7 @@ impl GiteaClient {
                 } else {
                     Vec::new()
                 };
-                checks.push(crate::forge_github::NormalizedCheck {
+                checks.push(crate::forge::NormalizedCheck {
                     name: st.context,
                     status: agents_forge::gitea_status::map_gitea_commit_state(&st.status)
                         .to_string(),
@@ -215,7 +215,7 @@ impl GiteaClient {
         let (checks, checks_status, checks_error) = match pr.head.sha.as_deref() {
             Some(sha) => match self.commit_status_checks(repo, sha) {
                 Ok(checks) => {
-                    let status = crate::forge_github::aggregate_checks(&checks);
+                    let status = crate::forge::aggregate_checks(&checks);
                     (checks, status, None)
                 }
                 Err(e) => (Vec::new(), "none", Some(e.to_string())),
@@ -492,7 +492,7 @@ mod tests {
         let client = GiteaClient::with_runner(runner);
         let checks = client.commit_status_checks("o/r", "abc12344").unwrap();
         assert_eq!(checks.len(), 2);
-        assert_eq!(crate::forge_github::aggregate_checks(&checks), "success");
+        assert_eq!(crate::forge::aggregate_checks(&checks), "success");
 
         // Path injection never reaches tea.
         let runner: TeaRunner =
