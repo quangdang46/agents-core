@@ -338,7 +338,7 @@ impl AgentSession for MockSession {
             tokio::time::sleep(self.run_delay).await;
         }
         let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("mock-turn-{turn_no}");
+        let turn_id = crate::unique_turn_id("mock", turn_no);
         let session_id = self.id.clone().unwrap_or_default();
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.provider.clone(),
@@ -367,7 +367,7 @@ impl AgentSession for MockSession {
                 item: agents_core::TimelineItem::new(
                     Some(turn_id.clone()),
                     agents_core::TimelineKind::AssistantMessage {
-                        message_id: format!("mock-msg-{turn_no}"),
+                        message_id: format!("{turn_id}-msg"),
                         text: chunk.to_string(),
                     },
                 ),
@@ -415,7 +415,7 @@ impl AgentSession for MockSession {
     async fn start_turn(&self, prompt: &str) -> Result<String> {
         let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = prompt;
-        Ok(format!("mock-turn-{turn_no}"))
+        Ok(crate::unique_turn_id("mock", turn_no))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -574,6 +574,55 @@ mod tests {
             kinds,
             vec!["turn_started", "timeline", "timeline", "turn_completed"]
         );
+    }
+
+    /// Regression (dogfood 2026-12-13, real Pi): each CLI process
+    /// resumes the session with a fresh turn counter, so turn 1
+    /// reused `pi-turn-1` / `pi-turn-1-msg` and the timeline fold
+    /// concatenated the new reply onto the stored row. Two session
+    /// instances of the same provider (the resumed-process shape)
+    /// must mint distinct turn and message ids even though both
+    /// counters start at 1.
+    #[tokio::test]
+    async fn resumed_session_instances_mint_distinct_turn_and_message_ids() {
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        for prompt in ["stored-a", "alpha"] {
+            // Fresh instance per turn = counter reset, as on resume.
+            let session = MockSession::new(&config);
+            let (tx, mut rx) = unbounded_channel();
+            session.run(prompt, &tx).await.unwrap();
+            drop(tx);
+            let mut turn_id = None;
+            let mut message_id = None;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    AgentStreamEvent::TurnStarted { turn_id: id, .. } => turn_id = id,
+                    AgentStreamEvent::Timeline { item, .. } => {
+                        if let agents_core::TimelineKind::AssistantMessage {
+                            message_id: id, ..
+                        } = item.kind
+                        {
+                            message_id = Some(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            seen.push((turn_id.unwrap(), message_id.unwrap()));
+            // start_turn ids are opaque but must also never repeat.
+            assert_ne!(session.start_turn(prompt).await.unwrap(), seen[0].0);
+        }
+        assert!(seen[0].0.starts_with("mock-turn-1-"), "{seen:?}");
+        assert!(seen[1].0.starts_with("mock-turn-1-"), "{seen:?}");
+        assert_ne!(seen[0].0, seen[1].0, "turn ids reused across resume");
+        assert_ne!(seen[0].1, seen[1].1, "message ids reused across resume");
+        assert_eq!(seen[0].1, format!("{}-msg", seen[0].0));
+        assert_eq!(seen[1].1, format!("{}-msg", seen[1].0));
     }
 
     #[tokio::test]

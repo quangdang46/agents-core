@@ -538,10 +538,12 @@ mod tests {
 
     #[test]
     fn git_env_stripped_and_config_neutralized() {
-        std::env::set_var("GIT_DIR", "/tmp/evil");
-        std::env::set_var("GIT_CONFIG_COUNT", "1");
-        std::env::set_var("GIT_CONFIG_KEY_0", "core.fsmonitor");
-        std::env::set_var("GIT_CONFIG_VALUE_0", "/tmp/evil.sh");
+        // Inject via env_set, never process-global set_var: tests run
+        // in parallel in one process, and a global GIT_DIR leaks into
+        // sibling tests' git invocations (CI flake: file_observer
+        // git add failed with "not a git repository: /tmp/evil").
+        // run_bounded applies env_set before the git strip, so the
+        // strip still has to win for this to pass.
         let mut cmd = BoundedCommand::new(
             "git",
             &[
@@ -551,11 +553,13 @@ mod tests {
             ],
         );
         cmd.cwd = Some(std::env::temp_dir());
+        cmd.env_set = vec![
+            ("GIT_DIR".to_string(), "/tmp/evil".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            ("GIT_CONFIG_KEY_0".to_string(), "core.fsmonitor".to_string()),
+            ("GIT_CONFIG_VALUE_0".to_string(), "/tmp/evil.sh".to_string()),
+        ];
         let out = run_bounded(cmd).unwrap();
-        std::env::remove_var("GIT_DIR");
-        std::env::remove_var("GIT_CONFIG_COUNT");
-        std::env::remove_var("GIT_CONFIG_KEY_0");
-        std::env::remove_var("GIT_CONFIG_VALUE_0");
         // Neutralized value is empty: git prints just a newline
         // (or nothing), never the inherited evil path.
         assert!(

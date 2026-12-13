@@ -987,7 +987,7 @@ impl AgentSession for AcpSession {
         self.cancelled.store(false, Ordering::SeqCst);
         self.cancel_notified.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("acp-turn-{turn_no}");
+        let turn_id = crate::unique_turn_id("acp", turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.provider.clone(),
             turn_id: Some(turn_id.clone()),
@@ -1111,7 +1111,7 @@ impl AgentSession for AcpSession {
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(format!("acp-turn-{turn_no}"))
+        Ok(crate::unique_turn_id("acp", turn_no))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
