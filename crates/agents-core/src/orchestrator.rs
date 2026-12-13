@@ -2451,6 +2451,18 @@ impl AgentsCore {
         after_seq: u64,
         limit: usize,
     ) -> Vec<TimelineItem> {
+        self.fetch_timeline_page(agent_id, after_seq, limit).await.0
+    }
+
+    /// [`AgentsCore::fetch_timeline`] plus retirements inside
+    /// the page span (`{seq, retireFromSeq}` values; empty on
+    /// the JSONL fallback, which records no retirements).
+    pub async fn fetch_timeline_page(
+        &self,
+        agent_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> (Vec<TimelineItem>, Vec<serde_json::Value>) {
         #[cfg(feature = "sqlite")]
         {
             // Authoritative read: SQLite holds the whole history,
@@ -2460,14 +2472,14 @@ impl AgentsCore {
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
                 return sqlite
-                    .fetch_page(agent_id, after_seq, limit)
+                    .fetch_page_with_retirements(agent_id, after_seq, limit)
                     .unwrap_or_default();
             }
         }
         // JSONL fallback (SQLite unavailable for this process): the live
         // mirror when it exists, else a cold load of the JSONL file.
         let projections = self.inner.projections.lock().await;
-        match projections.get(agent_id) {
+        let items = match projections.get(agent_id) {
             Some(p) => p
                 .fetch_page(after_seq, limit)
                 .into_iter()
@@ -2482,7 +2494,8 @@ impl AgentsCore {
                     .take(limit)
                     .collect()
             }
-        }
+        };
+        (items, Vec::new())
     }
 
     async fn record_user_message(&self, agent_id: &str, text: &str, message_id: Option<&str>) {
@@ -3651,7 +3664,8 @@ impl AgentsCore {
             }
             ids
         };
-        self.retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
+        let retirement_seq = self
+            .retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
             .await?;
         // The interrupted turn settled under the lock; do not
         // leave a stale `running` status behind.
@@ -3668,6 +3682,8 @@ impl AgentsCore {
         }
         self.inner.bus.publish(CoreEvent::TimelineRetirement {
             agent_id: id.to_string(),
+            retire_from_seq: cut_seq,
+            seq: retirement_seq,
         });
         Ok(removed)
     }
@@ -3685,12 +3701,12 @@ impl AgentsCore {
         pos: usize,
         cut_seq: u64,
         child_ids: &[String],
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         #[cfg(feature = "sqlite")]
         {
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
-                sqlite.retire_from(id, cut_seq, child_ids)?;
+                let head = sqlite.retire_from(id, cut_seq, child_ids)?;
                 let remaining = sqlite.load_items(id).unwrap_or_default();
                 drop(guard);
                 let mut projections = self.inner.projections.lock().await;
@@ -3698,13 +3714,13 @@ impl AgentsCore {
                     id.to_string(),
                     TimelineProjection::from_stored_rows(remaining),
                 );
-                return Ok(());
+                return Ok(u64::try_from(head.seq).ok());
             }
         }
         let kept: Vec<TimelineItem> = rows[..pos].to_vec();
         let mut projections = self.inner.projections.lock().await;
         projections.insert(id.to_string(), TimelineProjection::from_stored_rows(kept));
-        Ok(())
+        Ok(None)
     }
 
     // -- workspaces ----------------------------------------------------------

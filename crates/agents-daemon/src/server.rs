@@ -492,8 +492,19 @@ async fn fanout_loop(
             CoreEvent::AgentRemoved { agent_id } => {
                 json!({ "type": "agent.removed", "payload": { "agentId": agent_id } })
             }
-            CoreEvent::TimelineRetirement { agent_id } => {
-                json!({ "type": "agent.timeline.retired", "payload": { "agentId": agent_id } })
+            CoreEvent::TimelineRetirement {
+                agent_id,
+                retire_from_seq,
+                seq,
+            } => {
+                json!({
+                    "type": "agent.timeline.rewind",
+                    "payload": {
+                        "agentId": agent_id,
+                        "retireFromSeq": retire_from_seq,
+                        "seq": seq,
+                    },
+                })
             }
             CoreEvent::Attention { agent_id, reason } => {
                 json!({ "type": "agent.attention", "payload": { "agentId": agent_id, "reason": reason } })
@@ -511,7 +522,21 @@ async fn fanout_loop(
                 json!({ "type": "workspace.git.status.update", "payload": { "workspaceId": workspace_id, "status": status } })
             }
         };
-        let text = serde_json::to_string(&message).unwrap_or_default();
+        // COMPAT(timelineRewindOperations): added in v0.1 (Rust
+        // daemon); clients without the feature learn of a
+        // retirement through the range-less `agent.timeline.retired`
+        // and refetch, so it is sent beside the ranged
+        // `agent.timeline.rewind` until those clients are gone.
+        let mut texts = vec![serde_json::to_string(&message).unwrap_or_default()];
+        if let CoreEvent::TimelineRetirement { agent_id, .. } = &event {
+            texts.push(
+                serde_json::to_string(&json!({
+                    "type": "agent.timeline.retired",
+                    "payload": { "agentId": agent_id },
+                }))
+                .unwrap_or_default(),
+            );
+        }
         let agent_id = event.agent_id().map(str::to_string);
         let handles: Vec<ConnHandle> = {
             let conns = registry.lock().await;
@@ -524,7 +549,9 @@ async fn fanout_loop(
                 None => session.may_receive_workspace_events(),
             };
             if allowed {
-                let _ = handle.tx.send(Outbound::Text(text.clone()));
+                for text in &texts {
+                    let _ = handle.tx.send(Outbound::Text(text.clone()));
+                }
             }
         }
     }

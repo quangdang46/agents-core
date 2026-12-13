@@ -2920,6 +2920,14 @@ async fn timeline_rewind_rpc_mock_retires_and_gates() {
     assert_eq!(items.len(), 2, "{items:?}");
     assert_eq!(items[0]["type"], "user_message");
     assert_eq!(items[0]["text"], "first turn");
+    // The page carries the retirement inside its span so a
+    // client can drop held rows in [retireFromSeq, seq).
+    let retirements = logs["payload"]["retirements"].as_array().unwrap();
+    assert_eq!(retirements.len(), 1, "{logs}");
+    let retire_from = retirements[0]["retireFromSeq"].as_u64().unwrap();
+    let retirement_seq = retirements[0]["seq"].as_u64().unwrap();
+    assert!(retirement_seq > retire_from, "{logs}");
+    assert_eq!(logs["payload"]["retirementCount"], 1);
 
     client.close().await;
     let _ = shutdown_tx.send(());

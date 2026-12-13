@@ -371,8 +371,23 @@ impl SqliteTimeline {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<TimelineItem>> {
+        Ok(self
+            .fetch_page_with_retirements(agent_id, after_seq, limit)?
+            .0)
+    }
+
+    /// [`SqliteTimeline::fetch_page`] plus the retirements whose
+    /// `seq` lies inside the page span (`{seq, retireFromSeq}`,
+    /// docs/timeline-sync.md target contract): a client applying
+    /// the page drops held rows in each retired range.
+    pub fn fetch_page_with_retirements(
+        &self,
+        agent_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(Vec<TimelineItem>, Vec<Value>)> {
         let Some(head) = self.store.head(agent_id).map_err(store_error)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let options = if after_seq == 0 {
             json!({"direction": "tail", "limit": limit})
@@ -394,7 +409,12 @@ impl SqliteTimeline {
                 items.push(timeline_row_to_item(row)?);
             }
         }
-        Ok(items)
+        let retirements = page
+            .get("retirements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok((items, retirements))
     }
 
     pub fn head(&self, agent_id: &str) -> Result<Option<TimelineHead>> {
