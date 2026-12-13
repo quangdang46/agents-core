@@ -68,7 +68,7 @@ $AGENTS_CORE_HOME/
 │   └── icons/                           # Host-local custom project icon images
 ├── runtime/
 │   └── managed-processes/
-│       └── {recordId}.json              # Helper processes owned by Paseo; reconciled on daemon bootstrap
+│       └── {recordId}.json              # Helper processes owned by the core; reconciled on daemon bootstrap
 ├── plugins/
 │   ├── sources.json                      # Managed kind and Git acquisition remote
 │   └── {pluginId}/{uuid}/                # Git checkout or npm package/lockfile/dependency tree
@@ -89,14 +89,14 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `id`                 | `string`                                 | UUID, primary key                                                                                                                                                                                                                                                                                                                                                                   |
 | `provider`           | `string`                                 | Agent provider (`"claude"`, `"codex"`, `"opencode"`, etc.)                                                                                                                                                                                                                                                                                                                          |
 | `cwd`                | `string`                                 | Working directory the agent operates in                                                                                                                                                                                                                                                                                                                                             |
-| `workspaceId`        | `string?`                                | Owning workspace id — the single source of ownership. Every agent is stamped with one at create time; legacy cwd-only records are backfilled once by `migrations/backfill-workspace-id.migration.ts` (the only place a cwd→id mapping exists). Runtime code never infers ownership or status from cwd: status is computed per `workspaceId`, and same-cwd siblings are independent. |
+| `workspaceId`        | `string?`                                | Owning workspace id — the single source of ownership. Every agent is stamped with one at create time; legacy cwd-only records are backfilled once at load (the only place a cwd→id mapping exists). Runtime code never infers ownership or status from cwd: status is computed per `workspaceId`, and same-cwd siblings are independent. |
 | `createdAt`          | `string` (ISO 8601)                      | Creation timestamp                                                                                                                                                                                                                                                                                                                                                                  |
 | `updatedAt`          | `string` (ISO 8601)                      | Last update timestamp                                                                                                                                                                                                                                                                                                                                                               |
 | `lastActivityAt`     | `string?` (ISO 8601)                     | Last activity timestamp                                                                                                                                                                                                                                                                                                                                                             |
 | `lastUserMessageAt`  | `string?` (ISO 8601)                     | Last user message timestamp                                                                                                                                                                                                                                                                                                                                                         |
 | `title`              | `string?`                                | User-visible title                                                                                                                                                                                                                                                                                                                                                                  |
 | `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `paseo.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
-| `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Persisted, default `{}`. Set by `agent.metadata.update.request` (`workspace.write|hub.execute`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap; exposed as `metadata` (with `labels`) on agent JSON                                                                                                                                                                                                   |
+| `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). The core stores and forwards it and never reads a key. Persisted, default `{}`. Set by `agent.metadata.update.request` (`workspace.write|hub.execute`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap; exposed as `metadata` (with `labels`) on agent JSON                                                                                                                                                                                                   |
 | `lastStatus`         | `AgentStatus`                            | One of: `"initializing"`, `"idle"`, `"running"`, `"error"`, `"closed"`. `closed` means the record is resumable but has no live provider runtime; archive remains represented separately by `archivedAt`.                                                                                                                                                                            |
 | `lastModeId`         | `string?`                                | Last active mode ID                                                                                                                                                                                                                                                                                                                                                                 |
 | `config`             | `SerializableConfig?`                    | Agent session configuration (see below)                                                                                                                                                                                                                                                                                                                                             |
@@ -236,10 +236,10 @@ missing value defaults to `{ mode: "all" }`. The daemon does not persist install
 derives installed state from `~/.agents/skills`, `~/.claude/skills`, and `~/.gemini/config/skills`,
 and serializes configuration and filesystem convergence through one owner. Codex and Gemini CLI
 discover `~/.agents/skills`, while Antigravity discovers `~/.gemini/config/skills`. Updates retire
-unchanged files from Paseo-managed copies in `~/.codex/skills` and preserve user edits and
+unchanged files from core-managed copies in `~/.codex/skills` and preserve user edits and
 untracked files.
 
-`paseo reload` reads and validates this file once inside the daemon. That snapshot drives resolution,
+Config is read and validated once at daemon startup. That snapshot drives resolution,
 classification, application, and reload bookkeeping. `DaemonConfigStore` owns applying runtime-safe
 fields and their removal/default semantics; session handlers and the CLI only relay the structured
 result. Normal config patches persist only the requested fields, so launch overrides and resolved
@@ -282,7 +282,7 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
     },
     // ProviderOverrideSchema; legacy entries with `command: { mode, ... }` are migrated to the
     // current shape on load via `migrateProviderSettings`. Custom provider IDs must declare
-    // `extends` (one of the built-ins or `"acp"`) and `label`. See `provider-launch-config.ts`.
+    // `extends` (one of the built-ins or `"acp"`) and `label`.
     providers: Record<providerId, ProviderOverride>,
     metadataGeneration: {
       providers: [{ provider, model?, thinkingOptionId? }],
@@ -308,8 +308,7 @@ All fields are optional with sensible defaults. **Not implemented in the Rust da
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition
 remote. Installed revision, package/subdirectory identity and ownership root come from retained
-artifacts and the fixed managed layout; [managed source ownership](plugins.md#managed-source-ownership)
-explains their authority. An update prepares a new directory before replacing the active path and
+artifacts and the fixed managed layout; [plugins.md](plugins.md) describes the plugin source layout. An update prepares a new directory before replacing the active path and
 removing the previous version. Old record fields are accepted at the store boundary and ignored;
 there is no startup migration or persistent update policy.
 
@@ -328,13 +327,13 @@ rather than storing something it cannot describe. That is why the client gates t
 UI on `server_info.features.agentProfiles` instead of letting a save appear to succeed against an
 older daemon.
 
-### Agent provider Paseo tools
+### Agent provider core tools
 
 `agents.providers` is keyed by the exact provider ID used to launch the agent. The built-in IDs are
 `claude`, `codex`, `copilot`, `opencode`, `pi`, and `omp`. Custom provider IDs are their literal
 configuration keys, such as `my-claude` or `zai`, not the provider named by `extends`.
 
-Each entry may include a Paseo-tool policy:
+Each entry may include a core-tool policy:
 
 ```json
 {
@@ -353,13 +352,13 @@ Each entry may include a Paseo-tool policy:
 }
 ```
 
-Absent `paseoTools`, or absent fields within it, means Paseo tools are enabled and all tools are
-allowed. `enabled: false` disables the provider's Paseo catalog; `disabledTools` lists exact tool
+Absent `paseoTools`, or absent fields within it, means core tools are enabled and all tools are
+allowed. `enabled: false` disables the provider's core catalog; `disabledTools` lists exact tool
 IDs to omit. The policy covers the core tool catalog. The browser tool group and voice `speak` tool were removed in the paseo-core extraction; their config keys are still parsed and ignored.
 This policy controls the catalog presented to an agent. It is not an authorization boundary for
 agents that can access the host through a shell.
 
-`daemon.tools` is the global override. When `enabled` is `false`, no provider receives Paseo or
+`daemon.tools` is the global override. When `enabled` is `false`, no provider receives core or
 plugin tools; otherwise each group in `daemon.tools.groups` and then the provider policy applies.
 When `daemon.tools` is absent, the daemon reads the legacy `daemon.mcp.injectIntoAgents` and
 `daemon.browserTools.enabled` fields. Provider and global policy are resolved when a
@@ -516,14 +515,14 @@ Array of workspace records. A workspace is a specific working directory within a
 | `branch`                       | `string \| null`                                             | The current Git branch for git-backed workspaces. Separate from `displayName`/`title`; a background branch refresh never rewrites the name.                                                   |
 | `worktreeRoot`                 | `string \| null`                                             | Backing checkout/worktree root. May differ from `cwd` for exact subprojects and remains persisted after the worktree is deleted so restore can reproduce the placement.                       |
 | `baseBranch`                   | `string \| null`                                             | Current base retained across archive and restore. Explicit selections and branch-off creation store exact refs; older records may store branch names. Null means no recorded base.            |
-| `isPaseoOwnedWorktree`         | `boolean`                                                    | Whether Paseo owns and may remove/recreate the backing `worktreeRoot`                                                                                                                         |
+| `isPaseoOwnedWorktree`         | `boolean`                                                    | Whether the core owns and may remove/recreate the backing `worktreeRoot`                                                                                                                         |
 | `mainRepoRoot`                 | `string \| null`                                             | Main repository root for worktree checkouts, independent of both exact `cwd` and backing `worktreeRoot`                                                                                       |
 | `createdAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `updatedAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `archivedAt`                   | `string \| null` (ISO 8601)                                  | Soft-delete; required nullable                                                                                                                                                                |
 | `autoArchivedChangeRequestUrl` | `string \| null`                                             | Change request whose merged state triggered auto-archive. Restore replaces it with the current merged change request, when present, so repeated snapshots cannot archive the workspace again. |
 | `labels`                       | `string[]?`                                                  | Normalized display names assigned from this host's shared label catalog. Missing means unlabelled.                                                                                            |
-| `metadata`                     | `Record<string, JsonValue>`                                  | Plugin-owned data (default `{}`). Paseo stores and forwards it and never reads a key. Set at creation or by `workspace.metadata.update.request` (`workspace.manage`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap                                         |
+| `metadata`                     | `Record<string, JsonValue>`                                  | Plugin-owned data (default `{}`). The core stores and forwards it and never reads a key. Set at creation or by `workspace.metadata.update.request` (`workspace.manage`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap                                         |
 | `pinnedAt`                     | `string \| null` (ISO 8601)                                  | Pinned-to-top-of-sidebar timestamp; null means "not pinned"                                                                                                                                   |
 | `untrustedSource`              | `{ kind: "change_request", forge, number, headRepository }?` | Provenance captured when a cross-repository change request creates the workspace. Missing means repository automation is allowed; explicit setup removes the field.                           |
 
