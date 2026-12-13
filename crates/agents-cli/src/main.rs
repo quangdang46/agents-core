@@ -153,6 +153,39 @@ enum Commands {
     /// Connected-host registry commands (docs/connected-hosts.md).
     #[command(subcommand)]
     Host(HostCommands),
+    /// Skills selection commands (same controller as the daemon
+    /// `agent.skills.*` RPCs; source `$AGENTS_SKILLS_SOURCE` or
+    /// `<home>/skills-source`). Runs in this process: do not run
+    /// concurrently with a daemon reconcile on the same home.
+    #[command(subcommand)]
+    Skills(SkillsCommands),
+}
+
+#[derive(Subcommand)]
+enum SkillsCommands {
+    /// Show skills status (available/installed/selection/plan).
+    Status,
+    /// Save a selection and converge. Removals need --confirm;
+    /// without it the plan prints and nothing changes.
+    Select {
+        /// Select every available skill.
+        #[arg(long, conflicts_with = "custom")]
+        all: bool,
+        /// Comma-separated skill names.
+        #[arg(long)]
+        custom: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Converge to the stored selection.
+    Reconcile {
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove every managed skill (selection is retained).
+    Uninstall,
+    /// Import a legacy top-level `skills.selection` config entry.
+    ImportLegacy,
 }
 
 #[derive(Subcommand)]
@@ -1352,6 +1385,99 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             core.delete_schedule(&id).await?;
             println!("{id}  deleted");
             Ok(())
+        }
+        Commands::Skills(command) => {
+            let source = std::env::var("AGENTS_SKILLS_SOURCE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home.join("skills-source"));
+            let user_home = std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home.clone());
+            let controller = agents_core::SkillsController::new(home.clone(), &user_home, &source);
+            let print_snapshot = |snap: &agents_core::SkillsSnapshot| {
+                if json_mode {
+                    print_json(true, snap);
+                } else {
+                    println!("state:     {}", snap.state);
+                    println!("available: {}", snap.available.join(", "));
+                    println!("installed: {}", snap.installed.join(", "));
+                    for op in &snap.operations {
+                        println!(
+                            "plan:      {} {}",
+                            op["type"].as_str().unwrap_or(""),
+                            op["name"].as_str().unwrap_or("")
+                        );
+                    }
+                    if snap.requires_confirmation {
+                        println!("removals pending: re-run with --confirm");
+                    }
+                }
+            };
+            match command {
+                SkillsCommands::Status => {
+                    print_snapshot(&controller.status()?);
+                    Ok(())
+                }
+                SkillsCommands::Select {
+                    all,
+                    custom,
+                    confirm,
+                } => {
+                    let selection = match (all, custom) {
+                        (true, None) => agents_core::SkillSelection::All,
+                        (false, Some(names)) => agents_core::SkillSelection::Custom {
+                            skills: names
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        },
+                        _ => {
+                            return Err(agents_core::AgentsError::InvalidConfig(
+                                "skills select requires --all or --custom a,b".into(),
+                            ))
+                        }
+                    };
+                    let snap = controller.save_selection(selection, confirm)?;
+                    print_snapshot(&snap);
+                    if snap.requires_confirmation {
+                        // Snapshot already printed (pure JSON in
+                        // --json mode); exit non-zero without a
+                        // second error document.
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                SkillsCommands::Reconcile { confirm } => {
+                    let snap = controller.reconcile(confirm)?;
+                    print_snapshot(&snap);
+                    if snap.requires_confirmation {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                SkillsCommands::Uninstall => {
+                    print_snapshot(&controller.uninstall()?);
+                    Ok(())
+                }
+                SkillsCommands::ImportLegacy => {
+                    let imported = controller.import_legacy_selection()?;
+                    if json_mode {
+                        print_json(true, &serde_json::json!({ "imported": imported }));
+                    } else {
+                        println!(
+                            "{}",
+                            if imported {
+                                "imported"
+                            } else {
+                                "nothing to import"
+                            }
+                        );
+                    }
+                    Ok(())
+                }
+            }
         }
         Commands::Schedule(ScheduleCommands::Ls) => {
             let core = build_core(home).await?;
