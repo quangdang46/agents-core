@@ -44,7 +44,7 @@ deleting the agent, or a provider removing one of its own children, deletes hist
   same prompt IDs and text in order. They then append whole new turns, starting at the next
   prompt. Existing replies, including partial replies, stay as recorded. If the prompts differ,
   for example because the provider stored expanded attachment text, the chat stays unchanged and
-  Paseo reports a mismatch. A provider child Paseo already holds, listed or retired, is never imported again.
+  the core reports a mismatch. A provider child the core already holds, listed or retired, is never imported again.
 - **Archive and reload** keep the history and the provider children. An archived chat reads them
   without its provider. Opening a stored agent that has no provider session to resume starts its
   first session on the same history.
@@ -141,7 +141,7 @@ is exhausted.
 
 ## Durable item anchors
 
-Provider message IDs are not guaranteed for every displayed item. Paseo-generated system errors are one example. Rendered item indices are not durable either because pagination and projection can merge source rows.
+Provider message IDs are not guaranteed for every displayed item. Core-generated system errors are one example. Rendered item indices are not durable either because pagination and projection can merge source rows.
 
 Actions that address a point in chat history, such as Fork, use the daemon timeline `epoch` plus the projected item's `seqEnd`. The app carries that position on the rendered assistant item for both live and fetched history. When adjacent projected chunks merge, the merged item retains the newer chunk's position.
 
