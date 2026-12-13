@@ -553,6 +553,9 @@ impl AgentSession for AcpSession {
                         }
                     }
                 }
+                // Tick so interrupt() is honoured even when the
+                // agent sends nothing (silent turn).
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
                 result = &mut response_fut => {
                     outcome = result;
                     // The response can win the select while updates that

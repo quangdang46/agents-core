@@ -791,11 +791,16 @@ impl AgentSession for MspSession {
         Ok(format!("muse-turn-{turn_no}"))
     }
 
-    async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool> {
+    async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        // The orchestrator passes its own turn id
+        // (`turn-<agent>-<gen>`), never this session's native id;
+        // comparing them made steer always miss and fall back to
+        // the queue (provider audit 2026-12-13). An active turn
+        // here is the turn to steer.
         // TS steers by starting a turn with ifBusy "steer".
         let active = self.active_turn_id.lock().unwrap().clone();
         match active {
-            Some(active) if active == expected_turn_id => {
+            Some(_active) => {
                 let started = self
                     .transport
                     .command(
