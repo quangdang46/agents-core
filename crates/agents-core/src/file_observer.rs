@@ -27,7 +27,7 @@
 //!
 //! Deferred from the full contract, documented in
 //! `docs/file-observation.md`: macOS/Windows native inventory, the
-//! git-directory canary, health metrics, and the setup-timeout
+//! git-directory canary and the setup-timeout
 //! recovery ladder. `unsubscribe` is an awaited barrier here: once
 //! it resolves the task has ended and no event can be published,
 //! including when the root was renamed or removed.
@@ -37,7 +37,7 @@ use crate::workspace_git::{
     workspace_git_dirs, workspace_git_status_for, workspace_ignored_roots, WorkspaceGitStatus,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -62,17 +62,66 @@ enum Notify {
     Restart,
 }
 
+/// Aggregate health for one observation (docs/file-observation.md:
+/// runtime metrics, no path lists or watcher handles). Linux
+/// backend keeps no per-file inventory, so native tracked-file
+/// counters are not modelled here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservationHealth {
+    pub native_active: bool,
+    pub polling: bool,
+    pub signals: u64,
+    pub refreshes: u64,
+    pub publishes: u64,
+    pub restarts: u64,
+    pub refresh_failures: u64,
+}
+
+#[derive(Default)]
+struct HealthInner {
+    native_active: AtomicBool,
+    polling: AtomicBool,
+    signals: AtomicU64,
+    refreshes: AtomicU64,
+    publishes: AtomicU64,
+    restarts: AtomicU64,
+    refresh_failures: AtomicU64,
+}
+
+impl HealthInner {
+    fn snapshot(&self) -> ObservationHealth {
+        ObservationHealth {
+            native_active: self.native_active.load(Ordering::SeqCst),
+            polling: self.polling.load(Ordering::SeqCst),
+            signals: self.signals.load(Ordering::SeqCst),
+            refreshes: self.refreshes.load(Ordering::SeqCst),
+            publishes: self.publishes.load(Ordering::SeqCst),
+            restarts: self.restarts.load(Ordering::SeqCst),
+            refresh_failures: self.refresh_failures.load(Ordering::SeqCst),
+        }
+    }
+    fn set_mode(&self, polling: bool) {
+        self.polling.store(polling, Ordering::SeqCst);
+        self.native_active.store(!polling, Ordering::SeqCst);
+    }
+}
+
 /// One live workspace observation. Dropping without `unsubscribe`
 /// still stops the task, but only `unsubscribe` is the barrier.
 pub struct WorkspaceObservation {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    health: Arc<HealthInner>,
 }
 
 impl WorkspaceObservation {
     /// Awaited teardown barrier: after this resolves, no scan,
     /// queued event, native handle, or callback remains. Safe after
     /// the root was renamed or removed.
+    pub fn health(&self) -> ObservationHealth {
+        self.health.snapshot()
+    }
+
     pub async fn unsubscribe(mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -122,10 +171,19 @@ pub(crate) fn observe_workspace_with_ready(
     ready: Option<oneshot::Sender<()>>,
 ) -> WorkspaceObservation {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(observe_loop(workspace_id, cwd, bus, shutdown_rx, ready));
+    let health = Arc::new(HealthInner::default());
+    let task = tokio::spawn(observe_loop(
+        workspace_id,
+        cwd,
+        bus,
+        shutdown_rx,
+        ready,
+        health.clone(),
+    ));
     WorkspaceObservation {
         shutdown: Some(shutdown_tx),
         task: Some(task),
+        health,
     }
 }
 
@@ -184,6 +242,7 @@ async fn observe_loop(
     bus: crate::events::EventBus,
     mut shutdown: oneshot::Receiver<()>,
     ready: Option<oneshot::Sender<()>>,
+    health: Arc<HealthInner>,
 ) {
     let mut last = refresh(&workspace_id, &cwd).await;
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
@@ -208,6 +267,7 @@ async fn observe_loop(
         None
     };
     let mut polling = watcher.is_none();
+    health.set_mode(polling);
     let mut poll_gap = POLL_MIN;
 
     // Setup race: the baseline was read before the watcher existed,
@@ -220,6 +280,7 @@ async fn observe_loop(
     if !polling {
         if let Some(status) = refresh(&workspace_id, &cwd).await {
             if note_snapshot(&mut last, &status) {
+                health.publishes.fetch_add(1, Ordering::SeqCst);
                 bus.publish(CoreEvent::WorkspaceGitStatus {
                     workspace_id: workspace_id.clone(),
                     status,
@@ -251,8 +312,10 @@ async fn observe_loop(
         // else: running the exclusion refresh first could fail on a
         // vanished root and strand the subscription in polling
         // without ever processing the restart.
+        health.signals.fetch_add(1, Ordering::SeqCst);
         let mut restarted = false;
         if signal == Notify::Restart {
+            health.restarts.fetch_add(1, Ordering::SeqCst);
             restarted = true;
             stop.store(true, Ordering::SeqCst);
             if let Some(old) = watcher.take() {
@@ -276,6 +339,7 @@ async fn observe_loop(
             // Root not recreated yet (or cap/error): bounded polling
             // retries native once a poll sees a git repository.
             polling = watcher.is_none();
+            health.set_mode(polling);
             poll_gap = POLL_MIN;
         }
         // Refresh git-ignore exclusions on wakeup (ignore-file edits
@@ -306,12 +370,15 @@ async fn observe_loop(
                     // watcher; the polling path retries native once
                     // a poll sees a git repository.
                     polling = true;
+                    health.set_mode(polling);
                     poll_gap = POLL_MIN;
                     while notify_rx.try_recv().is_ok() {}
                 }
             }
         }
+        health.refreshes.fetch_add(1, Ordering::SeqCst);
         let Some(status) = refresh(&workspace_id, &cwd).await else {
+            health.refresh_failures.fetch_add(1, Ordering::SeqCst);
             // Root disappeared mid-flight: keep the last snapshot,
             // stay subscribed, teardown remains safe.
             if polling {
@@ -335,6 +402,7 @@ async fn observe_loop(
                 stop.clone(),
             );
             polling = watcher.is_none();
+            health.set_mode(polling);
         }
         if !note_snapshot(&mut last, &status) {
             if polling {
@@ -343,6 +411,7 @@ async fn observe_loop(
             continue;
         }
         poll_gap = POLL_MIN;
+        health.publishes.fetch_add(1, Ordering::SeqCst);
         bus.publish(CoreEvent::WorkspaceGitStatus {
             workspace_id: workspace_id.clone(),
             status,
@@ -1124,6 +1193,11 @@ mod tests {
         let status = next_status(&mut rx).await;
         assert_eq!(status.modified_files, 1);
         assert!(!status.clean);
+        let health = observation.health();
+        assert!(health.signals >= 1, "{health:?}");
+        assert!(health.refreshes >= 1, "{health:?}");
+        assert!(health.publishes >= 1, "{health:?}");
+        assert_eq!(health.native_active, !health.polling);
 
         // Unsubscribe is a barrier: later changes publish nothing,
         // even after the root is removed.
