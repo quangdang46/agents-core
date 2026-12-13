@@ -274,8 +274,8 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             "orchestration",
             true,
         ),
-        ("browser_new_tab", "Open a browser tab", "browser", true),
-        ("browser_list_tabs", "List browser tabs", "browser", false),
+        // No browser tools: tabs are a UI-consumer surface and
+        // this headless core has no browser to drive.
     ];
     for (id, description, group, requires_permission) in tools {
         catalog.register(ToolDefinition {

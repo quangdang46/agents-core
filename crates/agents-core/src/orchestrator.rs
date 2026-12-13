@@ -4858,7 +4858,23 @@ impl AgentsCore {
         cadence: ScheduleCadence,
         target: ScheduleTarget,
     ) -> Result<Schedule> {
-        let schedule = Schedule::new(prompt, cadence, target)?;
+        self.create_schedule_detailed(prompt, cadence, target, None, None)
+            .await
+    }
+
+    /// Create with the optional display name / run cap persisted
+    /// in the same write (MCP `schedule_create` name/maxRuns).
+    pub async fn create_schedule_detailed(
+        &self,
+        prompt: String,
+        cadence: ScheduleCadence,
+        target: ScheduleTarget,
+        name: Option<String>,
+        max_runs: Option<u32>,
+    ) -> Result<Schedule> {
+        let mut schedule = Schedule::new(prompt, cadence, target)?;
+        schedule.name = name;
+        schedule.max_runs = max_runs;
         write_json_atomic(
             &self.schedules_path().join(format!("{}.json", schedule.id)),
             &schedule,
