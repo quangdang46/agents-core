@@ -185,13 +185,29 @@ fn parse_partial_event(value: &Value) -> Vec<ClaudeStreamEvent> {
 
 /// Argv for a Claude print-mode run (without the prompt, which is appended
 /// last). `resume_session_id` adds `--resume <id>`.
-pub fn print_args(resume_session_id: Option<&str>) -> Vec<String> {
+pub fn print_args(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
+    if let Some(model) = model {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    match mode {
+        Some("plan") => args.extend(["--permission-mode".into(), "plan".into()]),
+        Some("acceptEdits") => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
+        Some("bypassPermissions") => {
+            args.extend(["--permission-mode".into(), "bypassPermissions".into()])
+        }
+        _ => {}
+    }
     if let Some(id) = resume_session_id {
         args.push("--resume".to_string());
         args.push(id.to_string());
@@ -392,16 +408,20 @@ mod tests {
     #[test]
     fn print_args_include_resume() {
         assert_eq!(
-            print_args(None),
+            print_args(None, None, None),
             vec!["--print", "--output-format", "stream-json", "--verbose"]
         );
         assert_eq!(
-            print_args(Some("sess-9")),
+            print_args(Some("sess-9"), Some("xxx"), Some("bypassPermissions")),
             vec![
                 "--print",
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--model",
+                "xxx",
+                "--permission-mode",
+                "bypassPermissions",
                 "--resume",
                 "sess-9"
             ]

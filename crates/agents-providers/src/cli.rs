@@ -101,7 +101,12 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             one_shot_args: Some(vec!["--print"]),
             prompt_via_stdin: true,
             session_dir: Some("~/.claude/projects"),
-            modes: vec![mode("default", "Default"), mode("plan", "Plan")],
+            modes: vec![
+                mode("default", "Default"),
+                mode("plan", "Plan"),
+                mode("acceptEdits", "Accept edits"),
+                mode("bypassPermissions", "Bypass permissions"),
+            ],
             models: vec![model("claude", "claude-opus-4-6", "Claude Opus 4.6")],
             env: HashMap::new(),
         },
@@ -113,7 +118,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             prompt_via_stdin: true,
             session_dir: Some("~/.codex/sessions"),
             modes: vec![
-                mode("default", "Default"),
+                mode("auto", "Auto"),
                 mode("plan", "Plan"),
                 mode("full-access", "Full access"),
             ],
@@ -128,7 +133,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             prompt_via_stdin: false,
             session_dir: None,
             modes: vec![
-                mode("default", "Default"),
+                mode("build", "Build"),
+                mode("plan", "Plan"),
                 mode("full-access", "Full access"),
             ],
             models: vec![],
@@ -263,7 +269,7 @@ impl AgentClient for CliProviderClient {
         Ok(ProviderCatalog {
             models: self.spec.models.clone(),
             modes: self.spec.modes.clone(),
-            default_mode_id: Some("default".into()),
+            default_mode_id: self.spec.modes.first().map(|m| m.id.clone()),
             incomplete: Some(self.spec.models.is_empty()),
         })
     }
@@ -271,6 +277,52 @@ impl AgentClient for CliProviderClient {
     async fn is_available(&self) -> bool {
         self.binary_path.is_some()
     }
+}
+
+/// Extra argv for one-shot providers: the selected model and mode
+/// must reach the CLI, otherwise `--model` is silently ignored and
+/// the provider config default wins (dogfood 2026-12-13). Codex
+/// also needs `--skip-git-repo-check`: workspaces are not always
+/// git repos, and `codex exec` refuses to start outside one.
+pub fn one_shot_extra_args(
+    provider: &str,
+    model: Option<&str>,
+    mode: &str,
+    cwd: &str,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match provider {
+        "codex" => {
+            args.push("--skip-git-repo-check".to_string());
+            if let Some(model) = model {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            match mode {
+                "plan" => args.extend(["--sandbox".into(), "read-only".into()]),
+                "full-access" => args.extend(["--sandbox".into(), "danger-full-access".into()]),
+                "auto" => args.extend(["--sandbox".into(), "workspace-write".into()]),
+                _ => {}
+            }
+        }
+        "opencode" => {
+            // Without --dir, opencode resolves the project root
+            // itself and can write outside the agent cwd in
+            // non-git directories (dogfood 2026-12-13).
+            args.extend(["--dir".into(), cwd.to_string()]);
+            if let Some(model) = model {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            match mode {
+                "plan" => args.extend(["--agent".into(), "plan".into()]),
+                "full-access" => args.push("--auto".to_string()),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    args
 }
 
 /// One CLI session: each turn spawns the provider binary in one-shot mode.
@@ -329,7 +381,11 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let argv = crate::claude::print_args(resume.as_deref());
+        let argv = crate::claude::print_args(
+            resume.as_deref(),
+            self.model.lock().unwrap().as_deref(),
+            Some(&self.mode.lock().unwrap().clone()),
+        );
         let env = launch_env(&self.spec.env);
         let cwd = Path::new(&self.config.cwd);
         let provider = self.spec.id.to_string();
@@ -448,6 +504,12 @@ impl AgentSession for CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        argv.extend(one_shot_extra_args(
+            self.spec.id,
+            self.model.lock().unwrap().as_deref(),
+            &self.mode.lock().unwrap().clone(),
+            &self.config.cwd,
+        ));
         let stdin_prompt = if self.spec.prompt_via_stdin {
             prompt
         } else {
@@ -630,6 +692,25 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[test]
+    fn one_shot_extra_args_carry_model_and_mode() {
+        assert_eq!(
+            one_shot_extra_args("codex", Some("xxx"), "auto", "/tmp"),
+            vec![
+                "--skip-git-repo-check",
+                "--model",
+                "xxx",
+                "--sandbox",
+                "workspace-write"
+            ]
+        );
+        assert_eq!(
+            one_shot_extra_args("opencode", Some("ultra/xxx"), "plan", "/work"),
+            vec!["--dir", "/work", "--model", "ultra/xxx", "--agent", "plan"]
+        );
+        assert!(one_shot_extra_args("claude", Some("xxx"), "default", "/tmp").is_empty());
     }
 
     #[test]
