@@ -58,6 +58,23 @@ pub struct GiteaClient {
     cwd_runner: TeaCwdRunner,
 }
 
+/// Path-injection guard: repo is embedded in API paths, so it
+/// must be plain owner/name.
+fn valid_repo_path(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(o), Some(r), None)
+            if !o.is_empty()
+                && !r.is_empty()
+                && [o, r].iter().all(|p| {
+                    p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && !p.contains("..")
+                })
+    )
+}
+
 impl Default for GiteaClient {
     fn default() -> Self {
         Self::new()
@@ -118,21 +135,7 @@ impl GiteaClient {
         repo: &str,
         sha: &str,
     ) -> crate::Result<Vec<crate::forge::NormalizedCheck>> {
-        // Path-injection guard: repo/sha are embedded in the API
-        // path, so both must be plain owner/name + hex.
-        let mut parts = repo.split('/');
-        let valid_repo = matches!(
-            (parts.next(), parts.next(), parts.next()),
-            (Some(o), Some(r), None)
-                if !o.is_empty()
-                    && !r.is_empty()
-                    && [o, r].iter().all(|p| {
-                        p.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                            && !p.contains("..")
-                    })
-        );
-        if !valid_repo
+        if !valid_repo_path(repo)
             || !(7..=64).contains(&sha.len())
             || !sha.chars().all(|c| c.is_ascii_hexdigit())
         {
@@ -196,6 +199,49 @@ impl GiteaClient {
         Ok(checks)
     }
 
+    /// Actions workflow runs for a head sha via `tea api`
+    /// (`GET /repos/{repo}/actions/runs`, Gitea >= 1.25;
+    /// older instances 404 and facts degrade). Run-level
+    /// detail beyond combined commit status: id, name,
+    /// status/conclusion, link. Mock-proven only; no
+    /// authenticated tea login on this host.
+    pub fn actions_runs(&self, repo: &str, sha: &str) -> crate::Result<Vec<Value>> {
+        if !valid_repo_path(repo)
+            || !(7..=64).contains(&sha.len())
+            || !sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid repo/sha for gitea actions read: {repo}@{sha}"
+            )));
+        }
+        let value = self.run_json(&[
+            "api".into(),
+            format!("/repos/{repo}/actions/runs?limit=50&page=1"),
+        ])?;
+        let runs = value
+            .get("workflow_runs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(runs
+            .into_iter()
+            .filter(|run| run.get("head_sha").and_then(|v| v.as_str()) == Some(sha))
+            .map(|run| {
+                serde_json::json!({
+                    "id": run.get("id"),
+                    "runNumber": run.get("run_number"),
+                    "name": run.get("name").or_else(|| run.get("display_title")),
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
+                    "url": run.get("html_url"),
+                    "headSha": run.get("head_sha"),
+                    "headBranch": run.get("head_branch"),
+                    "createdAt": run.get("created_at"),
+                })
+            })
+            .collect())
+    }
+
     /// Change-request facts as the open `forgeSpecific` envelope
     /// (docs/forge-providers.md), mirroring the GitHub/GitLab
     /// facts shape. The facts-family tag is always `gitea`, even
@@ -222,6 +268,13 @@ impl GiteaClient {
             },
             None => (Vec::new(), "none", Some("head sha unavailable".to_string())),
         };
+        let (action_runs, action_runs_error) = match pr.head.sha.as_deref() {
+            Some(sha) => match self.actions_runs(repo, sha) {
+                Ok(runs) => (runs, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            },
+            None => (Vec::new(), Some("head sha unavailable".to_string())),
+        };
         let checks_json = serde_json::to_value(&checks).unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "forge": "gitea",
@@ -240,6 +293,8 @@ impl GiteaClient {
             "checks": checks_json,
             "checksStatus": checks_status,
             "checksError": checks_error,
+            "actionRuns": action_runs,
+            "actionRunsError": action_runs_error,
         }))
     }
 
@@ -391,7 +446,10 @@ mod tests {
     fn pull_request_facts_envelope_and_merged_normalization() {
         let runner: TeaRunner = Arc::new(move |args: &[String]| {
             let joined = args.join(" ");
-            if joined.starts_with("api ") {
+            if joined.contains("/actions/runs") {
+                assert_eq!(joined, "api /repos/o/r/actions/runs?limit=50&page=1");
+                Ok(r#"{"total_count":2,"workflow_runs":[{"id":9,"run_number":3,"name":"ci","status":"completed","conclusion":"success","html_url":"https://ci/run/9","head_sha":"abc1234","head_branch":"feat","created_at":"2026-12-12T00:00:00Z"},{"id":10,"name":"other","status":"completed","conclusion":"failure","head_sha":"fffffff"}]}"#.to_string())
+            } else if joined.starts_with("api ") {
                 assert_eq!(
                     joined,
                     "api /repos/o/r/commits/abc1234/status?limit=50&page=1"
@@ -424,6 +482,11 @@ mod tests {
         assert_eq!(facts["checks"][1]["traits"][0], "warning");
         assert_eq!(facts["checks"][1]["rawStatus"], "warning");
         assert_eq!(facts["checks"][2]["status"], "pending");
+        // Run-level detail filtered to the head sha.
+        assert_eq!(facts["actionRuns"].as_array().unwrap().len(), 1);
+        assert_eq!(facts["actionRuns"][0]["id"], 9);
+        assert_eq!(facts["actionRuns"][0]["conclusion"], "success");
+        assert_eq!(facts["actionRunsError"], Value::Null);
     }
 
     #[test]
