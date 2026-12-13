@@ -25,6 +25,46 @@ pub const CHECK_TRAIT_MANUAL: &str = "manual";
 pub const CHECK_TRAIT_ACTION_REQUIRED: &str = "action_required";
 pub const CHECK_TRAIT_WARNING: &str = "warning";
 
+/// Injectable forge CLI runner (argv only, never a shell).
+pub type ForgeCliRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+/// Same, in a working directory (checkout).
+pub type ForgeCliCwdRunner =
+    Arc<dyn Fn(&[String], &std::path::Path) -> crate::Result<String> + Send + Sync>;
+
+/// Default runner for a forge CLI: 60s bound, secret env stripped
+/// except `preserve_env` (gh needs its token vars to authenticate;
+/// glab/tea keep auth in their own config, so they preserve none).
+pub fn default_cli_runner(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+) -> ForgeCliRunner {
+    Arc::new(move |args: &[String]| {
+        crate::subprocess::run_cli_text(
+            binary,
+            args,
+            None,
+            std::time::Duration::from_secs(60),
+            preserve_env,
+        )
+    })
+}
+
+/// Default checkout runner: 300s bound in `cwd`.
+pub fn default_cli_cwd_runner(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+) -> ForgeCliCwdRunner {
+    Arc::new(move |args: &[String], cwd: &std::path::Path| {
+        crate::subprocess::run_cli_text(
+            binary,
+            args,
+            Some(cwd.to_path_buf()),
+            std::time::Duration::from_secs(300),
+            preserve_env,
+        )
+    })
+}
+
 /// Normalize a forge id the way TS `parseForgeId` does: trim, lowercase,
 /// then require `^[a-z0-9][a-z0-9._-]*$`. Returns `None` for invalid ids.
 pub fn parse_forge_id(forge: &str) -> Option<String> {

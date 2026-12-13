@@ -20,19 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Runs one `gh` invocation, returning stdout. Injectable for tests.
-pub type GhRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
-
-fn default_runner() -> GhRunner {
-    Arc::new(|args: &[String]| {
-        crate::subprocess::run_cli_text(
-            "gh",
-            args,
-            None,
-            std::time::Duration::from_secs(60),
-            &["GH_TOKEN", "GITHUB_TOKEN"],
-        )
-    })
-}
+pub type GhRunner = crate::forge::ForgeCliRunner;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,19 +267,7 @@ pub fn build_poll_query(targets: &[PollTarget]) -> crate::Result<(String, Vec<Po
 }
 
 /// Runs one `gh` invocation in a working directory (checkout).
-pub type GhCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
-
-fn default_cwd_runner() -> GhCwdRunner {
-    Arc::new(|args: &[String], cwd: &Path| {
-        crate::subprocess::run_cli_text(
-            "gh",
-            args,
-            Some(cwd.to_path_buf()),
-            std::time::Duration::from_secs(300),
-            &["GH_TOKEN", "GITHUB_TOKEN"],
-        )
-    })
-}
+pub type GhCwdRunner = crate::forge::ForgeCliCwdRunner;
 
 /// Pin a `gh` argv to `host`: host-qualify every `--repo`
 /// value and the `repo view` positional (`HOST/owner/repo` is
@@ -345,8 +321,8 @@ impl Default for GitHubClient {
 impl GitHubClient {
     pub fn new() -> Self {
         GitHubClient {
-            runner: default_runner(),
-            cwd_runner: default_cwd_runner(),
+            runner: crate::forge::default_cli_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
+            cwd_runner: crate::forge::default_cli_cwd_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
         }
     }
 

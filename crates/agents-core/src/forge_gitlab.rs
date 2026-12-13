@@ -12,28 +12,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Runs one `glab` invocation, returning stdout. Injectable for tests.
-pub type GlabRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+pub type GlabRunner = crate::forge::ForgeCliRunner;
 
 /// Runs one `glab` invocation in a working directory (checkout).
-pub type GlabCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
-
-fn default_cwd_runner() -> GlabCwdRunner {
-    Arc::new(|args: &[String], cwd: &Path| {
-        crate::subprocess::run_cli_text(
-            "glab",
-            args,
-            Some(cwd.to_path_buf()),
-            std::time::Duration::from_secs(300),
-            &[],
-        )
-    })
-}
-
-fn default_runner() -> GlabRunner {
-    Arc::new(|args: &[String]| {
-        crate::subprocess::run_cli_text("glab", args, None, std::time::Duration::from_secs(60), &[])
-    })
-}
+pub type GlabCwdRunner = crate::forge::ForgeCliCwdRunner;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GitLabMergeRequest {
@@ -103,8 +85,8 @@ impl Default for GitLabClient {
 impl GitLabClient {
     pub fn new() -> Self {
         GitLabClient {
-            runner: default_runner(),
-            cwd_runner: default_cwd_runner(),
+            runner: crate::forge::default_cli_runner("glab", &[]),
+            cwd_runner: crate::forge::default_cli_cwd_runner("glab", &[]),
         }
     }
 
