@@ -316,6 +316,62 @@ impl AgentsHandle {
     }
 }
 
+/// One workspace's archive lane state. `seq` stamps arrival
+/// order before the first await; an undo whose seq is newer
+/// than the running/queued archive's seq requests its abort.
+struct WorkspaceLane {
+    lock: Mutex<()>,
+    state: std::sync::Mutex<WorkspaceLaneState>,
+}
+
+#[derive(Default)]
+struct WorkspaceLaneState {
+    next_seq: u64,
+    /// Seq of the archive currently holding or queued for the
+    /// lane, if any.
+    archive_seq: Option<u64>,
+    /// Archive seq an undo asked to abort.
+    cancel_archive_seq: Option<u64>,
+}
+
+impl WorkspaceLane {
+    fn arrive(&self) -> u64 {
+        let mut state = self.state.lock().expect("workspace lane lock");
+        state.next_seq += 1;
+        state.next_seq
+    }
+    fn archive_arrived(&self, seq: u64) {
+        let mut state = self.state.lock().expect("workspace lane lock");
+        if state.archive_seq.is_none() {
+            state.archive_seq = Some(seq);
+        }
+    }
+    fn undo_arrived(&self, seq: u64) {
+        let mut state = self.state.lock().expect("workspace lane lock");
+        if let Some(archive_seq) = state.archive_seq {
+            if seq > archive_seq {
+                state.cancel_archive_seq = Some(archive_seq);
+            }
+        }
+    }
+    fn cancel_requested(&self, archive_seq: u64) -> bool {
+        self.state
+            .lock()
+            .expect("workspace lane lock")
+            .cancel_archive_seq
+            == Some(archive_seq)
+    }
+    fn archive_finished(&self, archive_seq: u64) {
+        let mut state = self.state.lock().expect("workspace lane lock");
+        if state.archive_seq == Some(archive_seq) {
+            state.archive_seq = None;
+        }
+        if state.cancel_archive_seq == Some(archive_seq) {
+            state.cancel_archive_seq = None;
+        }
+    }
+}
+
 struct Inner {
     config: CoreConfig,
     registry: RwLock<AgentRegistry>,
@@ -343,6 +399,11 @@ struct Inner {
     /// in flight. Entries are kept for the process lifetime (one
     /// small lock per agent id ever dispatched).
     op_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-workspace archive lane (docs/agent-lifecycle.md):
+    /// archive and undo/restore for one workspace serialize in
+    /// arrival order across every connection; an undo arriving
+    /// while an archive runs aborts it at its next checkpoint.
+    workspace_lanes: Mutex<HashMap<String, Arc<WorkspaceLane>>>,
     pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
     workspaces: Mutex<WorkspaceRegistry>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
@@ -375,6 +436,7 @@ impl AgentsCore {
                 receipt_claims: Mutex::new(HashSet::new()),
                 creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
+                workspace_lanes: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
                 observations: Mutex::new(HashMap::new()),
@@ -436,6 +498,21 @@ impl AgentsCore {
             .await
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn workspace_lane(&self, id: &str) -> Arc<WorkspaceLane> {
+        self.inner
+            .workspace_lanes
+            .lock()
+            .await
+            .entry(id.to_string())
+            .or_insert_with(|| {
+                Arc::new(WorkspaceLane {
+                    lock: Mutex::new(()),
+                    state: std::sync::Mutex::new(WorkspaceLaneState::default()),
+                })
+            })
             .clone()
     }
 
@@ -4170,6 +4247,21 @@ impl AgentsCore {
     /// A dirty owned worktree refuses the whole archive (no
     /// data loss); ordinary directories stay intact.
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        let lane = self.workspace_lane(workspace_id).await;
+        let seq = lane.arrive();
+        lane.archive_arrived(seq);
+        let _guard = lane.lock.lock().await;
+        let result = self.archive_workspace_inner(workspace_id, &lane, seq).await;
+        lane.archive_finished(seq);
+        result
+    }
+
+    async fn archive_workspace_inner(
+        &self,
+        workspace_id: &str,
+        lane: &WorkspaceLane,
+        seq: u64,
+    ) -> Result<Workspace> {
         let workspace = self
             .list_workspaces(true)
             .await
@@ -4223,6 +4315,10 @@ impl AgentsCore {
                 .collect()
         };
         for agent_id in &agent_ids {
+            if lane.cancel_requested(seq) {
+                self.unarchive_stamped_agents(workspace_id).await?;
+                return Err(AgentsError::WorkspaceArchiveCanceled);
+            }
             self.archive_agent(agent_id).await?;
             let mut registry = self.inner.registry.write().await;
             if let Some(record) = registry.get_mut(agent_id) {
@@ -4241,12 +4337,22 @@ impl AgentsCore {
         if let Some(observation) = observation {
             observation.unsubscribe().await;
         }
+        if lane.cancel_requested(seq) {
+            self.unarchive_stamped_agents(workspace_id).await?;
+            return Err(AgentsError::WorkspaceArchiveCanceled);
+        }
         let archived = self
             .inner
             .workspaces
             .lock()
             .await
             .archive_workspace(workspace_id)?;
+        if lane.cancel_requested(seq) {
+            // Point of no return not yet passed for the worktree;
+            // roll the whole archive back.
+            let _ = self.restore_workspace_inner(workspace_id).await;
+            return Err(AgentsError::WorkspaceArchiveCanceled);
+        }
         if let Some(root) = remove_root {
             let main_root = workspace
                 .main_repo_root
@@ -4321,6 +4427,14 @@ impl AgentsCore {
     /// provider's native unarchive hook. Idempotent on an
     /// already-active workspace.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        let lane = self.workspace_lane(workspace_id).await;
+        let seq = lane.arrive();
+        lane.undo_arrived(seq);
+        let _guard = lane.lock.lock().await;
+        self.restore_workspace_inner(workspace_id).await
+    }
+
+    async fn restore_workspace_inner(&self, workspace_id: &str) -> Result<Workspace> {
         let workspace = self
             .list_workspaces(true)
             .await
@@ -4410,6 +4524,40 @@ impl AgentsCore {
             self.observe_workspace(&restored).await;
         }
         Ok(restored)
+    }
+
+    /// Unarchive only the agents this workspace's archive stamped
+    /// (rollback for an aborted archive; restore uses the same
+    /// stamp set after recreating the worktree).
+    async fn unarchive_stamped_agents(&self, workspace_id: &str) -> Result<()> {
+        let agent_ids: Vec<String> = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .list(true, true)
+                .into_iter()
+                .filter(|r| {
+                    r.labels
+                        .get("paseo.archived-by-workspace")
+                        .map(|v| v.as_str())
+                        == Some(workspace_id)
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        for agent_id in &agent_ids {
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(agent_id) {
+                record.archived_at = None;
+                record.labels.remove("paseo.archived-by-workspace");
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
+            }
+            self.inner.bus.publish(CoreEvent::AgentState {
+                agent_id: agent_id.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Read-only git snapshot for one workspace record. The git

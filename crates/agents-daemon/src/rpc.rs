@@ -3185,7 +3185,14 @@ async fn dispatch_admitted(
             };
             match result {
                 Ok(payload) => send(out, rpc_response(rpc_name, request_id, payload)),
-                Err(e) => err(out, request_id, "workspace_recovery_failed", &e.to_string()),
+                Err(e) => {
+                    let code = if matches!(e, agents_core::AgentsError::WorkspaceArchiveCanceled) {
+                        "canceled"
+                    } else {
+                        "workspace_recovery_failed"
+                    };
+                    err(out, request_id, code, &e.to_string())
+                }
             }
         }
         "workspace.create.request" => {
