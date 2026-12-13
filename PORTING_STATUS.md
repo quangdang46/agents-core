@@ -18,8 +18,15 @@ this file keeps only facts that are still load-bearing.
   Bugs found and fixed in the loop: provider model/mode argv +
   stderr surfacing (#183), daemon wrapper orphaning + SIGPIPE
   panic (#184), schedules never firing (#185), Codex thread
-  resume (#186). OpenCode session resume and the interactive
-  provider clients (AppServer/serve/Pi/Muse) remain unproven.
+  resume (#186). Loop 2 (same day): OpenCode session resume
+  proven real (`--format json` sessionID capture +
+  `--session <id>`, codeword recall across turns); schedule
+  pause/resume/update/delete across core/daemon RPC/CLI/MCP;
+  `agent.permission.respond` RPC + MCP `respond_to_permission`
+  tool; `paseoTools`/`daemon.tools` enforced on the MCP
+  catalog (`agents-mcp --provider <id>`). Interactive provider
+  clients (AppServer/serve/Pi/Muse) remain unproven as
+  registry defaults.
 
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
