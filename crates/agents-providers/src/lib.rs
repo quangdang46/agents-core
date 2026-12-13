@@ -35,7 +35,7 @@ pub use claude::{ClaudeLineMapper, ClaudeStreamEvent};
 pub use cli::{CliProviderClient, CliSession, ProviderSpec};
 pub use codex::CodexClient;
 pub use jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
-pub use mock::{MockClient, MockSession};
+pub use mock::{MockClient, MockRecorder, MockSession};
 pub use msp::MspClient;
 pub use opencode::OpenCodeClient;
 pub use pi::PiClient;

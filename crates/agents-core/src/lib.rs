@@ -76,7 +76,8 @@ pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use orchestrator::{
-    AgentSnapshot, AgentsCore, AgentsHandle, ProviderRegistry, TimelineHeadInfo,
+    AgentSnapshot, AgentsCore, AgentsHandle, ProviderRegistry, ProviderSwitchReceipt,
+    TimelineHeadInfo,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
@@ -92,6 +93,7 @@ pub use schedule::{
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
+pub use tasks::{ProviderSwitch, ProviderSwitchBehavior, ProviderSwitchSettings};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};

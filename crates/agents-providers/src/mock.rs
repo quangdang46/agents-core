@@ -18,9 +18,51 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// The mock provider client (`provider = "mock"`).
+/// What a mock client/session family observed, shared across the
+/// sessions one client creates so tests can assert which provider
+/// received which prompt, with what config, and which sessions
+/// were closed (provider-switch tests register two parameterized
+/// mocks and read both recorders).
+#[derive(Debug, Default)]
+pub struct MockRecorder {
+    /// Session configs passed to `create_session`, in order.
+    pub created_configs: Mutex<Vec<AgentSessionConfig>>,
+    /// Session ids created, in order.
+    pub created_sessions: Mutex<Vec<String>>,
+    /// Prompts passed to `run`, in order.
+    pub prompts: Mutex<Vec<String>>,
+    /// Session ids passed to `close`, in order.
+    pub closed_sessions: Mutex<Vec<String>>,
+    /// `(session_id, mode_id)` from `set_mode`, in order.
+    pub modes_set: Mutex<Vec<(String, String)>>,
+    /// `(session_id, model_id)` from `set_model`, in order.
+    pub models_set: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl MockRecorder {
+    pub fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+
+    pub fn created_configs(&self) -> Vec<AgentSessionConfig> {
+        self.created_configs.lock().unwrap().clone()
+    }
+
+    pub fn closed_sessions(&self) -> Vec<String> {
+        self.closed_sessions.lock().unwrap().clone()
+    }
+}
+
+/// The mock provider client (`provider = "mock"` by default;
+/// [`MockClient::with_provider`] registers it under another id so a
+/// test can run two distinguishable mock providers side by side).
 pub struct MockClient {
+    provider: String,
     capabilities: AgentCapabilityFlags,
+    available: bool,
+    fail_create: bool,
+    run_delay: std::time::Duration,
+    recorder: Arc<MockRecorder>,
 }
 
 impl Default for MockClient {
@@ -31,20 +73,53 @@ impl Default for MockClient {
 
 impl MockClient {
     pub fn new() -> Self {
+        MockClient::with_provider(agents_core::provider::PROVIDER_MOCK)
+    }
+
+    pub fn with_provider(provider: impl Into<String>) -> Self {
         MockClient {
+            provider: provider.into(),
             capabilities: AgentCapabilityFlags {
                 supports_dynamic_modes: true,
                 supports_rewind_conversation: Some(true),
                 ..Default::default()
             },
+            available: true,
+            fail_create: false,
+            run_delay: std::time::Duration::ZERO,
+            recorder: Arc::new(MockRecorder::default()),
         }
+    }
+
+    /// Report unavailable from `is_available` (switch preflight
+    /// must refuse before touching the current provider).
+    pub fn unavailable(mut self) -> Self {
+        self.available = false;
+        self
+    }
+
+    /// Fail `create_session` (switch create-failure path).
+    pub fn failing_create(mut self) -> Self {
+        self.fail_create = true;
+        self
+    }
+
+    /// Delay each `run` before replying, so tests can admit
+    /// queued messages / switches mid-turn deterministically.
+    pub fn with_run_delay(mut self, delay: std::time::Duration) -> Self {
+        self.run_delay = delay;
+        self
+    }
+
+    pub fn recorder(&self) -> Arc<MockRecorder> {
+        self.recorder.clone()
     }
 }
 
 #[async_trait]
 impl AgentClient for MockClient {
     fn provider(&self) -> &str {
-        agents_core::provider::PROVIDER_MOCK
+        &self.provider
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -52,7 +127,27 @@ impl AgentClient for MockClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        Ok(Arc::new(MockSession::new(config)))
+        self.recorder
+            .created_configs
+            .lock()
+            .unwrap()
+            .push(config.clone());
+        if self.fail_create {
+            return Err(AgentsError::provider(
+                self.provider.clone(),
+                "mock create_session failure",
+            ));
+        }
+        let mut session = MockSession::with_recorder(config, self.recorder.clone());
+        session.run_delay = self.run_delay;
+        if let Some(id) = &session.id {
+            self.recorder
+                .created_sessions
+                .lock()
+                .unwrap()
+                .push(id.clone());
+        }
+        Ok(Arc::new(session))
     }
 
     async fn resume_session(
@@ -68,13 +163,17 @@ impl AgentClient for MockClient {
             .and_then(|v| v.as_str())
             .unwrap_or(&overrides.cwd)
             .to_string();
-        Ok(Arc::new(MockSession::resumed(config, handle)))
+        Ok(Arc::new(MockSession::resumed(
+            config,
+            handle,
+            self.recorder.clone(),
+        )))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
         Ok(ProviderCatalog {
             models: vec![AgentModelDefinition {
-                provider: "mock".into(),
+                provider: self.provider.clone(),
                 id: "mock-1".into(),
                 aliases: None,
                 is_selectable: Some(true),
@@ -110,7 +209,7 @@ impl AgentClient for MockClient {
     }
 
     async fn is_available(&self) -> bool {
-        true
+        self.available
     }
 }
 
@@ -134,10 +233,16 @@ pub struct MockSession {
     cwd: String,
     capabilities: AgentCapabilityFlags,
     state: MockState,
+    recorder: Arc<MockRecorder>,
+    run_delay: std::time::Duration,
 }
 
 impl MockSession {
     pub fn new(config: &AgentSessionConfig) -> Self {
+        MockSession::with_recorder(config, Arc::new(MockRecorder::default()))
+    }
+
+    fn with_recorder(config: &AgentSessionConfig, recorder: Arc<MockRecorder>) -> Self {
         MockSession {
             provider: config.provider.clone(),
             id: Some(format!("mock-session-{}", uuid::Uuid::new_v4())),
@@ -160,11 +265,17 @@ impl MockSession {
                 pending_permissions: Mutex::new(Vec::new()),
                 scripted: Mutex::new(Vec::new()),
             },
+            recorder,
+            run_delay: std::time::Duration::ZERO,
         }
     }
 
-    fn resumed(config: AgentSessionConfig, handle: &PersistenceHandle) -> Self {
-        let mut session = MockSession::new(&config);
+    fn resumed(
+        config: AgentSessionConfig,
+        handle: &PersistenceHandle,
+        recorder: Arc<MockRecorder>,
+    ) -> Self {
+        let mut session = MockSession::with_recorder(&config, recorder);
         session.id = Some(handle.session_id.clone());
         session
     }
@@ -203,9 +314,20 @@ impl AgentSession for MockSession {
         events: &UnboundedSender<AgentStreamEvent>,
     ) -> Result<AgentRunResult> {
         if self.state.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("mock", "session is closed"));
+            return Err(AgentsError::provider(
+                self.provider.clone(),
+                "session is closed",
+            ));
         }
+        self.recorder
+            .prompts
+            .lock()
+            .unwrap()
+            .push(prompt.to_string());
         self.state.cancelled.store(false, Ordering::SeqCst);
+        if !self.run_delay.is_zero() {
+            tokio::time::sleep(self.run_delay).await;
+        }
         let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = format!("mock-turn-{turn_no}");
         let session_id = self.id.clone().unwrap_or_default();
@@ -301,6 +423,13 @@ impl AgentSession for MockSession {
 
     async fn close(&self) -> Result<()> {
         self.state.closed.store(true, Ordering::SeqCst);
+        if let Some(id) = &self.id {
+            self.recorder
+                .closed_sessions
+                .lock()
+                .unwrap()
+                .push(id.clone());
+        }
         Ok(())
     }
 
@@ -329,11 +458,20 @@ impl AgentSession for MockSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         *self.state.mode.lock().unwrap() = mode_id.to_string();
+        self.recorder
+            .modes_set
+            .lock()
+            .unwrap()
+            .push((self.id.clone().unwrap_or_default(), mode_id.to_string()));
         Ok(())
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
         *self.state.model.lock().unwrap() = model_id.map(str::to_string);
+        self.recorder.models_set.lock().unwrap().push((
+            self.id.clone().unwrap_or_default(),
+            model_id.map(str::to_string),
+        ));
         Ok(())
     }
 

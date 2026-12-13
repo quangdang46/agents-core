@@ -77,6 +77,39 @@ pub enum TimelineKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics: Option<Vec<crate::agent::AgentMetric>>,
     },
+    /// Provider switch marker: divides the timeline into provider
+    /// segments (the kernel projection resets its segment here, and
+    /// activity curation renders it as `[Switched provider: a -> b]`).
+    /// Field names are camelCase, matching the kernel/TS item shape
+    /// the handoff builder and curator read (`fromProvider`, …);
+    /// `previousProvider`/`nextProvider` are accepted as read aliases
+    /// for rows written in that shape.
+    ProviderSwitch {
+        #[serde(rename = "fromProvider", alias = "previousProvider")]
+        from_provider: String,
+        #[serde(rename = "toProvider", alias = "nextProvider")]
+        to_provider: String,
+        #[serde(default, rename = "fromModel", skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
+        #[serde(default, rename = "toModel", skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
+        #[serde(
+            default,
+            rename = "fromSessionId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        from_session_id: Option<String>,
+        #[serde(
+            default,
+            rename = "toSessionId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_session_id: Option<String>,
+        /// Handoff context summary (`includedItems`, `truncated`,
+        /// `charCount`, `budgetChars`, …) from the handoff builder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Value>,
+    },
 }
 
 impl TimelineItem {
@@ -506,6 +539,94 @@ mod tests {
         assert_eq!(page.len(), 2);
         assert_eq!(page[0].seq, 3);
         assert_eq!(page[1].seq, 4);
+    }
+
+    fn provider_switch() -> TimelineItem {
+        TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: "mock-a".into(),
+                to_provider: "mock-b".into(),
+                from_model: Some("a-1".into()),
+                to_model: Some("b-1".into()),
+                from_session_id: Some("sess-a".into()),
+                to_session_id: Some("sess-b".into()),
+                context: Some(serde_json::json!({
+                    "includedItems": 2,
+                    "truncated": false,
+                    "charCount": 42,
+                    "budgetChars": 100000,
+                })),
+            },
+        )
+    }
+
+    #[test]
+    fn provider_switch_serde_is_camel_case() {
+        let value = serde_json::to_value(provider_switch()).unwrap();
+        assert_eq!(value["type"], "provider_switch");
+        assert_eq!(value["fromProvider"], "mock-a");
+        assert_eq!(value["toProvider"], "mock-b");
+        assert_eq!(value["fromModel"], "a-1");
+        assert_eq!(value["toModel"], "b-1");
+        assert_eq!(value["fromSessionId"], "sess-a");
+        assert_eq!(value["toSessionId"], "sess-b");
+        assert_eq!(value["context"]["includedItems"], 2);
+        assert!(value.get("from_provider").is_none());
+        let back: TimelineItem = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            back.kind,
+            TimelineKind::ProviderSwitch { ref to_provider, .. } if to_provider == "mock-b"
+        ));
+        // Minimal marker (optional fields absent) and the
+        // previous/next alias shape both read.
+        let minimal: TimelineItem = serde_json::from_value(serde_json::json!({
+            "seq": 3,
+            "timestamp": "2026-12-13T00:00:00Z",
+            "type": "provider_switch",
+            "previousProvider": "claude",
+            "nextProvider": "codex",
+        }))
+        .unwrap();
+        assert!(matches!(
+            minimal.kind,
+            TimelineKind::ProviderSwitch {
+                ref from_provider,
+                ref to_provider,
+                from_model: None,
+                context: None,
+                ..
+            } if from_provider == "claude" && to_provider == "codex"
+        ));
+    }
+
+    #[test]
+    fn provider_switch_projection_and_jsonl_round_trip() {
+        // The marker divides the projection: an assistant chunk after
+        // it does not fold into the pre-switch row, even with the
+        // same message id and turn.
+        let mut p = TimelineProjection::new();
+        p.append(assistant("m1", "before", "t1"));
+        p.append(provider_switch());
+        p.append(assistant("m1", "after", "t1"));
+        assert_eq!(p.rows().len(), 3);
+        assert_eq!(p.rows()[0].assistant_text(), Some("before"));
+        assert_eq!(p.rows()[2].assistant_text(), Some("after"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        let mut marker = provider_switch();
+        marker.seq = 2;
+        store.append("a1", &marker).unwrap();
+        let loaded = store.load("a1").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(
+            &loaded[0].kind,
+            TimelineKind::ProviderSwitch { from_provider, to_provider, context, .. }
+                if from_provider == "mock-a"
+                    && to_provider == "mock-b"
+                    && context.as_ref().unwrap()["charCount"] == 42
+        ));
     }
 
     #[test]

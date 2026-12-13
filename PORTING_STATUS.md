@@ -85,11 +85,24 @@ this file keeps only facts that are still load-bearing.
   `create_agent` MCP tool, creating a child agent stamped
   with the caller as parent.
 
+- Provider-switch core executor landed: queue divider dispatch
+  (switch batch alone, never text-joined into the current
+  provider), direct insertion behind current-provider items,
+  promote with target preflight before interrupt, same-provider
+  settings as a plain prompt, cross-provider handoff prepend +
+  `provider_switch` timeline marker (store
+  `commit_provider_switch`) + record/session swap with the old
+  session closed, pre-swap failures held in queue with the old
+  provider untouched, per-agent operation lock against
+  run/archive. Core admission API only
+  (`queue_provider_switch`/`promote_provider_switch`); the
+  `agent.provider.switch.request` daemon RPC is still pending,
+  so no client can stage a switch yet.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **725 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 after dogfood loop 4: Pi registered, MCP caller
-  identity). Kernel
+- Tests: **744 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 on the provider-switch core branch stacked on
+  `opencode-acp` + timeline freshness). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -135,8 +148,8 @@ this file keeps only facts that are still load-bearing.
   authenticated CLI (turn/steer/interrupt/resume). Codex
   AppServer + OpenCode serve proven and registered (loop 3).
   Pi proven and registered (loop 4). Pending: Muse live
-  streaming, provider-switch executor, provider-side rewind
-  beyond Pi fork, idempotency receipts. Timeline freshness
+  streaming, provider-switch daemon RPC (core executor landed),
+  provider-side rewind beyond Pi fork, idempotency receipts. Timeline freshness
   landed: `features.timelineFreshnessCheck` +
   `agent.timeline.set_subscription` (additive attach, exact
   `current` only with a loaded live session at the SQLite head)

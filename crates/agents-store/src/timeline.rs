@@ -8,8 +8,8 @@
 
 use crate::error::StoreError;
 use crate::timeline_backend::{
-    AppendResult, RetireResult, TimelineChild, TimelineEntry, TimelineHead, TimelineScope,
-    TimelineSeed,
+    AppendResult, CommitProviderSwitchResult, RetireResult, TimelineChild, TimelineEntry,
+    TimelineHead, TimelineScope, TimelineSeed,
 };
 use crate::SqliteStore;
 use serde_json::Value;
@@ -30,6 +30,17 @@ pub trait TimelineStore {
     /// Append entries, assigning sequences from the scope's `next_seq`.
     fn append(&self, agent_id: &str, entries: &[TimelineEntry])
         -> Result<AppendResult, StoreError>;
+
+    /// Commit a provider switch: append the `provider_switch` marker
+    /// entry and replace the scope's staged switch intent with
+    /// `next_intent` (`None` clears it) in one transaction, so the
+    /// marker and the intent can never disagree after a crash.
+    fn commit_provider_switch(
+        &self,
+        agent_id: &str,
+        marker_entry: &TimelineEntry,
+        next_intent: Option<Value>,
+    ) -> Result<CommitProviderSwitchResult, StoreError>;
 
     /// The scope head (`epoch`, last `seq`, active `size`, …), if the
     /// timeline exists.
@@ -84,6 +95,19 @@ impl TimelineStore for SqliteStore {
         Ok(self
             .timeline_backend()
             .append(&TimelineScope::root(agent_id), entries)?)
+    }
+
+    fn commit_provider_switch(
+        &self,
+        agent_id: &str,
+        marker_entry: &TimelineEntry,
+        next_intent: Option<Value>,
+    ) -> Result<CommitProviderSwitchResult, StoreError> {
+        Ok(self.timeline_backend().commit_provider_switch(
+            &TimelineScope::root(agent_id),
+            marker_entry,
+            next_intent,
+        )?)
     }
 
     fn head(&self, agent_id: &str) -> Result<Option<TimelineHead>, StoreError> {
@@ -221,6 +245,38 @@ mod tests {
         assert_eq!(rows[0]["item"]["text"], "one");
         let head = store.head("a1").unwrap().unwrap();
         assert_eq!(head.retirement_count, 1);
+    }
+
+    #[test]
+    fn commit_provider_switch_appends_marker_and_clears_intent() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_timeline("a1", TimelineSeed::default())
+            .unwrap();
+        store.append("a1", &[user("hi", "m1")]).unwrap();
+        let marker = TimelineEntry::with_turn(
+            json!({
+                "type": "provider_switch",
+                "fromProvider": "mock-a",
+                "toProvider": "mock-b",
+                "fromModel": "a-1",
+                "toModel": "b-1",
+                "context": {"includedItems": 1, "truncated": false, "charCount": 10, "budgetChars": 100000},
+            }),
+            "t2",
+            "2026-12-13T00:00:00.000Z",
+        );
+        let committed = store.commit_provider_switch("a1", &marker, None).unwrap();
+        assert_eq!(committed.head.seq, 2);
+        assert_eq!(committed.head.provider_switch, None);
+        // The marker opens the new provider segment.
+        assert_eq!(committed.head.active_segment_start_seq, 2);
+        let rows = store.read_rows("a1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["item"]["type"], "provider_switch");
+        assert_eq!(rows[1]["item"]["fromProvider"], "mock-a");
+        assert_eq!(rows[1]["item"]["toProvider"], "mock-b");
+        assert_eq!(rows[1]["item"]["context"]["includedItems"], 1);
     }
 
     #[test]

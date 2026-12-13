@@ -467,3 +467,486 @@ async fn restart_recovery_resends_resume_prompt() {
     assert!(resumed, "resume prompt was not resent after restart");
     core.stop().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Provider switch (core executor; daemon RPC pending)
+// ---------------------------------------------------------------------------
+
+use agents_core::{ProviderSwitchBehavior, ProviderSwitchSettings};
+use agents_providers::mock::MockRecorder;
+use std::time::Duration;
+
+async fn switch_core(
+    a: MockClient,
+    b: MockClient,
+) -> (
+    AgentsCore,
+    tempfile::TempDir,
+    Arc<MockRecorder>,
+    Arc<MockRecorder>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
+    let a_recorder = a.recorder();
+    let b_recorder = b.recorder();
+    core.register_provider(Arc::new(a)).await;
+    core.register_provider(Arc::new(b)).await;
+    core.start().await.unwrap();
+    (core, dir, a_recorder, b_recorder)
+}
+
+async fn create_mock_a(core: &AgentsCore) -> agents_core::AgentRecord {
+    core.agents()
+        .create(AgentSessionConfig {
+            provider: "mock-a".into(),
+            cwd: "/tmp/work".into(),
+            model: Some("a-1".into()),
+            mode_id: Some("plan".into()),
+            thinking_option_id: Some("low".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+async fn wait_for_prompt(recorder: &MockRecorder, prompt: &str) {
+    for _ in 0..200 {
+        if recorder.prompts().iter().any(|p| p == prompt) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "prompt {prompt:?} never reached provider; got {:?}",
+        recorder.prompts()
+    );
+}
+
+#[tokio::test]
+async fn provider_switch_divider_handoff_marker_and_record_flip() {
+    let (core, _dir, a, b) = switch_core(
+        MockClient::with_provider("mock-a").with_run_delay(Duration::from_millis(400)),
+        MockClient::with_provider("mock-b"),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+
+    // Mid-turn: ahead item, staged switch, after item.
+    let run_core = core.clone();
+    let run_id = agent.id.clone();
+    let run = tokio::spawn(async move { run_core.run_agent(&run_id, "initial task").await });
+    wait_for_prompt(&a, "initial task").await;
+    core.send_message(
+        &agent.id,
+        "ahead for A",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+    let receipt = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings {
+                model: Some("b-1".into()),
+                ..Default::default()
+            },
+            "switch prompt",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap();
+    assert!(receipt.queued, "mid-turn switch stays queued");
+    core.send_message(
+        &agent.id,
+        "after for B",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+    run.await.unwrap().unwrap();
+
+    // Ahead went to A alone; switch + after went to B, never joined
+    // into an A turn.
+    assert_eq!(a.prompts(), vec!["initial task", "ahead for A"]);
+    let b_prompts = b.prompts();
+    assert_eq!(b_prompts.len(), 2, "{b_prompts:?}");
+    assert!(
+        b_prompts[0].contains("<chat-history-summary>"),
+        "{}",
+        b_prompts[0]
+    );
+    assert!(
+        b_prompts[0].contains("[User] initial task"),
+        "{}",
+        b_prompts[0]
+    );
+    assert!(
+        b_prompts[0].contains("[User] ahead for A"),
+        "{}",
+        b_prompts[0]
+    );
+    assert!(b_prompts[0].contains("switch prompt"), "{}", b_prompts[0]);
+    assert!(!b_prompts[0].contains("after for B"), "{}", b_prompts[0]);
+    assert_eq!(b_prompts[1], "after for B");
+
+    // Target session config: model override applied, A's mode and
+    // thinking dropped (not supplied on the switch).
+    let b_configs = b.created_configs();
+    assert_eq!(b_configs.len(), 1);
+    assert_eq!(b_configs[0].provider, "mock-b");
+    assert_eq!(b_configs[0].model.as_deref(), Some("b-1"));
+    assert_eq!(b_configs[0].mode_id, None);
+    assert_eq!(b_configs[0].thinking_option_id, None);
+
+    // Record flipped, persistence now the B handle, old session closed.
+    let snapshot = core.snapshot(&agent.id).unwrap();
+    assert_eq!(snapshot.record.provider, "mock-b");
+    assert_eq!(
+        snapshot.record.config.as_ref().unwrap().model.as_deref(),
+        Some("b-1")
+    );
+    assert_eq!(snapshot.record.last_mode_id, None);
+    let persistence = snapshot.record.persistence.clone().unwrap();
+    assert_eq!(persistence.provider, "mock-b");
+    assert_eq!(a.closed_sessions().len(), 1);
+    assert!(core.queued_messages(&agent.id).await.is_empty());
+
+    // Marker divides the timeline; the switch user row keeps the
+    // plain prompt (no nested handoff).
+    let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+    let marker_pos = rows
+        .iter()
+        .position(|r| matches!(r.kind, agents_core::TimelineKind::ProviderSwitch { .. }))
+        .expect("provider_switch marker row");
+    match &rows[marker_pos].kind {
+        agents_core::TimelineKind::ProviderSwitch {
+            from_provider,
+            to_provider,
+            from_model,
+            to_model,
+            from_session_id,
+            to_session_id,
+            context,
+        } => {
+            assert_eq!(from_provider, "mock-a");
+            assert_eq!(to_provider, "mock-b");
+            assert_eq!(from_model.as_deref(), Some("a-1"));
+            assert_eq!(to_model.as_deref(), Some("b-1"));
+            assert_eq!(
+                from_session_id.as_deref(),
+                Some(a.closed_sessions()[0].as_str())
+            );
+            assert_eq!(
+                to_session_id.as_deref(),
+                Some(persistence.session_id.as_str())
+            );
+            assert!(context.as_ref().unwrap()["includedItems"].as_u64().unwrap() >= 2);
+        }
+        _ => unreachable!(),
+    }
+    assert!(matches!(
+        &rows[marker_pos + 1].kind,
+        agents_core::TimelineKind::UserMessage { text, .. } if text == "switch prompt"
+    ));
+}
+
+#[tokio::test]
+async fn provider_switch_same_provider_applies_settings_plain_prompt() {
+    let (core, _dir, a, _b) = switch_core(
+        MockClient::with_provider("mock-a"),
+        MockClient::with_provider("mock-b"),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    core.run_agent(&agent.id, "first").await.unwrap();
+
+    let receipt = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-a",
+            ProviderSwitchSettings {
+                model: Some("a-2".into()),
+                mode_id: Some("default".into()),
+                thinking_option_id: Some("high".into()),
+            },
+            "same prompt",
+            ProviderSwitchBehavior::Direct,
+        )
+        .await
+        .unwrap();
+    assert!(!receipt.queued);
+    assert!(receipt.result.unwrap().final_text.contains("same prompt"));
+    // Plain prompt, no handoff, no marker, session kept.
+    assert_eq!(a.prompts(), vec!["first", "same prompt"]);
+    assert_eq!(a.created_configs().len(), 1);
+    assert!(a.closed_sessions().is_empty());
+    assert_eq!(a.modes_set.lock().unwrap().len(), 1);
+    assert_eq!(a.models_set.lock().unwrap()[0].1.as_deref(), Some("a-2"));
+    let snapshot = core.snapshot(&agent.id).unwrap();
+    assert_eq!(snapshot.record.provider, "mock-a");
+    let config = snapshot.record.config.unwrap();
+    assert_eq!(config.model.as_deref(), Some("a-2"));
+    assert_eq!(config.mode_id.as_deref(), Some("default"));
+    assert_eq!(config.thinking_option_id.as_deref(), Some("high"));
+    assert_eq!(snapshot.record.last_mode_id.as_deref(), Some("default"));
+    let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+    assert!(!rows
+        .iter()
+        .any(|r| matches!(r.kind, agents_core::TimelineKind::ProviderSwitch { .. })));
+}
+
+#[tokio::test]
+async fn provider_switch_unknown_target_held_still_on_current() {
+    let (core, _dir, a, _b) = switch_core(
+        MockClient::with_provider("mock-a"),
+        MockClient::with_provider("mock-b"),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    core.run_agent(&agent.id, "first").await.unwrap();
+
+    let err = core
+        .queue_provider_switch(
+            &agent.id,
+            "no-such-provider",
+            ProviderSwitchSettings::default(),
+            "switch prompt",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        agents_core::AgentsError::ProviderUnavailable(_)
+    ));
+    // Batch returned to the held queue; A untouched.
+    let queued = core.queued_messages(&agent.id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].provider_switch.as_ref().unwrap().target_provider,
+        "no-such-provider"
+    );
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-a");
+    assert_eq!(a.prompts(), vec!["first"]);
+    assert!(a.closed_sessions().is_empty());
+    // Held: a following message queues behind it and does not dispatch.
+    core.send_message(
+        &agent.id,
+        "after",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+    assert_eq!(core.queued_messages(&agent.id).await.len(), 2);
+    assert_eq!(a.prompts(), vec!["first"]);
+    let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+    assert!(!rows
+        .iter()
+        .any(|r| matches!(r.kind, agents_core::TimelineKind::ProviderSwitch { .. })));
+}
+
+#[tokio::test]
+async fn provider_switch_create_failure_held_old_untouched() {
+    let (core, _dir, a, b) = switch_core(
+        MockClient::with_provider("mock-a"),
+        MockClient::with_provider("mock-b").failing_create(),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    core.run_agent(&agent.id, "first").await.unwrap();
+
+    let err = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings::default(),
+            "switch prompt",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("mock create_session failure"),
+        "{err}"
+    );
+    assert_eq!(b.created_configs().len(), 1, "create was attempted");
+    assert!(b.prompts().is_empty());
+    assert_eq!(core.queued_messages(&agent.id).await.len(), 1);
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-a");
+    assert_eq!(a.prompts(), vec!["first"]);
+    assert!(a.closed_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn provider_switch_unavailable_target_preflight_before_create() {
+    let (core, _dir, a, b) = switch_core(
+        MockClient::with_provider("mock-a"),
+        MockClient::with_provider("mock-b").unavailable(),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    core.run_agent(&agent.id, "first").await.unwrap();
+
+    let err = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings::default(),
+            "switch prompt",
+            ProviderSwitchBehavior::Direct,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        agents_core::AgentsError::ProviderUnavailable(_)
+    ));
+    assert!(b.created_configs().is_empty(), "preflight precedes create");
+    assert_eq!(core.queued_messages(&agent.id).await.len(), 1);
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-a");
+    assert!(a.closed_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn provider_switch_direct_inserts_behind_current_provider_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
+    let a_client = MockClient::with_provider("mock-a").with_run_delay(Duration::from_millis(400));
+    let b_client = MockClient::with_provider("mock-b");
+    let c_client = MockClient::with_provider("mock-c");
+    let (a, b, c) = (
+        a_client.recorder(),
+        b_client.recorder(),
+        c_client.recorder(),
+    );
+    core.register_provider(Arc::new(a_client)).await;
+    core.register_provider(Arc::new(b_client)).await;
+    core.register_provider(Arc::new(c_client)).await;
+    core.start().await.unwrap();
+    let agent = create_mock_a(&core).await;
+
+    let run_core = core.clone();
+    let run_id = agent.id.clone();
+    let run = tokio::spawn(async move { run_core.run_agent(&run_id, "initial").await });
+    wait_for_prompt(&a, "initial").await;
+    core.send_message(
+        &agent.id,
+        "ahead for A",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+    core.queue_provider_switch(
+        &agent.id,
+        "mock-b",
+        ProviderSwitchSettings::default(),
+        "staged switch",
+        ProviderSwitchBehavior::Queue,
+    )
+    .await
+    .unwrap();
+    core.send_message(
+        &agent.id,
+        "for B",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+    // Direct switch to C jumps behind the A items, ahead of the
+    // staged B switch and its following item.
+    core.queue_provider_switch(
+        &agent.id,
+        "mock-c",
+        ProviderSwitchSettings::default(),
+        "direct switch",
+        ProviderSwitchBehavior::Direct,
+    )
+    .await
+    .unwrap();
+    let order: Vec<String> = core
+        .queued_messages(&agent.id)
+        .await
+        .iter()
+        .map(|m| m.text.clone())
+        .collect();
+    assert_eq!(
+        order,
+        vec!["ahead for A", "direct switch", "staged switch", "for B"]
+    );
+    run.await.unwrap().unwrap();
+
+    assert_eq!(a.prompts(), vec!["initial", "ahead for A"]);
+    assert_eq!(c.prompts().len(), 1);
+    assert!(c.prompts()[0].contains("direct switch"));
+    assert_eq!(b.prompts().len(), 2);
+    assert!(b.prompts()[0].contains("staged switch"));
+    assert!(b.prompts()[0].contains("[Switched provider: mock-a -> mock-c]"));
+    assert_eq!(b.prompts()[1], "for B");
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-b");
+    let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+    let markers: Vec<(String, String)> = rows
+        .iter()
+        .filter_map(|r| match &r.kind {
+            agents_core::TimelineKind::ProviderSwitch {
+                from_provider,
+                to_provider,
+                ..
+            } => Some((from_provider.clone(), to_provider.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        markers,
+        vec![
+            ("mock-a".to_string(), "mock-c".to_string()),
+            ("mock-c".to_string(), "mock-b".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn provider_switch_promote_preflights_then_interrupts_and_dispatches() {
+    let (core, _dir, a, b) = switch_core(
+        MockClient::with_provider("mock-a").with_run_delay(Duration::from_millis(600)),
+        MockClient::with_provider("mock-b"),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    let run_core = core.clone();
+    let run_id = agent.id.clone();
+    let run = tokio::spawn(async move { run_core.run_agent(&run_id, "long task").await });
+    wait_for_prompt(&a, "long task").await;
+    let receipt = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings::default(),
+            "promoted switch",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap();
+    assert!(receipt.queued);
+    // Promoting an unknown switch message fails without cutting.
+    assert!(core
+        .promote_provider_switch(&agent.id, "missing")
+        .await
+        .is_err());
+    let promoted = core
+        .promote_provider_switch(&agent.id, &receipt.message_id)
+        .await
+        .unwrap();
+    assert!(!promoted.queued);
+    run.await.unwrap().unwrap();
+    assert_eq!(a.prompts(), vec!["long task"]);
+    assert_eq!(b.prompts().len(), 1);
+    assert!(b.prompts()[0].contains("promoted switch"));
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-b");
+    assert!(core.queued_messages(&agent.id).await.is_empty());
+}
