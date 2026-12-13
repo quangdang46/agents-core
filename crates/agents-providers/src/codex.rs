@@ -17,13 +17,16 @@
 //! turn/steer    { threadId, expectedTurnId, input }
 //! turn/interrupt { threadId, turnId }
 //! thread/resume { threadId }   (after thread/unarchive when archived)
+//! thread/read   { threadId, includeTurns } -> { thread: { turns } }
+//! thread/fork   { threadId, beforeTurnId } -> { thread: { id } }
 //! ```
 //!
 //! This module implements the transport plus the turn lifecycle above.
 //! Deliberately NOT ported yet (TS surface is ~6,000 lines): background
 //! terminals, subagent/child-thread tracking, thread history import
-//! (`thread/read`, `thread/list` scan), rewind (`thread/fork` /
-//! `thread/rollback` — note Codex removed `thread/rollback` in 0.156.0),
+//! (`thread/list` scan; `thread/read` is used only to resolve a
+//! rewind target), `thread/rollback` (removed by Codex in 0.156.0;
+//! rewind forks with `thread/fork { beforeTurnId }` instead),
 //! collaboration modes, compaction (`thread/compact/start`), MCP startup
 //! status, rate-limit usage, and the `exec`/`fileChange` output deltas
 //! (ignored here; they are command output, not assistant text).
@@ -41,7 +44,7 @@ use crate::process::find_binary;
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
     AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage,
-    ProviderCatalog,
+    McpServerConfig, ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -297,6 +300,7 @@ impl CodexClient {
             mode: Mutex::new(config.mode_id.clone().unwrap_or_else(|| "auto".to_string())),
             cwd: config.cwd.clone(),
             pending_permissions: Mutex::new(HashMap::new()),
+            mcp_servers: config.mcp_servers.clone(),
         })
     }
 
@@ -339,9 +343,10 @@ impl AgentClient for CodexClient {
             supports_session_persistence: true,
             supports_dynamic_modes: true,
             supports_reasoning_stream: true,
-            // AppServer `thread/fork` exists but is not wired or
-            // proven here; do not advertise rewind until it is.
-            supports_rewind_conversation: Some(false),
+            // Rewind via `thread/fork { beforeTurnId }`, proven
+            // against codex-cli 0.164 on 2026-12-13 (alpha kept,
+            // beta cut; first-turn cut forks an empty thread).
+            supports_rewind_conversation: Some(true),
             ..Default::default()
         })
     }
@@ -411,6 +416,10 @@ pub struct CodexSession {
     /// Server approval requests awaiting respond_to_permission,
     /// keyed by the permission request id we surface.
     pending_permissions: Mutex<HashMap<String, (Value, AgentPermissionRequest)>>,
+    /// Session MCP servers from creation/resume, re-applied to the
+    /// forked thread on rewind (fork config inheritance is not
+    /// documented, so pass them explicitly like thread/start).
+    mcp_servers: Option<HashMap<String, McpServerConfig>>,
 }
 
 impl CodexSession {
@@ -438,7 +447,7 @@ impl AgentSession for CodexSession {
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_rewind_conversation: Some(false),
+            supports_rewind_conversation: Some(true),
             ..Default::default()
         })
     }
@@ -774,6 +783,194 @@ impl AgentSession for CodexSession {
             metadata: None,
         })
     }
+
+    async fn rewind_conversation(
+        &self,
+        target: &RewindTarget,
+    ) -> Result<Option<PersistenceHandle>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
+        }
+        if self.active_turn_id.lock().unwrap().is_some() {
+            return Err(AgentsError::RewindNotApplied);
+        }
+        let thread_id = self.thread_id.lock().unwrap().clone();
+        // Resolve the target user message to its native turn.
+        // `thread/read includeTurns` returns turns in order, each
+        // with userMessage items whose text content is the prompt.
+        let read = timeout(
+            Duration::from_secs(30),
+            self.transport.request(
+                "thread/read",
+                json!({ "threadId": thread_id, "includeTurns": true }),
+            ),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+        let turns = thread_turn_user_texts(&read);
+        let (cut_index, turn_id) = resolve_rewind_turn(&turns, target)?;
+        // Fork before the target turn: the fork keeps every turn
+        // before it and drops the target and everything after
+        // (proven on codex-cli 0.164, including the first turn,
+        // which forks an empty thread). Unknown fields are ignored
+        // by older binaries, so verify the fork history below
+        // before adopting it — a fork that kept the target text
+        // must never retire timeline rows.
+        let (approval, sandbox) = mode_policy(Some(&self.mode.lock().unwrap().clone()));
+        let mut params = json!({
+            "threadId": thread_id,
+            "beforeTurnId": turn_id,
+            "cwd": self.cwd,
+            "approvalPolicy": approval,
+            "sandbox": sandbox,
+            "ephemeral": false,
+        });
+        if let Some(model) = self.model.lock().unwrap().clone() {
+            params["model"] = json!(model);
+        }
+        if let Some(servers) = &self.mcp_servers {
+            if !servers.is_empty() {
+                params["config"] = json!({
+                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
+                });
+            }
+        }
+        let forked = timeout(
+            Duration::from_secs(30),
+            self.transport.request("thread/fork", params),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+        let new_thread_id = forked
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
+            })?
+            .to_string();
+        // Verify: the fork must hold exactly the turns before the
+        // cut. The fork response may omit turns; read it back.
+        let verify = timeout(
+            Duration::from_secs(30),
+            self.transport.request(
+                "thread/read",
+                json!({ "threadId": new_thread_id, "includeTurns": true }),
+            ),
+        )
+        .await
+        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+        let fork_turns = thread_turn_user_texts(&verify);
+        let expected: Vec<&str> = turns[..cut_index]
+            .iter()
+            .map(|(_, texts)| texts.first().map(String::as_str).unwrap_or(""))
+            .collect();
+        let actual: Vec<&str> = fork_turns
+            .iter()
+            .map(|(_, texts)| texts.first().map(String::as_str).unwrap_or(""))
+            .collect();
+        if actual != expected {
+            return Err(AgentsError::RewindNotApplied);
+        }
+        *self.thread_id.lock().unwrap() = new_thread_id.clone();
+        *self.native_turn_id.lock().unwrap() = None;
+        Ok(Some(PersistenceHandle {
+            provider: self.provider_id.clone(),
+            session_id: new_thread_id,
+            native_handle: None,
+            metadata: None,
+        }))
+    }
+}
+
+/// `(turn_id, user_message_texts)` per turn from a `thread/read`
+/// result, in thread order. A turn can carry several user messages
+/// (steer); the first is the turn's prompt.
+pub fn thread_turn_user_texts(read: &Value) -> Vec<(String, Vec<String>)> {
+    let Some(turns) = read
+        .get("thread")
+        .and_then(|t| t.get("turns"))
+        .and_then(|t| t.as_array())
+    else {
+        return Vec::new();
+    };
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let id = turn.get("id")?.as_str()?.to_string();
+            let texts = turn
+                .get("items")
+                .and_then(|i| i.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("userMessage"))
+                        .map(|i| {
+                            i.get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter(|p| {
+                                            p.get("type").and_then(|v| v.as_str()) == Some("text")
+                                        })
+                                        .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join("")
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((id, texts))
+        })
+        .collect()
+}
+
+/// Resolve a rewind target to `(turn_index, turn_id)`: the turn
+/// whose first user message is the target. Ordinal + exact text
+/// first (Pi's algorithm), unique exact match as fallback. A
+/// target that is a steered (non-first) user message inside a
+/// turn cannot be cut at turn granularity without also dropping
+/// the turn prompt the timeline keeps, so it refuses.
+pub fn resolve_rewind_turn(
+    turns: &[(String, Vec<String>)],
+    target: &RewindTarget,
+) -> Result<(usize, String)> {
+    // User-message ordinal counts every user message, steered
+    // ones included, matching the timeline ordinal.
+    let mut ordinal = 0usize;
+    let mut first_matches: Vec<usize> = Vec::new();
+    let mut steered_match = false;
+    for (index, (_, texts)) in turns.iter().enumerate() {
+        for (position, text) in texts.iter().enumerate() {
+            if text == &target.text {
+                if target.ordinal == Some(ordinal) {
+                    if position == 0 {
+                        return Ok((index, turns[index].0.clone()));
+                    }
+                    steered_match = true;
+                } else if position == 0 {
+                    first_matches.push(index);
+                }
+            }
+            ordinal += 1;
+        }
+    }
+    if steered_match {
+        return Err(AgentsError::RewindNotApplied);
+    }
+    match first_matches.len() {
+        1 => Ok((first_matches[0], turns[first_matches[0]].0.clone())),
+        0 => Err(AgentsError::RewindMessageNotFound {
+            message_id: target.message_id.clone(),
+        }),
+        n => Err(AgentsError::RewindAmbiguous { matches: n }),
+    }
 }
 
 #[cfg(test)]
@@ -846,6 +1043,50 @@ mod tests {
         .unwrap();
         assert_eq!(usage.input_tokens, Some(10));
         assert_eq!(usage.output_tokens, Some(2));
+    }
+
+    #[test]
+    fn rewind_turn_resolution_matches_real_shapes() {
+        // thread/read includeTurns shape verified on codex-cli 0.164.
+        let read = json!({ "thread": { "turns": [
+            { "id": "turn-1", "items": [
+                { "type": "userMessage", "content": [{ "type": "text", "text": "alpha" }] },
+                { "type": "agentMessage", "text": "stored" } ] },
+            { "id": "turn-2", "items": [
+                { "type": "userMessage", "content": [{ "type": "text", "text": "beta" }] },
+                { "type": "userMessage", "content": [{ "type": "text", "text": "steered" }] } ] },
+            { "id": "turn-3", "items": [
+                { "type": "userMessage", "content": [{ "type": "text", "text": "beta" }] } ] },
+        ] } });
+        let turns = thread_turn_user_texts(&read);
+        assert_eq!(turns.len(), 3);
+        let target = |text: &str, ordinal: Option<usize>| RewindTarget {
+            message_id: "m".into(),
+            text: text.into(),
+            ordinal,
+        };
+        assert_eq!(
+            resolve_rewind_turn(&turns, &target("alpha", Some(0))).unwrap(),
+            (0, "turn-1".to_string())
+        );
+        // Duplicate text disambiguated by ordinal (steered counts).
+        assert_eq!(
+            resolve_rewind_turn(&turns, &target("beta", Some(3))).unwrap(),
+            (2, "turn-3".to_string())
+        );
+        assert!(matches!(
+            resolve_rewind_turn(&turns, &target("beta", None)),
+            Err(AgentsError::RewindAmbiguous { matches: 2 })
+        ));
+        // Steered message cannot be cut at turn granularity.
+        assert!(matches!(
+            resolve_rewind_turn(&turns, &target("steered", Some(2))),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        assert!(matches!(
+            resolve_rewind_turn(&turns, &target("nope", Some(9))),
+            Err(AgentsError::RewindMessageNotFound { .. })
+        ));
     }
 
     /// Full AppServer loop against a mock `codex` (shell script speaking
