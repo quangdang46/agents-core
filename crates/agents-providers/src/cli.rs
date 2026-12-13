@@ -259,7 +259,7 @@ impl AgentClient for CliProviderClient {
             ))
         })?;
         let session = CliSession::new(self.spec.clone(), binary, overrides.clone());
-        if self.spec.id == "claude" && !handle.session_id.is_empty() {
+        if matches!(self.spec.id, "claude" | "codex") && !handle.session_id.is_empty() {
             session.set_resume_session_id(handle.session_id.clone());
         }
         Ok(Arc::new(session))
@@ -323,6 +323,40 @@ pub fn one_shot_extra_args(
         _ => {}
     }
     args
+}
+
+/// One `codex exec --json` output line.
+enum CodexLine {
+    Thread(String),
+    Message(String),
+    Ignore,
+    Raw,
+}
+
+fn parse_codex_json_line(line: &str) -> CodexLine {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return CodexLine::Raw;
+    };
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("thread.started") => value
+            .get("thread_id")
+            .and_then(|t| t.as_str())
+            .map(|id| CodexLine::Thread(id.to_string()))
+            .unwrap_or(CodexLine::Ignore),
+        Some("item.completed") => {
+            let item = value.get("item");
+            if item.and_then(|i| i.get("type")).and_then(|t| t.as_str()) == Some("agent_message") {
+                item.and_then(|i| i.get("text"))
+                    .and_then(|t| t.as_str())
+                    .map(|t| CodexLine::Message(t.to_string()))
+                    .unwrap_or(CodexLine::Ignore)
+            } else {
+                CodexLine::Ignore
+            }
+        }
+        Some(_) => CodexLine::Ignore,
+        None => CodexLine::Raw,
+    }
 }
 
 /// One CLI session: each turn spawns the provider binary in one-shot mode.
@@ -504,13 +538,31 @@ impl AgentSession for CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        // Codex runs with --json so the thread id is captured for
+        // `exec resume <id>` on later turns (proven against
+        // codex-cli 0.164, dogfood 2026-12-13); without it every
+        // turn was a fresh thread with no memory.
+        let codex_resume = if self.spec.id == "codex" {
+            self.session_id.lock().unwrap().clone()
+        } else {
+            None
+        };
+        if self.spec.id == "codex" {
+            if let Some(id) = &codex_resume {
+                argv.extend(["resume".to_string(), id.clone()]);
+            }
+            argv.push("--json".to_string());
+        }
         argv.extend(one_shot_extra_args(
             self.spec.id,
             self.model.lock().unwrap().as_deref(),
             &self.mode.lock().unwrap().clone(),
             &self.config.cwd,
         ));
-        let stdin_prompt = if self.spec.prompt_via_stdin {
+        let stdin_prompt = if self.spec.id == "codex" {
+            argv.push("-".to_string());
+            prompt
+        } else if self.spec.prompt_via_stdin {
             prompt
         } else {
             argv.push(prompt.to_string());
@@ -522,6 +574,9 @@ impl AgentSession for CliSession {
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut text = String::new();
+        let is_codex = self.spec.id == "codex";
+        let captured_id = std::sync::Arc::new(Mutex::new(None::<String>));
+        let captured_id2 = captured_id.clone();
         let status = run_one_shot(
             &self.binary,
             &argv,
@@ -530,6 +585,19 @@ impl AgentSession for CliSession {
             stdin_prompt,
             &self.cancelled,
             |line| {
+                let line = if is_codex {
+                    match parse_codex_json_line(&line) {
+                        CodexLine::Thread(id) => {
+                            *captured_id2.lock().unwrap() = Some(id);
+                            return;
+                        }
+                        CodexLine::Message(t) => t,
+                        CodexLine::Ignore => return,
+                        CodexLine::Raw => line,
+                    }
+                } else {
+                    line
+                };
                 text.push_str(&line);
                 text.push('\n');
                 let _ = events2.send(AgentStreamEvent::Timeline {
@@ -556,8 +624,12 @@ impl AgentSession for CliSession {
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
+                let session_id = captured_id.lock().unwrap().clone().unwrap_or_default();
+                if !session_id.is_empty() {
+                    *self.session_id.lock().unwrap() = Some(session_id.clone());
+                }
                 Ok(AgentRunResult {
-                    session_id: String::new(),
+                    session_id,
                     final_text: text.trim_end().to_string(),
                     usage: None,
                     timeline: Vec::new(),
@@ -648,9 +720,9 @@ impl AgentSession for CliSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        // Claude captures its provider session id from the stream-json
-        // output; resume passes it back as `--resume <id>`.
-        if self.spec.id == "claude" {
+        // Claude/Codex capture their provider session id from JSON
+        // output; resume passes it back to the CLI.
+        if matches!(self.spec.id, "claude" | "codex") {
             self.session_id
                 .lock()
                 .unwrap()
@@ -692,6 +764,28 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[test]
+    fn codex_json_lines_parse_thread_and_message() {
+        assert!(matches!(
+            parse_codex_json_line(r#"{"type":"thread.started","thread_id":"t1"}"#),
+            CodexLine::Thread(id) if id == "t1"
+        ));
+        assert!(matches!(
+            parse_codex_json_line(
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}"#
+            ),
+            CodexLine::Message(t) if t == "hi"
+        ));
+        assert!(matches!(
+            parse_codex_json_line(r#"{"type":"turn.started"}"#),
+            CodexLine::Ignore
+        ));
+        assert!(matches!(
+            parse_codex_json_line("plain text"),
+            CodexLine::Raw
+        ));
     }
 
     #[test]
