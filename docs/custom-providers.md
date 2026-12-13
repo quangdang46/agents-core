@@ -528,7 +528,17 @@ The [Agent Client Protocol (ACP)](https://agentclientprotocol.com) is an open st
 
 ACP agents communicate over JSON-RPC 2.0 on stdio. the core spawns the agent process and talks to it through stdin/stdout.
 
-ACP providers are configured explicitly with `extends: "acp"` as shown below; there is no bundled ACP catalog in this core.
+Bundled ACP providers: `cursor`, `kimi`, `kiro`, `trae`, `copilot`,
+`antigravity`, and `opencode-acp` (`opencode acp`). The `opencode`
+provider id stays on the serve driver; `opencode-acp` is the opt-in
+ACP alternative over the same binary. It accepts per-session
+`mcpServers` on `session/new`/`session/load`, which serve cannot, so
+the injected per-session MCP tools reach it. `opencode acp` 1.19.6 is
+proven real: initialize, `session/new` with model/mode
+`configOptions`, prompt with codeword recall across turns, usage in
+the prompt result, `loadSession`, and sessionCapabilities
+fork/close/resume. Other ACP agents are configured explicitly with
+`extends: "acp"` as shown below.
 
 ### Adding a generic ACP provider
 
@@ -576,9 +586,12 @@ Core tools such as subagent creation come from the shared internal tool catalog.
 }
 ```
 
-ACP agents execute filesystem operations in their own environment by default,
-while terminal operations run through the core on the host. To customize which
-operations the core handles, configure client capabilities in provider options:
+The core advertises `fs.readTextFile: false`, `fs.writeTextFile: false`,
+and `terminal: false` in `initialize`: it implements no `fs/*` or
+`terminal/*` callbacks, so ACP agents execute filesystem and terminal
+operations in their own environment. A `clientCapabilities` provider
+option is accepted in config for compatibility but does not change
+what the core advertises:
 
 ```json
 {
@@ -605,9 +618,8 @@ operations the core handles, configure client capabilities in provider options:
 
 When an agent runs in a container or remote environment that manages its own
 terminal, set `terminal: false` to keep command execution inside the agent
-container. When delegating filesystem operations to the core (`fs.readTextFile: true`
-or `fs.writeTextFile: true`), ensure the agent and the core share equivalent
-absolute workspace paths.
+container. Setting `fs.readTextFile: true` in that option does not delegate
+filesystem operations to the core today.
 
 ### Generic ACP diagnostics
 
@@ -656,7 +668,12 @@ ACP permission requests without surfacing each prompt. If the provider sends no 
 the core leaves the request for you to answer. Unattended agents enable Auto Accept unless you
 explicitly disable it.
 
-Models and modes are discovered dynamically at runtime from the agent process. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
+Models and modes come from the `configOptions` the agent advertises on
+`session/new`/`session/load` (model/mode selects with current values);
+requested model/mode and later `set_model`/`set_mode` apply through
+`session/set_config_option`, and a rejection surfaces as an error.
+Before any session has advertised options, the catalog is a synthetic
+single default model/mode. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
 
 ```json
 {

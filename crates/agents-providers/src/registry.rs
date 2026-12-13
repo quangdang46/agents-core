@@ -142,6 +142,18 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn opencode_acp_registered_beside_serve_default() {
+        let registry = builtin_registry();
+        // `opencode` stays the serve driver; `opencode-acp` is the
+        // separate ACP provider over the same binary.
+        assert!(registry.get("opencode").is_some());
+        let acp = registry.get("opencode-acp").expect("opencode-acp");
+        let catalog = acp.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].provider, "opencode-acp");
+        assert_eq!(catalog.models[0].label, "OpenCode (ACP)");
+    }
+
     #[test]
     fn custom_provider_extends_codex_with_env_and_models() {
         let mut overrides = HashMap::new();

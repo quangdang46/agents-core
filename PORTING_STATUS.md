@@ -44,8 +44,20 @@ this file keeps only facts that are still load-bearing.
   consumed by Codex thread/start+resume config, Claude
   `--mcp-config`, ACP session/new+load mcpServers; OpenCode
   serve has no per-session MCP surface (server-global config
-  only; `opencode acp` accepts `mcpServers` per session, and
-  the serve capability is now honestly false). Proven: Codex
+  only; the serve capability is now honestly false).
+  `opencode-acp` (`opencode acp`, same binary) is registered as
+  the opt-in ACP alternative and proven real on 1.19.6:
+  initialize, `session/new` model/mode `configOptions`, prompt +
+  codeword recall, usage in the prompt result, `loadSession`,
+  sessionCapabilities fork/close/resume; `opencode` remains the
+  serve default. The generic ACP client now parses
+  `configOptions` (catalog/set_model/set_mode/config apply via
+  `session/set_config_option`, rejections surface), answers
+  permissions with `selected` + offered optionId, cancels via
+  `session/cancel` notification, closes via `session/close` when
+  advertised, and advertises fs/terminal false (no callbacks
+  implemented). Per-session MCP reaches OpenCode through ACP
+  `mcpServers` on session/new+load. Proven: Codex
   mcpServer/startupStatus paseo starting->ready. Muse MSP
   proof blocked: no `muse` binary on the VM, official
   installer returns 403 from here, and Muse Code needs a Meta

@@ -15,7 +15,7 @@ use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
     AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog,
+    AgentUsage, ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -100,7 +100,268 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             env: HashMap::new(),
             extra_args: Vec::new(),
         },
+        // OpenCode over `opencode acp` (proven real 1.19.6: initialize,
+        // session/new with model/mode configOptions, prompt + codeword
+        // recall across turns, usage in the prompt result,
+        // sessionCapabilities fork/close/resume, loadSession). The
+        // `opencode` provider id stays on the serve driver; this is the
+        // opt-in ACP alternative, which also accepts per-session
+        // `mcpServers` that serve cannot.
+        AcpSpec {
+            id: "opencode-acp",
+            label: "OpenCode (ACP)",
+            binary: "opencode",
+            args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+        },
     ]
+}
+
+/// One advertised session config option (`configOptions` in the
+/// `session/new` / `session/load` result, ACP session-config-options):
+/// a select with a current value. `category` is `model` / `mode` /
+/// `thought_level` / … when the agent tags it; OpenCode uses ids
+/// `model`, `effort`, `mode` with matching categories.
+#[derive(Debug, Clone, Default)]
+pub struct AcpConfigOption {
+    pub id: String,
+    pub category: Option<String>,
+    pub current: Option<String>,
+    /// (value, label, description) per selectable entry, groups flattened.
+    pub values: Vec<(String, String, Option<String>)>,
+}
+
+impl AcpConfigOption {
+    fn is(&self, kind: &str) -> bool {
+        self.category.as_deref() == Some(kind) || self.id == kind
+    }
+}
+
+fn flatten_select_values(options: &[Value], out: &mut Vec<(String, String, Option<String>)>) {
+    for entry in options {
+        if let Some(group) = entry.get("options").and_then(|v| v.as_array()) {
+            flatten_select_values(group, out);
+            continue;
+        }
+        let Some(value) = entry
+            .get("value")
+            .or_else(|| entry.get("id"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let label = entry
+            .get("name")
+            .or_else(|| entry.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(value)
+            .to_string();
+        let description = entry
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        out.push((value.to_string(), label, description));
+    }
+}
+
+/// Parse `configOptions` out of a session setup / set_config_option
+/// result. Empty when the agent advertises none.
+pub fn parse_config_options(result: &Value) -> Vec<AcpConfigOption> {
+    let Some(options) = result.get("configOptions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .filter_map(|option| {
+            let id = option
+                .get("id")
+                .or_else(|| option.get("configId"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let mut values = Vec::new();
+            if let Some(entries) = option.get("options").and_then(|v| v.as_array()) {
+                flatten_select_values(entries, &mut values);
+            }
+            Some(AcpConfigOption {
+                id,
+                category: option
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                current: option
+                    .get("currentValue")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                values,
+            })
+        })
+        .collect()
+}
+
+fn find_option<'a>(options: &'a [AcpConfigOption], kind: &str) -> Option<&'a AcpConfigOption> {
+    options.iter().find(|o| o.is(kind))
+}
+
+/// Real catalog from advertised config options; `None` when the agent
+/// advertised neither a model nor a mode select (caller falls back to
+/// the synthetic catalog).
+fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<ProviderCatalog> {
+    let model = find_option(options, "model");
+    let mode = find_option(options, "mode");
+    if model.is_none() && mode.is_none() {
+        return None;
+    }
+    let models: Vec<AgentModelDefinition> = model
+        .map(|option| {
+            option
+                .values
+                .iter()
+                .map(|(value, label, description)| AgentModelDefinition {
+                    provider: provider.into(),
+                    id: value.clone(),
+                    aliases: None,
+                    is_selectable: Some(true),
+                    label: label.clone(),
+                    description: description.clone(),
+                    is_default: Some(option.current.as_deref() == Some(value.as_str())),
+                    context_window_max_tokens: None,
+                    thinking_options: None,
+                    default_thinking_option_id: None,
+                    legacy: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let modes: Vec<AgentMode> = mode
+        .map(|option| {
+            option
+                .values
+                .iter()
+                .map(|(value, label, description)| AgentMode {
+                    id: value.clone(),
+                    label: label.clone(),
+                    description: description.clone(),
+                    icon: None,
+                    color_tier: None,
+                    is_unattended: Some(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ProviderCatalog {
+        incomplete: Some(models.is_empty() || modes.is_empty()),
+        default_mode_id: mode
+            .and_then(|o| o.current.clone())
+            .or_else(|| modes.first().map(|m| m.id.clone())),
+        models,
+        modes,
+    })
+}
+
+/// Usage from a `session/prompt` result (`usage: {inputTokens,
+/// outputTokens, totalTokens, cachedReadTokens?, …}`, ACP end-turn
+/// usage RFD; OpenCode sends input/output/total).
+fn usage_from_result(result: &Value) -> Option<AgentUsage> {
+    let usage = result.get("usage")?;
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| usage.get(k).and_then(|v| v.as_u64()))
+    };
+    let parsed = AgentUsage {
+        input_tokens: get(&["inputTokens"]),
+        cached_input_tokens: get(&["cachedReadTokens", "cachedInputTokens"]),
+        output_tokens: get(&["outputTokens"]),
+        ..Default::default()
+    };
+    if parsed.input_tokens.is_none()
+        && parsed.output_tokens.is_none()
+        && parsed.cached_input_tokens.is_none()
+    {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+/// One permission option the agent offered (`options` in
+/// `session/request_permission` params).
+#[derive(Debug, Clone)]
+struct PermissionOption {
+    option_id: String,
+    kind: String,
+    name: String,
+}
+
+fn parse_permission_options(params: &Value) -> Vec<PermissionOption> {
+    params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    Some(PermissionOption {
+                        option_id: option.get("optionId")?.as_str()?.to_string(),
+                        kind: option
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        name: option
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pick the optionId answering an approve/deny: an explicit
+/// `selected_action_id` matching an offered option wins, then the ACP
+/// kinds (`allow_once` before `allow_always`, `reject_once` before
+/// `reject_always`), then id/name heuristics. `None` = no option fits,
+/// answer `cancelled`.
+fn choose_permission_option(
+    options: &[PermissionOption],
+    approve: bool,
+    selected_action_id: Option<&str>,
+) -> Option<String> {
+    if let Some(selected) = selected_action_id {
+        if options.iter().any(|o| o.option_id == selected) {
+            return Some(selected.to_string());
+        }
+    }
+    let kinds: &[&str] = if approve {
+        &["allow_once", "allow_always"]
+    } else {
+        &["reject_once", "reject_always"]
+    };
+    for kind in kinds {
+        if let Some(option) = options.iter().find(|o| o.kind == *kind) {
+            return Some(option.option_id.clone());
+        }
+    }
+    let prefix = if approve { "allow" } else { "reject" };
+    if let Some(option) = options.iter().find(|o| o.kind.starts_with(prefix)) {
+        return Some(option.option_id.clone());
+    }
+    let needles: &[&str] = if approve {
+        &["allow", "approve", "once", "always"]
+    } else {
+        &["reject", "deny"]
+    };
+    options
+        .iter()
+        .find(|o| {
+            let id = o.option_id.to_ascii_lowercase();
+            let name = o.name.to_ascii_lowercase();
+            needles.iter().any(|n| id.contains(n) || name.contains(n))
+        })
+        .map(|o| o.option_id.clone())
 }
 
 /// One incoming server-side message that is not a response to our request.
@@ -168,6 +429,23 @@ impl AcpTransport {
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.inner.notify(method, params).await
     }
+
+    /// Kill the agent child process group.
+    pub fn kill_child(&self) {
+        self.inner.kill_child();
+    }
+}
+
+fn acp_capabilities() -> AgentCapabilityFlags {
+    AgentCapabilityFlags {
+        supports_streaming: true,
+        supports_session_persistence: true,
+        supports_dynamic_modes: true,
+        supports_mcp_servers: true,
+        supports_reasoning_stream: true,
+        supports_tool_invocations: true,
+        ..Default::default()
+    }
 }
 
 /// ACP provider client.
@@ -175,6 +453,9 @@ pub struct AcpClient {
     spec: AcpSpec,
     capabilities: AgentCapabilityFlags,
     binary_path: Option<PathBuf>,
+    /// Last real catalog learned from a session's `configOptions`;
+    /// `fetch_catalog` serves it once known, synthetic before that.
+    catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
 }
 
 impl AcpClient {
@@ -182,21 +463,25 @@ impl AcpClient {
         let binary_path = crate::process::find_binary(spec.binary);
         AcpClient {
             spec,
-            capabilities: AgentCapabilityFlags {
-                supports_session_persistence: true,
-                supports_dynamic_modes: false,
-                ..Default::default()
-            },
+            capabilities: acp_capabilities(),
             binary_path,
+            catalog_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl AcpClient {
+    /// Spawn + `initialize`. Returns the transport, the incoming
+    /// channel, and whether the agent advertised
+    /// `sessionCapabilities.close`.
     async fn spawn_initialized(
         &self,
         config: &AgentSessionConfig,
-    ) -> Result<(Arc<AcpTransport>, mpsc::UnboundedReceiver<AcpIncoming>)> {
+    ) -> Result<(
+        Arc<AcpTransport>,
+        mpsc::UnboundedReceiver<AcpIncoming>,
+        bool,
+    )> {
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "ACP agent binary '{}' not found on PATH",
@@ -207,30 +492,64 @@ impl AcpClient {
         args.extend(self.spec.extra_args.iter().cloned());
         let (transport, incoming) =
             AcpTransport::spawn_with_env(&binary, &args, &config.cwd, &self.spec.env).await?;
-        transport
+        // fs/terminal are false: this client implements neither
+        // `fs/read_text_file` nor `terminal/*` callbacks, so it must
+        // not advertise them (the agent then uses its own tools).
+        let initialized = transport
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true }, "terminal": false },
+                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
                     "clientInfo": { "name": "agents-core", "version": "0.1.0" },
                 }),
             )
             .await?;
-        Ok((transport, incoming))
+        let supports_close = initialized
+            .get("agentCapabilities")
+            .or_else(|| initialized.get("capabilities"))
+            .and_then(|caps| caps.get("sessionCapabilities"))
+            .and_then(|caps| caps.get("close"))
+            .is_some_and(|close| close.is_object() || close.as_bool() == Some(true));
+        Ok((transport, incoming, supports_close))
     }
 
     /// Test constructor with an explicit binary path.
     pub fn with_binary(spec: AcpSpec, binary_path: PathBuf) -> Self {
         AcpClient {
             spec,
-            capabilities: AgentCapabilityFlags {
-                supports_session_persistence: true,
-                supports_dynamic_modes: false,
-                ..Default::default()
-            },
+            capabilities: acp_capabilities(),
             binary_path: Some(binary_path),
+            catalog_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn build_session(
+        &self,
+        session_id: String,
+        transport: Arc<AcpTransport>,
+        incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+        supports_close: bool,
+        config_options: Vec<AcpConfigOption>,
+    ) -> Arc<AcpSession> {
+        let session = Arc::new(AcpSession {
+            provider: self.spec.id.to_string(),
+            session_id,
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            supports_close,
+            config_options: Mutex::new(config_options),
+            catalog_cache: self.catalog_cache.clone(),
+            capabilities: acp_capabilities(),
+            pending_permissions: Mutex::new(Vec::new()),
+            server_requests: Mutex::new(HashMap::new()),
+            turn_counter: AtomicU64::new(0),
+        });
+        session.refresh_catalog_cache();
+        session
     }
 }
 
@@ -245,7 +564,7 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let (transport, incoming) = self.spawn_initialized(config).await?;
+        let (transport, incoming, supports_close) = self.spawn_initialized(config).await?;
         let new_session = transport
             .request(
                 "session/new",
@@ -266,17 +585,21 @@ impl AgentClient for AcpClient {
                 AgentsError::provider(self.spec.id, "ACP session/new gave no sessionId")
             })?
             .to_string();
-        Ok(Arc::new(AcpSession {
-            provider: self.spec.id.to_string(),
+        let session = self.build_session(
             session_id,
             transport,
-            incoming: Mutex::new(Some(incoming)),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            pending_permissions: Mutex::new(Vec::new()),
-            server_requests: Mutex::new(HashMap::new()),
-            turn_counter: AtomicU64::new(0),
-        }))
+            incoming,
+            supports_close,
+            parse_config_options(&new_session),
+        );
+        // Requested model/mode apply through set_config_option; a
+        // rejection fails session creation instead of silently
+        // running on the agent's defaults.
+        if let Err(e) = session.apply_config(config).await {
+            session.transport.kill_child();
+            return Err(e);
+        }
+        Ok(session)
     }
 
     async fn resume_session(
@@ -298,8 +621,8 @@ impl AgentClient for AcpClient {
                 "ACP resume handle has no session id",
             ));
         }
-        let (transport, incoming) = self.spawn_initialized(overrides).await?;
-        transport
+        let (transport, incoming, supports_close) = self.spawn_initialized(overrides).await?;
+        let loaded = transport
             .request(
                 "session/load",
                 json!({
@@ -313,20 +636,27 @@ impl AgentClient for AcpClient {
                 }),
             )
             .await?;
-        Ok(Arc::new(AcpSession {
-            provider: self.spec.id.to_string(),
+        let session = self.build_session(
             session_id,
             transport,
-            incoming: Mutex::new(Some(incoming)),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            pending_permissions: Mutex::new(Vec::new()),
-            server_requests: Mutex::new(HashMap::new()),
-            turn_counter: AtomicU64::new(0),
-        }))
+            incoming,
+            supports_close,
+            parse_config_options(&loaded),
+        );
+        if let Err(e) = session.apply_config(overrides).await {
+            session.transport.kill_child();
+            return Err(e);
+        }
+        Ok(session)
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        // Real model/mode options once a session has advertised them;
+        // the synthetic single-model catalog before that (fetch has no
+        // cwd/config to spawn a probe session with).
+        if let Some(catalog) = self.catalog_cache.lock().unwrap().clone() {
+            return Ok(catalog);
+        }
         Ok(ProviderCatalog {
             models: vec![AgentModelDefinition {
                 provider: self.spec.id.into(),
@@ -366,10 +696,95 @@ pub struct AcpSession {
     transport: Arc<AcpTransport>,
     incoming: Mutex<Option<mpsc::UnboundedReceiver<AcpIncoming>>>,
     cancelled: AtomicBool,
+    cancel_notified: AtomicBool,
     closed: AtomicBool,
+    supports_close: bool,
+    config_options: Mutex<Vec<AcpConfigOption>>,
+    catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
+    capabilities: AgentCapabilityFlags,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
-    server_requests: Mutex<HashMap<String, Value>>, // request id -> request id value
+    /// Permission request id (stringified JSON-RPC id) -> the raw id
+    /// value to answer plus the options the agent offered.
+    server_requests: Mutex<HashMap<String, (Value, Vec<PermissionOption>)>>,
     turn_counter: AtomicU64,
+}
+
+impl AcpSession {
+    fn refresh_catalog_cache(&self) {
+        if let Some(catalog) =
+            catalog_from_options(&self.provider, &self.config_options.lock().unwrap())
+        {
+            *self.catalog_cache.lock().unwrap() = Some(catalog);
+        }
+    }
+
+    fn current_value(&self, kind: &str) -> Option<String> {
+        find_option(&self.config_options.lock().unwrap(), kind).and_then(|o| o.current.clone())
+    }
+
+    /// `session/set_config_option {sessionId, configId, value}` for the
+    /// model/mode select. The response carries the complete option
+    /// list, which replaces ours; a rejection propagates.
+    async fn set_config_option(&self, kind: &str, value: &str) -> Result<()> {
+        let config_id = find_option(&self.config_options.lock().unwrap(), kind)
+            .map(|o| o.id.clone())
+            .unwrap_or_else(|| kind.to_string());
+        let result = self
+            .transport
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )
+            .await?;
+        let options = parse_config_options(&result);
+        if options.is_empty() {
+            // Agent answered without the list: track the value locally.
+            let mut held = self.config_options.lock().unwrap();
+            match held.iter_mut().find(|o| o.is(kind)) {
+                Some(option) => option.current = Some(value.to_string()),
+                None => held.push(AcpConfigOption {
+                    id: config_id,
+                    category: Some(kind.to_string()),
+                    current: Some(value.to_string()),
+                    values: Vec::new(),
+                }),
+            }
+        } else {
+            *self.config_options.lock().unwrap() = options;
+        }
+        self.refresh_catalog_cache();
+        Ok(())
+    }
+
+    /// Apply requested model/mode from session config, skipping values
+    /// the agent already reports as current.
+    async fn apply_config(&self, config: &AgentSessionConfig) -> Result<()> {
+        if let Some(model) = config.model.as_deref() {
+            if self.current_value("model").as_deref() != Some(model) {
+                self.set_config_option("model", model).await?;
+            }
+        }
+        if let Some(mode) = config.mode_id.as_deref() {
+            if self.current_value("mode").as_deref() != Some(mode) {
+                self.set_config_option("mode", mode).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send `session/cancel` as a notification, once per turn.
+    async fn notify_cancel_once(&self) {
+        if !self.cancel_notified.swap(true, Ordering::SeqCst) {
+            let _ = self
+                .transport
+                .notify("session/cancel", json!({ "sessionId": self.session_id }))
+                .await;
+        }
+    }
 }
 
 impl AcpSession {
@@ -386,6 +801,15 @@ impl AcpSession {
             AcpIncoming::Notification { method, params } => {
                 if method == "session/update" {
                     if let Some(update) = params.get("update") {
+                        if update.get("sessionUpdate").and_then(|v| v.as_str())
+                            == Some("config_option_update")
+                        {
+                            let options = parse_config_options(update);
+                            if !options.is_empty() {
+                                *self.config_options.lock().unwrap() = options;
+                                self.refresh_catalog_cache();
+                            }
+                        }
                         // Accumulate assistant text for the run result.
                         if update.get("sessionUpdate").and_then(|v| v.as_str())
                             == Some("agent_message_chunk")
@@ -404,11 +828,12 @@ impl AcpSession {
             }
             AcpIncoming::Request { id, method, params } => {
                 if method == "session/request_permission" {
-                    let request_id = params
-                        .get("requestId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    // The request id is the JSON-RPC id; ACP params
+                    // carry sessionId/toolCall/options, no requestId.
+                    let request_id = match &id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
                     let name = params
                         .get("toolCall")
                         .and_then(|t| t.get("title"))
@@ -428,7 +853,10 @@ impl AcpSession {
                             input: None,
                             detail: None,
                         });
-                    self.server_requests.lock().unwrap().insert(request_id, id);
+                    self.server_requests
+                        .lock()
+                        .unwrap()
+                        .insert(request_id, (id, parse_permission_options(&params)));
                     let _ = events.send(AgentStreamEvent::PermissionRequested {
                         provider: self.provider.clone(),
                         request: self
@@ -542,8 +970,7 @@ impl AgentSession for AcpSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        &self.capabilities
     }
 
     async fn run(
@@ -555,6 +982,7 @@ impl AgentSession for AcpSession {
             return Err(AgentsError::provider(&self.provider, "session is closed"));
         }
         self.cancelled.store(false, Ordering::SeqCst);
+        self.cancel_notified.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = format!("acp-turn-{turn_no}");
         let _ = events.send(AgentStreamEvent::TurnStarted {
@@ -572,14 +1000,15 @@ impl AgentSession for AcpSession {
         let response_fut = self.transport.request("session/prompt", prompt_value);
         tokio::pin!(response_fut);
         let mut final_text = String::new();
-        let mut outcome: Result<Value> = Err(AgentsError::provider(&self.provider, "no result"));
+        let outcome: Option<Result<Value>>;
+        let mut cancel_sent_at: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 incoming_msg = incoming.recv() => {
                     match incoming_msg {
                         Some(msg) => self.handle_incoming(msg, &turn_id, events, &mut final_text),
                         None => {
-                            outcome = Err(AgentsError::provider(&self.provider, "ACP process ended mid-turn"));
+                            outcome = Some(Err(AgentsError::provider(&self.provider, "ACP process ended mid-turn")));
                             break;
                         }
                     }
@@ -588,7 +1017,7 @@ impl AgentSession for AcpSession {
                 // agent sends nothing (silent turn).
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
                 result = &mut response_fut => {
-                    outcome = result;
+                    outcome = Some(result);
                     // The response can win the select while updates that
                     // arrived just before it are still queued; drain them
                     // so the run result keeps the assistant text.
@@ -599,21 +1028,27 @@ impl AgentSession for AcpSession {
                 }
             }
             if self.cancelled.load(Ordering::SeqCst) {
-                let _ = self
-                    .transport
-                    .request("session/cancel", json!({ "sessionId": session_id }))
-                    .await;
-                break;
+                // `session/cancel` is a notification; the prompt then
+                // resolves with stopReason "cancelled". Give the agent
+                // a grace window to answer before synthesizing the
+                // canceled outcome ourselves.
+                self.notify_cancel_once().await;
+                let sent = *cancel_sent_at.get_or_insert_with(std::time::Instant::now);
+                if sent.elapsed() > std::time::Duration::from_secs(5) {
+                    outcome = Some(Ok(json!({ "stopReason": "cancelled" })));
+                    break;
+                }
             }
         }
         // Return the receiver so the next turn can listen again.
         *self.incoming.lock().unwrap() = Some(incoming);
-        match outcome {
+        match outcome.expect("every loop exit sets an outcome") {
             Ok(result) => {
                 let stop = result
                     .get("stopReason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("end_turn");
+                let usage = usage_from_result(&result);
                 if stop == "cancelled" || self.cancelled.load(Ordering::SeqCst) {
                     let _ = events.send(AgentStreamEvent::TurnCanceled {
                         provider: self.provider.clone(),
@@ -623,25 +1058,41 @@ impl AgentSession for AcpSession {
                     Ok(AgentRunResult {
                         session_id: self.session_id.clone(),
                         final_text,
-                        usage: None,
+                        usage,
                         timeline: Vec::new(),
                         canceled: true,
                     })
                 } else {
                     let _ = events.send(AgentStreamEvent::TurnCompleted {
                         provider: self.provider.clone(),
-                        usage: None,
+                        usage: usage.clone(),
                         turn_id: Some(turn_id),
                         metrics: None,
                     });
                     Ok(AgentRunResult {
                         session_id: self.session_id.clone(),
                         final_text,
-                        usage: None,
+                        usage,
                         timeline: Vec::new(),
                         canceled: false,
                     })
                 }
+            }
+            // A prompt error after we asked to cancel is a canceled
+            // turn, not a failed one.
+            Err(_) if self.cancelled.load(Ordering::SeqCst) => {
+                let _ = events.send(AgentStreamEvent::TurnCanceled {
+                    provider: self.provider.clone(),
+                    reason: "cancelled".into(),
+                    turn_id: Some(turn_id),
+                });
+                Ok(AgentRunResult {
+                    session_id: self.session_id.clone(),
+                    final_text,
+                    usage: None,
+                    timeline: Vec::new(),
+                    canceled: true,
+                })
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
@@ -666,26 +1117,69 @@ impl AgentSession for AcpSession {
 
     async fn interrupt(&self) -> Result<()> {
         self.cancelled.store(true, Ordering::SeqCst);
+        // Answer outstanding permission requests as cancelled, then
+        // notify `session/cancel`; the running turn resolves as
+        // canceled when the prompt answers (or after the grace
+        // window in `run`).
+        let pending: Vec<Value> = self
+            .server_requests
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, (id, _))| id)
+            .collect();
+        self.pending_permissions.lock().unwrap().clear();
+        for id in pending {
+            let _ = self
+                .transport
+                .respond(&id, json!({ "outcome": { "outcome": "cancelled" } }))
+                .await;
+        }
+        self.notify_cancel_once().await;
         Ok(())
     }
 
     async fn close(&self) -> Result<()> {
-        self.closed.store(true, Ordering::SeqCst);
-        Ok(())
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        // `session/close` when the agent advertised it (OpenCode keeps
+        // the saved session for later load); otherwise just kill the
+        // child. Either way the child is ours and goes away.
+        let mut result = Ok(());
+        if self.supports_close {
+            result = self
+                .transport
+                .request("session/close", json!({ "sessionId": self.session_id }))
+                .await
+                .map(|_| ());
+        }
+        self.transport.kill_child();
+        result
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
             provider: self.provider.clone(),
             session_id: Some(self.session_id.clone()),
-            model: None,
-            thinking_option_id: None,
-            mode_id: Some("default".into()),
+            model: self.current_value("model"),
+            thinking_option_id: self.current_value("thought_level"),
+            mode_id: Some(
+                self.current_value("mode")
+                    .unwrap_or_else(|| "default".into()),
+            ),
             extra: None,
         })
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+        if let Some(catalog) =
+            catalog_from_options(&self.provider, &self.config_options.lock().unwrap())
+        {
+            if !catalog.modes.is_empty() {
+                return Ok(catalog.modes);
+            }
+        }
         Ok(vec![AgentMode {
             id: "default".into(),
             label: "Default".into(),
@@ -697,15 +1191,28 @@ impl AgentSession for AcpSession {
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
-        Ok(Some("default".into()))
+        Ok(Some(
+            self.current_value("mode")
+                .unwrap_or_else(|| "default".into()),
+        ))
     }
 
-    async fn set_mode(&self, _mode_id: &str) -> Result<()> {
-        Ok(())
+    async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        if self.current_value("mode").as_deref() == Some(mode_id) {
+            return Ok(());
+        }
+        self.set_config_option("mode", mode_id).await
     }
 
-    async fn set_model(&self, _model_id: Option<&str>) -> Result<()> {
-        Ok(())
+    async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        // ACP has no "clear model"; `None` keeps the agent's current.
+        let Some(model_id) = model_id else {
+            return Ok(());
+        };
+        if self.current_value("model").as_deref() == Some(model_id) {
+            return Ok(());
+        }
+        self.set_config_option("model", model_id).await
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
@@ -717,15 +1224,23 @@ impl AgentSession for AcpSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
-        let id = self.server_requests.lock().unwrap().remove(request_id);
-        if let Some(id) = id {
-            let outcome = match response {
-                AgentPermissionResponse::Allow { .. } => {
-                    json!({ "outcome": { "outcome": "approved" } })
+        let pending = self.server_requests.lock().unwrap().remove(request_id);
+        if let Some((id, options)) = pending {
+            // ACP outcome: `selected` + the offered optionId that
+            // matches approve/deny, or `cancelled` when none fits.
+            let (approve, selected) = match &response {
+                AgentPermissionResponse::Allow {
+                    selected_action_id, ..
+                } => (true, selected_action_id.as_deref()),
+                AgentPermissionResponse::Deny {
+                    selected_action_id, ..
+                } => (false, selected_action_id.as_deref()),
+            };
+            let outcome = match choose_permission_option(&options, approve, selected) {
+                Some(option_id) => {
+                    json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
                 }
-                AgentPermissionResponse::Deny { .. } => {
-                    json!({ "outcome": { "outcome": "denied" } })
-                }
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
             };
             self.transport.respond(&id, outcome).await?;
         }
@@ -759,6 +1274,14 @@ mod tests {
         assert!(ids.contains(&"trae"));
         assert!(ids.contains(&"copilot"));
         assert!(ids.contains(&"antigravity"));
+        assert!(ids.contains(&"opencode-acp"));
+        let opencode = builtin_acp_specs()
+            .into_iter()
+            .find(|s| s.id == "opencode-acp")
+            .unwrap();
+        assert_eq!(opencode.label, "OpenCode (ACP)");
+        assert_eq!(opencode.binary, "opencode");
+        assert_eq!(opencode.args, vec!["acp"]);
         let copilot = builtin_acp_specs()
             .into_iter()
             .find(|s| s.id == "copilot")
@@ -849,6 +1372,226 @@ done
         }
         assert!(saw_text && saw_tool_call && saw_completed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rich ACP mock shaped like OpenCode 1.19.6: configOptions on
+    /// session/new, set_config_option, permission options, usage in
+    /// the prompt result, sessionCapabilities.close. Covers catalog
+    /// from real options, config model/mode apply, set_model/set_mode,
+    /// permission `selected` answers (allow + deny), cancel as a
+    /// notification resolving canceled, fs capabilities false, and
+    /// session/close.
+    #[tokio::test]
+    async fn acp_config_options_permission_cancel_close() {
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"close\":{},\"fork\":{},\"resume\":{}}}}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"ultra/xxx\",\"options\":[{\"group\":\"ultra\",\"name\":\"Ultra\",\"options\":[{\"value\":\"ultra/xxx\",\"name\":\"Ultra / xxx\"},{\"value\":\"ultra/yyy\",\"name\":\"Ultra / yyy\"}]}]},{\"id\":\"mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"build\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"},{\"value\":\"plan\",\"name\":\"Plan\"}]}]}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *'"configId":"model"'*) printf '%s' "$val" > "$MOCK_LOG.model" ;;
+        *'"configId":"mode"'*) printf '%s' "$val" > "$MOCK_LOG.mode" ;;
+      esac
+      model=$(cat "$MOCK_LOG.model" 2>/dev/null || printf 'ultra/xxx')
+      mode=$(cat "$MOCK_LOG.mode" 2>/dev/null || printf 'build')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"$model\",\"options\":[{\"value\":\"ultra/xxx\",\"name\":\"Ultra / xxx\"},{\"value\":\"ultra/yyy\",\"name\":\"Ultra / yyy\"}]},{\"id\":\"mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"$mode\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"},{\"value\":\"plan\",\"name\":\"Plan\"}]}]}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      case "$line" in
+        *perm*)
+          printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"acp-sess-1","toolCall":{"toolCallId":"tc1","title":"Edit"},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}'
+          IFS= read -r resp
+          printf '%s\n' "$resp" >> "$MOCK_LOG"
+          ;;
+        *slow*)
+          IFS= read -r cancel
+          printf '%s\n' "$cancel" >> "$MOCK_LOG"
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"cancelled\"}}"
+          continue
+          ;;
+      esac
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1200,\"outputTokens\":340,\"totalTokens\":1540}}}"
+      ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-rich-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let log = dir.join("mock.log");
+        let spec = AcpSpec {
+            id: "opencode-acp",
+            label: "OpenCode (ACP)",
+            binary: "opencode",
+            args: vec!["acp"],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        // Synthetic catalog before any session advertises options.
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].id, "opencode-acp-default");
+        let config = AgentSessionConfig {
+            provider: "opencode-acp".into(),
+            cwd: "/tmp".into(),
+            model: Some("ultra/yyy".into()),
+            mode_id: Some("plan".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        // config.model/mode applied via set_config_option.
+        let runtime = session.get_runtime_info().await.unwrap();
+        assert_eq!(runtime.model.as_deref(), Some("ultra/yyy"));
+        assert_eq!(runtime.mode_id.as_deref(), Some("plan"));
+        let modes = session.get_available_modes().await.unwrap();
+        assert_eq!(
+            modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["build", "plan"]
+        );
+        // Catalog now comes from the real configOptions.
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ultra/xxx", "ultra/yyy"]
+        );
+        assert_eq!(catalog.default_mode_id.as_deref(), Some("plan"));
+        // set_model/set_mode go through the same method.
+        session.set_model(Some("ultra/xxx")).await.unwrap();
+        session.set_mode("build").await.unwrap();
+        let runtime = session.get_runtime_info().await.unwrap();
+        assert_eq!(runtime.model.as_deref(), Some("ultra/xxx"));
+        assert_eq!(runtime.mode_id.as_deref(), Some("build"));
+
+        // Permission allow -> selected/once, id from the JSON-RPC id.
+        for (approve, expected) in [(true, "once"), (false, "reject")] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let run_session = session.clone();
+            let run = tokio::spawn(async move { run_session.run("perm please", &tx).await });
+            let mut request_id = None;
+            while let Some(event) = rx.recv().await {
+                if let AgentStreamEvent::PermissionRequested { request, .. } = event {
+                    request_id = Some(request.id);
+                    break;
+                }
+            }
+            assert_eq!(request_id.as_deref(), Some("77"));
+            let response = if approve {
+                AgentPermissionResponse::Allow {
+                    selected_action_id: None,
+                    updated_input: None,
+                }
+            } else {
+                AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: None,
+                    interrupt: None,
+                }
+            };
+            session.respond_to_permission("77", response).await.unwrap();
+            let result = run.await.unwrap().unwrap();
+            assert_eq!(result.final_text, "Hello");
+            assert!(!result.canceled);
+            let usage = result.usage.expect("usage from prompt result");
+            assert_eq!(usage.input_tokens, Some(1200));
+            assert_eq!(usage.output_tokens, Some(340));
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                logged.contains(&format!(
+                    r#""outcome":{{"outcome":"selected","optionId":"{expected}"}}"#
+                )),
+                "log missing selected/{expected}: {logged}"
+            );
+        }
+
+        // Interrupt -> session/cancel notification, canceled outcome.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("slow please", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        session.interrupt().await.unwrap();
+        let result = run.await.unwrap().unwrap();
+        assert!(result.canceled);
+        let mut saw_canceled = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentStreamEvent::TurnCanceled { .. } => saw_canceled = true,
+                AgentStreamEvent::TurnFailed { .. } => panic!("cancel must not fail the turn"),
+                _ => {}
+            }
+        }
+        assert!(saw_canceled);
+
+        session.close().await.unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        // initialize advertises fs/terminal false.
+        assert!(logged.contains(r#""readTextFile":false"#), "{logged}");
+        assert!(logged.contains(r#""writeTextFile":false"#), "{logged}");
+        assert!(logged.contains(r#""terminal":false"#), "{logged}");
+        // set_config_option shape for both config apply and setters.
+        assert!(logged.contains(
+            r#""method":"session/set_config_option","params":{"sessionId":"acp-sess-1","configId":"model","value":"ultra/yyy"}"#
+        ), "{logged}");
+        assert!(
+            logged.contains(r#""configId":"mode","value":"plan""#),
+            "{logged}"
+        );
+        // Cancel is a notification: no id on that line.
+        let cancel_line = logged
+            .lines()
+            .find(|l| l.contains("session/cancel"))
+            .expect("cancel logged");
+        assert!(!cancel_line.contains(r#""id":"#), "{cancel_line}");
+        assert!(logged.contains(r#""method":"session/close""#), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_option_choice_fallbacks() {
+        let options = parse_permission_options(&json!({
+            "options": [
+                { "optionId": "always", "kind": "allow_always", "name": "Always" },
+                { "optionId": "never", "kind": "reject_always", "name": "Never" },
+            ]
+        }));
+        assert_eq!(
+            choose_permission_option(&options, true, None).as_deref(),
+            Some("always")
+        );
+        assert_eq!(
+            choose_permission_option(&options, false, None).as_deref(),
+            Some("never")
+        );
+        // Explicit selection wins when it was offered.
+        assert_eq!(
+            choose_permission_option(&options, true, Some("never")).as_deref(),
+            Some("never")
+        );
+        // No fitting option -> cancelled.
+        assert_eq!(choose_permission_option(&[], true, None), None);
+        assert_eq!(choose_permission_option(&[], false, None), None);
     }
 
     #[tokio::test]
