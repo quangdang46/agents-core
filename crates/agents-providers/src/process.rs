@@ -154,11 +154,19 @@ pub async fn run_one_shot(
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
     let stderr_tail = drain_child_stderr(&mut child);
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt as _;
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
+    // Writer task, concurrent with the stdout reader below: a
+    // prompt larger than the pipe buffer deadlocked against a
+    // child flooding stdout before consuming stdin, and cancel
+    // was unreachable while the inline write blocked. EPIPE on
+    // early child exit stays non-fatal, as before.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let prompt = prompt.to_owned();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        })
+    });
     let stdout = child.stdout.take();
     if let Some(stdout) = stdout {
         // Reader task owns the bounded line reader: polling
@@ -183,6 +191,9 @@ pub async fn run_one_shot(
         });
         loop {
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(writer) = &writer {
+                    writer.abort();
+                }
                 kill_child_group(&mut child);
                 let _ = child.wait().await;
                 return Err(AgentsError::provider(
@@ -199,6 +210,9 @@ pub async fn run_one_shot(
             match read {
                 Ok(agents_core::line_reader::BoundedLine::Line(line)) => on_line(line),
                 Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                    if let Some(writer) = &writer {
+                        writer.abort();
+                    }
                     kill_child_group(&mut child);
                     let _ = child.wait().await;
                     return Err(AgentsError::provider(
@@ -209,6 +223,12 @@ pub async fn run_one_shot(
                 _ => break,
             }
         }
+    }
+    // Never await the writer: a child that closed stdout but
+    // stopped reading stdin would hang the wait. Aborting drops
+    // stdin (EOF) deterministically.
+    if let Some(writer) = &writer {
+        writer.abort();
     }
     let status = child
         .wait()
@@ -341,6 +361,61 @@ mod tests {
         .unwrap();
         assert!(status.success());
         assert_eq!(lines, vec!["done"]);
+    }
+
+    #[tokio::test]
+    async fn one_shot_large_prompt_and_stdout_flood_do_not_deadlock() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        let prompt = "x".repeat(300_000);
+        let mut lines = Vec::new();
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &[
+                    "-c".to_string(),
+                    "head -c 300000 /dev/zero | tr '\\0' y; echo; cat >/dev/null; echo done"
+                        .to_string(),
+                ],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                &prompt,
+                &std::sync::atomic::AtomicBool::new(false),
+                |line| lines.push(line),
+            ),
+        )
+        .await
+        .expect("large prompt + stdout flood deadlocked")
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(lines.last().map(String::as_str), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn one_shot_interrupt_during_blocked_stdin_write() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        let prompt = "x".repeat(300_000);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &["-c".to_string(), "sleep 30".to_string()],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                &prompt,
+                &cancelled,
+                |_| {},
+            ),
+        )
+        .await
+        .expect("interrupt unreachable during blocked stdin write");
+        assert!(result.unwrap_err().to_string().contains("interrupted"));
     }
 
     #[tokio::test]
