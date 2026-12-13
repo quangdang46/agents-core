@@ -258,6 +258,14 @@ fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
 
 #[tokio::main]
 async fn main() {
+    // Rust ignores SIGPIPE: `agents ls | head` panicked with
+    // "failed printing to stdout: Broken pipe" (dogfood
+    // 2026-12-13). Restore the default disposition so the CLI
+    // dies quietly like other Unix tools.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let home = cli.home.clone().unwrap_or_else(CoreConfig::default_home);
     let json_mode = cli.json;
@@ -808,15 +816,31 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 );
                 cmd.arg("--unsafe-disable-auth");
             }
+            // Replace this process with the daemon on Unix:
+            // spawning and waiting orphaned the daemon when the
+            // wrapper was killed (dogfood 2026-12-13), leaving the
+            // port bound and the local credential behind.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                let e = cmd.exec();
+                Err(agents_core::AgentsError::Other(format!(
+                    "failed to start agents-daemon: {e}"
+                )))
+            }
+            #[cfg(not(unix))]
             let status = cmd.status().map_err(|e| {
                 agents_core::AgentsError::Other(format!("failed to start agents-daemon: {e}"))
             })?;
-            if !status.success() {
-                return Err(agents_core::AgentsError::Other(format!(
-                    "agents-daemon exited with {status}"
-                )));
+            #[cfg(not(unix))]
+            {
+                if !status.success() {
+                    return Err(agents_core::AgentsError::Other(format!(
+                        "agents-daemon exited with {status}"
+                    )));
+                }
+                Ok(())
             }
-            Ok(())
         }
         Commands::Daemon(DaemonCommands::Pair {
             permissions,
