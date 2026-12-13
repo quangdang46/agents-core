@@ -88,3 +88,18 @@ pub(crate) fn model(provider: &str, id: &str, label: &str) -> AgentModelDefiniti
         legacy: None,
     }
 }
+
+/// The catalog model flagged default, if any. Custom providers
+/// flag their first configured model (registry), so a session
+/// created without an explicit model uses it instead of falling
+/// through to the CLI's own default — which for a custom endpoint
+/// is usually a model the endpoint does not serve (dogfood
+/// loop 8: claude-ultra without --model asked the endpoint for
+/// the CLI-default model and failed). Built-in catalogs flag no
+/// default, preserving CLI-default behaviour there.
+pub(crate) fn default_model(models: &[AgentModelDefinition]) -> Option<String> {
+    models
+        .iter()
+        .find(|m| m.is_default == Some(true))
+        .map(|m| m.id.clone())
+}

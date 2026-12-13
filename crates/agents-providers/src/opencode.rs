@@ -884,7 +884,12 @@ impl OpenCodeClient {
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
+            model: Mutex::new(
+                config
+                    .model
+                    .clone()
+                    .or_else(|| crate::common::default_model(&self.models)),
+            ),
             mode: Mutex::new(
                 config
                     .mode_id
