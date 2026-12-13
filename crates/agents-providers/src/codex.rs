@@ -424,13 +424,7 @@ pub struct CodexSession {
 
 impl CodexSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
-        AgentStreamEvent::Timeline {
-            item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: self.provider_id.clone(),
-            turn_id: Some(turn_id.to_string()),
-            timestamp: None,
-            turn_metrics: None,
-        }
+        crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 }
 
@@ -677,8 +671,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id("codex", turn_no))
+        Ok(crate::common::mint_turn(&self.turn_counter, "codex"))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -720,14 +713,13 @@ impl AgentSession for CodexSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.provider_id.clone(),
-            session_id: Some(self.thread_id.lock().unwrap().clone()),
-            model: self.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some(self.mode.lock().unwrap().clone()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.provider_id.clone(),
+            Some(self.thread_id.lock().unwrap().clone()),
+            self.model.lock().unwrap().clone(),
+            None,
+            Some(self.mode.lock().unwrap().clone()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
@@ -776,12 +768,10 @@ impl AgentSession for CodexSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        Some(PersistenceHandle {
-            provider: self.provider_id.clone(),
-            session_id: self.thread_id.lock().unwrap().clone(),
-            native_handle: None,
-            metadata: None,
-        })
+        Some(crate::common::persistence_handle(
+            self.provider_id.clone(),
+            self.thread_id.lock().unwrap().clone(),
+        ))
     }
 
     async fn rewind_conversation(
@@ -877,12 +867,10 @@ impl AgentSession for CodexSession {
         }
         *self.thread_id.lock().unwrap() = new_thread_id.clone();
         *self.native_turn_id.lock().unwrap() = None;
-        Ok(Some(PersistenceHandle {
-            provider: self.provider_id.clone(),
-            session_id: new_thread_id,
-            native_handle: None,
-            metadata: None,
-        }))
+        Ok(Some(crate::common::persistence_handle(
+            self.provider_id.clone(),
+            new_thread_id,
+        )))
     }
 }
 

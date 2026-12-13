@@ -22,6 +22,7 @@ pub mod acp;
 pub mod claude;
 pub mod cli;
 pub mod codex;
+pub(crate) mod common;
 pub mod jsonrpc;
 pub mod mock;
 pub mod msp;

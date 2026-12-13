@@ -71,30 +71,11 @@ pub struct ProviderSpec {
 }
 
 fn mode(id: &str, label: &str) -> AgentMode {
-    AgentMode {
-        id: id.to_string(),
-        label: label.to_string(),
-        description: None,
-        icon: None,
-        color_tier: None,
-        is_unattended: Some(false),
-    }
+    crate::common::mode(id, label)
 }
 
 fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
-    AgentModelDefinition {
-        provider: provider.to_string(),
-        id: id.to_string(),
-        aliases: None,
-        is_selectable: Some(true),
-        label: label.to_string(),
-        description: None,
-        is_default: Some(false),
-        context_window_max_tokens: None,
-        thinking_options: None,
-        default_thinking_option_id: None,
-        legacy: None,
-    }
+    crate::common::model(provider, id, label)
 }
 
 /// All built-in CLI provider specs.
@@ -772,8 +753,7 @@ impl AgentSession for CliSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id(self.spec.id, turn_no))
+        Ok(crate::common::mint_turn(&self.turn_counter, self.spec.id))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -792,14 +772,13 @@ impl AgentSession for CliSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.spec.id.to_string(),
-            session_id: None,
-            model: self.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some(self.mode.lock().unwrap().clone()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.spec.id.to_string(),
+            None,
+            self.model.lock().unwrap().clone(),
+            None,
+            Some(self.mode.lock().unwrap().clone()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
