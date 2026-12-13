@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **762 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 at the end of the loop-5 stack). Kernel
+- Tests: **766 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 at the end of the loop-6 stack). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -211,11 +211,27 @@ this file keeps only facts that are still load-bearing.
   handoff, codeword recall), Pi-fork rewind across
   RPC/CLI/MCP (proven real alpha-not-beta), `agent.prompt`
   `messageId` receipts, and unique turn ids + CLI `--json`
-  fix (above). Remaining: Muse live streaming; Codex
-  `thread/fork` proof for provider-side rewind beyond Pi;
-  creation/workspace idempotency keys (`agentRequestReceipts`
-  stays unadvertised until then); queue durability;
-  timeline fetch wire / rewind shim.
+  fix (above). Loop 6 landed: Codex rewind via AppServer
+  `thread/read` + `thread/fork {beforeTurnId}` with fork-history
+  verification, proven real alpha-not-beta through the CLI
+  across processes; creation/workspace `idempotencyKey`
+  receipts (assigned id journaled before creation, conflict /
+  outcome-unknown typed errors, `agentRequestReceipts` +
+  `workspaceRequestReceipts` advertised); durable message
+  queue mirrored to SQLite and restored on restart
+  (dispatching receipts from a dead process dropped, never
+  resubmitted); timeline retirement delivery
+  (`retirements` on `agent.logs` pages, live
+  `agent.timeline.rewind` with the range,
+  `features.timelineRewindOperations`, range-less
+  `agent.timeline.retired` kept under
+  `COMPAT(timelineRewindOperations)`; the wire-epoch shim
+  stays unimplemented — hello has no client capability
+  declaration); Claude stream-json result usage / `is_error`
+  / thinking blocks / captured session id. Remaining: Muse
+  live streaming; Claude interactive `--input-format
+  stream-json` registration pending real turn/steer/
+  interrupt/resume proof with an authenticated CLI.
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions
