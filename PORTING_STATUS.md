@@ -272,9 +272,9 @@ this file keeps only facts that are still load-bearing.
 - Forge: glab/tea explicit-host pinning and self-hosted/GHES
   probe+pin need real authenticated CLIs (explicit hosts
   fail closed today except pinned `github.com`). Gitea checks read combined commit status;
-  Actions run-level detail (`actionRuns` in PR facts, filtered
-  to head sha) is mock-proven via `tea api` (Gitea >= 1.25;
-  older instances degrade to `actionRunsError`).
+  Actions run-level detail is library-only (`actions_runs`,
+  head-sha filtered) mock-proven via `tea api` (Gitea >= 1.25);
+  attaching it to facts/RPC wire is an owner/design decision.
 - `wss://` private-CA/self-signed support and SPKI pinning:
   credentials are sent in the hello before identity pin-check,
   so accept-any TLS is never acceptable.

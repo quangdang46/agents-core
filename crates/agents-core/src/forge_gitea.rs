@@ -216,7 +216,7 @@ impl GiteaClient {
         }
         let value = self.run_json(&[
             "api".into(),
-            format!("/repos/{repo}/actions/runs?limit=50&page=1"),
+            format!("/repos/{repo}/actions/runs?head_sha={sha}&limit=50&page=1"),
         ])?;
         let runs = value
             .get("workflow_runs")
@@ -268,13 +268,6 @@ impl GiteaClient {
             },
             None => (Vec::new(), "none", Some("head sha unavailable".to_string())),
         };
-        let (action_runs, action_runs_error) = match pr.head.sha.as_deref() {
-            Some(sha) => match self.actions_runs(repo, sha) {
-                Ok(runs) => (runs, None),
-                Err(e) => (Vec::new(), Some(e.to_string())),
-            },
-            None => (Vec::new(), Some("head sha unavailable".to_string())),
-        };
         let checks_json = serde_json::to_value(&checks).unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "forge": "gitea",
@@ -293,8 +286,6 @@ impl GiteaClient {
             "checks": checks_json,
             "checksStatus": checks_status,
             "checksError": checks_error,
-            "actionRuns": action_runs,
-            "actionRunsError": action_runs_error,
         }))
     }
 
@@ -447,7 +438,10 @@ mod tests {
         let runner: TeaRunner = Arc::new(move |args: &[String]| {
             let joined = args.join(" ");
             if joined.contains("/actions/runs") {
-                assert_eq!(joined, "api /repos/o/r/actions/runs?limit=50&page=1");
+                assert_eq!(
+                    joined,
+                    "api /repos/o/r/actions/runs?head_sha=abc1234&limit=50&page=1"
+                );
                 Ok(r#"{"total_count":2,"workflow_runs":[{"id":9,"run_number":3,"name":"ci","status":"completed","conclusion":"success","html_url":"https://ci/run/9","head_sha":"abc1234","head_branch":"feat","created_at":"2026-12-12T00:00:00Z"},{"id":10,"name":"other","status":"completed","conclusion":"failure","head_sha":"fffffff"}]}"#.to_string())
             } else if joined.starts_with("api ") {
                 assert_eq!(
@@ -482,11 +476,12 @@ mod tests {
         assert_eq!(facts["checks"][1]["traits"][0], "warning");
         assert_eq!(facts["checks"][1]["rawStatus"], "warning");
         assert_eq!(facts["checks"][2]["status"], "pending");
-        // Run-level detail filtered to the head sha.
-        assert_eq!(facts["actionRuns"].as_array().unwrap().len(), 1);
-        assert_eq!(facts["actionRuns"][0]["id"], 9);
-        assert_eq!(facts["actionRuns"][0]["conclusion"], "success");
-        assert_eq!(facts["actionRunsError"], Value::Null);
+        // Run-level detail is library-only (no facts wire yet),
+        // filtered to the head sha.
+        let runs = client.actions_runs("o/r", "abc1234").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], 9);
+        assert_eq!(runs[0]["conclusion"], "success");
     }
 
     #[test]
