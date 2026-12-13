@@ -9,7 +9,7 @@ of being limited to one UI.
 This is a fresh snapshot repository continuing in its own direction as
 a full Rust headless core: the TypeScript implementation and all UI
 were removed during the port. See [PORTING.md](PORTING.md) for the
-module map, [NOTICE](NOTICE) for Paseo attribution and major changes,
+port layout, [NOTICE](NOTICE) for Paseo attribution and major changes,
 and [LICENSE](LICENSE) for the Apache License 2.0 terms.
 
 ## What you get
@@ -177,8 +177,8 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   the MCP server, and SQLite timeline/queue storage. Interactive
   provider clients (Codex AppServer, OpenCode server, Pi RPC, Muse MSP)
   are ported as library code but not wired as registry defaults pending
-  authenticated proof. See [PORTING.md](PORTING.md) for the per-module
-  status — a full 1:1 port of every TS file is not claimed.
+  authenticated proof. See [PORTING.md](PORTING.md) for the port layout and
+  deliberate behaviour deltas.
 - Timeline storage is SQLite (`paseo.db`) for new and existing homes:
   JSONL timelines are imported once, and the orchestrator writes
   straight to SQLite; JSONL is only a fallback while the
@@ -190,6 +190,36 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   plugin runtime are ported. Relay/hub hosting and plugin registry
   install wait on protocol/hosting decisions the docs do not settle;
   see PORTING_STATUS.md for the exact remaining gaps.
+
+## Documentation
+
+| Doc | Subject |
+| --- | --- |
+| [docs/product.md](docs/product.md) | What agents-core is and its principles |
+| [docs/architecture.md](docs/architecture.md) | Crate map, daemon RPCs, storage |
+| [docs/agent-lifecycle.md](docs/agent-lifecycle.md) | Agent states, relationships, archive |
+| [docs/data-model.md](docs/data-model.md) | Persisted state, config, SQLite store |
+| [docs/timeline-sync.md](docs/timeline-sync.md) | Live stream vs authoritative history |
+| [docs/providers.md](docs/providers.md) | Adding a provider |
+| [docs/custom-providers.md](docs/custom-providers.md) | Custom provider config contract |
+| [docs/forge-providers.md](docs/forge-providers.md) | Git forge clients |
+| [docs/plugins.md](docs/plugins.md) | Any-language process plugins |
+| [docs/connected-hosts.md](docs/connected-hosts.md) | Host registry, links, routing |
+| [docs/permissions.md](docs/permissions.md) | Daemon permissions and principals |
+| [docs/hub.md](docs/hub.md) | Hub relationship design |
+| [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md) | Relay endpoint security design |
+| [docs/protocol-compatibility.md](docs/protocol-compatibility.md) | Protocol vs feature contract |
+| [docs/rpc-namespacing.md](docs/rpc-namespacing.md) | RPC naming convention |
+| [docs/file-observation.md](docs/file-observation.md) | Workspace file watcher |
+| [docs/glossary.md](docs/glossary.md) | Core terminology |
+| [docs/development.md](docs/development.md) | Build, run, debug |
+| [docs/docker.md](docs/docker.md) | Docker image |
+| [docs/testing.md](docs/testing.md) | Test workflow |
+| [docs/qa.md](docs/qa.md) | QA evidence bar |
+| [PORTING_STATUS.md](PORTING_STATUS.md) | Current state, gaps, blockers |
+| [PORTING.md](PORTING.md) | TS to Rust layout and deltas |
+| [MIGRATION_POLICY.md](MIGRATION_POLICY.md) | Binding migration rules |
+| [SECURITY.md](SECURITY.md) | Threat model and auth |
 
 ## License
 
