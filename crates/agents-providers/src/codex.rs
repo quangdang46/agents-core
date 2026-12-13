@@ -532,6 +532,58 @@ impl AgentSession for CodexSession {
             }
             match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
                 Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
+                    // Child (collab subagent) threads share this
+                    // transport: their deltas must not flatten into
+                    // the parent text and their turn/completed must
+                    // not terminate the parent turn. Surface them
+                    // as provider-subagent events instead.
+                    if let Some(child) = params
+                        .get("threadId")
+                        .and_then(|v| v.as_str())
+                        .filter(|t| *t != thread_id)
+                    {
+                        let event = match method.as_str() {
+                            "thread/started" | "turn/started" => serde_json::json!({
+                                "kind": "descriptor",
+                                "descriptor": {
+                                    "id": child,
+                                    "parentSubagentId": null,
+                                    "provider": self.provider_id,
+                                    "title": "Subagent",
+                                    "description": "",
+                                    "status": "running",
+                                    "toolCallId": null,
+                                },
+                            }),
+                            "turn/completed" => serde_json::json!({
+                                "kind": "descriptor",
+                                "descriptor": {
+                                    "id": child,
+                                    "parentSubagentId": null,
+                                    "provider": self.provider_id,
+                                    "title": "Subagent",
+                                    "description": "",
+                                    "status": if turn_failure(&params).is_some() { "failed" } else { "completed" },
+                                    "toolCallId": null,
+                                },
+                            }),
+                            "item/agentMessage/delta" => serde_json::json!({
+                                "kind": "timeline",
+                                "subagentId": child,
+                                "item": {
+                                    "kind": "assistant_message",
+                                    "messageId": params.get("itemId").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "text": params.get("delta").and_then(|v| v.as_str()).unwrap_or(""),
+                                },
+                            }),
+                            _ => continue,
+                        };
+                        let _ = events.send(AgentStreamEvent::ProviderSubagent {
+                            provider: self.provider_id.clone(),
+                            event,
+                        });
+                        continue;
+                    }
                     match method.as_str() {
                         "item/agentMessage/delta" => {
                             if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
@@ -1101,6 +1153,9 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"child-turn","threadId":"child-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"ci1","delta":"CHILD","threadId":"child-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"child-turn","threadId":"child-1"}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"i1","delta":"Hello ","threadId":"thread-1"}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
@@ -1133,6 +1188,7 @@ done
         drop(tx);
         let mut saw_text = false;
         let mut saw_completed = false;
+        let mut saw_child = false;
         while let Some(event) = rx.recv().await {
             match event {
                 AgentStreamEvent::Timeline { item, .. } => {
@@ -1142,10 +1198,16 @@ done
                     }
                 }
                 AgentStreamEvent::TurnCompleted { .. } => saw_completed = true,
+                AgentStreamEvent::ProviderSubagent { event, .. }
+                    if event["descriptor"]["id"] == "child-1"
+                        || event["subagentId"] == "child-1" =>
+                {
+                    saw_child = true;
+                }
                 _ => {}
             }
         }
-        assert!(saw_text && saw_completed);
+        assert!(saw_text && saw_completed && saw_child);
         // No active turn now: steering must report false.
         assert!(!session
             .steer_active_turn("more", "codex-turn-1")
