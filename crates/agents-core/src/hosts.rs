@@ -16,6 +16,31 @@ use std::sync::Mutex;
 pub const HOSTS_FILENAME: &str = "hosts.json";
 pub const SERVER_ID_FILENAME: &str = "server-id";
 pub const MAX_HOST_REGISTRATIONS: usize = 64;
+/// Field caps enforced before a registration is persisted
+/// (`hosts.json` is echoed in host views and read on every link
+/// connect, so unbounded fields are unbounded state).
+pub const MAX_HOST_PRODUCER_BYTES: usize = 256;
+pub const MAX_HOST_SOURCE_KEY_BYTES: usize = 256;
+pub const MAX_HOST_LABEL_BYTES: usize = 256;
+pub const MAX_HOST_URL_BYTES: usize = 2048;
+pub const MAX_HOST_CREDENTIAL_BYTES: usize = 4096;
+pub const MAX_HOST_SERVER_ID_BYTES: usize = 256;
+
+fn check_host_field(field: &str, value: &str, max: usize) -> crate::Result<()> {
+    if value.is_empty() || value.len() > max || value.chars().any(|c| c.is_control()) {
+        return Err(crate::AgentsError::InvalidConfig(format!(
+            "host {field} must be 1..={max} bytes with no control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn check_host_label(label: &Option<String>) -> crate::Result<()> {
+    match label {
+        Some(label) => check_host_field("label", label, MAX_HOST_LABEL_BYTES),
+        None => Ok(()),
+    }
+}
 
 /// `PASEO_SERVER_ID` override: a non-empty, bounded,
 /// whitespace-free value wins over the persisted identity and is
@@ -186,6 +211,23 @@ impl HostRegistry {
         target: HostTarget,
         update: bool,
     ) -> crate::Result<HostView> {
+        check_host_field("producer", producer, MAX_HOST_PRODUCER_BYTES)?;
+        check_host_field("sourceKey", source_key, MAX_HOST_SOURCE_KEY_BYTES)?;
+        check_host_label(&label)?;
+        check_host_field("url", &target.url, MAX_HOST_URL_BYTES)?;
+        if let Some(credential) = &target.credential {
+            check_host_field("credential", credential, MAX_HOST_CREDENTIAL_BYTES)?;
+        }
+        if let Some(auth_kind) = &target.auth_kind {
+            if !matches!(
+                auth_kind.as_str(),
+                "credential" | "password" | "localCredential"
+            ) {
+                return Err(crate::AgentsError::InvalidConfig(format!(
+                    "host authKind '{auth_kind}' is not supported (credential, password, or localCredential)"
+                )));
+            }
+        }
         match target.kind.as_str() {
             "direct" => {
                 if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
@@ -266,6 +308,10 @@ impl HostRegistry {
         label: Option<Option<String>>,
         enabled: Option<bool>,
     ) -> crate::Result<HostView> {
+        check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
+        if let Some(label) = &label {
+            check_host_label(label)?;
+        }
         let _guard = self.lock.lock().unwrap();
         let mut file = self.load()?;
         let existing = file
@@ -287,6 +333,7 @@ impl HostRegistry {
     }
 
     pub fn remove(&self, registration_id: &str) -> crate::Result<bool> {
+        check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
         let _guard = self.lock.lock().unwrap();
         let mut file = self.load()?;
         let before = file.registrations.len();
@@ -307,6 +354,7 @@ impl HostRegistry {
         server_id: &str,
         replace: bool,
     ) -> crate::Result<HostView> {
+        check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
         let _guard = self.lock.lock().unwrap();
         let mut file = self.load()?;
         let existing = file
@@ -371,6 +419,67 @@ mod tests {
         );
         assert!(server_id_override(Some("has space")).is_err());
         assert!(server_id_override(Some(&"x".repeat(257))).is_err());
+    }
+
+    #[test]
+    fn host_fields_capped_before_save() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let long = "x".repeat(MAX_HOST_LABEL_BYTES + 1);
+        // Oversized label / source key / url / credential and a
+        // bogus authKind all reject before hosts.json exists.
+        assert!(registry
+            .add(
+                "producer",
+                "key",
+                Some(long.clone()),
+                target("ws://127.0.0.1:6767"),
+                false
+            )
+            .is_err());
+        assert!(registry
+            .add(
+                "producer",
+                &long,
+                None,
+                target("ws://127.0.0.1:6767"),
+                false
+            )
+            .is_err());
+        let mut bad_url = target("ws://127.0.0.1:6767");
+        bad_url.url = format!("ws://127.0.0.1/{}", "x".repeat(MAX_HOST_URL_BYTES));
+        assert!(registry
+            .add("producer", "key", None, bad_url, false)
+            .is_err());
+        let mut bad_cred = target("ws://127.0.0.1:6767");
+        bad_cred.credential = Some("x".repeat(MAX_HOST_CREDENTIAL_BYTES + 1));
+        assert!(registry
+            .add("producer", "key", None, bad_cred, false)
+            .is_err());
+        let mut bad_kind = target("ws://127.0.0.1:6767");
+        bad_kind.auth_kind = Some("bogus".into());
+        assert!(registry
+            .add("producer", "key", None, bad_kind, false)
+            .is_err());
+        assert!(!home.path().join(HOSTS_FILENAME).exists());
+
+        let view = registry
+            .add(
+                "producer",
+                "key",
+                Some("ok".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert!(registry
+            .update(&view.registration_id, Some(Some(long)), None)
+            .is_err());
+        assert!(registry
+            .pin_server_id(&view.registration_id, &"x".repeat(257), false)
+            .is_err());
+        // The saved label is untouched by the rejected update.
+        assert_eq!(registry.list().unwrap()[0].label.as_deref(), Some("ok"));
     }
 
     #[test]

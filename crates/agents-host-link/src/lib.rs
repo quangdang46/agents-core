@@ -191,6 +191,10 @@ pub fn intersect_grants(
 }
 
 struct Link {
+    /// Registration target this link was established for. A
+    /// cached link is only reused while the saved registration
+    /// still matches it (remove/update/disable invalidate).
+    target: agents_core::HostTarget,
     tx: mpsc::Sender<Message>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     server_id: String,
@@ -479,6 +483,7 @@ impl HostLinkManager {
         let multiplexing = info["features"]["hostMultiplexing"] == true;
         let (tx, mut rx) = mpsc::channel::<Message>(MAX_QUEUED_FRAMES);
         let link = Arc::new(Link {
+            target: registration.target.clone(),
             tx,
             pending: Mutex::new(HashMap::new()),
             server_id,
@@ -581,44 +586,135 @@ impl HostLinkManager {
         Ok(link)
     }
 
-    async fn link_for(&self, registration_id: &str) -> Result<Arc<Link>, String> {
-        if let Some(link) = self.links.lock().await.get(registration_id).cloned() {
-            if *link.alive.lock().await {
-                return Ok(link);
+    /// Drop the cached link for a registration (host
+    /// remove/update/disable): mark it dead, close the socket,
+    /// kill any SSH transport, and fail pending calls. The next
+    /// call reconnects from the saved registration — or fails if
+    /// it is gone/disabled. Also drops the connect gate when no
+    /// connect is in flight.
+    pub async fn invalidate(&self, registration_id: &str) {
+        if let Some(link) = self.links.lock().await.remove(registration_id) {
+            Self::close_link(&link, "host registration changed (outcome unknown)").await;
+        }
+        let mut gates = self.connect_gates.lock().await;
+        if let Some(gate) = gates.get(registration_id) {
+            if gate.try_lock().is_ok() {
+                gates.remove(registration_id);
             }
         }
-        // Serialize connects per registration: concurrent callers
-        // wait, then reuse the link the first caller established.
+    }
+
+    async fn close_link(link: &Arc<Link>, reason: &str) {
+        *link.alive.lock().await = false;
+        let _ = link.tx.try_send(Message::Close(None));
+        kill_transport(&link.transport_child).await;
+        for (_, tx) in link.pending.lock().await.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+
+    /// Cached link, only while the saved registration still
+    /// exists, is enabled, and still points at the same target.
+    /// A registration edited behind this manager's back (CLI,
+    /// another process) therefore never rides a stale link.
+    async fn cached_link(&self, registration_id: &str) -> Option<Arc<Link>> {
+        let link = self.links.lock().await.get(registration_id).cloned()?;
+        if !*link.alive.lock().await {
+            return None;
+        }
+        match self.registry.get_internal(registration_id) {
+            Ok(Some(registration))
+                if registration.enabled && registration.target == link.target =>
+            {
+                Some(link)
+            }
+            _ => None,
+        }
+    }
+
+    async fn link_for(&self, registration_id: &str) -> Result<Arc<Link>, String> {
+        if let Some(link) = self.cached_link(registration_id).await {
+            return Ok(link);
+        }
+        // Only existing registrations get a connect gate, and the
+        // gate map is bounded by the registration cap: probing
+        // arbitrary ids cannot grow it without bound.
+        let registration = self
+            .registry
+            .get_internal(registration_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no host registration '{registration_id}'"))?;
+        if !registration.enabled {
+            self.invalidate(registration_id).await;
+            return Err(format!("host '{}' is disabled", registration.source_key));
+        }
         let gate = {
             let mut gates = self.connect_gates.lock().await;
+            if !gates.contains_key(registration_id)
+                && gates.len() >= agents_core::MAX_HOST_REGISTRATIONS
+            {
+                // Prune gates for registrations that no longer
+                // exist (and are not mid-connect) before refusing.
+                let existing: HashSet<String> = self
+                    .registry
+                    .list()
+                    .map(|hosts| hosts.into_iter().map(|h| h.registration_id).collect())
+                    .unwrap_or_default();
+                gates.retain(|id, gate| existing.contains(id) || gate.try_lock().is_err());
+                if gates.len() >= agents_core::MAX_HOST_REGISTRATIONS {
+                    return Err("too many host connect gates".to_string());
+                }
+            }
             gates
                 .entry(registration_id.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
         let _guard = gate.lock().await;
-        if let Some(link) = self.links.lock().await.get(registration_id).cloned() {
-            if *link.alive.lock().await {
-                return Ok(link);
-            }
-            self.links.lock().await.remove(registration_id);
+        if let Some(link) = self.cached_link(registration_id).await {
+            return Ok(link);
         }
+        if let Some(stale) = self.links.lock().await.remove(registration_id) {
+            Self::close_link(&stale, "host link replaced (outcome unknown)").await;
+        }
+        // Re-read under the gate: the registration may have been
+        // removed/disabled/retargeted while this caller waited.
         let registration = self
             .registry
             .get_internal(registration_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no host registration '{registration_id}'"))?;
+        if !registration.enabled {
+            return Err(format!("host '{}' is disabled", registration.source_key));
+        }
         let max_attempts = self.policy.max_attempts.max(1);
         let mut attempt = 0;
         loop {
             attempt += 1;
             match self.connect(&registration).await {
                 Ok(link) => {
-                    self.links
-                        .lock()
-                        .await
-                        .insert(registration_id.to_string(), link.clone());
-                    return Ok(link);
+                    // Removed/disabled/retargeted mid-connect: do
+                    // not cache a link for a registration that no
+                    // longer matches it.
+                    match self.registry.get_internal(registration_id) {
+                        Ok(Some(current)) if current.enabled && current.target == link.target => {
+                            self.links
+                                .lock()
+                                .await
+                                .insert(registration_id.to_string(), link.clone());
+                            return Ok(link);
+                        }
+                        _ => {
+                            Self::close_link(
+                                &link,
+                                "host registration changed during connect (outcome unknown)",
+                            )
+                            .await;
+                            return Err(format!(
+                                "host registration '{registration_id}' changed during connect"
+                            ));
+                        }
+                    }
                 }
                 Err(ConnectError::Retryable(message)) if attempt < max_attempts => {
                     tokio::time::sleep(self.policy.backoff_for_retry(attempt - 1)).await;
@@ -1043,6 +1139,56 @@ mod tests {
         let probe = links.probe(&registration_id).await.unwrap();
         assert_eq!(probe["serverId"], "dest-server");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invalidate_disable_and_remove_drop_cached_link() {
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, _events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // Cached: a second probe reuses the link.
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // Invalidate (host update): next probe reconnects.
+        links.invalidate(&registration_id).await;
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        // Disable behind the manager's back: the cached link must
+        // not be reused even without an explicit invalidate.
+        let registry = HostRegistry::new(home.path());
+        registry
+            .update(&registration_id, None, Some(false))
+            .unwrap();
+        let err = links.probe(&registration_id).await.unwrap_err();
+        assert!(err.contains("disabled"), "unexpected error: {err}");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        // Re-enable, reconnect, then remove: probe fails as
+        // unknown instead of riding the cached link.
+        registry.update(&registration_id, None, Some(true)).unwrap();
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        assert!(registry.remove(&registration_id).unwrap());
+        let err = links.probe(&registration_id).await.unwrap_err();
+        assert!(err.contains("no host registration"), "unexpected: {err}");
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn connect_gates_only_for_existing_registrations() {
+        let home = tempfile::tempdir().unwrap();
+        let links = manager(home.path());
+        for i in 0..200 {
+            assert!(links.probe(&format!("missing-{i}")).await.is_err());
+        }
+        assert!(
+            links.connect_gates.lock().await.is_empty(),
+            "unknown ids must not create gates"
+        );
+        assert!(links.links.lock().await.is_empty());
     }
 
     #[tokio::test]

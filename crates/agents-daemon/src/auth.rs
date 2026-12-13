@@ -97,6 +97,17 @@ pub const DEFAULT_INVITATION_TTL_SECS: i64 = 600;
 pub const MAX_INVITATION_TTL_SECS: i64 = 3600;
 pub const BCRYPT_COST: u32 = 12;
 pub const MAX_PASSWORD_BYTES: usize = 72;
+/// Pairing/principal label cap, enforced before anything is
+/// persisted (labels are echoed in principal views forever).
+pub const MAX_LABEL_BYTES: usize = 256;
+/// Live (unused, unexpired) invitations cap: pairing creation is
+/// an `access.manage` operation, but the store must stay bounded
+/// even under a buggy or hostile issuer loop.
+pub const MAX_LIVE_INVITATIONS: usize = 256;
+/// Used/expired invitations are kept this long so a repeat redeem
+/// still answers `invitation_used`/`invitation_expired` instead
+/// of `invalid_credential`, then pruned on the next creation.
+pub const INVITATION_RETENTION_SECS: i64 = 24 * 3600;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -109,6 +120,8 @@ pub enum AuthError {
     InvitationUsed,
     InvalidPermission,
     InvalidExternalSubject,
+    InvalidLabel,
+    TooManyInvitations,
     /// Requested grants exceed the issuer's own authority.
     PermissionDenied,
     ManagedByEnv,
@@ -125,6 +138,8 @@ impl AuthError {
             AuthError::InvitationUsed => "invitation_used",
             AuthError::InvalidPermission => "invalid_permission",
             AuthError::InvalidExternalSubject => "invalid_external_subject",
+            AuthError::InvalidLabel => "invalid_label",
+            AuthError::TooManyInvitations => "too_many_invitations",
             AuthError::PermissionDenied => "permission_denied",
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
@@ -144,6 +159,8 @@ impl std::fmt::Display for AuthError {
             AuthError::InvalidExternalSubject => {
                 "externalSubject must be 1-256 bytes with no control characters"
             }
+            AuthError::InvalidLabel => "label must be at most 256 bytes with no control characters",
+            AuthError::TooManyInvitations => "too many live pairing invitations",
             AuthError::PermissionDenied => "cannot grant permissions the issuer does not hold",
             AuthError::ManagedByEnv => "password is managed by environment",
             AuthError::InvalidPassword => "password must be non-empty and at most 72 UTF-8 bytes",
@@ -303,6 +320,32 @@ pub fn validate_external_subject(subject: &str) -> AuthResult<String> {
         return Err(AuthError::InvalidExternalSubject);
     }
     Ok(subject.to_string())
+}
+
+/// Bound a label before it is persisted: at most
+/// [`MAX_LABEL_BYTES`], no control characters; blank means none.
+pub fn validate_label(label: Option<String>) -> AuthResult<Option<String>> {
+    match label {
+        None => Ok(None),
+        Some(label) if label.trim().is_empty() => Ok(None),
+        Some(label) if label.len() > MAX_LABEL_BYTES || label.chars().any(|c| c.is_control()) => {
+            Err(AuthError::InvalidLabel)
+        }
+        Some(label) => Ok(Some(label)),
+    }
+}
+
+/// Drop invitations whose used/expired moment is past the
+/// retention window. Live invitations are never pruned.
+fn prune_invitations(store: &mut AuthStore, now: i64) {
+    store.invitations.retain(|invitation| {
+        let dead_since = match invitation.used_at {
+            Some(used_at) => Some(used_at),
+            None if now >= invitation.expires_at => Some(invitation.expires_at),
+            None => None,
+        };
+        dead_since.is_none_or(|since| now - since < INVITATION_RETENTION_SECS)
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -808,6 +851,7 @@ impl AuthManager {
             .as_deref()
             .map(validate_external_subject)
             .transpose()?;
+        let label = validate_label(label)?;
         let permissions =
             validate_permissions(&requested.unwrap_or_else(default_pairing_permissions))?;
         let issuer: HashSet<&str> = issuer_permissions.iter().map(|s| s.as_str()).collect();
@@ -832,6 +876,15 @@ impl AuthManager {
         };
         let expires_at = invitation.expires_at;
         self.with_store(|store| {
+            prune_invitations(store, now);
+            let live = store
+                .invitations
+                .iter()
+                .filter(|i| i.used_at.is_none() && now < i.expires_at)
+                .count();
+            if live >= MAX_LIVE_INVITATIONS {
+                return Err(AuthError::TooManyInvitations);
+            }
             store.invitations.push(invitation);
             Ok(((), true))
         })?;
@@ -865,7 +918,9 @@ impl AuthManager {
                 return Err(AuthError::InvitationExpired);
             }
             let permissions = invitation.permissions.clone();
-            let label = invitation.label.clone();
+            // A legacy store may hold an oversized label from
+            // before the cap; never propagate it to the principal.
+            let label = validate_label(invitation.label.clone()).unwrap_or(None);
             let kind = invitation.kind;
             let external_subject = invitation.external_subject.clone();
             let principal_id = generate_id("prin")?;
@@ -1166,6 +1221,72 @@ mod tests {
         let listed = auth.list_principals().unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|p| p.credentials.len() == 1));
+    }
+
+    #[test]
+    fn pairing_label_capped_before_save_and_invitations_pruned() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        // Oversized / control-char labels reject and never persist.
+        for bad in ["x".repeat(MAX_LABEL_BYTES + 1), "has\ncontrol".into()] {
+            assert!(matches!(
+                auth.create_invitation(&owner, None, 600, Some(bad)),
+                Err(AuthError::InvalidLabel)
+            ));
+        }
+        assert!(!home.path().join("daemon-auth.json").exists());
+
+        // Prune: used/expired past retention go, live and recent
+        // dead (error-distinction window) stay.
+        let now = 1_000_000;
+        let invitation = |id: &str, expires_at: i64, used_at: Option<i64>| Invitation {
+            id: id.into(),
+            kind: PrincipalKind::Device,
+            external_subject: None,
+            code_hash: "hash".into(),
+            permissions: vec![],
+            label: None,
+            created_at: now - 100_000,
+            expires_at,
+            used_at,
+            used_by_principal_id: None,
+        };
+        let mut store = AuthStore {
+            invitations: vec![
+                invitation("live", now + 600, None),
+                invitation("recent-used", now + 600, Some(now - 60)),
+                invitation("recent-expired", now - 60, None),
+                invitation("old-used", now + 600, Some(now - INVITATION_RETENTION_SECS)),
+                invitation("old-expired", now - INVITATION_RETENTION_SECS, None),
+            ],
+            ..Default::default()
+        };
+        prune_invitations(&mut store, now);
+        let ids: Vec<&str> = store.invitations.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["live", "recent-used", "recent-expired"]);
+
+        // Creation prunes the persisted store too: seed an old
+        // used invitation, then create a fresh one.
+        let mut seeded = AuthStore {
+            version: 1,
+            invitations: vec![invitation(
+                "seeded-old",
+                now_secs() + 600,
+                Some(now_secs() - INVITATION_RETENTION_SECS - 1),
+            )],
+            ..Default::default()
+        };
+        seeded.invitations[0].created_at = now_secs() - 200_000;
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&seeded).unwrap(),
+        )
+        .unwrap();
+        auth.create_invitation(&owner, None, 600, Some("phone".into()))
+            .unwrap();
+        let text = std::fs::read_to_string(home.path().join("daemon-auth.json")).unwrap();
+        assert!(!text.contains("seeded-old"), "pruned on create: {text}");
+        assert!(text.contains("phone"));
     }
 
     #[test]
