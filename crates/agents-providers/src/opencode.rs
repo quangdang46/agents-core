@@ -625,14 +625,14 @@ fn generate_server_password() -> String {
 }
 
 pub async fn spawn_server(
-    binary: &PathBuf,
+    binary: &std::path::Path,
     cwd: &str,
 ) -> Result<(OpenCodeHttp, tokio::process::Child)> {
     spawn_server_with_env(binary, cwd, &HashMap::new(), &[]).await
 }
 
 pub async fn spawn_server_with_env(
-    binary: &PathBuf,
+    binary: &std::path::Path,
     cwd: &str,
     extra_env: &HashMap<String, String>,
     extra_args: &[String],

@@ -59,7 +59,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
 
@@ -130,34 +130,13 @@ pub struct PiTransport {
 impl PiTransport {
     /// Spawn the Pi process and start the reader task.
     pub async fn spawn(
-        binary: &PathBuf,
+        binary: &std::path::Path,
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PiEvent>)> {
-        let mut child = crate::process::spawn_retrying_etxtbsy(|| {
-            let mut cmd = Command::new(binary);
-            cmd.args(args)
-                .current_dir(cwd)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            crate::process::strip_child_secret_env(&mut cmd);
-            for (key, value) in env {
-                cmd.env(key, value);
-            }
-            crate::process::configure_provider_child(&mut cmd);
-            cmd
-        })
-        .await
-        .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-        crate::process::drain_child_stderr(&mut child);
-        let stdin = child.stdin.take().ok_or_else(|| {
-            AgentsError::provider(binary.to_string_lossy(), "no stdin on Pi process")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            AgentsError::provider(binary.to_string_lossy(), "no stdout on Pi process")
-        })?;
+        let (child, stdin, stdout) =
+            crate::process::spawn_piped(binary, args, cwd, env, "Pi process").await?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let transport = Arc::new(PiTransport {
             stdin: tokio::sync::Mutex::new(Some(stdin)),

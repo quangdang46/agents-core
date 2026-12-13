@@ -226,6 +226,48 @@ pub async fn run_one_shot(
     Ok(status)
 }
 
+/// Spawn a provider child with piped stdio for a JSONL transport
+/// (Pi RPC, JSON-RPC): secret env stripped, configured env applied,
+/// stderr drained, ETXTBSY-retried. `noun` names the process in
+/// the missing-pipe errors ("Pi process" / "child process") so
+/// existing error strings are preserved exactly.
+pub async fn spawn_piped(
+    binary: &std::path::Path,
+    args: &[String],
+    cwd: &str,
+    env: &HashMap<String, String>,
+    noun: &str,
+) -> agents_core::Result<(
+    tokio::process::Child,
+    tokio::process::ChildStdin,
+    tokio::process::ChildStdout,
+)> {
+    let mut child = spawn_retrying_etxtbsy(|| {
+        let mut cmd = Command::new(binary);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        strip_child_secret_env(&mut cmd);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        configure_provider_child(&mut cmd);
+        cmd
+    })
+    .await
+    .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
+    drain_child_stderr(&mut child);
+    let stdin = child.stdin.take().ok_or_else(|| {
+        AgentsError::provider(binary.to_string_lossy(), format!("no stdin on {noun}"))
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        AgentsError::provider(binary.to_string_lossy(), format!("no stdout on {noun}"))
+    })?;
+    Ok((child, stdin, stdout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
