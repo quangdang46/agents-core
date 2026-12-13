@@ -2501,6 +2501,131 @@ async fn freshness(client: &mut Client, subscriptions: Value) -> Value {
     resp["payload"]["results"].clone()
 }
 
+async fn logs_page(client: &mut Client, body: Value) -> Value {
+    let mut body = body;
+    body["type"] = json!("agent.logs.request");
+    body["requestId"] = json!("r-logs-page");
+    client.send(body).await;
+    let resp = client.next_of_type("agent.logs.response").await;
+    resp["payload"].clone()
+}
+
+#[tokio::test]
+async fn agent_logs_fetch_wire_paging_stale_and_whole_turns() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut client, &daemon.home).await;
+    assert_eq!(info["features"]["wholeTurnTimeline"], true);
+    let agent_id = create_and_run(&mut client, &daemon.home, "first turn").await;
+    run_agent(&mut client, &agent_id, "second turn").await;
+
+    // Tail page of 1: additive fetch fields + legacy items.
+    let tail = logs_page(
+        &mut client,
+        json!({ "agentId": agent_id, "direction": "tail", "limit": 1 }),
+    )
+    .await;
+    assert_eq!(tail["rows"].as_array().unwrap().len(), 1, "{tail}");
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["hasOlder"], true, "{tail}");
+    assert_eq!(tail["hasNewer"], false);
+    assert_eq!(tail["reset"], false);
+    assert_eq!(tail["gap"], false);
+    let epoch = tail["epoch"].as_str().expect("epoch").to_string();
+    let start_seq = tail["startSeq"].as_i64().expect("startSeq");
+    assert_eq!(tail["endSeq"], tail["window"]["maxSeq"]);
+    assert!(tail["window"]["minSeq"].as_i64().unwrap() >= 1);
+
+    // Before-cursor paging walks older rows.
+    let before = logs_page(
+        &mut client,
+        json!({
+            "agentId": agent_id, "direction": "before", "limit": 2,
+            "cursor": { "epoch": epoch, "seq": start_seq },
+        }),
+    )
+    .await;
+    let before_rows = before["rows"].as_array().unwrap();
+    assert!(!before_rows.is_empty(), "{before}");
+    assert!(before["endSeq"].as_i64().unwrap() < start_seq, "{before}");
+    assert_eq!(before["hasNewer"], true);
+
+    // After-cursor from the window start returns newer rows only.
+    let min_seq = tail["window"]["minSeq"].as_i64().unwrap();
+    let after = logs_page(
+        &mut client,
+        json!({
+            "agentId": agent_id, "direction": "after", "limit": 100,
+            "cursor": { "epoch": epoch, "seq": min_seq },
+        }),
+    )
+    .await;
+    assert!(after["startSeq"].as_i64().unwrap() > min_seq, "{after}");
+    assert_eq!(after["hasNewer"], false);
+
+    // Stale epoch cursor resets to the tail page.
+    let stale = logs_page(
+        &mut client,
+        json!({
+            "agentId": agent_id, "direction": "after", "limit": 2,
+            "cursor": { "epoch": "not-the-epoch", "seq": min_seq },
+        }),
+    )
+    .await;
+    assert_eq!(stale["reset"], true, "{stale}");
+    assert_eq!(stale["staleCursor"], true);
+    assert_eq!(stale["epoch"], epoch);
+    assert_eq!(stale["endSeq"], tail["window"]["maxSeq"]);
+
+    // Gap: after-cursor past the head resets with gap set.
+    let gap = logs_page(
+        &mut client,
+        json!({
+            "agentId": agent_id, "direction": "after", "limit": 2,
+            "cursor": { "epoch": epoch, "seq": 999_999 },
+        }),
+    )
+    .await;
+    assert_eq!(gap["reset"], true, "{gap}");
+    assert_eq!(gap["gap"], true);
+
+    // wholeTurns extends a 1-row tail to the whole last turn,
+    // starting at its user message.
+    let whole = logs_page(
+        &mut client,
+        json!({
+            "agentId": agent_id, "direction": "tail", "limit": 1, "wholeTurns": true,
+        }),
+    )
+    .await;
+    let whole_rows = whole["rows"].as_array().unwrap();
+    assert!(whole_rows.len() > 1, "whole turn extends: {whole}");
+    assert_eq!(whole_rows[0]["item"]["type"], "user_message", "{whole}");
+    assert_eq!(whole["items"].as_array().unwrap().len(), whole_rows.len());
+
+    // Legacy afterSeq still pages forward.
+    let legacy = logs_page(
+        &mut client,
+        json!({ "agentId": agent_id, "afterSeq": min_seq, "limit": 100 }),
+    )
+    .await;
+    assert!(legacy["startSeq"].as_i64().unwrap() > min_seq, "{legacy}");
+    assert_eq!(legacy["reset"], false);
+
+    // Malformed direction is rejected, not silently tailed.
+    client
+        .send(json!({
+            "type": "agent.logs.request", "requestId": "r-logs-bad",
+            "agentId": agent_id, "direction": "sideways",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
 #[tokio::test]
 async fn timeline_freshness_current_behind_attach_and_validation() {
     let daemon = start_daemon().await;
