@@ -19,7 +19,7 @@ use crate::provider::{
     AgentStreamEvent,
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
-use crate::schedule::{Schedule, ScheduleCadence, ScheduleTarget};
+use crate::schedule::{Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleTarget};
 use crate::session::ManagedAgent;
 use crate::stream_coalescer::StreamCoalescerHost;
 use crate::tasks::{ActiveTurnBehavior, MessageQueue, MessageSenderKind, QueuedMessage};
@@ -299,6 +299,23 @@ impl AgentsCore {
                     let _ = core.run_agent(&id, &prompt).await;
                 });
             }
+        }
+        // Schedule runner: due_schedules existed but nothing ever
+        // fired it (dogfood 2026-12-13: an MCP-created cron schedule
+        // never ran). Tick periodically; each tick reloads schedule
+        // files so schedules created by another process (MCP/CLI)
+        // against the same home are picked up.
+        {
+            let core = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if !core.is_started() {
+                        break;
+                    }
+                    core.tick_schedules(Utc::now()).await;
+                }
+            });
         }
         Ok(())
     }
@@ -1741,6 +1758,117 @@ impl AgentsCore {
         }
         self.inner.schedules.lock().await.remove(id);
         Ok(())
+    }
+
+    fn persist_schedule(&self, schedule: &Schedule) {
+        let _ = write_json_atomic(
+            &self.schedules_path().join(format!("{}.json", schedule.id)),
+            schedule,
+        );
+    }
+
+    /// Fire every schedule due at `now`: reload from disk first
+    /// (cross-process creation), claim each due run with a
+    /// create-new claim file so two cores on one home cannot
+    /// double-fire, record the run, then execute it.
+    pub async fn tick_schedules(&self, now: DateTime<Utc>) {
+        let _ = self.load_schedules().await;
+        for schedule in self.due_schedules(now).await {
+            let from = schedule.last_run_at.unwrap_or(schedule.created_at);
+            let Some(scheduled_for) = schedule.next_run_after(from) else {
+                continue;
+            };
+            let claims = self.schedules_path().join(".claims");
+            let _ = std::fs::create_dir_all(&claims);
+            let claim = claims.join(format!(
+                "{}-{}.lock",
+                schedule.id,
+                scheduled_for.timestamp()
+            ));
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&claim)
+                .is_err()
+            {
+                continue;
+            }
+            let run_id = format!("run-{}", scheduled_for.timestamp_millis());
+            {
+                let mut map = self.inner.schedules.lock().await;
+                if let Some(stored) = map.get_mut(&schedule.id) {
+                    stored.last_run_at = Some(now);
+                    stored.updated_at = now;
+                    stored.runs.push(ScheduleRun {
+                        id: run_id.clone(),
+                        scheduled_for,
+                        started_at: Some(now),
+                        ended_at: None,
+                        status: ScheduleRunStatus::Running,
+                        agent_id: None,
+                        output: None,
+                        error: None,
+                    });
+                    let snapshot = stored.clone();
+                    drop(map);
+                    self.persist_schedule(&snapshot);
+                }
+            }
+            let core = self.clone();
+            tokio::spawn(async move {
+                let outcome: Result<String> = async {
+                    match &schedule.target {
+                        ScheduleTarget::Agent { agent_id } => {
+                            core.run_agent(agent_id, &schedule.prompt).await?;
+                            Ok(agent_id.clone())
+                        }
+                        ScheduleTarget::NewAgent {
+                            provider,
+                            cwd,
+                            model,
+                            mode_id,
+                        } => {
+                            let record = core
+                                .create_agent(AgentSessionConfig {
+                                    provider: provider.clone(),
+                                    cwd: cwd.clone(),
+                                    model: model.clone(),
+                                    mode_id: mode_id.clone(),
+                                    title: schedule
+                                        .name
+                                        .clone()
+                                        .or_else(|| Some(format!("schedule {}", schedule.id))),
+                                    ..Default::default()
+                                })
+                                .await?;
+                            core.run_agent(&record.id, &schedule.prompt).await?;
+                            Ok(record.id)
+                        }
+                    }
+                }
+                .await;
+                let mut map = core.inner.schedules.lock().await;
+                if let Some(stored) = map.get_mut(&schedule.id) {
+                    if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {
+                        run.ended_at = Some(Utc::now());
+                        match &outcome {
+                            Ok(agent_id) => {
+                                run.status = ScheduleRunStatus::Succeeded;
+                                run.agent_id = Some(agent_id.clone());
+                            }
+                            Err(e) => {
+                                run.status = ScheduleRunStatus::Failed;
+                                run.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                    stored.updated_at = Utc::now();
+                    let snapshot = stored.clone();
+                    drop(map);
+                    core.persist_schedule(&snapshot);
+                }
+            });
+        }
     }
 
     /// Schedules due to fire at `now`.

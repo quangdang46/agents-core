@@ -83,7 +83,9 @@ pub use provider::{
     AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog,
 };
-pub use schedule::{Schedule, ScheduleCadence, ScheduleStatus, ScheduleTarget};
+pub use schedule::{
+    Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
+};
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
 pub use timeline::{TimelineItem, TimelineKind};
