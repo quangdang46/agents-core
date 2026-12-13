@@ -85,13 +85,16 @@ pub fn kill_child_group(child: &mut tokio::process::Child) {
 }
 
 /// Drain piped stderr so a chatty provider cannot deadlock on a
-/// full pipe buffer (~64 KiB) while we wait on stdout. Lines are
-/// bounded and discarded: providers surface errors on their
-/// protocol stream, and stderr was previously piped unread, so
-/// nothing observable is lost.
-pub fn drain_child_stderr(child: &mut tokio::process::Child) {
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
+/// full pipe buffer (~64 KiB) while we wait on stdout. Keeps a
+/// bounded tail: one-shot CLIs (codex exec outside a git repo,
+/// auth failures) report the real error only on stderr, and
+/// discarding it left callers with an opaque exit status
+/// (dogfood 2026-12-13).
+pub fn drain_child_stderr(child: &mut tokio::process::Child) -> tokio::task::JoinHandle<String> {
+    let stderr = child.stderr.take();
+    tokio::spawn(async move {
+        let mut tail = String::new();
+        if let Some(stderr) = stderr {
             let mut reader = tokio::io::BufReader::new(stderr);
             loop {
                 match agents_core::line_reader::read_line_bounded(
@@ -100,13 +103,21 @@ pub fn drain_child_stderr(child: &mut tokio::process::Child) {
                 )
                 .await
                 {
-                    Ok(agents_core::line_reader::BoundedLine::Line(_)) => {}
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
+                        tail.push_str(&line);
+                        tail.push('\n');
+                        if tail.len() > 4096 {
+                            let cut = tail.len() - 4096;
+                            tail.drain(..cut);
+                        }
+                    }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {}
                     _ => break,
                 }
             }
-        });
-    }
+        }
+        tail.trim().to_string()
+    })
 }
 
 /// Strip inherited secret keys from a provider child command.
@@ -142,7 +153,7 @@ pub async fn run_one_shot(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    drain_child_stderr(&mut child);
+    let stderr_tail = drain_child_stderr(&mut child);
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt as _;
         let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -203,6 +214,15 @@ pub async fn run_one_shot(
         .wait()
         .await
         .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
+    if !status.success() {
+        let tail = stderr_tail.await.unwrap_or_default();
+        if !tail.is_empty() {
+            return Err(AgentsError::provider(
+                binary.to_string_lossy(),
+                format!("provider exited with status {status}: {tail}"),
+            ));
+        }
+    }
     Ok(status)
 }
 
@@ -233,6 +253,26 @@ mod tests {
         .unwrap();
         assert!(status.success());
         assert_eq!(lines, vec!["hello"]);
+    }
+
+    #[tokio::test]
+    async fn one_shot_failure_surfaces_stderr_tail() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        let err = run_one_shot(
+            &sh,
+            &[
+                "-c".to_string(),
+                "echo not-a-git-repo >&2; exit 3".to_string(),
+            ],
+            Path::new("/tmp"),
+            &HashMap::new(),
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not-a-git-repo"), "{err}");
     }
 
     #[tokio::test]
