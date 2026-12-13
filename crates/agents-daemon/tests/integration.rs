@@ -1683,6 +1683,42 @@ async fn workspace_list_and_create_rpc() {
         .await;
     let list = client.next_of_type("workspace.list.response").await;
     assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    // background workspace: persisted, hidden by default,
+    // visible with includeBackground; non-bool is rejected.
+    client
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wbg1",
+            "cwd": cwd,
+            "background": true,
+        }))
+        .await;
+    let bg = client.next_of_type("workspace.create.response").await;
+    assert_eq!(bg["payload"]["workspace"]["background"], true);
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "wbg2" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    client
+        .send(json!({
+            "type": "workspace.list.request",
+            "requestId": "wbg3",
+            "includeBackground": true,
+        }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 2);
+    client
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wbg4",
+            "cwd": cwd,
+            "background": "yes",
+        }))
+        .await;
+    let denied = client.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "invalid_request");
     // workspace.title.set: owner (workspace.manage) titles, a
     // hub.execute-only principal titles without workspace.manage
     // (docs/hub.md), a read-only principal is denied, and

@@ -3153,7 +3153,11 @@ async fn dispatch_admitted(
                 return;
             }
             let include_archived = req_bool(body, "includeArchived", false);
-            let workspaces = ctx.core.list_workspaces(include_archived).await;
+            let include_background = req_bool(body, "includeBackground", false);
+            let workspaces = ctx
+                .core
+                .list_workspaces_filtered(include_archived, include_background)
+                .await;
             send(
                 out,
                 rpc_response(
@@ -3391,6 +3395,19 @@ async fn dispatch_admitted(
                 );
                 return;
             };
+            let background = match body.get("background") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.create 'background' must be a boolean",
+                    );
+                    return;
+                }
+            };
             // Optional `idempotencyKey` (docs/hub.md), separate
             // namespace from agent creation keys.
             let idempotency_key = match body.get("idempotencyKey") {
@@ -3523,14 +3540,30 @@ async fn dispatch_admitted(
                     )
                     .await
                 {
-                    Ok(workspace) => send(
-                        out,
-                        rpc_response(
-                            "workspace.create",
-                            request_id,
-                            json!({ "workspace": workspace, "worktree": result }),
-                        ),
-                    ),
+                    Ok(workspace) => {
+                        let workspace = match background {
+                            Some(b) => match ctx
+                                .core
+                                .set_workspace_background(&workspace.workspace_id, b)
+                                .await
+                            {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    err(out, request_id, "workspace_create_failed", &e.to_string());
+                                    return;
+                                }
+                            },
+                            None => workspace,
+                        };
+                        send(
+                            out,
+                            rpc_response(
+                                "workspace.create",
+                                request_id,
+                                json!({ "workspace": workspace, "worktree": result }),
+                            ),
+                        )
+                    }
                     Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
                 }
                 return;
@@ -3559,14 +3592,35 @@ async fn dispatch_admitted(
                         )
                         .await
                     {
-                        Ok(workspace) => send(
-                            out,
-                            rpc_response(
-                                "workspace.create",
-                                request_id,
-                                json!({ "workspace": workspace }),
-                            ),
-                        ),
+                        Ok(workspace) => {
+                            let workspace = match background {
+                                Some(b) => match ctx
+                                    .core
+                                    .set_workspace_background(&workspace.workspace_id, b)
+                                    .await
+                                {
+                                    Ok(w) => w,
+                                    Err(e) => {
+                                        err(
+                                            out,
+                                            request_id,
+                                            "workspace_create_failed",
+                                            &e.to_string(),
+                                        );
+                                        return;
+                                    }
+                                },
+                                None => workspace,
+                            };
+                            send(
+                                out,
+                                rpc_response(
+                                    "workspace.create",
+                                    request_id,
+                                    json!({ "workspace": workspace }),
+                                ),
+                            )
+                        }
                         Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
                     }
                     return;
@@ -3579,6 +3633,14 @@ async fn dispatch_admitted(
                     .await
                     .map(|(workspace, _duplicate)| workspace),
                 None => ctx.core.create_workspace(&project_id, cwd, kind).await,
+            };
+            let created = match (created, background) {
+                (Ok(workspace), Some(b)) => {
+                    ctx.core
+                        .set_workspace_background(&workspace.workspace_id, b)
+                        .await
+                }
+                (other, _) => other,
             };
             match created {
                 Ok(workspace) => send(

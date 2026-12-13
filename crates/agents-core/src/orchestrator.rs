@@ -4164,6 +4164,33 @@ impl AgentsCore {
             .collect()
     }
 
+    pub async fn list_workspaces_filtered(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .list_workspaces_filtered(include_archived, include_background)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn set_workspace_background(
+        &self,
+        workspace_id: &str,
+        background: bool,
+    ) -> Result<Workspace> {
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_background(workspace_id, background)
+    }
+
     pub async fn set_workspace_title(
         &self,
         workspace_id: &str,

@@ -220,6 +220,35 @@ pub struct ServerFeatures {
     /// `agent.fork` current-context native fork.
     #[serde(default)]
     pub agent_fork: bool,
+    /// Durable per-agent message queue (`agent.prompt` queue
+    /// admission, receipts, restore; docs/agent-lifecycle.md).
+    #[serde(default)]
+    pub agent_message_queue: bool,
+    /// Non-agent senders may queue (`activeTurnBehavior:"queue"`
+    /// from app/CLI/Hub/MCP waits for the running turn).
+    #[serde(default)]
+    pub non_agent_message_queue: bool,
+    /// `activeTurnBehavior` queue/steer/interrupt honored as sent
+    /// (no legacy steer-as-queue rewrite for capable clients).
+    #[serde(default)]
+    pub agent_active_turn_behaviors: bool,
+    /// Background agents: create `background`, hidden from default
+    /// lists, `includeBackground` discovery.
+    #[serde(default)]
+    pub background_agents: bool,
+    /// Background workspaces: `workspace.create background`,
+    /// hidden from default `workspace.list`, `includeBackground`.
+    #[serde(default)]
+    pub background_workspaces: bool,
+    /// Hub contract: `hub.execute` sessions use ordinary agent /
+    /// workspace RPCs (docs/hub.md).
+    #[serde(default)]
+    pub hub_agent_rpc: bool,
+    /// Selective timeline delivery: per-agent subscriptions
+    /// (`agent.subscribe`, `agent.timeline.set_subscription`)
+    /// scope live stream delivery (docs/timeline-sync.md).
+    #[serde(default)]
+    pub selective_agent_timeline: bool,
 }
 
 impl Default for ServerFeatures {
@@ -258,6 +287,13 @@ impl Default for ServerFeatures {
             workspace_recovery: true,
             workspace_archive_lane: true,
             agent_fork: true,
+            agent_message_queue: true,
+            non_agent_message_queue: true,
+            agent_active_turn_behaviors: true,
+            background_agents: true,
+            background_workspaces: true,
+            hub_agent_rpc: true,
+            selective_agent_timeline: true,
         }
     }
 }
@@ -367,6 +403,13 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
         "lastError": r.last_error,
         "archivedAt": r.archived_at,
         "autoArchive": r.auto_archive,
+        "background": r.background.unwrap_or(false),
+        "model": snapshot.runtime_info.as_ref().and_then(|i| i.model.clone())
+            .or_else(|| r.config.as_ref().and_then(|c| c.model.clone())),
+        "modeId": r.last_mode_id.clone()
+            .or_else(|| snapshot.runtime_info.as_ref().and_then(|i| i.mode_id.clone()))
+            .or_else(|| r.config.as_ref().and_then(|c| c.mode_id.clone())),
+        "parentAgentId": r.parent_agent_id(),
         "pendingPermissions": snapshot.pending_permissions,
         "children": snapshot.children,
     })
@@ -385,10 +428,46 @@ mod tests {
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);
         assert_eq!(payload["features"]["providerSwitch"], true);
         assert_eq!(payload["features"]["timelineRewind"], true);
+        for flag in [
+            "agentMessageQueue",
+            "nonAgentMessageQueue",
+            "agentActiveTurnBehaviors",
+            "backgroundAgents",
+            "backgroundWorkspaces",
+            "hubAgentRpc",
+            "selectiveAgentTimeline",
+        ] {
+            assert_eq!(payload["features"][flag], true, "{flag}");
+        }
         // Unknown fields are ignored on read (compat rule).
         let hello: HelloMessage =
             serde_json::from_value(json!({"clientId": "c", "futureField": 1})).unwrap();
         assert_eq!(hello.client_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn agent_json_carries_background_model_mode_parent() {
+        let mut record = agents_core::AgentRecord::new("a1".into(), "mock".into(), "/tmp".into());
+        record.background = Some(true);
+        record.last_mode_id = Some("plan".into());
+        record
+            .labels
+            .insert("paseo.parent-agent-id".into(), "parent-1".into());
+        record.config = Some(agents_core::agent::SerializableConfig {
+            model: Some("m1".into()),
+            ..Default::default()
+        });
+        let snapshot = agents_core::AgentSnapshot {
+            record,
+            runtime_info: None,
+            pending_permissions: 0,
+            children: 0,
+        };
+        let json = agent_json(&snapshot);
+        assert_eq!(json["background"], true);
+        assert_eq!(json["model"], "m1");
+        assert_eq!(json["modeId"], "plan");
+        assert_eq!(json["parentAgentId"], "parent-1");
     }
 
     #[test]
