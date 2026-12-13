@@ -232,10 +232,35 @@ resume prompt for an agent that restart recovery resumes. A crash can leave a me
 `dispatching`, so the daemon looks for it in the recipient's history: a message found there is
 removed, and one not found, or whose history cannot be read, is sent again.
 
-A client that retries a queued message with the same `messageId` is acknowledged again at once. The
-completed send receipt is written after dispatch, and a different request under that `messageId`
-conflicts. Completion waits cover queued admission within their original timeout and cancellation
-scope, and return at permission checkpoints and when the queue is held.
+**Prompt receipt wire:** `agent.prompt.request` accepts an optional `messageId` (1–256 bytes) and
+`activeTurnBehavior` (`queue` | `steer` | `interrupt`; absent, the sender kind decides) and needs
+`workspace.write|hub.execute`. The daemon awaits admission — queue admission plus the receipt
+claim, and a steer attempt when the behaviour asks for one — then answers
+`agent.prompt.response` with `payload: {agentId, accepted: true, messageId, status, behavior}`,
+where `status` is `queued` (waiting behind a running turn or a held queue), `dispatched` (handed
+to dispatch, or steered into the running turn), or `duplicate`. Without a `messageId` the daemon
+generates the queue id, writes no receipt, and otherwise behaves as before.
+
+With a `messageId`, the core claims a durable receipt in `paseo.db`
+(`agent_request_receipts`, namespace `agent.prompt`, scope the agent id, key the `messageId`)
+atomically before dispatch. The row holds a SHA-256 hash of agent + text + sender + effective
+behaviour and the stored result, never the prompt. It moves `admitted -> dispatching -> completed`
+as the prompt is handed to a turn and that dispatch finishes. A retry with the same id and the
+same request is acknowledged as `duplicate` from the stored receipt and submits nothing, in this
+process and after a restart, whether the receipt is `admitted`, `completed`, or `dispatching`
+live in this process. The same id with a different request answers `message_id_conflict`. An id
+left `dispatching` by a previous process answers `agent_request_outcome_unknown`: the provider may
+have accepted the prompt before the daemon died, so inspect the agent and choose a new id instead
+of resubmitting. A prompt rejected before handoff — unknown agent, empty text, invalid
+`messageId`/`activeTurnBehavior`, full queue — leaves no receipt, so retrying its id submits it.
+A lone dispatched prompt records its canonical user timeline row under the `messageId`; a prompt
+joined into a multi-message batch or steered into a running turn records no row under that id.
+Receipts are not deleted when an agent is archived or deleted, and a queued prompt withdrawn
+before dispatch keeps its `admitted` receipt, so its id stays spent. An `admitted` receipt found
+after a restart also answers `duplicate` without resubmitting, even though the in-memory queue
+copy did not survive the restart — the id is spent either way, so send a follow-up under a new id
+if the prompt never landed. Creation idempotency keys
+are not covered, so the daemon does not advertise `server_info.features.agentRequestReceipts`.
 
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses

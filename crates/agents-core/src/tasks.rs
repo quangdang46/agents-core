@@ -31,6 +31,17 @@ pub enum ActiveTurnBehavior {
     Interrupt,
 }
 
+impl ActiveTurnBehavior {
+    /// Wire name (`queue` / `steer` / `interrupt`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActiveTurnBehavior::Queue => "queue",
+            ActiveTurnBehavior::Steer => "steer",
+            ActiveTurnBehavior::Interrupt => "interrupt",
+        }
+    }
+}
+
 /// Who sent the message (decides the default behaviour; see
 /// `docs/agent-lifecycle.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +56,15 @@ pub enum MessageSenderKind {
 }
 
 impl MessageSenderKind {
+    /// Wire name (`agent` / `human` / `system`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageSenderKind::Agent => "agent",
+            MessageSenderKind::Human => "human",
+            MessageSenderKind::System => "system",
+        }
+    }
+
     pub fn default_behavior(self) -> ActiveTurnBehavior {
         match self {
             MessageSenderKind::Agent => ActiveTurnBehavior::Steer,
@@ -181,6 +201,12 @@ pub struct QueuedMessage {
     /// Set while the message is being dispatched to the provider.
     #[serde(default)]
     pub dispatching: bool,
+    /// A durable idempotency receipt (`agent_request_receipts`)
+    /// was claimed for this message id; dispatch transitions it
+    /// `admitted -> dispatching -> completed`. Messages without a
+    /// client-supplied id carry no receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_receipt: bool,
 }
 
 /// One recipient's ordered queue.
@@ -354,6 +380,7 @@ mod tests {
             seq: 0,
             provider_switch: None,
             dispatching: false,
+            has_receipt: false,
         }
     }
 

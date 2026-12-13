@@ -223,6 +223,14 @@ The message-queue store (`crates/agents-store`) stores undelivered per-recipient
 and monotonic per-recipient sequence counters in `agent_message_queue_recipients`. Message text and
 structured payloads are stored as JSON strings so NUL bytes and lone surrogates round-trip exactly. See [agent-lifecycle.md](agent-lifecycle.md).
 
+### Agent request receipts
+
+`agent_request_receipts` (schema module `agent_request_receipts` v1, Rust-only) journals
+idempotency receipts keyed by `(namespace, scope_id, key)`: request hash, state
+(`admitted` | `dispatching` | `completed`), timestamps, and the stored result JSON. It never
+stores prompt text. Only prompt receipts (`agent.prompt` namespace, scope the agent id, key the
+client `messageId`) are written today; see [agent-lifecycle.md](agent-lifecycle.md).
+
 ---
 
 ## 2. Daemon Configuration

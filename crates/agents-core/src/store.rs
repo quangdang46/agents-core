@@ -33,7 +33,8 @@ use std::path::{Path, PathBuf};
 use agents_store::migrate::agents_core_item_to_kernel_item;
 use agents_store::{
     EnqueueStoreInput, MigrationReport, PersistedQueuedMessage, QueuedMessageState,
-    QueuedMessageUrgency, SqliteStore, TimelineEntry, TimelineError, TimelineHead, TimelineSeed,
+    QueuedMessageUrgency, ReceiptClaim, ReceiptState, SqliteStore, TimelineEntry, TimelineError,
+    TimelineHead, TimelineSeed,
 };
 use serde_json::{json, Value};
 
@@ -263,6 +264,7 @@ pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMes
         seq: u64::try_from(message.seq).unwrap_or(0),
         provider_switch,
         dispatching: message.state == QueuedMessageState::Dispatching,
+        has_receipt: false,
     })
 }
 
@@ -420,6 +422,58 @@ impl SqliteTimeline {
     pub fn delete_timeline(&self, agent_id: &str) -> Result<()> {
         self.store.delete_timeline(agent_id).map_err(store_error)
     }
+
+    /// Atomically claim an idempotency receipt (see
+    /// `agents_store::receipts`). The claim is the point of no
+    /// return for a client-supplied `messageId`: it happens before
+    /// dispatch, and a retry finds the stored row.
+    pub fn claim_receipt(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+    ) -> Result<ReceiptClaim> {
+        self.store
+            .receipts()
+            .claim(namespace, scope_id, key, request_hash, result_json, now)
+            .map_err(store_error)
+    }
+
+    /// Move a receipt between states (guarded; see
+    /// `agents_store::receipts::ReceiptStore::transition`).
+    #[allow(clippy::too_many_arguments)] // mirrors ReceiptStore::transition
+    pub fn transition_receipt(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        from: &[ReceiptState],
+        to: ReceiptState,
+        result_json: Option<&str>,
+        now: &str,
+    ) -> Result<bool> {
+        self.store
+            .receipts()
+            .transition(namespace, scope_id, key, from, to, result_json, now)
+            .map_err(store_error)
+    }
+
+    /// Roll back a still-`admitted` receipt claim after a
+    /// pre-handoff rejection, so the same key can retry.
+    pub fn delete_admitted_receipt(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+    ) -> Result<bool> {
+        self.store
+            .receipts()
+            .delete_admitted(namespace, scope_id, key)
+            .map_err(store_error)
+    }
 }
 
 #[cfg(test)]
@@ -562,6 +616,7 @@ mod tests {
             seq: 0,
             provider_switch: Some(switch.clone()),
             dispatching: false,
+            has_receipt: false,
         };
         let input = queued_message_to_enqueue_input(&message, "agent-1", &Utc::now().to_rfc3339());
         // Persisted as an object with targetProvider + settings.

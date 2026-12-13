@@ -10,6 +10,7 @@
 
 use crate::error::StoreError;
 use crate::queue_store::SqliteAgentMessageQueueStore;
+use crate::receipts::ReceiptStore;
 use crate::timeline_backend::SqliteTimelineBackend;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ pub struct SqliteStore {
     path: Option<PathBuf>,
     timeline: SqliteTimelineBackend,
     queue: SqliteAgentMessageQueueStore,
+    receipts: ReceiptStore,
 }
 
 impl SqliteStore {
@@ -48,6 +50,7 @@ impl SqliteStore {
         }
         let timeline = SqliteTimelineBackend::open(path)?;
         let queue = SqliteAgentMessageQueueStore::open(path)?;
+        let receipts = ReceiptStore::open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -68,6 +71,7 @@ impl SqliteStore {
             path: Some(path.to_path_buf()),
             timeline,
             queue,
+            receipts,
         })
     }
 
@@ -78,10 +82,12 @@ impl SqliteStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let timeline = SqliteTimelineBackend::open_in_memory()?;
         let queue = SqliteAgentMessageQueueStore::open_in_memory()?;
+        let receipts = ReceiptStore::open_in_memory()?;
         Ok(Self {
             path: None,
             timeline,
             queue,
+            receipts,
         })
     }
 
@@ -100,9 +106,15 @@ impl SqliteStore {
         &self.queue
     }
 
+    /// The idempotency receipt journal (`agent_request_receipts`).
+    pub fn receipts(&self) -> &ReceiptStore {
+        &self.receipts
+    }
+
     /// `(module, version, min_reader_version)` rows in `schema_versions`,
     /// ordered by module. Expected: `[("agent_message_queues", 1, 1),
-    /// ("timeline", 2, 2)]` (see [`crate::schema::SCHEMA_VERSIONS`]).
+    /// ("agent_request_receipts", 1, 1), ("timeline", 2, 2)]` (see
+    /// [`crate::schema::SCHEMA_VERSIONS`]).
     pub fn schema_versions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
         let mut stmt = self.timeline.connection().prepare(
             "SELECT module, version, min_reader_version FROM schema_versions ORDER BY module",
@@ -135,7 +147,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_stamps_both_schema_versions() {
+    fn open_stamps_all_schema_versions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("paseo.db");
         let store = SqliteStore::open(&path).unwrap();
@@ -144,6 +156,7 @@ mod tests {
             store.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 1, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );
@@ -154,6 +167,7 @@ mod tests {
             reopened.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 1, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );

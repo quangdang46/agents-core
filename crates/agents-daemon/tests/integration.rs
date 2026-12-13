@@ -2925,3 +2925,529 @@ async fn timeline_rewind_rpc_mock_retires_and_gates() {
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
 }
+
+// ---------------------------------------------------------------------------
+// Prompt idempotency receipts (`agent.prompt.request` `messageId`)
+// ---------------------------------------------------------------------------
+
+/// Start a daemon on an existing home (restart tests); returns the
+/// core too so tests can read the timeline directly.
+async fn start_daemon_in_home(
+    home: &tempfile::TempDir,
+) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
+    start_daemon_in_home_delayed(home, Duration::ZERO).await
+}
+
+async fn start_daemon_in_home_delayed(
+    home: &tempfile::TempDir,
+    run_delay: Duration,
+) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new().with_run_delay(run_delay)))
+        .await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core.clone(),
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("bound addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    (format!("ws://{addr}"), shutdown_tx, serve, core)
+}
+
+async fn create_mock_agent(client: &mut Client, home: &tempfile::TempDir) -> String {
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "receipt-create",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string()
+}
+
+/// Send one `agent.prompt.request`; returns the response or the
+/// `rpc_error` frame, whichever the daemon answers.
+async fn prompt_frame(client: &mut Client, body: Value) -> Value {
+    client.send(body).await;
+    loop {
+        let frame = client.next().await;
+        if frame["type"] == "agent.prompt.response" || frame["type"] == "rpc_error" {
+            return frame;
+        }
+    }
+}
+
+/// `(message_id, text)` of the agent's canonical user rows.
+async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
+    core.fetch_timeline(agent_id, 0, 200)
+        .await
+        .iter()
+        .filter_map(|row| match &row.kind {
+            agents_core::TimelineKind::UserMessage { message_id, text } => {
+                Some((message_id.clone(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Poll until the agent has `count` user rows and is not running.
+async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<(String, String)> {
+    for _ in 0..100 {
+        let rows = user_rows(core, agent_id).await;
+        let running = core
+            .snapshot(agent_id)
+            .map(|s| s.record.last_status == agents_core::AgentStatus::Running)
+            .unwrap_or(false);
+        if rows.len() == count && !running {
+            // Let any erroneously duplicated turn land before the
+            // caller asserts on the count.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            return user_rows(core, agent_id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "agent {agent_id} never settled with {count} user rows: {:?}",
+        user_rows(core, agent_id).await
+    );
+}
+
+#[tokio::test]
+async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    let info = hello_local(&mut client, &home).await;
+    // Creation keys are not covered, so the feature stays unadvertised.
+    assert!(
+        info["features"].get("agentRequestReceipts").is_none(),
+        "{info}"
+    );
+    let agent_id = create_mock_agent(&mut client, &home).await;
+
+    // Validation: oversized/empty/non-string messageId and an
+    // unknown behaviour are invalid_request, before any receipt.
+    for body in [
+        json!({ "messageId": "" }),
+        json!({ "messageId": "x".repeat(257) }),
+        json!({ "messageId": 42 }),
+        json!({ "activeTurnBehavior": "direct" }),
+        json!({ "activeTurnBehavior": 42 }),
+    ] {
+        let mut request = json!({
+            "type": "agent.prompt.request",
+            "requestId": "receipt-invalid",
+            "agentId": agent_id,
+            "prompt": "never sent",
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        let frame = prompt_frame(&mut client, request).await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+    }
+    assert!(user_rows(&core, &agent_id).await.is_empty());
+
+    // First send: dispatched, canonical user row id is the messageId.
+    let first = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "receipt-1",
+            "agentId": agent_id,
+            "prompt": "receipt hello",
+            "messageId": "client-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(first["payload"]["accepted"], true, "{first}");
+    assert_eq!(first["payload"]["messageId"], "client-msg-1");
+    assert_eq!(first["payload"]["status"], "dispatched");
+    assert_eq!(first["payload"]["behavior"], "queue");
+
+    // Retry, same id and request: duplicate ack, no second turn.
+    let retry = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "receipt-2",
+            "agentId": agent_id,
+            "prompt": "receipt hello",
+            "messageId": "client-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(retry["payload"]["accepted"], true, "{retry}");
+    assert_eq!(retry["payload"]["messageId"], "client-msg-1");
+    assert_eq!(retry["payload"]["status"], "duplicate");
+    assert_eq!(retry["payload"]["behavior"], "queue");
+    let rows = wait_user_rows(&core, &agent_id, 1).await;
+    assert_eq!(
+        rows,
+        vec![("client-msg-1".to_string(), "receipt hello".to_string())]
+    );
+
+    // Same id, different text or different behaviour: conflict,
+    // and still no second turn.
+    for (prompt, behavior) in [("different text", "queue"), ("receipt hello", "interrupt")] {
+        let frame = prompt_frame(
+            &mut client,
+            json!({
+                "type": "agent.prompt.request",
+                "requestId": "receipt-conflict",
+                "agentId": agent_id,
+                "prompt": prompt,
+                "messageId": "client-msg-1",
+                "activeTurnBehavior": behavior,
+            }),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "message_id_conflict", "{frame}");
+    }
+    assert_eq!(user_rows(&core, &agent_id).await.len(), 1);
+
+    // The receipt journal holds the hash and result, never the prompt.
+    let store = agents_store::SqliteStore::open(&home.path().join("paseo.db")).unwrap();
+    let record = store
+        .receipts()
+        .get("agent.prompt", &agent_id, "client-msg-1")
+        .unwrap()
+        .expect("receipt row");
+    assert_eq!(record.state, agents_store::ReceiptState::Completed);
+    assert_eq!(record.request_hash.len(), 64);
+    assert!(
+        !record
+            .result_json
+            .as_deref()
+            .unwrap_or_default()
+            .contains("receipt hello"),
+        "prompt leaked into receipt: {record:?}"
+    );
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn agent_prompt_receipt_restart_completed_and_dispatching_unknown() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let agent_id = create_mock_agent(&mut client, &home).await;
+    let first = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "restart-1",
+            "agentId": agent_id,
+            "prompt": "before restart",
+            "messageId": "restart-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    assert_eq!(wait_user_rows(&core, &agent_id, 1).await.len(), 1);
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("first daemon stops");
+
+    // Restart on the same home: the completed receipt answers the
+    // retry as duplicate and submits nothing.
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let retry = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "restart-2",
+            "agentId": agent_id,
+            "prompt": "before restart",
+            "messageId": "restart-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(retry["payload"]["status"], "duplicate", "{retry}");
+    assert_eq!(retry["payload"]["messageId"], "restart-msg-1");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(user_rows(&core, &agent_id).await.len(), 1);
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("second daemon stops");
+
+    // Seed a receipt a previous process left dispatching (crash
+    // after handoff, before completion was recorded).
+    {
+        let store = agents_store::SqliteStore::open(&home.path().join("paseo.db")).unwrap();
+        let hash = agents_core::prompt_request_hash(
+            &agent_id,
+            "seeded prompt",
+            agents_core::tasks::MessageSenderKind::Human,
+            agents_core::tasks::ActiveTurnBehavior::Queue,
+        );
+        let claim = store
+            .receipts()
+            .claim(
+                "agent.prompt",
+                &agent_id,
+                "seeded-msg-1",
+                &hash,
+                Some("{\"status\":\"dispatched\",\"behavior\":\"queue\"}"),
+                "2026-12-13T00:00:00.000Z",
+            )
+            .unwrap();
+        assert!(matches!(claim, agents_store::ReceiptClaim::Claimed(_)));
+        assert!(store
+            .receipts()
+            .transition(
+                "agent.prompt",
+                &agent_id,
+                "seeded-msg-1",
+                &[agents_store::ReceiptState::Admitted],
+                agents_store::ReceiptState::Dispatching,
+                None,
+                "2026-12-13T00:00:01.000Z",
+            )
+            .unwrap());
+    }
+
+    // After restart that id reports outcome-unknown and the prompt
+    // is not resubmitted.
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let frame = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "restart-3",
+            "agentId": agent_id,
+            "prompt": "seeded prompt",
+            "messageId": "seeded-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(
+        frame["error"]["code"], "agent_request_outcome_unknown",
+        "{frame}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = user_rows(&core, &agent_id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows.iter().all(|(_, text)| text != "seeded prompt"));
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("third daemon stops");
+}
+
+#[tokio::test]
+async fn agent_prompt_no_id_unchanged_and_rejection_retry_succeeds() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let agent_id = create_mock_agent(&mut client, &home).await;
+
+    // Pre-handoff rejections leave no receipt: an unknown agent
+    // and an empty prompt under ids that then succeed.
+    let frame = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "reject-1",
+            "agentId": "agt_missing",
+            "prompt": "hello",
+            "messageId": "retry-msg-1",
+        }),
+    )
+    .await;
+    assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+    let frame = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "reject-2",
+            "agentId": agent_id,
+            "prompt": "   ",
+            "messageId": "retry-msg-2",
+        }),
+    )
+    .await;
+    assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+    for message_id in ["retry-msg-1", "retry-msg-2"] {
+        let frame = prompt_frame(
+            &mut client,
+            json!({
+                "type": "agent.prompt.request",
+                "requestId": "reject-retry",
+                "agentId": agent_id,
+                "prompt": format!("retry {message_id}"),
+                "messageId": message_id,
+                "activeTurnBehavior": "queue",
+            }),
+        )
+        .await;
+        // The second retry can land while the first turn is still
+        // running, so `queue` admission may answer queued.
+        assert!(
+            matches!(
+                frame["payload"]["status"].as_str(),
+                Some("dispatched" | "queued")
+            ),
+            "{frame}"
+        );
+        assert_eq!(frame["payload"]["messageId"], message_id);
+    }
+    assert_eq!(wait_user_rows(&core, &agent_id, 2).await.len(), 2);
+
+    // No messageId: unchanged behaviour — accepted, dispatched
+    // with a generated id, and the same text sent twice runs two
+    // turns (no dedupe without a key).
+    let mut expected_rows = 2;
+    for _ in 0..2 {
+        let frame = prompt_frame(
+            &mut client,
+            json!({
+                "type": "agent.prompt.request",
+                "requestId": "no-id",
+                "agentId": agent_id,
+                "prompt": "no id hello",
+            }),
+        )
+        .await;
+        assert_eq!(frame["payload"]["accepted"], true, "{frame}");
+        assert_eq!(frame["payload"]["agentId"], agent_id);
+        assert_eq!(frame["payload"]["status"], "dispatched");
+        assert_eq!(frame["payload"]["behavior"], "interrupt");
+        assert!(
+            frame["payload"]["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "{frame}"
+        );
+        // Wait for the turn so the next send is also idle-dispatched.
+        expected_rows += 1;
+        wait_user_rows(&core, &agent_id, expected_rows).await;
+    }
+    let rows = user_rows(&core, &agent_id).await;
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, text)| text == "no id hello")
+            .count(),
+        2,
+        "{rows:?}"
+    );
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn agent_prompt_receipt_running_turn_behaviors() {
+    // A slow mock turn keeps the agent running while duplicate,
+    // steer, queue, and interrupt prompts are admitted.
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, core) =
+        start_daemon_in_home_delayed(&home, Duration::from_millis(600)).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let agent_id = create_mock_agent(&mut client, &home).await;
+
+    let send = |request_id: &'static str,
+                prompt: &'static str,
+                message_id: &'static str,
+                behavior: &'static str| {
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": request_id,
+            "agentId": agent_id,
+            "prompt": prompt,
+            "messageId": message_id,
+            "activeTurnBehavior": behavior,
+        })
+    };
+
+    let first = prompt_frame(&mut client, send("run-1", "slow turn", "slow-1", "queue")).await;
+    assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    // Duplicate while dispatching in this process: acknowledged,
+    // not outcome-unknown and not resubmitted.
+    let duplicate = prompt_frame(&mut client, send("run-2", "slow turn", "slow-1", "queue")).await;
+    assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+
+    // Steer joins the running turn (mock accepts): dispatched,
+    // and its retry is a duplicate. No canonical user row.
+    let steered = prompt_frame(&mut client, send("run-3", "steer text", "steer-1", "steer")).await;
+    assert_eq!(steered["payload"]["status"], "dispatched", "{steered}");
+    assert_eq!(steered["payload"]["behavior"], "steer");
+    let duplicate =
+        prompt_frame(&mut client, send("run-4", "steer text", "steer-1", "steer")).await;
+    assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+
+    // Queue waits behind the running turn.
+    let queued = prompt_frame(
+        &mut client,
+        send("run-5", "queued text", "queue-1", "queue"),
+    )
+    .await;
+    assert_eq!(queued["payload"]["status"], "queued", "{queued}");
+    let duplicate = prompt_frame(
+        &mut client,
+        send("run-6", "queued text", "queue-1", "queue"),
+    )
+    .await;
+    assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+
+    // Interrupt replaces the running turn.
+    let interrupted = prompt_frame(
+        &mut client,
+        send("run-7", "interrupt text", "interrupt-1", "interrupt"),
+    )
+    .await;
+    assert_eq!(
+        interrupted["payload"]["status"], "dispatched",
+        "{interrupted}"
+    );
+    let duplicate = prompt_frame(
+        &mut client,
+        send("run-8", "interrupt text", "interrupt-1", "interrupt"),
+    )
+    .await;
+    assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+
+    // Each dispatched/queued prompt lands exactly once under its
+    // messageId; the steered prompt records no user row.
+    let rows = wait_user_rows(&core, &agent_id, 3).await;
+    let mut ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["interrupt-1", "queue-1", "slow-1"], "{rows:?}");
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}

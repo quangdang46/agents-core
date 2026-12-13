@@ -179,6 +179,7 @@ async fn send_message_queues_then_dispatches() {
         "first prompt",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -558,6 +559,7 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
         "ahead for A",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -580,6 +582,7 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
         "after for B",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -755,6 +758,7 @@ async fn provider_switch_unknown_target_held_still_on_current() {
         "after",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -855,6 +859,7 @@ async fn provider_switch_direct_inserts_behind_current_provider_items() {
         "ahead for A",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -872,6 +877,7 @@ async fn provider_switch_direct_inserts_behind_current_provider_items() {
         "for B",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();
@@ -1119,6 +1125,7 @@ async fn rewind_interrupts_running_turn_and_queue_not_held() {
         "queued follow-up",
         MessageSenderKind::Human,
         Some(ActiveTurnBehavior::Queue),
+        None,
     )
     .await
     .unwrap();

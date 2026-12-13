@@ -32,7 +32,7 @@ use crate::tasks::{
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
 use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -134,6 +134,109 @@ pub struct ProviderSwitchReceipt {
     pub result: Option<AgentRunResult>,
 }
 
+/// Receipt journal namespace for `agent.prompt` message ids
+/// (`agent_request_receipts.namespace`); the scope is the agent id
+/// and the key is the client-supplied `messageId`.
+pub const PROMPT_RECEIPT_NAMESPACE: &str = "agent.prompt";
+
+/// Admission outcome of one prompt (`agent.prompt` response
+/// `status`): `queued` waits behind a running turn (or a held
+/// queue), `dispatched` was handed to dispatch (turn starting, or
+/// steered into the running turn), `duplicate` is a retry of an
+/// already-claimed `messageId` that was not submitted again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendMessageStatus {
+    Queued,
+    Dispatched,
+    Duplicate,
+}
+
+impl SendMessageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SendMessageStatus::Queued => "queued",
+            SendMessageStatus::Dispatched => "dispatched",
+            SendMessageStatus::Duplicate => "duplicate",
+        }
+    }
+}
+
+/// Receipt for [`AgentsCore::admit_message`] /
+/// [`AgentsCore::send_message`]: the effective message id (the
+/// client's, or the generated queue id when none was supplied),
+/// the admission status, and the effective behaviour.
+#[derive(Debug, Clone)]
+pub struct SendMessageReceipt {
+    pub message_id: String,
+    pub status: SendMessageStatus,
+    pub behavior: ActiveTurnBehavior,
+}
+
+/// Receipt state a transition may start from (core-local mirror
+/// of the journal states, so signatures do not depend on the
+/// `sqlite` feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptFrom {
+    Admitted,
+    Dispatching,
+}
+
+/// Receipt state a transition moves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptTo {
+    Admitted,
+    Dispatching,
+    Completed,
+}
+
+/// One admitted prompt: its receipt plus, when this admission
+/// started dispatch, the dispatch task. Admission itself never
+/// waits for the turn — transports acknowledge from the receipt,
+/// then observe the dispatch outcome via [`MessageAdmission::wait`]
+/// (or drop it; the task still runs).
+pub struct MessageAdmission {
+    pub receipt: SendMessageReceipt,
+    dispatch: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl MessageAdmission {
+    /// Wait for the dispatch this admission started, if any.
+    /// Queued/duplicate admissions resolve at once.
+    pub async fn wait(self) -> Result<()> {
+        match self.dispatch {
+            Some(handle) => handle
+                .await
+                .map_err(|e| AgentsError::Other(format!("prompt dispatch task failed: {e}")))?,
+            None => Ok(()),
+        }
+    }
+}
+
+/// SHA-256 (hex) of one prompt request: agent id, text, sender
+/// kind, and effective behaviour, each length-prefixed so field
+/// boundaries cannot be forged by crafted text. This is the
+/// `request_hash` stored in the receipt journal — the prompt text
+/// itself is never stored there.
+pub fn prompt_request_hash(
+    agent_id: &str,
+    text: &str,
+    sender: MessageSenderKind,
+    behavior: ActiveTurnBehavior,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for field in [agent_id, text, sender.as_str(), behavior.as_str()] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// A queue dispatch failure. `return_batch` distinguishes a
 /// pre-dispatch failure (batch returns to the held queue: a
 /// provider switch that failed before the swap leaves the current
@@ -190,6 +293,13 @@ struct Inner {
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
+    /// Prompt receipts claimed by this process
+    /// `(namespace, scope_id, key)`. A `dispatching` receipt in
+    /// this set is a live in-process dispatch (a duplicate is
+    /// acknowledged, not resubmitted); a `dispatching` receipt
+    /// absent from it was left by a previous process and its
+    /// outcome is unknown. Entries leave on completion/rollback.
+    receipt_claims: Mutex<HashSet<(String, String, String)>>,
     /// Per-agent operation lock: serializes turn dispatch (run +
     /// queue drain, provider-switch execution) against archive /
     /// close / delete for the same agent, so a switch can never
@@ -226,6 +336,7 @@ impl AgentsCore {
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
+                receipt_claims: Mutex::new(HashSet::new()),
                 op_locks: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
@@ -707,10 +818,24 @@ impl AgentsCore {
     /// run / switch dispatch / archive for the same agent waits
     /// instead of racing the record and session swap.
     pub async fn run_agent(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
+        self.run_agent_with_user_message_id(id, prompt, None).await
+    }
+
+    /// [`AgentsCore::run_agent`] where the canonical user timeline
+    /// row carries `user_message_id` (a client-supplied prompt
+    /// `messageId`) instead of a generated id.
+    async fn run_agent_with_user_message_id(
+        &self,
+        id: &str,
+        prompt: &str,
+        user_message_id: Option<&str>,
+    ) -> Result<AgentRunResult> {
         self.require_started()?;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
-        let mut result = self.run_turn(id, prompt).await?;
+        let mut result = self
+            .run_turn_recorded(id, prompt, prompt, user_message_id)
+            .await?;
         // autoArchive: archive after the first terminal turn event
         // (completed/failed/canceled all settle through run_turn),
         // before any queued follow-up can dispatch.
@@ -786,9 +911,66 @@ impl AgentsCore {
             .map(|m| m.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        self.run_turn(id, &joined)
-            .await
-            .map_err(DispatchFailure::return_batch)
+        // Receipts move to `dispatching` before the provider can
+        // receive the batch, so a crash from here leaves an
+        // outcome-unknown receipt instead of a resubmittable one.
+        let receipted: Vec<(String, ActiveTurnBehavior)> = batch
+            .iter()
+            .filter(|m| m.has_receipt)
+            .map(|m| (m.message_id.clone(), m.behavior))
+            .collect();
+        for (key, behavior) in &receipted {
+            self.transition_prompt_receipt(
+                id,
+                key,
+                ReceiptFrom::Admitted,
+                ReceiptTo::Dispatching,
+                Some((SendMessageStatus::Dispatched, *behavior)),
+            )
+            .await;
+        }
+        // A lone receipted message owns the canonical user row id;
+        // a joined batch keeps the generated row id (one row, many
+        // message ids — no single owner).
+        let user_message_id = if batch.len() == 1 && batch[0].has_receipt {
+            Some(batch[0].message_id.as_str())
+        } else {
+            None
+        };
+        let result = self
+            .run_turn_recorded(id, &joined, &joined, user_message_id)
+            .await;
+        match &result {
+            Ok(_) => {
+                for (key, behavior) in &receipted {
+                    self.transition_prompt_receipt(
+                        id,
+                        key,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Completed,
+                        Some((SendMessageStatus::Dispatched, *behavior)),
+                    )
+                    .await;
+                }
+            }
+            Err(_) => {
+                // The batch returns to the queue (see
+                // `drain_queue_locked`) and will dispatch again in
+                // this process, so receipts revert to `admitted`
+                // rather than stranding as outcome-unknown.
+                for (key, behavior) in &receipted {
+                    self.transition_prompt_receipt(
+                        id,
+                        key,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Admitted,
+                        Some((SendMessageStatus::Queued, *behavior)),
+                    )
+                    .await;
+                }
+            }
+        }
+        result.map_err(DispatchFailure::return_batch)
     }
 
     /// The agent's queued messages, in dispatch order.
@@ -854,6 +1036,7 @@ impl AgentsCore {
             seq: 0,
             provider_switch: Some(settings.into_switch(target_provider)),
             dispatching: false,
+            has_receipt: false,
         };
         {
             let mut queues = self.inner.queues.lock().await;
@@ -1219,7 +1402,7 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
-        self.run_turn_recorded(id, &provider_prompt, &message.text)
+        self.run_turn_recorded(id, &provider_prompt, &message.text, None)
             .await
             .map_err(DispatchFailure::consumed)
     }
@@ -1322,7 +1505,7 @@ impl AgentsCore {
 
     /// Execute a single turn (no queue draining).
     async fn run_turn(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
-        self.run_turn_recorded(id, prompt, prompt).await
+        self.run_turn_recorded(id, prompt, prompt, None).await
     }
 
     /// Execute a single turn where the provider receives `prompt`
@@ -1334,6 +1517,7 @@ impl AgentsCore {
         id: &str,
         prompt: &str,
         record_text: &str,
+        user_message_id: Option<&str>,
     ) -> Result<AgentRunResult> {
         // A failed session open lands the agent in `error` with the
         // failure recorded, mirroring the TS manager.
@@ -1354,7 +1538,8 @@ impl AgentsCore {
             machine.start_turn().map(|_| machine.run_generation)?
         };
         self.set_status(id, AgentStatus::Running, None).await?;
-        self.record_user_message(id, record_text).await;
+        self.record_user_message(id, record_text, user_message_id)
+            .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentStreamEvent>();
         let run_session = session.clone();
@@ -1686,6 +1871,7 @@ impl AgentsCore {
                     seq: 0,
                     provider_switch: None,
                     dispatching: false,
+                    has_receipt: false,
                 });
             } else {
                 let _ = core.run_agent(&parent_id, &text).await;
@@ -1883,14 +2069,18 @@ impl AgentsCore {
         }
     }
 
-    async fn record_user_message(&self, agent_id: &str, text: &str) {
+    async fn record_user_message(&self, agent_id: &str, text: &str, message_id: Option<&str>) {
         let item = TimelineItem::new(
             None,
             TimelineKind::UserMessage {
-                // Unique per row: the id is the rewind address,
-                // so a millisecond timestamp (colliding on fast
-                // successive turns) is not enough.
-                message_id: format!("user-{}", uuid::Uuid::new_v4().simple()),
+                // The client `messageId` when this prompt carried
+                // one (the receipt key doubles as the canonical
+                // row id); otherwise unique per row — the id is
+                // the rewind address, so a millisecond timestamp
+                // (colliding on fast successive turns) is not enough.
+                message_id: message_id
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("user-{}", uuid::Uuid::new_v4().simple())),
                 text: text.to_string(),
             },
         );
@@ -1978,17 +2168,267 @@ impl AgentsCore {
         Ok(interrupted)
     }
 
-    /// Send a message to an agent, honouring the delivery behaviour.
-    /// A direct human prompt runs immediately by itself and does not sweep
-    /// the queue; agent messages default to `steer`.
-    pub async fn send_message(
+    /// Stored receipt result JSON: identity, admission status, and
+    /// behaviour only — never the prompt text.
+    #[cfg(feature = "sqlite")]
+    fn receipt_result_json(
+        agent_id: &str,
+        message_id: &str,
+        status: SendMessageStatus,
+        behavior: ActiveTurnBehavior,
+    ) -> String {
+        serde_json::json!({
+            "agentId": agent_id,
+            "messageId": message_id,
+            "status": status.as_str(),
+            "behavior": behavior.as_str(),
+        })
+        .to_string()
+    }
+
+    /// Claim the durable receipt for a client `messageId` before
+    /// any dispatch. `Ok(None)` means this caller claimed it and
+    /// owns dispatch; `Ok(Some(receipt))` is a duplicate retry
+    /// (same key, same request hash, already admitted/dispatching
+    /// in this process/completed) that must not submit again.
+    /// A reused key with a different hash conflicts; a
+    /// `dispatching` row left by a previous process is
+    /// outcome-unknown. Pre-handoff rejections (unknown agent,
+    /// empty text) are validated by the caller before this runs,
+    /// so they leave no receipt.
+    async fn claim_prompt_receipt(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        text: &str,
+        sender: MessageSenderKind,
+        behavior: ActiveTurnBehavior,
+    ) -> Result<Option<SendMessageReceipt>> {
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::{ReceiptClaim, ReceiptState};
+            let hash = prompt_request_hash(agent_id, text, sender, behavior);
+            let result_json = Self::receipt_result_json(
+                agent_id,
+                message_id,
+                SendMessageStatus::Queued,
+                behavior,
+            );
+            let now = Utc::now().to_rfc3339();
+            let claim = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                let Some(sqlite) = guard.as_ref() else {
+                    return Err(AgentsError::storage(
+                        "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
+                    ));
+                };
+                sqlite.claim_receipt(
+                    PROMPT_RECEIPT_NAMESPACE,
+                    agent_id,
+                    message_id,
+                    &hash,
+                    Some(&result_json),
+                    &now,
+                )?
+            };
+            match claim {
+                ReceiptClaim::Claimed(_) => {
+                    self.inner.receipt_claims.lock().await.insert((
+                        PROMPT_RECEIPT_NAMESPACE.to_string(),
+                        agent_id.to_string(),
+                        message_id.to_string(),
+                    ));
+                    Ok(None)
+                }
+                ReceiptClaim::Existing(record) => {
+                    if record.request_hash != hash {
+                        return Err(AgentsError::MessageIdConflict {
+                            message_id: message_id.to_string(),
+                        });
+                    }
+                    if record.state == ReceiptState::Dispatching
+                        && !self.inner.receipt_claims.lock().await.contains(&(
+                            PROMPT_RECEIPT_NAMESPACE.to_string(),
+                            agent_id.to_string(),
+                            message_id.to_string(),
+                        ))
+                    {
+                        return Err(AgentsError::RequestOutcomeUnknown {
+                            message_id: message_id.to_string(),
+                        });
+                    }
+                    // Admitted/completed (or dispatching live in
+                    // this process): acknowledge from the stored
+                    // receipt, submit nothing. The hash covers the
+                    // behaviour, so the stored one matches; read it
+                    // back anyway so the receipt is the stored one.
+                    let stored_behavior = record
+                        .result_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                        .and_then(|value| {
+                            value
+                                .get("behavior")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .and_then(|name| match name.as_str() {
+                            "queue" => Some(ActiveTurnBehavior::Queue),
+                            "steer" => Some(ActiveTurnBehavior::Steer),
+                            "interrupt" => Some(ActiveTurnBehavior::Interrupt),
+                            _ => None,
+                        })
+                        .unwrap_or(behavior);
+                    Ok(Some(SendMessageReceipt {
+                        message_id: message_id.to_string(),
+                        status: SendMessageStatus::Duplicate,
+                        behavior: stored_behavior,
+                    }))
+                }
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = (agent_id, message_id, text, sender, behavior);
+            Err(AgentsError::storage(
+                "idempotency receipt journal unavailable (core built without sqlite); prompt not submitted",
+            ))
+        }
+    }
+
+    /// Best-effort receipt state transition. The claim is the
+    /// durable point of no return; a failed later transition only
+    /// leaves a more conservative state behind (`admitted` blocks
+    /// resubmission, `dispatching` reports outcome-unknown after a
+    /// restart), so dispatch never fails on it — but it is logged.
+    async fn transition_prompt_receipt(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        from: ReceiptFrom,
+        to: ReceiptTo,
+        result: Option<(SendMessageStatus, ActiveTurnBehavior)>,
+    ) {
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::ReceiptState;
+            let from_states: &[ReceiptState] = match from {
+                ReceiptFrom::Admitted => &[ReceiptState::Admitted],
+                ReceiptFrom::Dispatching => &[ReceiptState::Dispatching],
+            };
+            let to_state = match to {
+                ReceiptTo::Admitted => ReceiptState::Admitted,
+                ReceiptTo::Dispatching => ReceiptState::Dispatching,
+                ReceiptTo::Completed => ReceiptState::Completed,
+            };
+            let result_json = result.map(|(status, behavior)| {
+                Self::receipt_result_json(agent_id, message_id, status, behavior)
+            });
+            let now = Utc::now().to_rfc3339();
+            let outcome = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                match guard.as_ref() {
+                    Some(sqlite) => sqlite.transition_receipt(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        agent_id,
+                        message_id,
+                        from_states,
+                        to_state,
+                        result_json.as_deref(),
+                        &now,
+                    ),
+                    None => Err(AgentsError::storage("paseo.db is not open")),
+                }
+            };
+            match outcome {
+                Ok(_) => {
+                    if to_state == ReceiptState::Completed {
+                        self.inner.receipt_claims.lock().await.remove(&(
+                            PROMPT_RECEIPT_NAMESPACE.to_string(),
+                            agent_id.to_string(),
+                            message_id.to_string(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: prompt receipt {message_id} for agent {agent_id} transition failed: {e}"
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = (agent_id, message_id, from, to, result);
+        }
+    }
+
+    /// Roll back a claimed receipt after a pre-handoff rejection
+    /// (queue full, duplicate-in-queue conflict): delete the
+    /// still-`admitted` row so the same `messageId` can retry.
+    async fn rollback_prompt_receipt(&self, agent_id: &str, message_id: &str) {
+        #[cfg(feature = "sqlite")]
+        {
+            let outcome = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                match guard.as_ref() {
+                    Some(sqlite) => sqlite.delete_admitted_receipt(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        agent_id,
+                        message_id,
+                    ),
+                    None => Err(AgentsError::storage("paseo.db is not open")),
+                }
+            };
+            if let Err(e) = outcome {
+                eprintln!(
+                    "warning: prompt receipt {message_id} for agent {agent_id} rollback failed: {e}"
+                );
+            }
+        }
+        self.inner.receipt_claims.lock().await.remove(&(
+            PROMPT_RECEIPT_NAMESPACE.to_string(),
+            agent_id.to_string(),
+            message_id.to_string(),
+        ));
+    }
+
+    /// Admit a message to an agent, honouring the delivery
+    /// behaviour, without waiting for the turn it starts.
+    ///
+    /// With a client `message_id` (1..=256 bytes) the prompt is
+    /// idempotent: the durable receipt is claimed atomically
+    /// before dispatch, a retry with the same id and request is
+    /// acknowledged as `duplicate` without submitting again (in
+    /// this process and after a restart), the same id with a
+    /// different request is [`AgentsError::MessageIdConflict`],
+    /// and an id left `dispatching` by a previous process is
+    /// [`AgentsError::RequestOutcomeUnknown`]. Unknown agent and
+    /// empty text are rejected before the claim, so they leave no
+    /// receipt and the id stays retryable. Without an id, a queue
+    /// id is generated and no receipt is written.
+    ///
+    /// A direct human prompt runs immediately by itself and does
+    /// not sweep the queue; agent messages default to `steer`.
+    pub async fn admit_message(
         &self,
         id: &str,
         text: &str,
         sender: MessageSenderKind,
         behavior: Option<ActiveTurnBehavior>,
-    ) -> Result<()> {
+        message_id: Option<&str>,
+    ) -> Result<MessageAdmission> {
         self.require_started()?;
+        if text.trim().is_empty() {
+            return Err(AgentsError::Other("cannot queue an empty message".into()));
+        }
+        if let Some(message_id) = message_id {
+            if message_id.is_empty() || message_id.len() > 256 {
+                return Err(AgentsError::InvalidConfig(
+                    "messageId must be 1..=256 bytes".into(),
+                ));
+            }
+        }
         let behavior = behavior.unwrap_or_else(|| sender.default_behavior());
         let status = self
             .inner
@@ -1998,47 +2438,175 @@ impl AgentsCore {
             .get(id)
             .map(|r| r.last_status)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        let message = QueuedMessage {
-            message_id: format!(
+        // Claim before dispatch (and before queue admission, so a
+        // concurrent retry can never slip a second copy in).
+        if let Some(message_id) = message_id {
+            if let Some(receipt) = self
+                .claim_prompt_receipt(id, message_id, text, sender, behavior)
+                .await?
+            {
+                return Ok(MessageAdmission {
+                    receipt,
+                    dispatch: None,
+                });
+            }
+        }
+        let admitted = self
+            .admit_claimed_message(id, text, sender, behavior, status, message_id)
+            .await;
+        if admitted.is_err() {
+            if let Some(message_id) = message_id {
+                self.rollback_prompt_receipt(id, message_id).await;
+            }
+        }
+        admitted
+    }
+
+    /// Admission after the receipt claim (see
+    /// [`AgentsCore::admit_message`]). Errors here are pre-handoff
+    /// rejections the caller rolls the receipt back for — except
+    /// a failed steer attempt, whose message stays queued with
+    /// its receipt `admitted`; that error is deferred to
+    /// [`MessageAdmission::wait`] instead of returning `Err`.
+    async fn admit_claimed_message(
+        &self,
+        id: &str,
+        text: &str,
+        sender: MessageSenderKind,
+        behavior: ActiveTurnBehavior,
+        status: AgentStatus,
+        message_id: Option<&str>,
+    ) -> Result<MessageAdmission> {
+        let effective_id = message_id.map(str::to_string).unwrap_or_else(|| {
+            format!(
                 "msg-{}-{}",
                 id,
                 Utc::now().timestamp_nanos_opt().unwrap_or(0)
-            ),
+            )
+        });
+        let message = QueuedMessage {
+            message_id: effective_id.clone(),
             text: text.to_string(),
             sender,
             behavior,
             seq: 0,
             provider_switch: None,
             dispatching: false,
+            has_receipt: message_id.is_some(),
+        };
+        let receipt = |status: SendMessageStatus| SendMessageReceipt {
+            message_id: effective_id.clone(),
+            status,
+            behavior,
         };
         if status != AgentStatus::Running {
-            // Idle: admit and dispatch at once (a queued human message
-            // skips the quiet window and starts a turn). Dispatch
-            // goes through the queue drain so a staged provider
-            // switch ahead of this message executes alone on its
-            // target instead of being text-joined into this turn.
-            {
+            // Idle: admit and dispatch at once (a queued human
+            // message skips the quiet window and starts a turn).
+            // Dispatch goes through the queue drain so a staged
+            // provider switch ahead of this message executes alone
+            // on its target instead of being text-joined into this
+            // turn. The drain runs in a spawned task so admission
+            // (and the transport's acknowledgement) does not wait
+            // for the turn; `send_message` waits on it.
+            let held = {
                 let mut queues = self.inner.queues.lock().await;
-                queues
+                let queue = queues
                     .entry(id.to_string())
-                    .or_insert_with(MessageQueue::new)
-                    .admit(message)?;
+                    .or_insert_with(MessageQueue::new);
+                let held = queue.is_held();
+                queue.admit(message)?;
+                held
+            };
+            if held {
+                return Ok(MessageAdmission {
+                    receipt: receipt(SendMessageStatus::Queued),
+                    dispatch: None,
+                });
             }
-            let lock = self.agent_op_lock(id).await;
-            let _guard = lock.lock().await;
-            self.drain_queue_locked(id).await?;
-            return Ok(());
+            if message_id.is_some() {
+                self.transition_prompt_receipt(
+                    id,
+                    &effective_id,
+                    ReceiptFrom::Admitted,
+                    ReceiptTo::Admitted,
+                    Some((SendMessageStatus::Dispatched, behavior)),
+                )
+                .await;
+            }
+            let core = self.clone();
+            let agent_id = id.to_string();
+            let dispatch = tokio::spawn(async move {
+                let lock = core.agent_op_lock(&agent_id).await;
+                let _guard = lock.lock().await;
+                core.drain_queue_locked(&agent_id).await.map(|_| ())
+            });
+            return Ok(MessageAdmission {
+                receipt: receipt(SendMessageStatus::Dispatched),
+                dispatch: Some(dispatch),
+            });
         }
         // Agent is running.
         match behavior {
             ActiveTurnBehavior::Interrupt => {
-                self.interrupt_agent(id).await?;
-                // A direct human prompt reopens the held queue.
-                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
-                    q.reopen();
+                if message_id.is_some() {
+                    self.transition_prompt_receipt(
+                        id,
+                        &effective_id,
+                        ReceiptFrom::Admitted,
+                        ReceiptTo::Admitted,
+                        Some((SendMessageStatus::Dispatched, behavior)),
+                    )
+                    .await;
                 }
-                self.run_agent(id, text).await?;
-                Ok(())
+                let core = self.clone();
+                let agent_id = id.to_string();
+                let prompt = text.to_string();
+                let receipt_key = message_id.map(|_| effective_id.clone());
+                let dispatch = tokio::spawn(async move {
+                    // Dispatching before the running turn is cut:
+                    // a crash from here is outcome-unknown, never
+                    // a blind resubmission.
+                    if let Some(key) = &receipt_key {
+                        core.transition_prompt_receipt(
+                            &agent_id,
+                            key,
+                            ReceiptFrom::Admitted,
+                            ReceiptTo::Dispatching,
+                            Some((SendMessageStatus::Dispatched, behavior)),
+                        )
+                        .await;
+                    }
+                    core.interrupt_agent(&agent_id).await?;
+                    // A direct human prompt reopens the held queue.
+                    if let Some(q) = core.inner.queues.lock().await.get_mut(&agent_id) {
+                        q.reopen();
+                    }
+                    let result = core
+                        .run_agent_with_user_message_id(&agent_id, &prompt, receipt_key.as_deref())
+                        .await;
+                    if result.is_ok() {
+                        if let Some(key) = &receipt_key {
+                            core.transition_prompt_receipt(
+                                &agent_id,
+                                key,
+                                ReceiptFrom::Dispatching,
+                                ReceiptTo::Completed,
+                                Some((SendMessageStatus::Dispatched, behavior)),
+                            )
+                            .await;
+                        }
+                    }
+                    // On failure the receipt stays `dispatching`:
+                    // the prompt may have reached the provider, so
+                    // a restart reports outcome-unknown instead of
+                    // resubmitting. In-process retries still
+                    // acknowledge as duplicates.
+                    result.map(|_| ())
+                });
+                Ok(MessageAdmission {
+                    receipt: receipt(SendMessageStatus::Dispatched),
+                    dispatch: Some(dispatch),
+                })
             }
             ActiveTurnBehavior::Steer => {
                 // Admit first so the message survives a failed steer.
@@ -2048,6 +2616,16 @@ impl AgentsCore {
                         .entry(id.to_string())
                         .or_insert_with(MessageQueue::new)
                         .admit(message.clone())?;
+                }
+                if message_id.is_some() {
+                    self.transition_prompt_receipt(
+                        id,
+                        &effective_id,
+                        ReceiptFrom::Admitted,
+                        ReceiptTo::Dispatching,
+                        Some((SendMessageStatus::Dispatched, behavior)),
+                    )
+                    .await;
                 }
                 let steered = match self.inner.sessions.lock().await.get(id).cloned() {
                     Some(session) => {
@@ -2059,18 +2637,77 @@ impl AgentsCore {
                             .get(id)
                             .and_then(|m| m.active_turn_id.clone())
                             .unwrap_or_default();
-                        session.steer_active_turn(text, &turn_id).await?
+                        session.steer_active_turn(text, &turn_id).await
                     }
-                    None => false,
+                    None => Ok(false),
                 };
-                if steered {
-                    // Delivered: withdraw from the queue.
-                    if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
-                        q.withdraw(&message.message_id);
+                match steered {
+                    Ok(true) => {
+                        // Delivered into the running turn: withdraw
+                        // from the queue and complete the receipt.
+                        // No canonical user row is recorded for a
+                        // steered prompt (it joins the running
+                        // turn), so the row-id rule does not apply.
+                        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                            q.withdraw(&message.message_id);
+                        }
+                        if message_id.is_some() {
+                            self.transition_prompt_receipt(
+                                id,
+                                &effective_id,
+                                ReceiptFrom::Dispatching,
+                                ReceiptTo::Completed,
+                                Some((SendMessageStatus::Dispatched, behavior)),
+                            )
+                            .await;
+                        }
+                        Ok(MessageAdmission {
+                            receipt: receipt(SendMessageStatus::Dispatched),
+                            dispatch: None,
+                        })
+                    }
+                    Ok(false) => {
+                        // Cannot steer: stays queued until the turn
+                        // settles; receipt reverts to admitted.
+                        if message_id.is_some() {
+                            self.transition_prompt_receipt(
+                                id,
+                                &effective_id,
+                                ReceiptFrom::Dispatching,
+                                ReceiptTo::Admitted,
+                                Some((SendMessageStatus::Queued, behavior)),
+                            )
+                            .await;
+                        }
+                        Ok(MessageAdmission {
+                            receipt: receipt(SendMessageStatus::Queued),
+                            dispatch: None,
+                        })
+                    }
+                    Err(e) => {
+                        // Steer attempt failed; the message stays
+                        // queued and its receipt stays admitted, so
+                        // a retry acknowledges as duplicate while
+                        // the queued copy dispatches at drain. The
+                        // error is deferred to `wait` so admission
+                        // does not roll the receipt back.
+                        if message_id.is_some() {
+                            self.transition_prompt_receipt(
+                                id,
+                                &effective_id,
+                                ReceiptFrom::Dispatching,
+                                ReceiptTo::Admitted,
+                                Some((SendMessageStatus::Queued, behavior)),
+                            )
+                            .await;
+                        }
+                        let dispatch = tokio::spawn(async move { Err(e) });
+                        Ok(MessageAdmission {
+                            receipt: receipt(SendMessageStatus::Queued),
+                            dispatch: Some(dispatch),
+                        })
                     }
                 }
-                // Otherwise it stays queued until the turn settles.
-                Ok(())
             }
             ActiveTurnBehavior::Queue => {
                 let mut queues = self.inner.queues.lock().await;
@@ -2078,9 +2715,33 @@ impl AgentsCore {
                     .entry(id.to_string())
                     .or_insert_with(MessageQueue::new)
                     .admit(message)?;
-                Ok(())
+                Ok(MessageAdmission {
+                    receipt: receipt(SendMessageStatus::Queued),
+                    dispatch: None,
+                })
             }
         }
+    }
+
+    /// Send a message to an agent and wait for the dispatch this
+    /// admission started (the pre-receipt `send_message`
+    /// semantics): an idle/interrupt prompt returns after its
+    /// turn, a queued/steered one returns at admission. See
+    /// [`AgentsCore::admit_message`] for the idempotency contract.
+    pub async fn send_message(
+        &self,
+        id: &str,
+        text: &str,
+        sender: MessageSenderKind,
+        behavior: Option<ActiveTurnBehavior>,
+        message_id: Option<&str>,
+    ) -> Result<SendMessageReceipt> {
+        let admission = self
+            .admit_message(id, text, sender, behavior, message_id)
+            .await?;
+        let receipt = admission.receipt.clone();
+        admission.wait().await?;
+        Ok(receipt)
     }
 
     /// Respond to a pending permission request.

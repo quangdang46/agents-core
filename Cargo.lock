@@ -119,6 +119,7 @@ dependencies = [
  "agents-host-link",
  "agents-plugins",
  "agents-providers",
+ "agents-store",
  "agents-text",
  "async-trait",
  "bcrypt",

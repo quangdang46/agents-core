@@ -58,6 +58,20 @@ pub enum AgentsError {
     #[error("duplicate message id: {0}")]
     DuplicateMessage(String),
 
+    /// A client `messageId` was reused with a different request
+    /// (the stored receipt hash does not match). Wire code
+    /// `message_id_conflict`.
+    #[error("messageId '{message_id}' was already used with a different request")]
+    MessageIdConflict { message_id: String },
+
+    /// A previous process claimed this `messageId` and died while
+    /// dispatching, so the prompt may or may not have reached the
+    /// provider. Wire code `agent_request_outcome_unknown`; the
+    /// caller must inspect the agent and choose a new id rather
+    /// than resubmitting blindly.
+    #[error("outcome of messageId '{message_id}' is unknown (dispatch interrupted by restart)")]
+    RequestOutcomeUnknown { message_id: String },
+
     #[error("operation timed out: {operation} after {waited_ms}ms")]
     Timeout { operation: String, waited_ms: u64 },
 

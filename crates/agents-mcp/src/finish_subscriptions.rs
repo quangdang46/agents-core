@@ -188,8 +188,10 @@ async fn dispatch(
         &notice_text(subscription, outcome),
         MessageSenderKind::Agent,
         None,
+        None,
     )
     .await
+    .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
