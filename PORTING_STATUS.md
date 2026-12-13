@@ -53,8 +53,9 @@ this file keeps only facts that are still load-bearing.
 
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **715 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 after the dogfood batch, PR #183–#186). Kernel
+- Tests: **722 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 after dogfood loop 3: Codex AppServer + OpenCode
+  serve registered, per-session MCP injection). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
