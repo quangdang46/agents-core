@@ -488,6 +488,7 @@ impl AgentsCore {
             }
         }
         self.load_schedules().await?;
+        let restored_queues = self.restore_queues().await;
         // Repair stale running records: a crash between saving intent and
         // dispatching leaves them `running` with no live runtime.
         let recovered_running: Vec<String>;
@@ -554,6 +555,22 @@ impl AgentsCore {
                     let _ = core.run_agent(&id, &prompt).await;
                 });
             }
+        }
+        // Queue durability: restored queues dispatch on startup
+        // (held queues stay held until reopened). The operation
+        // lock serializes against restart-resume turns above.
+        for agent_id in restored_queues {
+            let core = self.clone();
+            tokio::spawn(async move {
+                let lock = core.agent_op_lock(&agent_id).await;
+                let _guard = lock.lock().await;
+                if !core.is_started() {
+                    return;
+                }
+                if let Err(e) = core.drain_queue_locked(&agent_id).await {
+                    eprintln!("warning: restored queue dispatch for agent {agent_id} failed: {e}");
+                }
+            });
         }
         // Schedule runner: due_schedules existed but nothing ever
         // fired it (dogfood 2026-12-13: an MCP-created cron schedule
@@ -1135,6 +1152,10 @@ impl AgentsCore {
             if batch.is_empty() {
                 break;
             }
+            // The batch leaves the durable queue before dispatch:
+            // a crash mid-turn is outcome-unknown via the receipt
+            // journal, never a blind resubmission from the queue.
+            self.persist_queue_logged(id).await;
             match self.dispatch_batch_locked(id, &batch).await {
                 Ok(result) => last = Some(result),
                 Err(failure) => {
@@ -1145,6 +1166,8 @@ impl AgentsCore {
                         }
                         q.hold();
                     }
+                    drop(queues);
+                    self.persist_queue_logged(id).await;
                     return Err(failure.error);
                 }
             }
@@ -1237,6 +1260,124 @@ impl AgentsCore {
         result.map_err(DispatchFailure::return_batch)
     }
 
+    /// Restore persisted queues into memory at startup; returns
+    /// agent ids with a non-held, non-empty restored queue for
+    /// the caller to drain once started. Items for unknown or
+    /// archived agents are dropped (and the mirror re-synced).
+    /// A receipted item whose receipt is `dispatching` from a
+    /// previous process is dropped too: its outcome is unknown
+    /// and resubmitting could duplicate provider work — the
+    /// receipt journal answers outcome-unknown on retry.
+    async fn restore_queues(&self) -> Vec<String> {
+        #[cfg(feature = "sqlite")]
+        {
+            let grouped = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                match guard.as_ref() {
+                    Some(sqlite) => sqlite.load_queues().unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let mut drain = Vec::new();
+            for (agent_id, items, held) in grouped {
+                let known = {
+                    let registry = self.inner.registry.read().await;
+                    registry
+                        .get(&agent_id)
+                        .map(|r| !r.is_archived())
+                        .unwrap_or(false)
+                };
+                if !known {
+                    self.persist_queue_logged(&agent_id).await;
+                    continue;
+                }
+                let mut kept = Vec::new();
+                for item in items {
+                    if item.has_receipt {
+                        let state = {
+                            let guard = self.inner.sqlite_timeline.lock().await;
+                            guard.as_ref().and_then(|sqlite| {
+                                sqlite
+                                    .get_receipt(
+                                        PROMPT_RECEIPT_NAMESPACE,
+                                        &agent_id,
+                                        &item.message_id,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.state)
+                            })
+                        };
+                        if state == Some(agents_store::ReceiptState::Dispatching)
+                            || state == Some(agents_store::ReceiptState::Completed)
+                        {
+                            continue;
+                        }
+                    }
+                    kept.push(item);
+                }
+                if kept.is_empty() {
+                    self.persist_queue_logged(&agent_id).await;
+                    continue;
+                }
+                self.inner
+                    .queues
+                    .lock()
+                    .await
+                    .insert(agent_id.clone(), MessageQueue::restore(kept, held));
+                self.persist_queue_logged(&agent_id).await;
+                if !held {
+                    drain.push(agent_id);
+                }
+            }
+            drain
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Mirror the agent's queue into the durable queue store
+    /// after a mutation (restart recovery). Best-effort at
+    /// dispatch-side call sites; admission sites propagate the
+    /// error so a message is never acknowledged as queued when
+    /// it was not saved.
+    async fn persist_queue(&self, id: &str) -> Result<()> {
+        #[cfg(feature = "sqlite")]
+        {
+            let (items, held) = {
+                let queues = self.inner.queues.lock().await;
+                match queues.get(id) {
+                    Some(q) => (
+                        q.peek_all().into_iter().cloned().collect::<Vec<_>>(),
+                        q.is_held(),
+                    ),
+                    None => (Vec::new(), false),
+                }
+            };
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                sqlite.sync_queue(id, &items, held)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = id;
+            Ok(())
+        }
+    }
+
+    /// [`AgentsCore::persist_queue`] logging instead of failing:
+    /// dispatch already happened, so a mirror failure must not
+    /// undo it; the next mutation re-syncs the whole queue.
+    async fn persist_queue_logged(&self, id: &str) {
+        if let Err(e) = self.persist_queue(id).await {
+            eprintln!("warning: queue persist for agent {id} failed: {e}");
+        }
+    }
+
     /// The agent's queued messages, in dispatch order.
     pub async fn queued_messages(&self, id: &str) -> Vec<QueuedMessage> {
         self.inner
@@ -1311,6 +1452,12 @@ impl AgentsCore {
                 ProviderSwitchBehavior::Queue => queue.admit(message)?,
                 ProviderSwitchBehavior::Direct => queue.admit_direct_switch(message)?,
             }
+        }
+        if let Err(e) = self.persist_queue(id).await {
+            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                q.withdraw(&message_id);
+            }
+            return Err(e);
         }
         // Dispatch now if no turn/dispatch holds the agent; the
         // holder's drain normally picks a mid-turn switch up when
@@ -1407,6 +1554,7 @@ impl AgentsCore {
         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
             q.reopen();
         }
+        self.persist_queue_logged(id).await;
         let result = self.drain_queue_locked(id).await?;
         let queued = self
             .queued_messages(id)
@@ -2126,7 +2274,9 @@ impl AgentsCore {
             };
             if parent_running {
                 let mut queues = core.inner.queues.lock().await;
-                let queue = queues.entry(parent_id).or_insert_with(MessageQueue::new);
+                let queue = queues
+                    .entry(parent_id.clone())
+                    .or_insert_with(MessageQueue::new);
                 let _ = queue.admit(QueuedMessage {
                     message_id: format!("finish-{child_id}-{}", Utc::now().timestamp_millis()),
                     text,
@@ -2137,6 +2287,8 @@ impl AgentsCore {
                     dispatching: false,
                     has_receipt: false,
                 });
+                drop(queues);
+                core.persist_queue_logged(&parent_id).await;
             } else {
                 let _ = core.run_agent(&parent_id, &text).await;
             }
@@ -2423,6 +2575,7 @@ impl AgentsCore {
         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
             q.hold();
         }
+        self.persist_queue_logged(id).await;
         let mut machines = self.inner.machines.lock().await;
         let interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
         if interrupted {
@@ -2777,10 +2930,26 @@ impl AgentsCore {
                 let queue = queues
                     .entry(id.to_string())
                     .or_insert_with(MessageQueue::new);
+                // A direct human prompt (steer/interrupt) reopens
+                // a held queue (docs/agent-lifecycle.md: Stop
+                // holds until a direct prompt reopens); a queued
+                // message leaves the hold in place.
+                if queue.is_held()
+                    && sender == MessageSenderKind::Human
+                    && behavior != ActiveTurnBehavior::Queue
+                {
+                    queue.reopen();
+                }
                 let held = queue.is_held();
                 queue.admit(message)?;
                 held
             };
+            if let Err(e) = self.persist_queue(id).await {
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.withdraw(&effective_id);
+                }
+                return Err(e);
+            }
             if held {
                 return Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
@@ -2845,6 +3014,7 @@ impl AgentsCore {
                     if let Some(q) = core.inner.queues.lock().await.get_mut(&agent_id) {
                         q.reopen();
                     }
+                    core.persist_queue_logged(&agent_id).await;
                     let result = core
                         .run_agent_with_user_message_id(&agent_id, &prompt, receipt_key.as_deref())
                         .await;
@@ -2881,6 +3051,12 @@ impl AgentsCore {
                         .or_insert_with(MessageQueue::new)
                         .admit(message.clone())?;
                 }
+                if let Err(e) = self.persist_queue(id).await {
+                    if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                        q.withdraw(&effective_id);
+                    }
+                    return Err(e);
+                }
                 if message_id.is_some() {
                     self.transition_prompt_receipt(
                         id,
@@ -2915,6 +3091,7 @@ impl AgentsCore {
                         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                             q.withdraw(&message.message_id);
                         }
+                        self.persist_queue_logged(id).await;
                         if message_id.is_some() {
                             self.transition_prompt_receipt(
                                 id,
@@ -2979,6 +3156,13 @@ impl AgentsCore {
                     .entry(id.to_string())
                     .or_insert_with(MessageQueue::new)
                     .admit(message)?;
+                drop(queues);
+                if let Err(e) = self.persist_queue(id).await {
+                    if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                        q.withdraw(&effective_id);
+                    }
+                    return Err(e);
+                }
                 Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
                     dispatch: None,
@@ -3207,6 +3391,7 @@ impl AgentsCore {
         });
         // Archiving clears the agent's message queue.
         self.inner.queues.lock().await.remove(id);
+        self.persist_queue_logged(id).await;
         Ok(snapshot)
     }
 
@@ -3243,6 +3428,7 @@ impl AgentsCore {
         }
         self.inner.machines.lock().await.remove(id);
         self.inner.queues.lock().await.remove(id);
+        self.persist_queue_logged(id).await;
         self.inner.projections.lock().await.remove(id);
         #[cfg(feature = "sqlite")]
         {
@@ -3353,6 +3539,7 @@ impl AgentsCore {
             if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                 q.reopen();
             }
+            self.persist_queue_logged(id).await;
         }
         result
     }

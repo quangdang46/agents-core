@@ -256,10 +256,12 @@ of resubmitting. A prompt rejected before handoff — unknown agent, empty text,
 A lone dispatched prompt records its canonical user timeline row under the `messageId`; a prompt
 joined into a multi-message batch or steered into a running turn records no row under that id.
 Receipts are not deleted when an agent is archived or deleted, and a queued prompt withdrawn
-before dispatch keeps its `admitted` receipt, so its id stays spent. An `admitted` receipt found
-after a restart also answers `duplicate` without resubmitting, even though the in-memory queue
-copy did not survive the restart — the id is spent either way, so send a follow-up under a new id
-if the prompt never landed. Creation idempotency keys are covered by `idempotencyKey` on `agent.create.request` /
+before dispatch keeps its `admitted` receipt, so its id stays spent. The queue itself is durable: every queue mutation mirrors the recipient's queue into
+`agent_message_queue_items`, and startup restores it (held queues stay held) and drains
+non-held queues. An `admitted` receipt found after a restart answers `duplicate` without
+resubmitting; the restored queued copy is what dispatches. A receipted item left
+`dispatching` by a previous process is dropped from the restored queue instead — its
+outcome is unknown and it is never resubmitted blindly. Creation idempotency keys are covered by `idempotencyKey` on `agent.create.request` /
 `workspace.create.request` (separate namespaces, assigned id journaled before creation;
 see [hub.md](hub.md)), and the daemon advertises
 `server_info.features.agentRequestReceipts` + `workspaceRequestReceipts`.
