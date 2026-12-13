@@ -317,6 +317,75 @@ enum PluginCommands {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+    /// Plugin settings (persisted; a running daemon plugin sees
+    /// them on its next host.settings.get).
+    #[command(subcommand)]
+    Settings(PluginSettingsCommands),
+    /// Contributed usage sources.
+    #[command(subcommand)]
+    Usage(PluginUsageCommands),
+    /// Contributed provider surface.
+    #[command(subcommand)]
+    Provider(PluginProviderCommands),
+    /// Contributed worktree manager.
+    #[command(subcommand)]
+    Worktree(PluginWorktreeCommands),
+}
+
+#[derive(Subcommand)]
+enum PluginSettingsCommands {
+    Get {
+        plugin_id: String,
+    },
+    Set {
+        plugin_id: String,
+        /// JSON settings object.
+        settings: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginUsageCommands {
+    Check {
+        plugin_id: String,
+        source_id: String,
+    },
+    Reports,
+}
+
+#[derive(Subcommand)]
+enum PluginProviderCommands {
+    Status {
+        plugin_id: String,
+        provider_id: String,
+    },
+    Catalog {
+        plugin_id: String,
+        provider_id: String,
+    },
+    SessionRun {
+        plugin_id: String,
+        provider_id: String,
+        /// JSON request object with a non-empty prompt.
+        request: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginWorktreeCommands {
+    Create {
+        plugin_id: String,
+        /// JSON request {cwd, action, worktreeSlug?, refName?}.
+        request: String,
+    },
+    Remove {
+        plugin_id: String,
+        request: String,
+    },
+    Restore {
+        plugin_id: String,
+        request: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1058,6 +1127,118 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     {
                         Ok(result) => {
                             println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            Ok(())
+                        }
+                        Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
+                    }
+                }
+                other => {
+                    // Local operator is owner-equivalent (same as
+                    // `plugin call`). logs/restart/tunnel are
+                    // deliberately absent: this process spawns its
+                    // own plugin manager, so those would be fake
+                    // parity against a running daemon.
+                    let caller: std::collections::HashSet<String> =
+                        agents_core::plugins::known_plugin_permissions()
+                            .into_iter()
+                            .collect();
+                    let parse = |raw: &str| {
+                        serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                            agents_core::AgentsError::Other(format!("argument must be JSON: {e}"))
+                        })
+                    };
+                    let result = match other {
+                        PluginCommands::Settings(PluginSettingsCommands::Get { plugin_id }) => {
+                            manager.settings(&plugin_id).await
+                        }
+                        PluginCommands::Settings(PluginSettingsCommands::Set {
+                            plugin_id,
+                            settings,
+                        }) => match parse(&settings) {
+                            Ok(value) => manager.set_settings(&plugin_id, value).await,
+                            Err(e) => Err(agents_plugins::PluginError::Rpc {
+                                plugin: plugin_id,
+                                code: -32602,
+                                message: e.to_string(),
+                            }),
+                        },
+                        PluginCommands::Usage(PluginUsageCommands::Check {
+                            plugin_id,
+                            source_id,
+                        }) => manager.check_usage(&plugin_id, &source_id, &caller).await,
+                        PluginCommands::Usage(PluginUsageCommands::Reports) => Ok(
+                            serde_json::json!({ "reports": manager.list_usage_reports(&caller).await }),
+                        ),
+                        PluginCommands::Provider(PluginProviderCommands::Status {
+                            plugin_id,
+                            provider_id,
+                        }) => {
+                            manager
+                                .provider_status(&plugin_id, &provider_id, &caller)
+                                .await
+                        }
+                        PluginCommands::Provider(PluginProviderCommands::Catalog {
+                            plugin_id,
+                            provider_id,
+                        }) => {
+                            manager
+                                .provider_catalog(&plugin_id, &provider_id, &caller)
+                                .await
+                        }
+                        PluginCommands::Provider(PluginProviderCommands::SessionRun {
+                            plugin_id,
+                            provider_id,
+                            request,
+                        }) => match parse(&request) {
+                            Ok(value) => {
+                                manager
+                                    .provider_session_run(&plugin_id, &provider_id, value, &caller)
+                                    .await
+                            }
+                            Err(e) => Err(agents_plugins::PluginError::Rpc {
+                                plugin: plugin_id,
+                                code: -32602,
+                                message: e.to_string(),
+                            }),
+                        },
+                        PluginCommands::Worktree(PluginWorktreeCommands::Create {
+                            plugin_id,
+                            request,
+                        }) => match parse(&request) {
+                            Ok(value) => manager.worktree_create(&plugin_id, value, &caller).await,
+                            Err(e) => Err(agents_plugins::PluginError::Rpc {
+                                plugin: plugin_id,
+                                code: -32602,
+                                message: e.to_string(),
+                            }),
+                        },
+                        PluginCommands::Worktree(PluginWorktreeCommands::Remove {
+                            plugin_id,
+                            request,
+                        }) => match parse(&request) {
+                            Ok(value) => manager.worktree_remove(&plugin_id, value, &caller).await,
+                            Err(e) => Err(agents_plugins::PluginError::Rpc {
+                                plugin: plugin_id,
+                                code: -32602,
+                                message: e.to_string(),
+                            }),
+                        },
+                        PluginCommands::Worktree(PluginWorktreeCommands::Restore {
+                            plugin_id,
+                            request,
+                        }) => match parse(&request) {
+                            Ok(value) => manager.worktree_restore(&plugin_id, value, &caller).await,
+                            Err(e) => Err(agents_plugins::PluginError::Rpc {
+                                plugin: plugin_id,
+                                code: -32602,
+                                message: e.to_string(),
+                            }),
+                        },
+                        PluginCommands::Ls | PluginCommands::Call { .. } => unreachable!(),
+                    };
+                    match result {
+                        Ok(value) => {
+                            println!("{}", serde_json::to_string_pretty(&value).unwrap());
                             Ok(())
                         }
                         Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
