@@ -159,9 +159,10 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **775 passed / 0 failed / 2 ignored** (772 measured
-  loop 8 + 3 new loop-9 tests; workspace suite green loop 9). Kernel
-  contract tests: **413 passed**, preserved through the whole
+- Tests: **777 passed / 0 failed / 2 ignored** (775 measured
+  loop 10 baseline + seq-range and idle-collection regression
+  tests; final workspace suite measured loop 10). Kernel
+  contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
   clippy job is still advisory — making it a gate is an owner
@@ -249,7 +250,18 @@ this file keeps only facts that are still load-bearing.
   Pi RPC deadline, OpenCode event-stream open bounded +
   reader abort + close unblocks (stall/total-turn deadline
   value is an owner policy decision, not invented), Gitea
-  Actions runs above, file-observation health above.
+  Actions runs above, file-observation health above. Loop 10
+  final audit: seq-range merge closed-form (huge/hostile ranges
+  no longer hang or overflow at i64::MAX), JSONL migration
+  streams with a seq index + checked next_seq, idle-runtime
+  collection sweep wired (1h policy, per-minute check,
+  `agents.idleRuntimeCleanup` toggle, queue/permission/child/
+  provider-veto protection), `agent.detach` /
+  `agent.attention.acknowledge` / `agent.mode.set` /
+  `agent.model.set` RPCs + `features.agentLifecycleControls` +
+  host-link forwarding, `agent.create` full field parity
+  (background/workspaceId/thinking/systemPrompt/providerOptions/
+  mcpServers no longer silently dropped).
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin

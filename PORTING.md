@@ -8,7 +8,7 @@ How the old Paseo TypeScript tree maps to this Rust workspace, and
 the deliberate behaviour deltas. The port removed all UI and the
 TypeScript runtime, rewrote the headless core in Rust, and split
 the original 183-module kernel into 27 pure domain leaf crates
-under root `crates/` (36 crates total), keeping the 413 kernel
+under root `crates/` (36 crates total), keeping the 412 kernel
 contract tests as the compatibility truth throughout. Current status and remaining
 work live in `PORTING_STATUS.md`; the binding rules live in
 `MIGRATION_POLICY.md`. Condensed 2026-12-13; the per-file map
@@ -26,7 +26,7 @@ was dropped because the TS tree no longer exists here.
   (collisions: `agents-cli-format`, `agents-timeline`,
   `agents-plugin-contract`, `agents-provider-model`,
   `agents-agent-model`). `paseo-core-protocol` remains as a
-  re-export shim hosting the 413 kernel contract tests — the
+  re-export shim hosting the 412 kernel contract tests — the
   compatibility truth for the port. A divergence from a contract
   test is a bug in the port, not in the test.
 - Deleted, not ported: all UI packages (app, desktop, website,

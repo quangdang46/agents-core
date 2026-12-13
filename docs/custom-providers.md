@@ -14,7 +14,7 @@
 > `enabled: false` hides a provider; `models` accepts bare ids
 > or `{id, label, isDefault}` objects. The rest of this file is
 > partly the upstream target contract: `omp`, `options.*`
-> beyond `supportsMcpServers`, catalog-refresh timeouts,
+> beyond `supportsMcpServers`/`rpcTimeoutMs`, catalog-refresh timeouts,
 > OpenCode v2 server reuse, `additionalModels`/
 > `disallowedTools`, and Claude settings model discovery are
 > NOT wired in the Rust build yet — unknown fields are
