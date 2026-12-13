@@ -1261,9 +1261,37 @@ impl AgentSession for OpenCodeSession {
         // are otherwise lost). A reader task owns the stream:
         // polling next_event() with a timeout in select! is not
         // cancel-safe and loses buffered bytes.
-        let mut stream = self.http.event_stream().await?;
+        // Bounded open: a server that accepts TCP but never
+        // answers /event hung the turn before it started (and
+        // left `active` set). Stall/total-turn deadlines are a
+        // policy value with no documented precedent — not
+        // invented here; interrupt/close remain the escape.
+        let mut stream = match timeout(DEFAULT_TIMEOUT, self.http.event_stream()).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                self.active.store(false, Ordering::SeqCst);
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.provider_id.clone(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                return Err(e);
+            }
+            Err(_) => {
+                self.active.store(false, Ordering::SeqCst);
+                let e = AgentsError::provider(&self.provider_id, "event stream open timed out");
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.provider_id.clone(),
+                    error: e.to_string(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                return Err(e);
+            }
+        };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Result<Option<OpenCodeEvent>>>();
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             loop {
                 match stream.next_event().await {
                     Ok(Some(event)) => {
@@ -1394,6 +1422,9 @@ impl AgentSession for OpenCodeSession {
                 }
             }
         }
+        // Reader would otherwise leak blocked in next_event on
+        // a silent stream after cancel/idle exits.
+        reader.abort();
         self.active.store(false, Ordering::SeqCst);
         match outcome {
             Ok(()) => {
@@ -1466,6 +1497,8 @@ impl AgentSession for OpenCodeSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        // Unblock a run waiting on a silent event stream.
+        self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
