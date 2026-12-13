@@ -302,16 +302,19 @@ impl CodexClient {
 
     async fn create_inner(&self, config: &AgentSessionConfig) -> Result<Arc<CodexSession>> {
         let (transport, incoming) = self.spawn_initialized(config).await?;
-        let started = transport
-            .request(
-                "thread/start",
-                thread_start_params_for_mode(
-                    config.model.as_deref(),
-                    &config.cwd,
-                    config.mode_id.as_deref(),
-                ),
-            )
-            .await?;
+        let mut params = thread_start_params_for_mode(
+            config.model.as_deref(),
+            &config.cwd,
+            config.mode_id.as_deref(),
+        );
+        if let Some(servers) = &config.mcp_servers {
+            if !servers.is_empty() {
+                params["config"] = json!({
+                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
+                });
+            }
+        }
+        let started = transport.request("thread/start", params).await?;
         let thread_id = started
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -353,16 +356,22 @@ impl AgentClient for CodexClient {
         // against the real CLI): spawn + initialize, then thread/resume
         // the persisted thread directly, unarchiving first when needed.
         let (transport, incoming) = self.spawn_initialized(overrides).await?;
+        let mut resume_params = json!({ "threadId": handle.session_id });
+        if let Some(servers) = &overrides.mcp_servers {
+            if !servers.is_empty() {
+                resume_params["config"] = json!({
+                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
+                });
+            }
+        }
         let resumed = transport
-            .request("thread/resume", json!({ "threadId": handle.session_id }))
+            .request("thread/resume", resume_params.clone())
             .await;
         if resumed.is_err() {
             let _ = transport
                 .request("thread/unarchive", json!({ "threadId": handle.session_id }))
                 .await;
-            transport
-                .request("thread/resume", json!({ "threadId": handle.session_id }))
-                .await?;
+            transport.request("thread/resume", resume_params).await?;
         }
         Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
     }

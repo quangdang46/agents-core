@@ -249,7 +249,14 @@ impl AgentClient for AcpClient {
         let new_session = transport
             .request(
                 "session/new",
-                json!({ "cwd": config.cwd, "mcpServers": [] }),
+                json!({
+                    "cwd": config.cwd,
+                    "mcpServers": config
+                        .mcp_servers
+                        .as_ref()
+                        .map(agents_core::provider::mcp_servers_acp)
+                        .unwrap_or_else(|| json!([])),
+                }),
             )
             .await?;
         let session_id = new_session
@@ -298,7 +305,11 @@ impl AgentClient for AcpClient {
                 json!({
                     "sessionId": session_id,
                     "cwd": overrides.cwd,
-                    "mcpServers": [],
+                    "mcpServers": overrides
+                        .mcp_servers
+                        .as_ref()
+                        .map(agents_core::provider::mcp_servers_acp)
+                        .unwrap_or_else(|| json!([])),
                 }),
             )
             .await?;
