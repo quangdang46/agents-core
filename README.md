@@ -91,12 +91,13 @@ actually wires today:
 | `codex` | `codex app-server` JSON-RPC (turn/steer/interrupt/resume) |
 | `opencode` | `opencode serve` HTTP+SSE, per-spawn password, prompt in body |
 | `copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae` | ACP sessions |
-| `pi`, `muse` | Catalog/availability only; `run` returns `ProviderUnavailable` |
+| `pi` | `pi --mode rpc` JSONL (turn/steer/abort/resume/fork) |
+| `muse` | Catalog/availability only; `run` returns `ProviderUnavailable` |
 
-Codex AppServer and OpenCode serve are the registered drivers
-(turn/steer/interrupt/resume proven against real CLIs, 2026-12-13).
-Pi RPC and Muse MSP clients exist in `agents-providers` as
-library code but are not in the registry yet: they become defaults
+Codex AppServer, OpenCode serve, and Pi RPC are the registered
+drivers (turn/steer/interrupt/resume proven against real CLIs,
+2026-12-13). The Muse MSP client exists in `agents-providers` as
+library code but is not in the registry yet: it becomes a default
 only after authenticated real-CLI proof. Custom providers
 (`agents.providers`, `extends` a built-in or `acp`) are instantiated
 by the registry. See [docs/providers.md](docs/providers.md).
@@ -150,7 +151,7 @@ embedded mode binds no public listener), `providers`, the feature gates
 | Path | Role |
 | ---- | ---- |
 | `crates/agents-core` | Orchestration library: lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules, forge registry, plugin boundary types, skill selection |
-| `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Codex AppServer and OpenCode serve are the registered drivers; Pi RPC / Muse MSP clients are library-only |
+| `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Codex AppServer, OpenCode serve, and Pi RPC are the registered drivers; the Muse MSP client is library-only |
 | `crates/agents-cli` | Thin headless CLI (`agents` binary, incl. `agents daemon start`) |
 | `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon) |
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
@@ -181,9 +182,9 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   registry, events, queue, timeline projection, workspaces,
   tools, schedules, provider contract, CLI), plus the WebSocket daemon,
   the MCP server, and SQLite timeline/queue storage. Interactive
-  provider clients (Pi RPC, Muse MSP) are ported as library code but
-  not wired as registry defaults pending authenticated proof; Codex
-  AppServer and OpenCode serve are wired and proven. See [PORTING.md](PORTING.md) for the port layout and
+  Muse MSP client is ported as library code but not wired as a
+  registry default pending authenticated proof; Codex AppServer,
+  OpenCode serve, and Pi RPC are wired and proven. See [PORTING.md](PORTING.md) for the port layout and
   deliberate behaviour deltas.
 - Timeline storage is SQLite (`paseo.db`) for new and existing homes:
   JSONL timelines are imported once, and the orchestrator writes

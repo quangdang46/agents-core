@@ -16,8 +16,8 @@
 //! Turn flow (TS `PiCliRuntime`):
 //!
 //! ```text
-//! -> { id, type: "prompt", message, streamingBehavior? }   (no timeout: the
-//!      response arrives when the turn ends)
+//! -> { id, type: "prompt", message, streamingBehavior? }   (response is an
+//!      acceptance ack; `agent_settled` ends the turn)
 //! <- { type: "message_update", assistantMessageEvent: { type: "text_delta", delta } }
 //! <- { type: "tool_execution_start", toolCallId, toolName, args }
 //! <- { type: "tool_execution_end", toolCallId, toolName, result, isError? }
@@ -28,17 +28,22 @@
 //!      its queue first, inside a 5s budget)
 //! ```
 //!
-//! Resume plumbing is ported (`--session <handle>` + `get_state`
-//! liveness, resumed handle echoed via `describe_persistence`), but
-//! capturing the handle of a *new* session is not: the repo does not
-//! record the `get_state.data` shape, so `supports_session_persistence`
-//! stays `false` until a real Pi sample settles it (capability
-//! honesty, `docs/providers.md`). NOT ported yet: session import
-//! from `~/.pi/agent/sessions`
-//! (`history-mapper.ts`, `transcript.ts`), extension UI answers
-//! (`extension_ui_request` / `extension_ui_response`), MCP config
-//! passthrough, usage polling (`usage-poller.ts`), and the `rpc-ui`
-//! protocol mode (same framing, richer UI events).
+//! Proven real 2026-12-13 against Pi 1.10.0
+//! (`@earendil-works/pi-coding-agent`) with a custom
+//! OpenAI-compatible endpoint, model `xxx`: turn + file edit,
+//! steer queueing, `clear_queue` + `abort` interrupt, close via
+//! stdin EOF, cross-process resume (`--session <sessionFile>`,
+//! codeword recall), and fork from a previous user message
+//! (`get_fork_messages` + `fork`). Registered as the `pi`
+//! default driver. Current Pi semantics differ from the TS port:
+//! the `prompt` response is an acceptance ack
+//! (`data.disposition`), and `agent_settled` marks turn end;
+//! `get_state.data` carries `sessionId` + `sessionFile`, captured
+//! as the persistence handle. NOT ported: session import from
+//! `~/.pi/agent/sessions`, extension UI dialogs (auto-cancelled),
+//! per-session MCP injection (Pi reads `mcp.json` from the agent
+//! dir / trusted project, no per-session flag), usage polling,
+//! and the `rpc-ui` mode (not in official Pi; OMP fork only).
 
 use crate::process::find_binary;
 use agents_core::provider::{
@@ -115,7 +120,7 @@ pub type PiEvent = Value;
 
 /// JSONL-RPC transport over a Pi child process's stdio.
 pub struct PiTransport {
-    stdin: tokio::sync::Mutex<ChildStdin>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
     events_tx: mpsc::UnboundedSender<PiEvent>,
@@ -128,6 +133,7 @@ impl PiTransport {
         binary: &PathBuf,
         args: &[String],
         cwd: &str,
+        env: &HashMap<String, String>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PiEvent>)> {
         let mut child = crate::process::spawn_retrying_etxtbsy(|| {
             let mut cmd = Command::new(binary);
@@ -137,6 +143,9 @@ impl PiTransport {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             crate::process::strip_child_secret_env(&mut cmd);
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
             crate::process::configure_provider_child(&mut cmd);
             cmd
         })
@@ -151,7 +160,7 @@ impl PiTransport {
         })?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let transport = Arc::new(PiTransport {
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             events_tx: events_tx.clone(),
@@ -246,6 +255,25 @@ impl PiTransport {
         }
     }
 
+    /// Orderly shutdown: closing stdin lets Pi exit on its own;
+    /// kill the process group if it does not within the deadline.
+    pub async fn shutdown(&self) {
+        {
+            let mut guard = self.stdin.lock().await;
+            *guard = None;
+        }
+        let mut child = {
+            let mut guard = self._child.lock().unwrap();
+            guard.take()
+        };
+        if let Some(child) = child.as_mut() {
+            if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                crate::process::kill_child_group(child);
+                let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            }
+        }
+    }
+
     /// Fire-and-forget frame (e.g. `extension_ui_response`).
     pub async fn send(&self, frame: Value) -> Result<()> {
         self.send_frame(&frame).await
@@ -254,7 +282,10 @@ impl PiTransport {
     async fn send_frame(&self, frame: &Value) -> Result<()> {
         let mut line = serde_json::to_string(frame).map_err(AgentsError::Serde)?;
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| AgentsError::provider("pi", "Pi process stdin is closed"))?;
         stdin
             .write_all(line.as_bytes())
             .await
@@ -267,27 +298,72 @@ impl PiTransport {
     }
 }
 
+/// Persistence handle from a `get_state` response data object:
+/// `sessionId` is the id, `sessionFile` the native handle Pi
+/// resumes from (`--session <path|id>`).
+fn persistence_from_state(provider: &str, state: &Value) -> Option<PersistenceHandle> {
+    let session_id = state.get("sessionId")?.as_str()?.trim().to_string();
+    if session_id.is_empty() {
+        return None;
+    }
+    Some(PersistenceHandle {
+        provider: provider.to_string(),
+        session_id,
+        native_handle: state
+            .get("sessionFile")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        metadata: None,
+    })
+}
+
 /// A Pi client.
 pub struct PiClient {
+    id: String,
     binary: Option<PathBuf>,
+    binary_name: String,
     args: Vec<String>,
+    env: HashMap<String, String>,
+    models: Vec<AgentModelDefinition>,
+    modes: Vec<AgentMode>,
 }
 
 impl PiClient {
     // new() scans PATH/env for the provider binary; Default would hide that.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        let spec = crate::cli::builtin_specs()
+            .into_iter()
+            .find(|s| s.base_id == "pi")
+            .expect("pi spec exists");
+        Self::from_spec(spec)
+    }
+
+    /// Custom providers extending `pi` keep the RPC driver under
+    /// their own id, with their command/args/env/models.
+    pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         PiClient {
-            binary: find_binary("pi"),
-            args: vec![],
+            id: spec.id.to_string(),
+            binary: find_binary(spec.binary),
+            binary_name: spec.binary.to_string(),
+            args: spec.extra_args.clone(),
+            env: spec.env.clone(),
+            models: spec.models.clone(),
+            modes: spec.modes.clone(),
         }
     }
 
     /// Build a client around an explicit command (tests use a mock script).
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         PiClient {
+            id: "pi".to_string(),
+            binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
             args,
+            env: HashMap::new(),
+            models: Vec::new(),
+            modes: Vec::new(),
         }
     }
 
@@ -300,9 +376,10 @@ impl PiClient {
         resume: Option<PersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>> {
         let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(
-                "provider 'pi' CLI binary 'pi' not found on PATH".to_string(),
-            )
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.id, self.binary_name
+            ))
         })?;
         let session_arg = resume.as_ref().map(|handle| {
             handle
@@ -315,22 +392,29 @@ impl PiClient {
         args.extend(pi_launch_args(
             PiProtocolMode::Rpc,
             config.model.as_deref(),
-            None,
+            config.thinking_option_id.as_deref(),
             session_arg.as_deref(),
             false,
         ));
-        let (transport, events) = PiTransport::spawn(&binary, &args, &config.cwd).await?;
-        transport
+        let (transport, events) =
+            PiTransport::spawn(&binary, &args, &config.cwd, &self.env).await?;
+        let state = transport
             .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
             .await?;
+        // Proven shape (Pi 1.10.0): data.sessionId + data.sessionFile.
+        let captured = persistence_from_state(&self.id, &state).or(resume);
+        let session_id = captured.as_ref().map(|h| h.session_id.clone());
         Ok(Arc::new(PiSession {
+            provider_id: self.id.clone(),
             transport,
             events: Mutex::new(Some(events)),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(config.model.clone()),
-            persistence: resume,
+            modes: self.modes.clone(),
+            session_id,
+            persistence: Mutex::new(captured),
         }))
     }
 }
@@ -338,14 +422,19 @@ impl PiClient {
 #[async_trait]
 impl AgentClient for PiClient {
     fn provider(&self) -> &str {
-        "pi"
+        &self.id
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: false,
+            supports_session_persistence: true,
             supports_reasoning_stream: true,
+            // Pi reads MCP servers from mcp.json (agent dir /
+            // trusted project); there is no per-session injection
+            // surface, so paseo MCP is not offered to Pi sessions.
+            supports_mcp_servers: false,
+            supports_rewind_conversation: Some(true),
             ..Default::default()
         })
     }
@@ -359,7 +448,7 @@ impl AgentClient for PiClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        if handle.provider != "pi" {
+        if handle.provider != self.id && handle.provider != "pi" {
             return Err(AgentsError::ProviderUnavailable(format!(
                 "Pi cannot resume a '{}' session handle",
                 handle.provider
@@ -379,9 +468,9 @@ impl AgentClient for PiClient {
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
-        Ok(ProviderCatalog {
-            models: vec![AgentModelDefinition {
-                provider: "pi".to_string(),
+        let models = if self.models.is_empty() {
+            vec![AgentModelDefinition {
+                provider: self.id.clone(),
                 id: "pi-default".to_string(),
                 aliases: None,
                 is_selectable: Some(true),
@@ -392,17 +481,15 @@ impl AgentClient for PiClient {
                 thinking_options: None,
                 default_thinking_option_id: None,
                 legacy: None,
-            }],
-            modes: vec![AgentMode {
-                id: "default".into(),
-                label: "Default".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            }],
+            }]
+        } else {
+            self.models.clone()
+        };
+        Ok(ProviderCatalog {
+            incomplete: Some(self.models.is_empty()),
+            models,
+            modes: self.modes.clone(),
             default_mode_id: Some("default".into()),
-            incomplete: Some(true),
         })
     }
 
@@ -413,22 +500,25 @@ impl AgentClient for PiClient {
 
 /// One Pi RPC session.
 pub struct PiSession {
+    provider_id: String,
     transport: Arc<PiTransport>,
     events: Mutex<Option<mpsc::UnboundedReceiver<PiEvent>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
-    /// Handle this session was resumed from, echoed back so the
-    /// orchestrator keeps persisting the same native session.
-    persistence: Option<PersistenceHandle>,
+    modes: Vec<AgentMode>,
+    session_id: Option<String>,
+    /// Captured at spawn from `get_state`, refreshed after each
+    /// turn (the session file exists once Pi has messages).
+    persistence: Mutex<Option<PersistenceHandle>>,
 }
 
 impl PiSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         AgentStreamEvent::Timeline {
             item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: "pi".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.to_string()),
             timestamp: None,
             turn_metrics: None,
@@ -533,16 +623,22 @@ impl PiSession {
 #[async_trait]
 impl AgentSession for PiSession {
     fn provider(&self) -> &str {
-        "pi"
+        &self.provider_id
     }
 
     fn id(&self) -> Option<&str> {
-        self.persistence.as_ref().map(|h| h.session_id.as_str())
+        self.session_id.as_deref()
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_session_persistence: true,
+            supports_reasoning_stream: true,
+            supports_mcp_servers: false,
+            supports_rewind_conversation: Some(true),
+            ..Default::default()
+        })
     }
 
     async fn run(
@@ -557,67 +653,141 @@ impl AgentSession for PiSession {
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = format!("pi-turn-{turn_no}");
         let _ = events.send(AgentStreamEvent::TurnStarted {
-            provider: "pi".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
         let mut incoming =
             self.events.lock().unwrap().take().ok_or_else(|| {
                 AgentsError::provider("pi", "Pi session already has a running turn")
             })?;
-        // The prompt response arrives when the turn ends; events stream in
-        // meanwhile on the same channel.
-        let response_fut = self
+        // Pi acks the prompt on acceptance (data.disposition);
+        // agent_settled marks the real end of the turn, after
+        // retries/compaction/steering drain. A "handled"
+        // disposition means an extension consumed the prompt and
+        // no run started, so there is nothing to wait for.
+        let ack = self
             .transport
-            .request(json!({ "type": "prompt", "message": prompt }), None);
-        tokio::pin!(response_fut);
+            .request(
+                json!({ "type": "prompt", "message": prompt }),
+                Some(DEFAULT_TIMEOUT),
+            )
+            .await;
         let mut final_text = String::new();
-        let outcome: Result<Value>;
-        loop {
-            if self.cancelled.load(Ordering::SeqCst) {
-                // Pi clears its queue before aborting (TS STOP_WORK_TIMEOUT_MS).
-                let _ = self
-                    .transport
-                    .request(json!({ "type": "abort" }), Some(Duration::from_secs(5)))
-                    .await;
-                outcome = Err(AgentsError::provider("pi", "turn interrupted"));
-                break;
+        let mut turn_error: Option<String> = None;
+        let outcome: Result<()> = match ack {
+            Err(e) => Err(e),
+            Ok(data) if data.get("disposition").and_then(|d| d.as_str()) == Some("handled") => {
+                Ok(())
             }
-            tokio::select! {
-                incoming_msg = incoming.recv() => {
-                    match incoming_msg {
-                        Some(event) => self.map_event(&event, &turn_id, events, &mut final_text),
-                        None => {
-                            outcome = Err(AgentsError::provider("pi", "Pi process ended mid-turn"));
-                            break;
+            Ok(_) => {
+                let mut settled = false;
+                while !settled {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        // Esc semantics: clear queued steer/follow-up
+                        // first, or abort lets them run afterwards.
+                        let _ = self
+                            .transport
+                            .request(
+                                json!({ "type": "clear_queue" }),
+                                Some(Duration::from_secs(5)),
+                            )
+                            .await;
+                        let _ = self
+                            .transport
+                            .request(json!({ "type": "abort" }), Some(Duration::from_secs(30)))
+                            .await;
+                        turn_error = Some("turn interrupted".to_string());
+                        break;
+                    }
+                    tokio::select! {
+                        incoming_msg = incoming.recv() => {
+                            match incoming_msg {
+                                Some(event) => {
+                                    match event.get("type").and_then(|t| t.as_str()) {
+                                        Some("agent_settled") => {
+                                            if event.get("aborted").and_then(|a| a.as_bool()) == Some(true)
+                                                && turn_error.is_none()
+                                            {
+                                                turn_error = Some("turn aborted".to_string());
+                                            }
+                                            settled = true;
+                                        }
+                                        Some("message_end") => {
+                                            let message = event.get("message");
+                                            if message
+                                                .and_then(|m| m.get("stopReason"))
+                                                .and_then(|r| r.as_str())
+                                                == Some("error")
+                                            {
+                                                turn_error = Some(
+                                                    message
+                                                        .and_then(|m| m.get("errorMessage"))
+                                                        .and_then(|e| e.as_str())
+                                                        .unwrap_or("Pi turn failed")
+                                                        .to_string(),
+                                                );
+                                            }
+                                            self.map_event(&event, &turn_id, events, &mut final_text);
+                                        }
+                                        Some("extension_ui_request") => {
+                                            // No UI surface in the core:
+                                            // cancel the dialog instead
+                                            // of leaving Pi blocked.
+                                            if let Some(id) = event.get("id").and_then(|v| v.as_str()) {
+                                                let _ = self.transport.send(json!({
+                                                    "type": "extension_ui_response",
+                                                    "id": id,
+                                                    "cancelled": true,
+                                                })).await;
+                                            }
+                                        }
+                                        _ => self.map_event(&event, &turn_id, events, &mut final_text),
+                                    }
+                                }
+                                None => {
+                                    turn_error =
+                                        Some("Pi process ended mid-turn".to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(RECV_TICK_MS)) => {
+                            // Tick: re-check the cancel flag.
                         }
                     }
                 }
-                result = &mut response_fut => {
-                    outcome = result;
-                    // The response can win the select while events that
-                    // arrived just before it are still queued; drain them
-                    // so the run keeps the streamed text and tool calls.
-                    while let Ok(event) = incoming.try_recv() {
-                        self.map_event(&event, &turn_id, events, &mut final_text);
-                    }
-                    break;
+                // Drain events queued just before agent_settled.
+                while let Ok(event) = incoming.try_recv() {
+                    self.map_event(&event, &turn_id, events, &mut final_text);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(RECV_TICK_MS)) => {
-                    // Tick: re-check the cancel flag.
+                match turn_error {
+                    Some(message) => Err(AgentsError::provider("pi", message)),
+                    None => Ok(()),
                 }
             }
-        }
+        };
         *self.events.lock().unwrap() = Some(incoming);
+        // Refresh the persistence handle: the session file is
+        // only guaranteed to exist after the first turn.
+        if let Ok(state) = self
+            .transport
+            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .await
+        {
+            if let Some(handle) = persistence_from_state(&self.provider_id, &state) {
+                *self.persistence.lock().unwrap() = Some(handle);
+            }
+        }
         match outcome {
-            Ok(_) => {
+            Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
-                    provider: "pi".to_string(),
+                    provider: self.provider_id.clone(),
                     usage: None,
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
                 Ok(AgentRunResult {
-                    session_id: String::new(),
+                    session_id: self.session_id.clone().unwrap_or_default(),
                     final_text,
                     usage: None,
                     timeline: Vec::new(),
@@ -626,7 +796,7 @@ impl AgentSession for PiSession {
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
-                    provider: "pi".to_string(),
+                    provider: self.provider_id.clone(),
                     error: e.to_string(),
                     code: None,
                     turn_id: Some(turn_id),
@@ -664,13 +834,14 @@ impl AgentSession for PiSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        self.transport.shutdown().await;
         Ok(())
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
-            provider: "pi".to_string(),
-            session_id: None,
+            provider: self.provider_id.clone(),
+            session_id: self.session_id.clone(),
             model: self.model.lock().unwrap().clone(),
             thinking_option_id: None,
             mode_id: Some("default".into()),
@@ -679,14 +850,17 @@ impl AgentSession for PiSession {
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        Ok(vec![AgentMode {
-            id: "default".into(),
-            label: "Default".into(),
-            description: None,
-            icon: None,
-            color_tier: None,
-            is_unattended: Some(false),
-        }])
+        if self.modes.is_empty() {
+            return Ok(vec![AgentMode {
+                id: "default".into(),
+                label: "Default".into(),
+                description: None,
+                icon: None,
+                color_tier: None,
+                is_unattended: Some(false),
+            }]);
+        }
+        Ok(self.modes.clone())
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
@@ -698,6 +872,20 @@ impl AgentSession for PiSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        if let Some(model_id) = model_id {
+            // Pi set_model wants provider + modelId separately;
+            // catalog ids are "provider/model" or bare model ids
+            // (bare keeps the current provider, so only forward
+            // the split form Pi can resolve unambiguously).
+            if let Some((provider, model)) = model_id.split_once('/') {
+                self.transport
+                    .request(
+                        json!({ "type": "set_model", "provider": provider, "modelId": model }),
+                        Some(DEFAULT_TIMEOUT),
+                    )
+                    .await?;
+            }
+        }
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
     }
@@ -715,7 +903,7 @@ impl AgentSession for PiSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        self.persistence.clone()
+        self.persistence.lock().unwrap().clone()
     }
 }
 
@@ -764,7 +952,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_state"'*)
       id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
-      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{}}"
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-mock\",\"sessionFile\":\"/tmp/pi-mock.jsonl\"}}"
       ;;
     *'"type":"prompt"'*)
       id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
@@ -772,7 +960,8 @@ while IFS= read -r line; do
       printf '%s\n' '{"type":"tool_execution_start","toolCallId":"tc1","toolName":"read","args":{"path":"/x"}}'
       printf '%s\n' '{"type":"tool_execution_end","toolCallId":"tc1","toolName":"read","result":"contents"}'
       printf '%s\n' '{"type":"agent_end","messages":[]}'
-      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{}}"
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"
       ;;
   esac
 done
@@ -819,6 +1008,16 @@ done
             }
         }
         assert!(saw_text && saw_tool_call && saw_tool_result && saw_completed);
+        assert_eq!(session.id(), Some("sess-mock"));
+        assert_eq!(
+            session
+                .describe_persistence()
+                .unwrap()
+                .native_handle
+                .as_deref(),
+            Some("/tmp/pi-mock.jsonl")
+        );
+        assert!(client.capabilities().supports_session_persistence);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -874,8 +1073,7 @@ done
                 .as_deref(),
             Some("/tmp/pi-session.jsonl")
         );
-        // Capability honesty: new-session handle capture is unproven.
-        assert!(!client.capabilities().supports_session_persistence);
+        assert!(client.capabilities().supports_session_persistence);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

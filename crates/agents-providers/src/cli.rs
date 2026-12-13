@@ -160,7 +160,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             binary: "pi",
             one_shot_args: None,
             prompt_via_stdin: false,
-            session_dir: None,
+            session_dir: Some("~/.pi/agent/sessions"),
             modes: vec![mode("default", "Default")],
             models: vec![],
             env: HashMap::new(),
