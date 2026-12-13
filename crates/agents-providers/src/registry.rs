@@ -78,16 +78,18 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
         }
         let extends = over.extends.as_deref().unwrap_or(id.as_str());
         if extends == "acp" {
-            let Some(command) = over.command.as_deref() else {
+            let Some(command) = over.command.as_ref().and_then(|c| c.binary()) else {
                 continue;
             };
+            let mut extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
+            extra_args.extend(over.args.clone());
             registry.register(Arc::new(AcpClient::new(AcpSpec {
                 id: leak(id),
                 label: leak(over.label.as_deref().unwrap_or(id)),
                 binary: leak(command),
                 args: Vec::new(),
                 env: over.env.clone(),
-                extra_args: over.args.clone(),
+                extra_args,
             })));
             continue;
         }
@@ -98,10 +100,11 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
         if let Some(label) = &over.label {
             spec.label = leak(label);
         }
-        if let Some(command) = &over.command {
+        if let Some(command) = over.command.as_ref().and_then(|c| c.binary()) {
             spec.binary = leak(command);
         }
-        spec.extra_args = over.args.clone();
+        spec.extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
+        spec.extra_args.extend(over.args.clone());
         spec.env.extend(over.env.clone());
         if !over.models.is_empty() {
             spec.models = over
