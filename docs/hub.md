@@ -53,10 +53,10 @@ workspace through `workspace.title.set.request` without `workspace.manage`.
 
 Clients using this contract check `server_info.features.hubAgentRpc` and
 `server_info.features.agentRequestReceipts` once. An older host must be upgraded; do not silently
-fall back to creating a fresh agent when continuation was requested. This daemon does not
-advertise `agentRequestReceipts` and `workspaceRequestReceipts`: prompt receipts (the `messageId`
+fall back to creating a fresh agent when continuation was requested. This daemon advertises
+`agentRequestReceipts` and `workspaceRequestReceipts`: prompt receipts (the `messageId`
 on `agent.prompt.request`, see [agent-lifecycle.md](agent-lifecycle.md)) and the agent/workspace
-creation keys below are implemented. Do not gate prompt retries on the feature flag.
+creation keys below are implemented.
 
 Hub owns conversation keys, trigger policy, execution records, and the mapping to workspace/agent
 IDs. None of these routing concepts are part of the generic daemon RPCs. Creation accepts ordinary

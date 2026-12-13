@@ -44,9 +44,11 @@ was dropped because the TS tree no longer exists here.
   loopback). Same-user clients use the per-run
   `local-credential` file; remote clients pair or use the
   daemon password. `--unsafe-disable-auth` is loopback-only.
-- One-shot provider runs are the registry default; interactive
-  clients stay library-only until authenticated proof
-  (issue #1).
+- Interactive clients are the registry defaults where proven
+  real (Claude stream-json, Codex AppServer, OpenCode serve,
+  Pi RPC); one-shot paths remain unregistered fallbacks, and
+  the Muse MSP client stays library-only pending
+  authenticated proof (issue #1).
 - ACP `session/load` falls back to a fresh session when resume
   is unavailable; restart recovery resends the resume prompt.
 - Voice/speech config parses and is ignored; MCP `browser_*`

@@ -192,9 +192,17 @@ pub struct ProviderOverride {
     /// Extra environment for the provider process.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
-    /// Models this provider offers, in display order.
+    /// `enabled: false` hides the provider (custom or built-in
+    /// override) from the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Models this provider offers, in display order. Each entry
+    /// is a bare id or an object (`{id, label, isDefault}`) as
+    /// docs/custom-providers.md writes them; an object entry
+    /// previously failed the whole config deserialize and the
+    /// load paths silently fell back to defaults (audit loop 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<String>,
+    pub models: Vec<ProviderModel>,
     /// Paseo-tool policy for this provider (see `tools` module).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paseo_tools: Option<ToolPolicyConfig>,
@@ -206,6 +214,47 @@ pub struct ProviderOverride {
     /// Unknown fields preserved through load/save.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One configured model: bare id or object form.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProviderModel {
+    Id(String),
+    Detailed {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, rename = "isDefault", skip_serializing_if = "Option::is_none")]
+        is_default: Option<bool>,
+    },
+}
+
+impl ProviderModel {
+    pub fn id(&self) -> &str {
+        match self {
+            ProviderModel::Id(id) => id,
+            ProviderModel::Detailed { id, .. } => id,
+        }
+    }
+    pub fn label(&self) -> &str {
+        match self {
+            ProviderModel::Id(id) => id,
+            ProviderModel::Detailed { id, label, .. } => label.as_deref().unwrap_or(id),
+        }
+    }
+    pub fn is_default(&self) -> Option<bool> {
+        match self {
+            ProviderModel::Id(_) => None,
+            ProviderModel::Detailed { is_default, .. } => *is_default,
+        }
+    }
+}
+
+impl From<&str> for ProviderModel {
+    fn from(id: &str) -> Self {
+        ProviderModel::Id(id.to_string())
+    }
 }
 
 /// `command` as written in config: string or argv array.
@@ -480,6 +529,20 @@ mod tests {
         assert!(cfg.connected_hosts_enabled);
         assert!(cfg.terminals_enabled);
         assert_eq!(cfg.home, PathBuf::from("/tmp/home"));
+    }
+
+    #[test]
+    fn provider_models_object_form_and_enabled_parse() {
+        // docs/custom-providers.md object form must not fail the
+        // whole config deserialize (audit loop 8).
+        let json = r#"{"version":1,"agents":{"providers":{"x":{"extends":"claude","enabled":false,"models":[{"id":"xxx","label":"X","isDefault":true},"yyy"]}}}}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        let over = &cfg.agents.providers["x"];
+        assert_eq!(over.enabled, Some(false));
+        assert_eq!(over.models[0].id(), "xxx");
+        assert_eq!(over.models[0].label(), "X");
+        assert_eq!(over.models[0].is_default(), Some(true));
+        assert_eq!(over.models[1].id(), "yyy");
     }
 
     #[test]
