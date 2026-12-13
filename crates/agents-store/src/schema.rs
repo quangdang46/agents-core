@@ -128,10 +128,20 @@ CREATE TABLE agent_message_queue_items (
 );
 ";
 
+/// Receipt journal module (`agent_request_receipts`), schema v1:
+/// idempotency receipts keyed by `(namespace, scope_id, key)`.
+/// Rust-only (the TS daemon has no such table); rows hold the
+/// request hash and the stored result, never the prompt.
+pub const RECEIPTS_SCHEMA_V1: &str = crate::receipts::RECEIPTS_SCHEMA_V1;
+
 /// `(module, version, min_reader_version)` rows the store stamps in
-/// `schema_versions` — the same rows the TS daemon writes.
-pub const SCHEMA_VERSIONS: &[(&str, i64, i64)] =
-    &[("agent_message_queues", 1, 1), ("timeline", 2, 2)];
+/// `schema_versions`. The timeline/queue rows are the same rows the
+/// TS daemon writes; `agent_request_receipts` is Rust-only.
+pub const SCHEMA_VERSIONS: &[(&str, i64, i64)] = &[
+    ("agent_message_queues", 1, 1),
+    ("agent_request_receipts", 1, 1),
+    ("timeline", 2, 2),
+];
 
 /// Tables the store creates, in creation order.
 pub const TABLES: &[&str] = &[
@@ -143,6 +153,7 @@ pub const TABLES: &[&str] = &[
     "timeline_retired_keys",
     "agent_message_queue_recipients",
     "agent_message_queue_items",
+    "agent_request_receipts",
 ];
 
 #[cfg(test)]
@@ -264,6 +275,7 @@ mod tests {
             store.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 1, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );
@@ -297,5 +309,6 @@ mod tests {
                 "QUEUE_SCHEMA_V1 missing {table}"
             );
         }
+        assert!(RECEIPTS_SCHEMA_V1.contains("agent_request_receipts"));
     }
 }

@@ -542,7 +542,7 @@ impl ToolExecutor for CoreToolExecutor {
                     MessageSenderKind::Human
                 };
                 self.core
-                    .send_message(agent_id, message, sender, None)
+                    .send_message(agent_id, message, sender, None, None)
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "agentId": agent_id, "sent": true }))

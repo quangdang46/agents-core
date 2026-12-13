@@ -1,0 +1,408 @@
+//! Idempotency receipt journal (`agent_request_receipts` in `paseo.db`).
+//!
+//! One row per client-supplied idempotency key, scoped by
+//! `(namespace, scope_id, key)` — for prompt receipts the namespace is
+//! `agent.prompt`, the scope is the agent id, and the key is the
+//! client's `messageId`. The row is claimed atomically (a single
+//! `INSERT … ON CONFLICT DO NOTHING`) before the request is handed to
+//! dispatch, so a retry — in this process or after a restart — finds
+//! the stored receipt instead of submitting the request again.
+//!
+//! States: `admitted` (claimed, queued or not yet handed off),
+//! `dispatching` (handed to the provider/turn; a crash here leaves
+//! the outcome unknown), `completed` (dispatch finished). Rows carry
+//! only the request hash and the small result receipt — never the
+//! prompt text or any other request payload.
+
+use crate::error::StoreError;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+/// Schema module name stamped in `schema_versions`.
+pub const RECEIPTS_MODULE: &str = "agent_request_receipts";
+
+/// Receipt journal schema v1.
+pub const RECEIPTS_SCHEMA_V1: &str = "
+CREATE TABLE agent_request_receipts (
+  namespace TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('admitted', 'dispatching', 'completed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  result_json TEXT,
+  PRIMARY KEY (namespace, scope_id, key)
+);
+";
+
+/// Lifecycle state of one receipt row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptState {
+    /// Claimed; not yet handed to dispatch.
+    Admitted,
+    /// Handed to dispatch; outcome not yet recorded.
+    Dispatching,
+    /// Dispatch finished; the stored result is final.
+    Completed,
+}
+
+impl ReceiptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReceiptState::Admitted => "admitted",
+            ReceiptState::Dispatching => "dispatching",
+            ReceiptState::Completed => "completed",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "admitted" => Ok(ReceiptState::Admitted),
+            "dispatching" => Ok(ReceiptState::Dispatching),
+            "completed" => Ok(ReceiptState::Completed),
+            other => Err(StoreError::Message(format!(
+                "unknown agent_request_receipts state '{other}'"
+            ))),
+        }
+    }
+}
+
+/// One stored receipt row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptRecord {
+    pub namespace: String,
+    pub scope_id: String,
+    pub key: String,
+    pub request_hash: String,
+    pub state: ReceiptState,
+    pub created_at: String,
+    pub updated_at: String,
+    /// The small stored result receipt (JSON text), when recorded.
+    pub result_json: Option<String>,
+}
+
+/// Outcome of an atomic claim attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptClaim {
+    /// This caller inserted the row and owns dispatch.
+    Claimed(ReceiptRecord),
+    /// A row already existed (retry or conflict); dispatch is not
+    /// this caller's to repeat.
+    Existing(ReceiptRecord),
+}
+
+/// The receipt journal over one SQLite connection to `paseo.db`.
+pub struct ReceiptStore {
+    conn: Connection,
+}
+
+impl ReceiptStore {
+    /// Open (creating if needed) the database at `path` and ensure
+    /// the receipt schema exists. Same pragmas as the other modules
+    /// (WAL, foreign_keys, 5 s busy timeout).
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::setup(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// In-memory store for tests (same schema setup).
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::setup(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    fn setup(conn: &Connection) -> Result<(), StoreError> {
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_versions (
+               module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL
+             )",
+        )?;
+        let stored: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT version, min_reader_version FROM schema_versions WHERE module = ?1",
+                params![RECEIPTS_MODULE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (version, min_reader) = stored.unwrap_or((0, 0));
+        if min_reader > 1 {
+            return Err(StoreError::Message(format!(
+                "agent_request_receipts schema min_reader_version {min_reader} is newer than supported (1)"
+            )));
+        }
+        if version < 1 {
+            conn.execute_batch(RECEIPTS_SCHEMA_V1)?;
+            conn.execute(
+                "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 1, 1) \
+                 ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
+                 min_reader_version = excluded.min_reader_version",
+                params![RECEIPTS_MODULE],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically claim `(namespace, scope_id, key)` in `admitted`
+    /// state. The single insert is the claim: exactly one caller
+    /// (across processes sharing the file) gets `Claimed`; everyone
+    /// else reads back the existing row. `result_json` is the
+    /// provisional stored receipt; `now` is an RFC 3339 timestamp.
+    pub fn claim(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+    ) -> Result<ReceiptClaim, StoreError> {
+        let inserted = self.conn.execute(
+            "INSERT INTO agent_request_receipts \
+               (namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json) \
+             VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?5, ?6) \
+             ON CONFLICT (namespace, scope_id, key) DO NOTHING",
+            params![namespace, scope_id, key, request_hash, now, result_json],
+        )?;
+        let record = self
+            .get(namespace, scope_id, key)?
+            .ok_or_else(|| StoreError::Message("receipt row vanished after claim".into()))?;
+        if inserted == 1 {
+            Ok(ReceiptClaim::Claimed(record))
+        } else {
+            Ok(ReceiptClaim::Existing(record))
+        }
+    }
+
+    /// Read one receipt row, if present.
+    pub fn get(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+    ) -> Result<Option<ReceiptRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json \
+                 FROM agent_request_receipts \
+                 WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3",
+                params![namespace, scope_id, key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((
+                namespace,
+                scope_id,
+                key,
+                request_hash,
+                state,
+                created_at,
+                updated_at,
+                result_json,
+            )) => Ok(Some(ReceiptRecord {
+                namespace,
+                scope_id,
+                key,
+                request_hash,
+                state: ReceiptState::parse(&state)?,
+                created_at,
+                updated_at,
+                result_json,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Move a receipt from one of `from` states to `to`, optionally
+    /// replacing the stored result. Returns whether a row changed —
+    /// a receipt already past the transition is left alone, so
+    /// racing dispatch/completion reports are harmless.
+    #[allow(clippy::too_many_arguments)] // key triple + from/to + result + clock, mirrors the row
+    pub fn transition(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        from: &[ReceiptState],
+        to: ReceiptState,
+        result_json: Option<&str>,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        if from.is_empty() {
+            return Ok(false);
+        }
+        // `from` placeholders start after ?6.
+        let from_placeholders = (0..from.len())
+            .map(|i| format!("?{}", i + 7))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE agent_request_receipts \
+             SET state = ?4, updated_at = ?5, result_json = COALESCE(?6, result_json) \
+             WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3 \
+               AND state IN ({from_placeholders})"
+        );
+        let to_str = to.as_str();
+        let mut values: Vec<&dyn rusqlite::ToSql> =
+            vec![&namespace, &scope_id, &key, &to_str, &now, &result_json];
+        let from_strs: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+        for value in &from_strs {
+            values.push(value);
+        }
+        let changed = self.conn.execute(&sql, values.as_slice())?;
+        Ok(changed == 1)
+    }
+
+    /// Roll back a claim that was rejected before handoff: deletes
+    /// the row only while it is still `admitted`, so a retry with
+    /// the same key can claim and dispatch. A row already
+    /// `dispatching`/`completed` is never deleted here.
+    pub fn delete_admitted(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM agent_request_receipts \
+             WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3 AND state = 'admitted'",
+            params![namespace, scope_id, key],
+        )?;
+        Ok(changed == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-13T00:00:00.000Z";
+
+    #[test]
+    fn claim_is_atomic_and_existing_row_wins() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        let first = store
+            .claim("agent.prompt", "agt-1", "m1", "hash-a", Some("{}"), NOW)
+            .unwrap();
+        assert!(matches!(first, ReceiptClaim::Claimed(ref r) if r.state == ReceiptState::Admitted));
+        // Same key again: existing row, original hash/result kept.
+        let second = store
+            .claim(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                "hash-b",
+                Some("{\"x\":1}"),
+                NOW,
+            )
+            .unwrap();
+        match second {
+            ReceiptClaim::Existing(record) => {
+                assert_eq!(record.request_hash, "hash-a");
+                assert_eq!(record.result_json.as_deref(), Some("{}"));
+            }
+            other => panic!("expected Existing, got {other:?}"),
+        }
+        // Scope and namespace are part of the key.
+        assert!(matches!(
+            store
+                .claim("agent.prompt", "agt-2", "m1", "hash-b", None, NOW)
+                .unwrap(),
+            ReceiptClaim::Claimed(_)
+        ));
+        assert!(matches!(
+            store
+                .claim("other", "agt-1", "m1", "hash-b", None, NOW)
+                .unwrap(),
+            ReceiptClaim::Claimed(_)
+        ));
+    }
+
+    #[test]
+    fn transitions_are_guarded_and_delete_only_admitted() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        store
+            .claim("agent.prompt", "agt-1", "m1", "hash-a", None, NOW)
+            .unwrap();
+        // Cannot complete straight from admitted via the dispatching guard.
+        assert!(!store
+            .transition(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                &[ReceiptState::Dispatching],
+                ReceiptState::Completed,
+                None,
+                NOW,
+            )
+            .unwrap());
+        assert!(store
+            .transition(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                &[ReceiptState::Admitted],
+                ReceiptState::Dispatching,
+                Some("{\"status\":\"dispatched\"}"),
+                NOW,
+            )
+            .unwrap());
+        // Dispatching rows are not rolled back.
+        assert!(!store
+            .delete_admitted("agent.prompt", "agt-1", "m1")
+            .unwrap());
+        assert!(store
+            .transition(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                &[ReceiptState::Dispatching],
+                ReceiptState::Completed,
+                None,
+                NOW,
+            )
+            .unwrap());
+        let record = store.get("agent.prompt", "agt-1", "m1").unwrap().unwrap();
+        assert_eq!(record.state, ReceiptState::Completed);
+        assert_eq!(
+            record.result_json.as_deref(),
+            Some("{\"status\":\"dispatched\"}")
+        );
+        // An admitted claim can be rolled back and reclaimed.
+        store
+            .claim("agent.prompt", "agt-1", "m2", "hash-a", None, NOW)
+            .unwrap();
+        assert!(store
+            .delete_admitted("agent.prompt", "agt-1", "m2")
+            .unwrap());
+        assert!(matches!(
+            store
+                .claim("agent.prompt", "agt-1", "m2", "hash-a", None, NOW)
+                .unwrap(),
+            ReceiptClaim::Claimed(_)
+        ));
+    }
+}

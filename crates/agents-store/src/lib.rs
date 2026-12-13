@@ -28,6 +28,7 @@ pub mod error;
 pub mod migrate;
 pub mod queue;
 pub mod queue_store;
+pub mod receipts;
 pub mod schema;
 pub mod store;
 pub mod timeline;
@@ -36,6 +37,7 @@ pub mod timeline_backend;
 pub use error::StoreError;
 pub use migrate::{migrate_jsonl_file, migrate_jsonl_timeline_dir, MigrationReport};
 pub use queue::MessageQueueStore;
+pub use receipts::{ReceiptClaim, ReceiptRecord, ReceiptState, ReceiptStore};
 pub use store::SqliteStore;
 pub use timeline::TimelineStore;
 

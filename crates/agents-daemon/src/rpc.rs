@@ -2037,12 +2037,35 @@ async fn dispatch_admitted(
         "agent.prompt.request" => {
             // Acceptance-acknowledged prompt (issue #3): unlike
             // agent.run, which replies when the turn settles, this
-            // validates the agent, admits the prompt in the
-            // background, and acknowledges acceptance at once — the
-            // shape a routed caller on another host needs so the
-            // physical link does not block to its timeout with an
-            // unknown outcome. A definitely-unsent prompt (unknown
-            // agent, missing fields) is an error before acceptance.
+            // validates the agent, admits the prompt, and
+            // acknowledges acceptance once admission is durable —
+            // the shape a routed caller on another host needs so
+            // the physical link does not block to its timeout with
+            // an unknown outcome. Admission is awaited (queue
+            // admission + receipt claim; a steer attempt when the
+            // behaviour asks for one), dispatch is not: the turn
+            // runs in a spawned task and a post-acceptance failure
+            // is logged, not answered. A definitely-unsent prompt
+            // (unknown agent, missing/empty fields, invalid
+            // `messageId`/`activeTurnBehavior`) is an error before
+            // acceptance and leaves no receipt, so its `messageId`
+            // stays retryable.
+            //
+            // Optional `messageId` (1..=256 bytes) makes the prompt
+            // idempotent (docs/agent-lifecycle.md): the core claims
+            // a durable receipt before dispatch, a retry with the
+            // same id/request answers `status: "duplicate"` without
+            // submitting again, the same id with a different
+            // request is `message_id_conflict`, and an id left
+            // dispatching by a previous process is
+            // `agent_request_outcome_unknown`. `activeTurnBehavior`
+            // is `queue`|`steer`|`interrupt`; absent, the sender
+            // kind decides. The response carries `messageId`
+            // (the client's, or the generated queue id),
+            // `status` (`queued`|`dispatched`|`duplicate`), and
+            // the effective `behavior`. Creation idempotency keys
+            // are not covered yet, so `agentRequestReceipts` is
+            // deliberately not advertised in server_info.
             if !require_any(
                 session,
                 out,
@@ -2053,7 +2076,7 @@ async fn dispatch_admitted(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
                 err(
                     out,
                     request_id,
@@ -2062,14 +2085,58 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            let Some(prompt) = req_str(body, "prompt").or_else(|| req_str(body, "message")) else {
+            let Some(prompt) = req_str(body, "prompt")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| req_str(body, "message").filter(|v| !v.trim().is_empty()))
+            else {
                 err(
                     out,
                     request_id,
                     "invalid_request",
-                    "agent.prompt requires 'prompt'",
+                    "agent.prompt requires a non-empty 'prompt'",
                 );
                 return;
+            };
+            let message_id = match body.get("messageId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if !value.is_empty() && value.len() <= 256 => {
+                    Some(value.clone())
+                }
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.prompt 'messageId' must be a string of 1..=256 bytes",
+                    );
+                    return;
+                }
+            };
+            let behavior = match body.get("activeTurnBehavior") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => match value.as_str() {
+                    "queue" => Some(agents_core::tasks::ActiveTurnBehavior::Queue),
+                    "steer" => Some(agents_core::tasks::ActiveTurnBehavior::Steer),
+                    "interrupt" => Some(agents_core::tasks::ActiveTurnBehavior::Interrupt),
+                    _ => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "agent.prompt 'activeTurnBehavior' must be 'queue', 'steer' or 'interrupt'",
+                        );
+                        return;
+                    }
+                },
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.prompt 'activeTurnBehavior' must be 'queue', 'steer' or 'interrupt'",
+                    );
+                    return;
+                }
             };
             if ctx.core.snapshot(&agent_id).is_none() {
                 err(
@@ -2085,21 +2152,53 @@ async fn dispatch_admitted(
                 Some("system") => agents_core::tasks::MessageSenderKind::System,
                 _ => agents_core::tasks::MessageSenderKind::Human,
             };
-            let core = ctx.core.clone();
-            let run_id = agent_id.clone();
-            tokio::spawn(async move {
-                if let Err(e) = core.send_message(&run_id, &prompt, sender, None).await {
-                    eprintln!("agent.prompt for {run_id} failed after acceptance: {e}");
+            match ctx
+                .core
+                .admit_message(&agent_id, &prompt, sender, behavior, message_id.as_deref())
+                .await
+            {
+                Ok(admission) => {
+                    let receipt = admission.receipt.clone();
+                    // Observe the dispatch outcome for the log;
+                    // the acknowledgement below does not wait it.
+                    let run_id = agent_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = admission.wait().await {
+                            eprintln!("agent.prompt for {run_id} failed after acceptance: {e}");
+                        }
+                    });
+                    send(
+                        out,
+                        rpc_response(
+                            "agent.prompt",
+                            request_id,
+                            json!({
+                                "agentId": agent_id,
+                                "accepted": true,
+                                "messageId": receipt.message_id,
+                                "status": receipt.status.as_str(),
+                                "behavior": receipt.behavior.as_str(),
+                            }),
+                        ),
+                    );
                 }
-            });
-            send(
-                out,
-                rpc_response(
-                    "agent.prompt",
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
                     request_id,
-                    json!({ "agentId": agent_id, "accepted": true }),
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
                 ),
-            );
+                Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
+                    err(out, request_id, "message_id_conflict", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
+                    out,
+                    request_id,
+                    "agent_request_outcome_unknown",
+                    &e.to_string(),
+                ),
+                Err(e) => err(out, request_id, "agent_prompt_failed", &e.to_string()),
+            }
         }
         "agent.provider.switch.request" => {
             // Provider switch (docs/agent-lifecycle.md): stage the
