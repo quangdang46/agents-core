@@ -4722,11 +4722,21 @@ impl AgentsCore {
         let stored = map
             .get_mut(id)
             .ok_or_else(|| AgentsError::InvalidConfig(format!("schedule '{id}' not found")))?;
+        let original = stored.clone();
         mutate(stored)?;
         stored.updated_at = Utc::now();
         let snapshot = stored.clone();
         drop(map);
-        self.persist_schedule(&snapshot);
+        if let Err(e) = self.persist_schedule(&snapshot) {
+            // The mutation never reached disk; roll the in-memory
+            // copy back so memory and disk do not diverge.
+            self.inner
+                .schedules
+                .lock()
+                .await
+                .insert(id.to_string(), original);
+            return Err(e);
+        }
         Ok(snapshot)
     }
 
@@ -4786,19 +4796,29 @@ impl AgentsCore {
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
+        validate_schedule_id(id)?;
+        // Reload so cross-process (MCP/CLI) schedules are visible.
+        let _ = self.load_schedules().await;
         let path = self.schedules_path().join(format!("{id}.json"));
+        let in_map = self.inner.schedules.lock().await.contains_key(id);
+        if !in_map && !path.exists() {
+            return Err(AgentsError::InvalidConfig(format!(
+                "schedule '{id}' not found"
+            )));
+        }
         if path.exists() {
-            std::fs::remove_file(path)?;
+            std::fs::remove_file(&path)?;
         }
         self.inner.schedules.lock().await.remove(id);
         Ok(())
     }
 
-    fn persist_schedule(&self, schedule: &Schedule) {
-        let _ = write_json_atomic(
+    fn persist_schedule(&self, schedule: &Schedule) -> Result<()> {
+        validate_schedule_id(&schedule.id)?;
+        write_json_atomic(
             &self.schedules_path().join(format!("{}.json", schedule.id)),
             schedule,
-        );
+        )
     }
 
     /// Fire every schedule due at `now`: reload from disk first
@@ -4845,7 +4865,9 @@ impl AgentsCore {
                     });
                     let snapshot = stored.clone();
                     drop(map);
-                    self.persist_schedule(&snapshot);
+                    if let Err(e) = self.persist_schedule(&snapshot) {
+                        eprintln!("warning: schedule {} persist failed: {e}", snapshot.id);
+                    }
                 }
             }
             let core = self.clone();
@@ -4899,7 +4921,9 @@ impl AgentsCore {
                     stored.updated_at = Utc::now();
                     let snapshot = stored.clone();
                     drop(map);
-                    core.persist_schedule(&snapshot);
+                    if let Err(e) = core.persist_schedule(&snapshot) {
+                        eprintln!("warning: schedule {} persist failed: {e}", snapshot.id);
+                    }
                 }
             });
         }
@@ -4934,6 +4958,23 @@ impl AgentsCore {
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
         write_json_atomic(&self.home().join("config.json"), config)
     }
+}
+
+/// Schedule ids become file names under `schedules/`, so an id
+/// must be a single safe path component. Generated ids are 8 hex
+/// chars; the wider alphanumeric/`-`/`_` set keeps hand-written
+/// or legacy ids deletable while rejecting traversal (`../x`),
+/// separators, dots, and empty ids.
+fn validate_schedule_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AgentsError::InvalidConfig("invalid schedule id".into()));
+    }
+    Ok(())
 }
 
 /// Resolve a possibly-relative cwd to an absolute, lexically normalized
@@ -5196,5 +5237,88 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod schedule_safety_tests {
+    use super::*;
+
+    fn target() -> ScheduleTarget {
+        ScheduleTarget::NewAgent {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            model: None,
+            mode_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_schedule_rejects_traversal_and_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule(
+                "hello".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        // A file outside schedules/ that traversal would remove.
+        let secret = home.path().join("secret.json");
+        std::fs::write(&secret, "keep me").unwrap();
+        for bad in ["../secret", "..", "a/b", "", ".hidden", "x.json", "/tmp/x"] {
+            assert!(core.delete_schedule(bad).await.is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep me");
+        assert!(core.get_schedule(&schedule.id).await.is_some());
+
+        let missing = core.delete_schedule("deadbeef").await.unwrap_err();
+        assert!(missing.to_string().contains("not found"), "{missing}");
+
+        core.delete_schedule(&schedule.id).await.unwrap();
+        assert!(core.get_schedule(&schedule.id).await.is_none());
+        assert!(!home
+            .path()
+            .join("schedules")
+            .join(format!("{}.json", schedule.id))
+            .exists());
+        // Deleting again is an error, not a silent success.
+        assert!(core.delete_schedule(&schedule.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn persist_failure_propagates_and_rolls_back() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule(
+                "original".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        // Replace schedules/ with a plain file so persisting fails.
+        let schedules_dir = home.path().join("schedules");
+        std::fs::remove_dir_all(&schedules_dir).unwrap();
+        std::fs::write(&schedules_dir, "not a directory").unwrap();
+        let err = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    prompt: Some("updated".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        // In-memory copy rolled back to what is on disk.
+        assert_eq!(
+            core.get_schedule(&schedule.id).await.unwrap().prompt,
+            "original"
+        );
     }
 }

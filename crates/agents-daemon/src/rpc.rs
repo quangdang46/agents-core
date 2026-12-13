@@ -1836,6 +1836,47 @@ where
     }
 }
 
+/// Parse a `schedule.update` body strictly: a present field with
+/// the wrong type is `invalid_request`, never a silent clear.
+/// (`name: 123` used to map to `Some(None)` and erase the name;
+/// `maxRuns: "x"` erased the cap and `maxRuns: 2^32` truncated
+/// to 0.) Explicit `null` still clears `name`/`maxRuns`.
+fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::ScheduleUpdate, String> {
+    let name = match body.get("name") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => Some(Some(name.clone())),
+        Some(_) => {
+            return Err("schedule.update 'name' must be a string or null".into());
+        }
+    };
+    let max_runs = match body.get("maxRuns") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Some(Some(n)),
+            None => {
+                return Err(
+                    "schedule.update 'maxRuns' must be a non-negative integer or null".into(),
+                );
+            }
+        },
+    };
+    let cadence = match body.get("cadence") {
+        None => None,
+        Some(value) => Some(
+            serde_json::from_value(value.clone())
+                .map_err(|_| "schedule.update 'cadence' is malformed".to_string())?,
+        ),
+    };
+    Ok(agents_core::ScheduleUpdate {
+        name,
+        prompt: req_str(body, "prompt"),
+        cadence,
+        max_runs,
+    })
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -3736,24 +3777,13 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            let update = agents_core::ScheduleUpdate {
-                name: body.get("name").map(|v| v.as_str().map(str::to_string)),
-                prompt: req_str(body, "prompt"),
-                cadence: body
-                    .get("cadence")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok()),
-                max_runs: body.get("maxRuns").map(|v| v.as_u64().map(|n| n as u32)),
+            let update = match parse_schedule_update(body) {
+                Ok(update) => update,
+                Err(message) => {
+                    err(out, request_id, "invalid_request", &message);
+                    return;
+                }
             };
-            if body.get("cadence").is_some() && update.cadence.is_none() {
-                err(
-                    out,
-                    request_id,
-                    "invalid_request",
-                    "schedule.update 'cadence' is malformed",
-                );
-                return;
-            }
             match ctx.core.update_schedule(&id, update).await {
                 Ok(schedule) => send(
                     out,
@@ -4915,5 +4945,42 @@ async fn dispatch_admitted(
                 &format!("unknown message type '{other}'"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_update_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_update_strict_types() {
+        // Absent fields keep current values; explicit null clears.
+        let update = parse_schedule_update(&json!({})).unwrap();
+        assert!(update.name.is_none() && update.max_runs.is_none());
+        let update = parse_schedule_update(&json!({ "name": null, "maxRuns": null })).unwrap();
+        assert_eq!(update.name, Some(None));
+        assert_eq!(update.max_runs, Some(None));
+        let update = parse_schedule_update(&json!({ "name": "nightly", "maxRuns": 5 })).unwrap();
+        assert_eq!(update.name, Some(Some("nightly".to_string())));
+        assert_eq!(update.max_runs, Some(Some(5)));
+
+        // Wrong types are invalid, never a silent clear.
+        for body in [
+            json!({ "name": 123 }),
+            json!({ "name": true }),
+            json!({ "name": ["x"] }),
+            json!({ "maxRuns": "5" }),
+            json!({ "maxRuns": -1 }),
+            json!({ "maxRuns": 1.5 }),
+            json!({ "maxRuns": true }),
+            // Would have truncated `as u32` to 0.
+            json!({ "maxRuns": 4_294_967_296_u64 }),
+            json!({ "cadence": { "type": "bogus" } }),
+        ] {
+            assert!(parse_schedule_update(&body).is_err(), "{body}");
+        }
+        // u32::MAX itself is representable and accepted.
+        let update = parse_schedule_update(&json!({ "maxRuns": u32::MAX })).unwrap();
+        assert_eq!(update.max_runs, Some(Some(u32::MAX)));
     }
 }
