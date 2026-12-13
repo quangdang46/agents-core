@@ -181,10 +181,19 @@ pub struct ServerFeatures {
     #[serde(default)]
     pub provider_switch: bool,
     /// `agent.timeline.rewind.request` conversation rewind
-    /// (`docs/timeline-sync.md`): provider-backed (Pi fork, mock),
+    /// (`docs/timeline-sync.md`): provider-backed (Pi/Codex fork, mock),
     /// other providers answer `rewind_unsupported`.
     #[serde(default)]
     pub timeline_rewind: bool,
+    /// Prompt + agent-creation idempotency receipts
+    /// (`agent.prompt.request` `messageId`,
+    /// `agent.create.request` `idempotencyKey`; docs/hub.md).
+    #[serde(default)]
+    pub agent_request_receipts: bool,
+    /// Workspace-creation idempotency receipts
+    /// (`workspace.create.request` `idempotencyKey`).
+    #[serde(default)]
+    pub workspace_request_receipts: bool,
 }
 
 impl Default for ServerFeatures {
@@ -215,6 +224,8 @@ impl Default for ServerFeatures {
             timeline_freshness_check: true,
             provider_switch: true,
             timeline_rewind: true,
+            agent_request_receipts: true,
+            workspace_request_receipts: true,
         }
     }
 }

@@ -461,6 +461,19 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// Read one receipt row, if present.
+    pub fn get_receipt(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+    ) -> Result<Option<agents_store::ReceiptRecord>> {
+        self.store
+            .receipts()
+            .get(namespace, scope_id, key)
+            .map_err(store_error)
+    }
+
     /// Roll back a still-`admitted` receipt claim after a
     /// pre-handoff rejection, so the same key can retry.
     pub fn delete_admitted_receipt(

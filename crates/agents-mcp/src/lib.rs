@@ -192,7 +192,7 @@ impl CoreToolExecutor {
                         "provider": required_arg(args, "provider")?,
                         "cwd": required_arg(args, "cwd")?,
                     });
-                    for field in ["title", "modeId", "model", "prompt"] {
+                    for field in ["title", "modeId", "model", "prompt", "idempotencyKey"] {
                         if let Some(value) = arg(args, field) {
                             params[field] = json!(value);
                         }
@@ -262,7 +262,7 @@ impl CoreToolExecutor {
                     // projectId is destination-local; omission lets the
                     // destination open the project rooted at cwd.
                     let mut params = json!({ "cwd": required_arg(args, "cwd")? });
-                    for field in ["projectId", "kind"] {
+                    for field in ["projectId", "kind", "idempotencyKey"] {
                         if let Some(value) = arg(args, field) {
                             params[field] = json!(value);
                         }
@@ -517,12 +517,21 @@ impl ToolExecutor for CoreToolExecutor {
                         .or_else(|| caller_record.as_ref().and_then(|r| r.background)),
                     ..Default::default()
                 };
-                let record = self
-                    .core
-                    .agents()
-                    .create(config)
-                    .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                let record = match arg(&args, "idempotencyKey") {
+                    Some(key) => {
+                        if arg(&args, "prompt").is_some() {
+                            return Err(ToolCallError(
+                                "create_agent with 'idempotencyKey' must omit 'prompt'".into(),
+                            ));
+                        }
+                        self.core
+                            .create_agent_idempotent(config, key)
+                            .await
+                            .map(|(record, _duplicate)| record)
+                    }
+                    None => self.core.agents().create(config).await,
+                }
+                .map_err(|e| ToolCallError(e.to_string()))?;
                 if let Some(prompt) = arg(&args, "prompt") {
                     let core = self.core.clone();
                     let agent_id = record.id.clone();
@@ -648,11 +657,19 @@ impl ToolExecutor for CoreToolExecutor {
                     "directory" => WorkspaceKind::Directory,
                     _ => WorkspaceKind::LocalCheckout,
                 };
-                let ws = self
-                    .core
-                    .create_workspace(project_id, cwd.to_string(), kind)
-                    .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                let ws = match arg(&args, "idempotencyKey") {
+                    Some(key) => self
+                        .core
+                        .create_workspace_idempotent(project_id, cwd.to_string(), kind, key)
+                        .await
+                        .map(|(ws, _duplicate)| ws),
+                    None => {
+                        self.core
+                            .create_workspace(project_id, cwd.to_string(), kind)
+                            .await
+                    }
+                }
+                .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "workspaceId": ws.workspace_id }))
             }
             "list_workspaces" => {
@@ -976,7 +993,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
                 "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
-                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
+                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" }
             }),
             &["provider", "cwd"],
         ),
@@ -1042,7 +1060,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "projectId": { "type": "string" },
                 "cwd": { "type": "string" },
                 "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] },
-                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" }
+                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
+                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same workspace" }
             }),
             &["cwd"],
         ),

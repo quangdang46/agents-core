@@ -1954,7 +1954,45 @@ async fn dispatch_admitted(
                 model: req_str(body, "model"),
                 ..Default::default()
             };
-            match ctx.core.agents().create(config).await {
+            // Optional `idempotencyKey` (1..=256 bytes, daemon-wide;
+            // docs/hub.md): the assigned agent id is journaled
+            // before creation and a retry returns the durable
+            // agent. With a key the initial prompt is omitted by
+            // contract (deliver it via agent.prompt + messageId),
+            // so key + prompt is rejected instead of guessing.
+            let idempotency_key = match body.get("idempotencyKey") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(key)) if !key.is_empty() && key.len() <= 256 => {
+                    Some(key.clone())
+                }
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.create 'idempotencyKey' must be a string of 1..=256 bytes",
+                    );
+                    return;
+                }
+            };
+            if idempotency_key.is_some() && req_str(body, "prompt").is_some() {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.create with 'idempotencyKey' must omit 'prompt'; deliver it via agent.prompt with a stable messageId",
+                );
+                return;
+            }
+            let created = match &idempotency_key {
+                Some(key) => ctx
+                    .core
+                    .create_agent_idempotent(config, key)
+                    .await
+                    .map(|(record, _duplicate)| record),
+                None => ctx.core.agents().create(config).await,
+            };
+            match created {
                 Ok(record) => {
                     let agent_id = record.id.clone();
                     if let Some(prompt) = req_str(body, "prompt") {
@@ -1971,6 +2009,15 @@ async fn dispatch_admitted(
                     };
                     send(out, rpc_response("agent.create", request_id, payload));
                 }
+                Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
+                    err(out, request_id, "message_id_conflict", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
+                    out,
+                    request_id,
+                    "agent_request_outcome_unknown",
+                    &e.to_string(),
+                ),
                 Err(e) => err(out, request_id, "agent_create_failed", &e.to_string()),
             }
         }
@@ -2064,8 +2111,9 @@ async fn dispatch_admitted(
             // (the client's, or the generated queue id),
             // `status` (`queued`|`dispatched`|`duplicate`), and
             // the effective `behavior`. Creation idempotency keys
-            // are not covered yet, so `agentRequestReceipts` is
-            // deliberately not advertised in server_info.
+            // are covered too (`agent.create.request`
+            // `idempotencyKey`), so `agentRequestReceipts` is
+            // advertised in server_info.
             if !require_any(
                 session,
                 out,
@@ -2992,6 +3040,32 @@ async fn dispatch_admitted(
                 );
                 return;
             };
+            // Optional `idempotencyKey` (docs/hub.md), separate
+            // namespace from agent creation keys.
+            let idempotency_key = match body.get("idempotencyKey") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(key)) if !key.is_empty() && key.len() <= 256 => {
+                    Some(key.clone())
+                }
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.create 'idempotencyKey' must be a string of 1..=256 bytes",
+                    );
+                    return;
+                }
+            };
+            if idempotency_key.is_some() && req_str(body, "worktreeManagerPluginId").is_some() {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.create 'idempotencyKey' is not supported with 'worktreeManagerPluginId'",
+                );
+                return;
+            }
             // projectId selects an existing project on this daemon;
             // omission opens (find-or-create) the project rooted at
             // cwd, which is what a routed caller on another host can
@@ -3110,7 +3184,15 @@ async fn dispatch_admitted(
                 }
                 return;
             }
-            match ctx.core.create_workspace(&project_id, cwd, kind).await {
+            let created = match &idempotency_key {
+                Some(key) => ctx
+                    .core
+                    .create_workspace_idempotent(&project_id, cwd, kind, key)
+                    .await
+                    .map(|(workspace, _duplicate)| workspace),
+                None => ctx.core.create_workspace(&project_id, cwd, kind).await,
+            };
+            match created {
                 Ok(workspace) => send(
                     out,
                     rpc_response(
@@ -3118,6 +3200,15 @@ async fn dispatch_admitted(
                         request_id,
                         json!({ "workspace": workspace }),
                     ),
+                ),
+                Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
+                    err(out, request_id, "message_id_conflict", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
+                    out,
+                    request_id,
+                    "agent_request_outcome_unknown",
+                    &e.to_string(),
                 ),
                 Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
             }

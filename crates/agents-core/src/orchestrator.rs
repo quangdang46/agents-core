@@ -139,6 +139,18 @@ pub struct ProviderSwitchReceipt {
 /// and the key is the client-supplied `messageId`.
 pub const PROMPT_RECEIPT_NAMESPACE: &str = "agent.prompt";
 
+/// Receipt journal namespace for agent creation keys
+/// (`agent.create.request` `idempotencyKey`); daemon-wide scope.
+pub const AGENT_CREATE_RECEIPT_NAMESPACE: &str = "agent.create";
+
+/// Receipt journal namespace for workspace creation keys
+/// (`workspace.create.request` `idempotencyKey`); daemon-wide
+/// scope, separate from agent creation keys (docs/hub.md).
+pub const WORKSPACE_CREATE_RECEIPT_NAMESPACE: &str = "workspace.create";
+
+/// Scope id for daemon-wide creation keys.
+const CREATION_RECEIPT_SCOPE: &str = "daemon";
+
 /// Admission outcome of one prompt (`agent.prompt` response
 /// `status`): `queued` waits behind a running turn (or a held
 /// queue), `dispatched` was handed to dispatch (turn starting, or
@@ -264,6 +276,23 @@ impl DispatchFailure {
     }
 }
 
+/// SHA-256 (hex) of one creation request's identifying fields,
+/// each length-prefixed. Stored as the receipt `request_hash`;
+/// the request itself is never stored in the journal.
+pub fn creation_request_hash(fields: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for field in fields {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// What `agents()` returns — mirrors the TS `core.agents` facade.
 pub struct AgentsHandle {
     core: AgentsCore,
@@ -300,6 +329,9 @@ struct Inner {
     /// absent from it was left by a previous process and its
     /// outcome is unknown. Entries leave on completion/rollback.
     receipt_claims: Mutex<HashSet<(String, String, String)>>,
+    /// Serializes idempotent creation in this process so
+    /// concurrent retries share one operation (docs/hub.md).
+    creation_lock: Mutex<()>,
     /// Per-agent operation lock: serializes turn dispatch (run +
     /// queue drain, provider-switch execution) against archive /
     /// close / delete for the same agent, so a switch can never
@@ -337,6 +369,7 @@ impl AgentsCore {
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 receipt_claims: Mutex::new(HashSet::new()),
+                creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
@@ -570,6 +603,14 @@ impl AgentsCore {
     // -- agents ------------------------------------------------------------
 
     pub async fn create_agent(&self, config: AgentSessionConfig) -> Result<AgentRecord> {
+        self.create_agent_with_id(config, new_agent_id()).await
+    }
+
+    async fn create_agent_with_id(
+        &self,
+        config: AgentSessionConfig,
+        id: String,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         if self
             .inner
@@ -584,7 +625,6 @@ impl AgentsCore {
                 config.provider
             )));
         }
-        let id = new_agent_id();
         // Normalize the cwd to an absolute path: the on-disk layout keys
         // agent files by cwd (`agents/{sanitized-cwd}/{id}.json`), and a
         // relative cwd would collapse every project into one directory.
@@ -631,6 +671,230 @@ impl AgentsCore {
             .bus
             .publish(CoreEvent::AgentState { agent_id: id });
         Ok(record)
+    }
+
+    /// Claim a creation receipt, journaling the assigned id
+    /// before the record exists (docs/hub.md). Returns
+    /// `(assigned_id, already_claimed)`: a retry with the same
+    /// key and request hash gets the originally assigned id; the
+    /// same key with a different hash conflicts. The receipt
+    /// stays `admitted` until [`AgentsCore::complete_creation`];
+    /// an `admitted` receipt whose record is missing is a
+    /// creation interrupted by restart, and the caller finishes
+    /// it under the assigned id instead of minting a second one.
+    async fn claim_creation(
+        &self,
+        namespace: &str,
+        key: &str,
+        hash: &str,
+        assigned_id: &str,
+        result_field: &str,
+    ) -> Result<(String, bool)> {
+        if key.is_empty() || key.len() > 256 {
+            return Err(AgentsError::InvalidConfig(
+                "idempotencyKey must be 1..=256 bytes".into(),
+            ));
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::ReceiptClaim;
+            let result_json = serde_json::json!({ result_field: assigned_id }).to_string();
+            let now = Utc::now().to_rfc3339();
+            let claim = {
+                let guard = self.inner.sqlite_timeline.lock().await;
+                let Some(sqlite) = guard.as_ref() else {
+                    return Err(AgentsError::storage(
+                        "idempotency receipt journal unavailable (paseo.db is not open); creation not attempted",
+                    ));
+                };
+                sqlite.claim_receipt(
+                    namespace,
+                    CREATION_RECEIPT_SCOPE,
+                    key,
+                    hash,
+                    Some(&result_json),
+                    &now,
+                )?
+            };
+            match claim {
+                ReceiptClaim::Claimed(_) => Ok((assigned_id.to_string(), false)),
+                ReceiptClaim::Existing(record) => {
+                    if record.request_hash != hash {
+                        return Err(AgentsError::MessageIdConflict {
+                            message_id: key.to_string(),
+                        });
+                    }
+                    let existing_id = record
+                        .result_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                        .and_then(|value| {
+                            value
+                                .get(result_field)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .ok_or_else(|| AgentsError::RequestOutcomeUnknown {
+                            message_id: key.to_string(),
+                        })?;
+                    Ok((existing_id, true))
+                }
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = (namespace, hash, assigned_id, result_field);
+            Err(AgentsError::storage(
+                "idempotency receipt journal unavailable (core built without sqlite); creation not attempted",
+            ))
+        }
+    }
+
+    /// Mark a creation receipt completed (best-effort: the record
+    /// exists either way, and an `admitted` leftover still returns
+    /// the same assigned id on retry).
+    async fn complete_creation(&self, namespace: &str, key: &str) {
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::ReceiptState;
+            let now = Utc::now().to_rfc3339();
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                let _ = sqlite.transition_receipt(
+                    namespace,
+                    CREATION_RECEIPT_SCOPE,
+                    key,
+                    &[ReceiptState::Admitted],
+                    ReceiptState::Completed,
+                    None,
+                    &now,
+                );
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = (namespace, key);
+    }
+
+    /// Roll back a creation claim rejected before the record was
+    /// created, so the same key can retry.
+    async fn rollback_creation(&self, namespace: &str, key: &str) {
+        #[cfg(feature = "sqlite")]
+        {
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                let _ = sqlite.delete_admitted_receipt(namespace, CREATION_RECEIPT_SCOPE, key);
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = (namespace, key);
+    }
+
+    /// Idempotent agent creation (`idempotencyKey`, docs/hub.md):
+    /// the assigned agent id is journaled before creation, a
+    /// retry after a lost acknowledgement or restart returns the
+    /// durable agent without creating a second one, and reusing
+    /// the key with different arguments conflicts. Deleting the
+    /// agent does not make the key reusable: a completed receipt
+    /// whose record is gone answers outcome-unknown. Returns the
+    /// record and whether this call was a duplicate retry.
+    pub async fn create_agent_idempotent(
+        &self,
+        config: AgentSessionConfig,
+        key: &str,
+    ) -> Result<(AgentRecord, bool)> {
+        self.require_started()?;
+        // Validate before claiming so a rejected creation leaves
+        // no receipt and the key stays retryable.
+        if self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(&config.provider)
+            .is_none()
+        {
+            return Err(AgentsError::ProviderUnavailable(format!(
+                "no provider client registered for '{}'",
+                config.provider
+            )));
+        }
+        let _guard = self.inner.creation_lock.lock().await;
+        let hash = creation_request_hash(&[
+            &config.provider,
+            &normalize_cwd(&config.cwd),
+            config.title.as_deref().unwrap_or(""),
+            config.mode_id.as_deref().unwrap_or(""),
+            config.model.as_deref().unwrap_or(""),
+            config.workspace_id.as_deref().unwrap_or(""),
+            config.parent_agent_id.as_deref().unwrap_or(""),
+            if config.background == Some(true) {
+                "background"
+            } else {
+                ""
+            },
+            match config.auto_archive {
+                Some(true) => "auto-archive",
+                Some(false) => "no-auto-archive",
+                None => "",
+            },
+        ]);
+        let (assigned_id, existing) = self
+            .claim_creation(
+                AGENT_CREATE_RECEIPT_NAMESPACE,
+                key,
+                &hash,
+                &new_agent_id(),
+                "agentId",
+            )
+            .await?;
+        if existing {
+            if let Some(record) = self.inner.registry.read().await.get(&assigned_id).cloned() {
+                self.complete_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                return Ok((record, true));
+            }
+            // Admitted but no record: creation was interrupted
+            // (restart) after journaling the id. Finish it under
+            // the assigned id. A completed receipt with no record
+            // means the agent was deleted; the key stays spent.
+            #[cfg(feature = "sqlite")]
+            {
+                use agents_store::ReceiptState;
+                let state = {
+                    let guard = self.inner.sqlite_timeline.lock().await;
+                    guard.as_ref().and_then(|sqlite| {
+                        sqlite
+                            .get_receipt(
+                                AGENT_CREATE_RECEIPT_NAMESPACE,
+                                CREATION_RECEIPT_SCOPE,
+                                key,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|r| r.state)
+                    })
+                };
+                if state == Some(ReceiptState::Completed) {
+                    return Err(AgentsError::RequestOutcomeUnknown {
+                        message_id: key.to_string(),
+                    });
+                }
+            }
+        }
+        match self.create_agent_with_id(config, assigned_id).await {
+            Ok(record) => {
+                self.complete_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                Ok((record, existing))
+            }
+            Err(e) => {
+                if !existing {
+                    self.rollback_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
+                        .await;
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
@@ -3320,6 +3584,126 @@ impl AgentsCore {
             self.observe_workspace(&workspace).await;
         }
         Ok(workspace)
+    }
+
+    /// Idempotent workspace creation (`idempotencyKey`,
+    /// docs/hub.md): same journal contract as
+    /// [`AgentsCore::create_agent_idempotent`], separate
+    /// namespace. Returns the workspace and whether this call
+    /// was a duplicate retry.
+    pub async fn create_workspace_idempotent(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        key: &str,
+    ) -> Result<(Workspace, bool)> {
+        self.create_workspace_detailed_idempotent(
+            project_id,
+            cwd,
+            kind,
+            None,
+            std::collections::HashMap::new(),
+            key,
+        )
+        .await
+    }
+
+    /// Detailed form of [`AgentsCore::create_workspace_idempotent`]
+    /// (known worktree root + provenance metadata).
+    pub async fn create_workspace_detailed_idempotent(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<(Workspace, bool)> {
+        let _guard = self.inner.creation_lock.lock().await;
+        let kind_name = format!("{kind:?}");
+        let metadata_json = serde_json::to_string(&metadata).unwrap_or_default();
+        let hash = creation_request_hash(&[
+            project_id,
+            &cwd,
+            &kind_name,
+            worktree_root.as_deref().unwrap_or(""),
+            &metadata_json,
+        ]);
+        let (assigned_id, existing) = self
+            .claim_creation(
+                WORKSPACE_CREATE_RECEIPT_NAMESPACE,
+                key,
+                &hash,
+                &crate::ids::new_workspace_id(),
+                "workspaceId",
+            )
+            .await?;
+        if existing {
+            let found = self
+                .inner
+                .workspaces
+                .lock()
+                .await
+                .get_workspace(&assigned_id)
+                .cloned();
+            if let Some(workspace) = found {
+                self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                return Ok((workspace, true));
+            }
+            #[cfg(feature = "sqlite")]
+            {
+                use agents_store::ReceiptState;
+                let state = {
+                    let guard = self.inner.sqlite_timeline.lock().await;
+                    guard.as_ref().and_then(|sqlite| {
+                        sqlite
+                            .get_receipt(
+                                WORKSPACE_CREATE_RECEIPT_NAMESPACE,
+                                CREATION_RECEIPT_SCOPE,
+                                key,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|r| r.state)
+                    })
+                };
+                if state == Some(ReceiptState::Completed) {
+                    return Err(AgentsError::RequestOutcomeUnknown {
+                        message_id: key.to_string(),
+                    });
+                }
+            }
+        }
+        let created = {
+            let mut registry = self.inner.workspaces.lock().await;
+            registry.create_workspace_detailed_with_id(
+                assigned_id,
+                project_id,
+                cwd,
+                kind,
+                worktree_root,
+                metadata,
+            )
+        };
+        match created {
+            Ok(workspace) => {
+                if self.is_started() {
+                    self.observe_workspace(&workspace).await;
+                }
+                self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                Ok((workspace, existing))
+            }
+            Err(e) => {
+                if !existing {
+                    self.rollback_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                        .await;
+                }
+                Err(e)
+            }
+        }
     }
 
     pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {

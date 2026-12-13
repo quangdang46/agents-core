@@ -259,8 +259,10 @@ Receipts are not deleted when an agent is archived or deleted, and a queued prom
 before dispatch keeps its `admitted` receipt, so its id stays spent. An `admitted` receipt found
 after a restart also answers `duplicate` without resubmitting, even though the in-memory queue
 copy did not survive the restart — the id is spent either way, so send a follow-up under a new id
-if the prompt never landed. Creation idempotency keys
-are not covered, so the daemon does not advertise `server_info.features.agentRequestReceipts`.
+if the prompt never landed. Creation idempotency keys are covered by `idempotencyKey` on `agent.create.request` /
+`workspace.create.request` (separate namespaces, assigned id journaled before creation;
+see [hub.md](hub.md)), and the daemon advertises
+`server_info.features.agentRequestReceipts` + `workspaceRequestReceipts`.
 
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses
