@@ -417,6 +417,45 @@ impl SqliteTimeline {
         Ok((items, retirements))
     }
 
+    /// Wire fetch for `agent.logs`: pass `options` (`direction`
+    /// `tail`/`after`/`before`, `cursor`, `limit`, `wholeTurns`)
+    /// straight to the store backend fetch and return its page
+    /// (`epoch`/`reset`/`staleCursor`/`gap`/`window`/`hasOlder`/
+    /// `hasNewer`/`startSeq`/`endSeq`/`rows`/`retirements`) with
+    /// `items` derived from `rows` for legacy clients. A cursor
+    /// without `epoch`/`retirementCount` (legacy `afterSeq`
+    /// callers) is completed from the current head, so only a
+    /// cursor that actually names another epoch/retirement count
+    /// reads as stale. `None` when the agent has no stored scope.
+    pub fn fetch_wire(&self, agent_id: &str, mut options: Value) -> Result<Option<Value>> {
+        let Some(head) = self.store.head(agent_id).map_err(store_error)? else {
+            return Ok(None);
+        };
+        if let Some(cursor) = options.get_mut("cursor").and_then(Value::as_object_mut) {
+            cursor
+                .entry("epoch".to_string())
+                .or_insert_with(|| json!(head.epoch));
+            cursor
+                .entry("retirementCount".to_string())
+                .or_insert_with(|| json!(head.retirement_count));
+        }
+        let mut page = self.store.fetch(agent_id, options).map_err(store_error)?;
+        let items: Vec<Value> = page
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| timeline_row_to_item(row).ok())
+                    .filter_map(|item| serde_json::to_value(item).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(obj) = page.as_object_mut() {
+            obj.insert("items".to_string(), Value::Array(items));
+        }
+        Ok(Some(page))
+    }
+
     pub fn head(&self, agent_id: &str) -> Result<Option<TimelineHead>> {
         self.store.head(agent_id).map_err(store_error)
     }

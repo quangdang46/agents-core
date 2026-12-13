@@ -112,6 +112,14 @@ all currently available rows of an active run. There is no per-turn cap: a large
 exceed the target. Local history mounting uses the same boundaries so revealing older rows
 does not change the collapse state of a turn already displayed.
 
+`agent.logs.request` carries the fetch directly: `direction`
+(`tail`/`after`/`before`), `cursor` (`{epoch, seq, retirementCount?}`),
+`limit`, and `wholeTurns`. The response keeps legacy `items`/`retirements`
+and adds the store fetch page (`rows`, `epoch`, `reset`, `staleCursor`,
+`gap`, `window`, `hasOlder`/`hasNewer`, `startSeq`/`endSeq`,
+`retirementCount`); a stale or gapped cursor answers `reset: true` with a
+tail page. Legacy `afterSeq`-only requests still page forward (0 = tail).
+
 `wholeTurns` is a preference negotiated once at the client fetch boundary. Hosts advertising
 `features.wholeTurnTimeline` receive it; other hosts receive the existing item-based request.
 Reading history remains available on older hosts, whose pages can still split turns. Forward

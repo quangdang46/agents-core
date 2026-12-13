@@ -2788,7 +2788,9 @@ async fn dispatch_admitted(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) =
+                req_str(body, "agentId").filter(|v| !v.is_empty() && v.len() <= 256)
+            else {
                 err(
                     out,
                     request_id,
@@ -2797,8 +2799,76 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            let after_seq = req_u64(body, "afterSeq", 0);
-            let limit = req_u64(body, "limit", DEFAULT_FETCH_PAGE as u64).min(1000) as usize;
+            // Fetch options (docs/timeline-sync.md): `direction`
+            // tail/after/before + `cursor` {epoch, seq,
+            // retirementCount?} + `wholeTurns`. Legacy callers send
+            // only `afterSeq` (0 = tail page).
+            let direction = match body.get("direction") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(d)) if ["tail", "after", "before"].contains(&d.as_str()) => {
+                    Some(d.clone())
+                }
+                _ => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.logs 'direction' must be tail, after, or before",
+                    );
+                    return;
+                }
+            };
+            let cursor = match body.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(c @ Value::Object(obj)) => {
+                    let seq_ok = obj
+                        .get("seq")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|s| s >= 0);
+                    let epoch_ok = match obj.get("epoch") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(e)) => !e.is_empty() && e.len() <= 256,
+                        _ => false,
+                    };
+                    let retirement_ok = match obj.get("retirementCount") {
+                        None | Some(Value::Null) => true,
+                        Some(v) => v.as_i64().is_some_and(|n| n >= 0),
+                    };
+                    if !seq_ok || !epoch_ok || !retirement_ok {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "agent.logs 'cursor' requires integer seq >= 0, optional epoch/retirementCount",
+                        );
+                        return;
+                    }
+                    Some(c.clone())
+                }
+                _ => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.logs 'cursor' must be an object",
+                    );
+                    return;
+                }
+            };
+            let whole_turns = match body.get("wholeTurns") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.logs 'wholeTurns' must be a boolean",
+                    );
+                    return;
+                }
+            };
+            let limit = req_u64(body, "limit", DEFAULT_FETCH_PAGE as u64).clamp(1, 1000) as usize;
             if ctx.core.snapshot(&agent_id).is_none() {
                 err(
                     out,
@@ -2808,30 +2878,53 @@ async fn dispatch_admitted(
                 );
                 return;
             }
-            // Head before the page: `window` may lag items appended
-            // in between, but never claims coverage past them
-            // (docs/timeline-sync.md). Additive: omitted entirely
-            // when no SQLite head is available.
-            let head = ctx.core.timeline_head(&agent_id).await;
-            let (items, retirements) = ctx
-                .core
-                .fetch_timeline_page(&agent_id, after_seq, limit)
-                .await;
-            let mut payload =
-                json!({ "agentId": agent_id, "items": items, "retirements": retirements });
-            if let Some(head) = head {
-                let obj = payload.as_object_mut().expect("payload object");
-                obj.insert("epoch".to_string(), json!(head.epoch));
-                obj.insert(
-                    "window".to_string(),
-                    json!({
-                        "minSeq": head.min_seq,
-                        "maxSeq": head.seq,
-                        "nextSeq": head.next_seq,
-                    }),
-                );
-                obj.insert("retirementCount".to_string(), json!(head.retirement_count));
+            let after_seq = req_u64(body, "afterSeq", 0);
+            let (direction, cursor) = match (direction, cursor) {
+                (Some(d), c) => (d, c),
+                (None, Some(c)) => ("after".to_string(), Some(c)),
+                (None, None) if after_seq > 0 => {
+                    ("after".to_string(), Some(json!({ "seq": after_seq })))
+                }
+                (None, None) => ("tail".to_string(), None),
+            };
+            let mut options = json!({
+                "direction": direction,
+                "limit": limit,
+                "wholeTurns": whole_turns,
+            });
+            if let Some(cursor) = cursor {
+                options["cursor"] = cursor;
             }
+            let page = ctx.core.fetch_timeline_wire(&agent_id, options).await;
+            // Additive payload: legacy `items`/`retirements` stay;
+            // the fetch-page fields ride alongside when the store
+            // produced them (epoch/retirementCount absent on the
+            // JSONL fallback).
+            let mut payload = json!({ "agentId": agent_id });
+            let obj = payload.as_object_mut().expect("payload object");
+            for key in [
+                "items",
+                "rows",
+                "retirements",
+                "epoch",
+                "direction",
+                "reset",
+                "staleCursor",
+                "gap",
+                "window",
+                "hasOlder",
+                "hasNewer",
+                "startSeq",
+                "endSeq",
+                "retirementCount",
+            ] {
+                if let Some(value) = page.get(key) {
+                    obj.insert(key.to_string(), value.clone());
+                }
+            }
+            obj.entry("items".to_string()).or_insert_with(|| json!([]));
+            obj.entry("retirements".to_string())
+                .or_insert_with(|| json!([]));
             send(out, rpc_response("agent.logs", request_id, payload));
         }
         "agent.stop.request" => {

@@ -252,6 +252,11 @@ pub struct ServerFeatures {
     /// `provider.list.request` catalog (models/modes/available).
     #[serde(default)]
     pub provider_catalog: bool,
+    /// `agent.logs` accepts `direction`/`cursor`/`wholeTurns`
+    /// and returns the fetch page (`rows`, `reset`, `gap`,
+    /// `hasOlder`/`hasNewer`, …; docs/timeline-sync.md).
+    #[serde(default)]
+    pub whole_turn_timeline: bool,
 }
 
 impl Default for ServerFeatures {
@@ -298,6 +303,7 @@ impl Default for ServerFeatures {
             hub_agent_rpc: true,
             selective_agent_timeline: true,
             provider_catalog: true,
+            whole_turn_timeline: true,
         }
     }
 }
@@ -440,6 +446,7 @@ mod tests {
             "backgroundWorkspaces",
             "hubAgentRpc",
             "selectiveAgentTimeline",
+            "wholeTurnTimeline",
         ] {
             assert_eq!(payload["features"][flag], true, "{flag}");
         }

@@ -2683,6 +2683,135 @@ impl AgentsCore {
         (items, Vec::new())
     }
 
+    /// Wire page for `agent.logs` (docs/timeline-sync.md): the
+    /// store backend fetch when SQLite holds the scope, else a
+    /// page synthesized from the JSONL/mirror rows with the same
+    /// fields minus `epoch`/`retirementCount` (the fallback has
+    /// neither). `options` is the validated fetch object
+    /// (`direction`, `cursor`, `limit`, `wholeTurns`); the page
+    /// carries `items` (legacy) alongside `rows`.
+    pub async fn fetch_timeline_wire(
+        &self,
+        agent_id: &str,
+        options: serde_json::Value,
+    ) -> serde_json::Value {
+        #[cfg(feature = "sqlite")]
+        {
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                if let Ok(Some(page)) = sqlite.fetch_wire(agent_id, options.clone()) {
+                    return page;
+                }
+            }
+        }
+        self.fetch_timeline_wire_fallback(agent_id, &options).await
+    }
+
+    async fn fetch_timeline_wire_fallback(
+        &self,
+        agent_id: &str,
+        options: &serde_json::Value,
+    ) -> serde_json::Value {
+        let all: Vec<TimelineItem> = {
+            let projections = self.inner.projections.lock().await;
+            match projections.get(agent_id) {
+                Some(p) => p.fetch_page(0, usize::MAX).into_iter().cloned().collect(),
+                None => {
+                    drop(projections);
+                    self.inner.timelines.load(agent_id).unwrap_or_default()
+                }
+            }
+        };
+        let direction = options
+            .get("direction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tail");
+        let cursor_seq = options
+            .get("cursor")
+            .and_then(|c| c.get("seq"))
+            .and_then(serde_json::Value::as_i64);
+        let limit = options
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(crate::timeline::DEFAULT_FETCH_PAGE as u64)
+            .max(1) as usize;
+        let whole_turns = options
+            .get("wholeTurns")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let min_seq = all.first().map(|i| i.seq as i64).unwrap_or(0);
+        let max_seq = all.last().map(|i| i.seq as i64).unwrap_or(0);
+        let gap = direction == "after"
+            && cursor_seq
+                .is_some_and(|seq| (!all.is_empty() && seq < min_seq - 1) || seq > max_seq);
+        let (mut start, mut end) = if gap {
+            (all.len().saturating_sub(limit), all.len())
+        } else {
+            match direction {
+                "after" => {
+                    let seq = cursor_seq.unwrap_or(0);
+                    let start = all
+                        .iter()
+                        .position(|i| i.seq as i64 > seq)
+                        .unwrap_or(all.len());
+                    (start, (start + limit).min(all.len()))
+                }
+                "before" => {
+                    let seq = cursor_seq.unwrap_or(max_seq + 1);
+                    let end = all
+                        .iter()
+                        .position(|i| i.seq as i64 >= seq)
+                        .unwrap_or(all.len());
+                    (end.saturating_sub(limit), end)
+                }
+                _ => (all.len().saturating_sub(limit), all.len()),
+            }
+        };
+        if whole_turns && start < end {
+            // Extend back to the start of the first selected turn.
+            if let Some(turn) = all[start].turn_id.clone() {
+                while start > 0 && all[start - 1].turn_id.as_deref() == Some(turn.as_str()) {
+                    start -= 1;
+                }
+            }
+            if direction == "before" {
+                if let Some(turn) = all[end - 1].turn_id.clone() {
+                    while end < all.len() && all[end].turn_id.as_deref() == Some(turn.as_str()) {
+                        end += 1;
+                    }
+                }
+            }
+        }
+        let selected = &all[start..end];
+        let rows: Vec<serde_json::Value> = selected
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "seq": item.seq,
+                    "seqStart": item.seq,
+                    "seqEnd": item.seq,
+                    "timestamp": item.timestamp,
+                    "turnId": item.turn_id,
+                    "item": serde_json::to_value(item).unwrap_or(serde_json::Value::Null),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "direction": direction,
+            "reset": gap,
+            "staleCursor": false,
+            "gap": gap,
+            "window": { "minSeq": min_seq, "maxSeq": max_seq, "nextSeq": max_seq + 1 },
+            "hasOlder": start > 0,
+            "hasNewer": end < all.len(),
+            "startSeq": selected.first().map(|i| i.seq),
+            "endSeq": selected.last().map(|i| i.seq),
+            "rows": rows,
+            "items": selected,
+            "retirements": [],
+        })
+    }
+
     async fn record_user_message(&self, agent_id: &str, text: &str, message_id: Option<&str>) {
         let item = TimelineItem::new(
             None,
