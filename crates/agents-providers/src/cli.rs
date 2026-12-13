@@ -68,6 +68,9 @@ pub struct ProviderSpec {
     pub models: Vec<AgentModelDefinition>,
     /// Extra env the provider needs (e.g. `TERM`).
     pub env: HashMap<String, String>,
+    /// `options.rpcTimeoutMs` override for control-plane RPCs
+    /// (Pi/OMP, docs/custom-providers.md); None = driver default.
+    pub rpc_timeout_ms: Option<u64>,
 }
 
 fn mode(id: &str, label: &str) -> AgentMode {
@@ -98,6 +101,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             ],
             models: vec![model("claude", "claude-opus-4-6", "Claude Opus 4.6")],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "codex",
@@ -115,6 +119,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             ],
             models: vec![model("codex", "gpt-5", "GPT-5")],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "opencode",
@@ -132,6 +137,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             ],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "pi",
@@ -145,6 +151,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             modes: vec![mode("default", "Default")],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "copilot",
@@ -158,6 +165,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             modes: vec![mode("default", "Default"), mode("plan", "Plan")],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "antigravity",
@@ -171,6 +179,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             modes: vec![mode("default", "Default")],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
         ProviderSpec {
             id: "muse",
@@ -184,6 +193,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             modes: vec![mode("default", "Default")],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         },
     ]
 }
@@ -849,6 +859,7 @@ mod tests {
             modes: vec![],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         };
         let client = CliProviderClient::new(spec);
         assert!(!client.is_available().await);
@@ -964,6 +975,7 @@ mod tests {
             modes: vec![mode("default", "Default")],
             models: vec![],
             env: HashMap::new(),
+            rpc_timeout_ms: None,
         };
         let client = CliProviderClient::new(spec);
         assert!(client.is_available().await);

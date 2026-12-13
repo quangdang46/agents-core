@@ -116,6 +116,15 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
         spec.extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
         spec.extra_args.extend(over.args.clone());
         spec.env.extend(over.env.clone());
+        // options.rpcTimeoutMs (Pi/OMP control-plane deadline,
+        // docs/custom-providers.md); non-positive/non-numeric
+        // values keep the driver default.
+        spec.rpc_timeout_ms = over
+            .options
+            .as_ref()
+            .and_then(|o| o.get("rpcTimeoutMs"))
+            .and_then(|v| v.as_u64())
+            .filter(|ms| *ms > 0);
         if !over.models.is_empty() {
             spec.models = over
                 .models
