@@ -11,8 +11,8 @@
 use agents_core::{AgentsError, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
@@ -32,13 +32,18 @@ pub enum JsonRpcIncoming {
 }
 
 /// Newline-delimited JSON-RPC transport over a child process's stdio.
+type JsonRpcPending = Mutex<HashMap<Value, oneshot::Sender<std::result::Result<Value, Value>>>>;
+
 pub struct JsonRpcTransport {
     label: String,
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<Value, oneshot::Sender<std::result::Result<Value, Value>>>>,
-    incoming_tx: mpsc::UnboundedSender<JsonRpcIncoming>,
-    _child: Mutex<Option<Child>>,
+    pending: Arc<JsonRpcPending>,
+    closed: Arc<AtomicBool>,
+    // Sole strong owner (reader holds a Weak): dropping the
+    // transport kills the child instead of an Arc cycle leaking
+    // it and keeping the incoming channel open (audit loop 8).
+    _child: Arc<Mutex<Option<Child>>>,
 }
 
 impl JsonRpcTransport {
@@ -66,11 +71,14 @@ impl JsonRpcTransport {
             label: label.to_string(),
             stdin: tokio::sync::Mutex::new(stdin),
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            incoming_tx: incoming_tx.clone(),
-            _child: Mutex::new(Some(child)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            _child: Arc::new(Mutex::new(Some(child))),
         });
-        let reader = transport.clone();
+        let pending = transport.pending.clone();
+        let closed = transport.closed.clone();
+        let child_weak: Weak<Mutex<Option<Child>>> = Arc::downgrade(&transport._child);
+        let label = transport.label.clone();
         tokio::spawn(async move {
             let mut reader_io = BufReader::new(stdout);
             loop {
@@ -84,27 +92,23 @@ impl JsonRpcTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        reader.handle_line(&line);
+                        handle_jsonrpc_line(&pending, &incoming_tx, &line);
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
-                        // Oversized line: kill the child rather
-                        // than buffering without bound; pending
-                        // requests fail below as on EOF.
-                        if let Some(child) = reader._child.lock().unwrap().as_mut() {
-                            crate::process::kill_child_group(child);
-                        }
+                        kill_weak_child(&child_weak);
                         break;
                     }
-                    _ => break, // EOF or error: process ended
+                    Ok(_) => break, // EOF: process ended
+                    Err(_) => {
+                        kill_weak_child(&child_weak);
+                        break;
+                    }
                 }
             }
-            // Wake up every pending request with an error.
-            let mut pending = reader.pending.lock().unwrap();
+            closed.store(true, Ordering::SeqCst);
+            let mut pending = pending.lock().unwrap();
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(Value::String(format!(
-                    "{} process ended",
-                    reader.label
-                ))));
+                let _ = tx.send(Err(Value::String(format!("{label} process ended"))));
             }
         });
         Ok((transport, incoming_rx))
@@ -117,45 +121,59 @@ impl JsonRpcTransport {
             crate::process::kill_child_group(child);
         }
     }
+}
 
-    fn handle_line(&self, line: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
-        // Response to one of our requests: has `id` and (`result`|`error`).
-        if let Some(id) = value.get("id") {
-            if value.get("result").is_some() || value.get("error").is_some() {
-                let tx = self.pending.lock().unwrap().remove(id);
-                if let Some(tx) = tx {
-                    let out = match value.get("result") {
-                        Some(result) => Ok(result.clone()),
-                        // Keep the whole error object: callers like MSP
-                        // classify retries from `error.data.kind`.
-                        None => Err(value.get("error").cloned().unwrap_or(Value::Null)),
-                    };
-                    let _ = tx.send(out);
-                    return;
-                }
-            }
-        }
-        // Server request (has id + method) or notification (method only).
-        if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
-            let params = value.get("params").cloned().unwrap_or(Value::Null);
-            let incoming = match value.get("id") {
-                Some(id) => JsonRpcIncoming::Request {
-                    id: id.clone(),
-                    method: method.to_string(),
-                    params,
-                },
-                None => JsonRpcIncoming::Notification {
-                    method: method.to_string(),
-                    params,
-                },
-            };
-            let _ = self.incoming_tx.send(incoming);
+fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
+    if let Some(child) = child.upgrade() {
+        if let Some(child) = child.lock().unwrap().as_mut() {
+            crate::process::kill_child_group(child);
         }
     }
+}
 
+fn handle_jsonrpc_line(
+    pending: &JsonRpcPending,
+    incoming_tx: &mpsc::UnboundedSender<JsonRpcIncoming>,
+    line: &str,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    // Response to one of our requests: has `id` and (`result`|`error`).
+    if let Some(id) = value.get("id") {
+        if value.get("result").is_some() || value.get("error").is_some() {
+            let tx = pending.lock().unwrap().remove(id);
+            if let Some(tx) = tx {
+                let out = match value.get("result") {
+                    Some(result) => Ok(result.clone()),
+                    // Keep the whole error object: callers like MSP
+                    // classify retries from `error.data.kind`.
+                    None => Err(value.get("error").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = tx.send(out);
+                return;
+            }
+        }
+    }
+    // Server request (has id + method) or notification (method only).
+    if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let incoming = match value.get("id") {
+            Some(id) => JsonRpcIncoming::Request {
+                id: id.clone(),
+                method: method.to_string(),
+                params,
+            },
+            None => JsonRpcIncoming::Notification {
+                method: method.to_string(),
+                params,
+            },
+        };
+        let _ = incoming_tx.send(incoming);
+    }
+}
+
+impl JsonRpcTransport {
     /// Send a request with a fresh numeric id and await its result.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
@@ -189,16 +207,23 @@ impl JsonRpcTransport {
         params: Value,
     ) -> std::result::Result<Value, Value> {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Value::String(format!("{} process ended", self.label)));
+            }
+            pending.insert(id.clone(), tx);
+        }
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        self.send_line(&message)
-            .await
-            .map_err(|e| Value::String(format!("send failed: {e}")))?;
+        if let Err(e) = self.send_line(&message).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(Value::String(format!("send failed: {e}")));
+        }
         rx.await
             .map_err(|_| Value::String("JSON-RPC request canceled".to_string()))?
     }
@@ -300,6 +325,33 @@ done
             }
             other => panic!("unexpected incoming: {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn child_exit_closes_channel_and_later_requests_fail_fast() {
+        // Regression (audit loop 8): the reader task held an Arc
+        // to the transport, so the incoming channel never closed
+        // and requests after reader death hung forever.
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "exit.sh", "#!/bin/sh\nexit 0\n");
+        let (transport, mut incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.recv())
+            .await
+            .expect("channel must close on child exit");
+        assert!(closed.is_none());
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request("initialize", json!({})),
+        )
+        .await
+        .expect("request after death must not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

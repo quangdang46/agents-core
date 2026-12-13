@@ -57,7 +57,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
@@ -119,12 +119,18 @@ pub fn pi_launch_args(
 pub type PiEvent = Value;
 
 /// JSONL-RPC transport over a Pi child process's stdio.
+type PiPending = Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>;
+
 pub struct PiTransport {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
-    events_tx: mpsc::UnboundedSender<PiEvent>,
-    _child: Mutex<Option<Child>>,
+    pending: Arc<PiPending>,
+    closed: Arc<AtomicBool>,
+    // Sole strong owner: the reader holds only a Weak, so dropping
+    // the transport drops stdin + child (kill_on_drop) instead of
+    // the reader Arc-cycle leaking the process and keeping the
+    // events channel open forever (audit loop 8).
+    _child: Arc<Mutex<Option<Child>>>,
 }
 
 impl PiTransport {
@@ -141,11 +147,16 @@ impl PiTransport {
         let transport = Arc::new(PiTransport {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            events_tx: events_tx.clone(),
-            _child: Mutex::new(Some(child)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            _child: Arc::new(Mutex::new(Some(child))),
         });
-        let reader = transport.clone();
+        // Reader owns the only events sender (channel closes on
+        // reader exit) and only Weak/Arc handles to shared state,
+        // never the transport itself.
+        let pending = transport.pending.clone();
+        let closed = transport.closed.clone();
+        let child_weak: Weak<Mutex<Option<Child>>> = Arc::downgrade(&transport._child);
         tokio::spawn(async move {
             let mut reader_io = BufReader::new(stdout);
             loop {
@@ -159,77 +170,108 @@ impl PiTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        reader.handle_line(&line);
+                        handle_pi_line(&pending, &events_tx, &line);
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
-                        // Oversized line: kill the child rather
-                        // than buffering without bound; pending
-                        // requests fail below as on EOF.
-                        if let Some(child) = reader._child.lock().unwrap().as_mut() {
-                            crate::process::kill_child_group(child);
-                        }
+                        kill_weak_child(&child_weak);
                         break;
                     }
-                    _ => break, // EOF or error: process ended
+                    Ok(_) => break, // EOF: process ended
+                    Err(_) => {
+                        // IO / invalid-UTF8: process is unusable;
+                        // kill rather than leaving a live child
+                        // behind a dead reader.
+                        kill_weak_child(&child_weak);
+                        break;
+                    }
                 }
             }
-            let mut pending = reader.pending.lock().unwrap();
+            closed.store(true, Ordering::SeqCst);
+            let mut pending = pending.lock().unwrap();
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err("Pi process ended".to_string()));
             }
         });
         Ok((transport, events_rx))
     }
+}
 
-    fn handle_line(&self, line: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
-        if value.get("type").and_then(|t| t.as_str()) == Some("response") {
-            if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
-                let tx = self.pending.lock().unwrap().remove(id);
-                if let Some(tx) = tx {
-                    let out = if value
-                        .get("success")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        Ok(value.get("data").cloned().unwrap_or(Value::Null))
-                    } else {
-                        Err(value
-                            .get("error")
-                            .and_then(|e| e.as_str())
-                            .unwrap_or("Pi RPC error")
-                            .to_string())
-                    };
-                    let _ = tx.send(out);
-                    return;
-                }
-            }
+fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
+    if let Some(child) = child.upgrade() {
+        if let Some(child) = child.lock().unwrap().as_mut() {
+            crate::process::kill_child_group(child);
         }
-        let _ = self.events_tx.send(value);
     }
+}
 
+fn handle_pi_line(pending: &PiPending, events_tx: &mpsc::UnboundedSender<PiEvent>, line: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if value.get("type").and_then(|t| t.as_str()) == Some("response") {
+        if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+            let tx = pending.lock().unwrap().remove(id);
+            if let Some(tx) = tx {
+                let out = if value
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    Ok(value.get("data").cloned().unwrap_or(Value::Null))
+                } else {
+                    Err(value
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Pi RPC error")
+                        .to_string())
+                };
+                let _ = tx.send(out);
+            }
+            // Unknown-id response (timed out / canceled):
+            // drop, never pollute the event queue.
+            return;
+        }
+    }
+    let _ = events_tx.send(value);
+}
+
+impl PiTransport {
     /// Send a command and await its response. `wait_timeout` of `None`
     /// waits indefinitely (turns); `Some` bounds control-plane calls.
     pub async fn request(&self, command: Value, wait_timeout: Option<Duration>) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst).to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), tx);
+        {
+            // Check closed under the pending lock: the reader sets
+            // closed before draining under the same lock, so an
+            // insert either lands before the drain or is refused.
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(AgentsError::provider("pi", "Pi process ended"));
+            }
+            pending.insert(id.clone(), tx);
+        }
         let mut frame = command;
         if let Some(obj) = frame.as_object_mut() {
-            obj.insert("id".to_string(), Value::String(id));
+            obj.insert("id".to_string(), Value::String(id.clone()));
         }
-        self.send_frame(&frame).await?;
+        if let Err(e) = self.send_frame(&frame).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
         let wait = async {
             rx.await
                 .map_err(|_| AgentsError::provider("pi", "Pi RPC request canceled"))?
                 .map_err(|e| AgentsError::provider("pi", e))
         };
         match wait_timeout {
-            Some(limit) => timeout(limit, wait)
-                .await
-                .map_err(|_| AgentsError::provider("pi", "Pi RPC request timed out"))?,
+            Some(limit) => match timeout(limit, wait).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.pending.lock().unwrap().remove(&id);
+                    Err(AgentsError::provider("pi", "Pi RPC request timed out"))
+                }
+            },
             None => wait.await,
         }
     }

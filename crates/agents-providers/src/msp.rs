@@ -283,6 +283,10 @@ impl MspTransport {
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.inner.notify(method, params).await
     }
+
+    pub fn kill_child(&self) {
+        self.inner.kill_child();
+    }
 }
 
 /// A Muse client.
@@ -826,6 +830,7 @@ impl AgentSession for MspSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        self.transport.kill_child();
         Ok(())
     }
 
