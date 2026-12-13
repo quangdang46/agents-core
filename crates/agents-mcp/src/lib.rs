@@ -524,6 +524,44 @@ impl ToolExecutor for CoreToolExecutor {
                     .collect();
                 Ok(json!({ "schedules": schedules }))
             }
+            "schedule_pause" | "schedule_resume" | "schedule_delete" => {
+                let id = required_arg(&args, "scheduleId")?.to_string();
+                let result = match name {
+                    "schedule_pause" => self
+                        .core
+                        .pause_schedule(&id)
+                        .await
+                        .map(|s| json!({ "schedule": s })),
+                    "schedule_resume" => self
+                        .core
+                        .resume_schedule(&id)
+                        .await
+                        .map(|s| json!({ "schedule": s })),
+                    _ => self
+                        .core
+                        .delete_schedule(&id)
+                        .await
+                        .map(|()| json!({ "scheduleId": id })),
+                };
+                result.map_err(|e| ToolCallError(e.to_string()))
+            }
+            "schedule_update" => {
+                let id = required_arg(&args, "scheduleId")?.to_string();
+                let update = agents_core::ScheduleUpdate {
+                    prompt: arg(&args, "prompt").map(str::to_string),
+                    cadence: arg(&args, "cron").map(|cron| ScheduleCadence::Cron {
+                        expression: cron.to_string(),
+                        timezone: arg(&args, "timezone").map(str::to_string),
+                    }),
+                    ..Default::default()
+                };
+                let schedule = self
+                    .core
+                    .update_schedule(&id, update)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "schedule": schedule }))
+            }
             "list_hosts" => {
                 let registry = agents_core::HostRegistry::new(self.core.home());
                 let hosts = registry.list().map_err(|e| ToolCallError(e.to_string()))?;
@@ -741,6 +779,19 @@ pub fn tool_input_schema(name: &str) -> Value {
             &[],
         ),
         "schedule_list" | "browser_list_tabs" | "list_hosts" => object(json!({}), &[]),
+        "schedule_pause" | "schedule_resume" | "schedule_delete" => object(
+            json!({ "scheduleId": { "type": "string" } }),
+            &["scheduleId"],
+        ),
+        "schedule_update" => object(
+            json!({
+                "scheduleId": { "type": "string" },
+                "prompt": { "type": "string" },
+                "cron": { "type": "string" },
+                "timezone": { "type": "string" }
+            }),
+            &["scheduleId"],
+        ),
         "send_agent_message" => object(
             json!({
                 "agentId": { "type": "string" },

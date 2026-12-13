@@ -109,6 +109,15 @@ pub struct Schedule {
     pub runs: Vec<ScheduleRun>,
 }
 
+/// Partial schedule update; absent fields keep current values.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleUpdate {
+    pub name: Option<Option<String>>,
+    pub prompt: Option<String>,
+    pub cadence: Option<ScheduleCadence>,
+    pub max_runs: Option<Option<u32>>,
+}
+
 impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
         cadence.validate()?;

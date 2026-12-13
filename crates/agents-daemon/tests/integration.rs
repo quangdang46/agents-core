@@ -2244,3 +2244,67 @@ async fn schedule_tick_fires_due_schedule_and_records_run() {
     assert_eq!(core.get_schedule(&schedule.id).await.unwrap().runs.len(), 1);
     core.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn schedule_pause_resume_update_delete() {
+    use agents_core::{ScheduleCadence, ScheduleStatus, ScheduleTarget, ScheduleUpdate};
+    let home = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.unwrap();
+    let schedule = core
+        .create_schedule(
+            "hello".to_string(),
+            ScheduleCadence::Every { every_ms: 1000 },
+            ScheduleTarget::NewAgent {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                model: None,
+                mode_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let paused = core.pause_schedule(&schedule.id).await.unwrap();
+    assert_eq!(paused.status, ScheduleStatus::Paused);
+    assert!(paused.paused_at.is_some());
+    core.tick_schedules(schedule.created_at + chrono::Duration::seconds(5))
+        .await;
+    assert!(core
+        .get_schedule(&schedule.id)
+        .await
+        .unwrap()
+        .runs
+        .is_empty());
+    let updated = core
+        .update_schedule(
+            &schedule.id,
+            ScheduleUpdate {
+                prompt: Some("updated".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.prompt, "updated");
+    assert!(core
+        .update_schedule(
+            &schedule.id,
+            ScheduleUpdate {
+                cadence: Some(ScheduleCadence::Cron {
+                    expression: "not cron".to_string(),
+                    timezone: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+    let resumed = core.resume_schedule(&schedule.id).await.unwrap();
+    assert_eq!(resumed.status, ScheduleStatus::Active);
+    assert!(resumed.paused_at.is_none());
+    core.delete_schedule(&schedule.id).await.unwrap();
+    assert!(core.get_schedule(&schedule.id).await.is_none());
+    assert!(core.pause_schedule(&schedule.id).await.is_err());
+    core.stop().await.unwrap();
+}

@@ -2664,6 +2664,160 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "skills_error", &e.to_string()),
             }
         }
+        "schedule.list.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let schedules = ctx.core.list_schedules().await;
+            send(
+                out,
+                rpc_response(
+                    "schedule.list",
+                    request_id,
+                    json!({ "schedules": schedules }),
+                ),
+            );
+        }
+        "schedule.create.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let (Some(prompt), Some(cadence), Some(target)) = (
+                req_str(body, "prompt"),
+                body.get("cadence")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                body.get("target")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
+            ) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "schedule.create requires 'prompt', 'cadence' and 'target'",
+                );
+                return;
+            };
+            match ctx.core.create_schedule(prompt, cadence, target).await {
+                Ok(schedule) => send(
+                    out,
+                    rpc_response(
+                        "schedule.create",
+                        request_id,
+                        json!({ "schedule": schedule }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+            }
+        }
+        "schedule.pause.request" | "schedule.resume.request" | "schedule.delete.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(id) = req_str(body, "scheduleId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "schedule operation requires 'scheduleId'",
+                );
+                return;
+            };
+            let name = msg_type.trim_end_matches(".request");
+            let result = match name {
+                "schedule.pause" => ctx
+                    .core
+                    .pause_schedule(&id)
+                    .await
+                    .map(|s| json!({ "schedule": s })),
+                "schedule.resume" => ctx
+                    .core
+                    .resume_schedule(&id)
+                    .await
+                    .map(|s| json!({ "schedule": s })),
+                _ => ctx
+                    .core
+                    .delete_schedule(&id)
+                    .await
+                    .map(|()| json!({ "scheduleId": id })),
+            };
+            match result {
+                Ok(payload) => send(out, rpc_response(name, request_id, payload)),
+                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+            }
+        }
+        "schedule.update.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(id) = req_str(body, "scheduleId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "schedule.update requires 'scheduleId'",
+                );
+                return;
+            };
+            let update = agents_core::ScheduleUpdate {
+                name: body.get("name").map(|v| v.as_str().map(str::to_string)),
+                prompt: req_str(body, "prompt"),
+                cadence: body
+                    .get("cadence")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                max_runs: body.get("maxRuns").map(|v| v.as_u64().map(|n| n as u32)),
+            };
+            if body.get("cadence").is_some() && update.cadence.is_none() {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "schedule.update 'cadence' is malformed",
+                );
+                return;
+            }
+            match ctx.core.update_schedule(&id, update).await {
+                Ok(schedule) => send(
+                    out,
+                    rpc_response(
+                        "schedule.update",
+                        request_id,
+                        json!({ "schedule": schedule }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+            }
+        }
         "host.list.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;

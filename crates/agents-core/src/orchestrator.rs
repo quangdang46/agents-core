@@ -19,7 +19,10 @@ use crate::provider::{
     AgentStreamEvent,
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
-use crate::schedule::{Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleTarget};
+use crate::schedule::{
+    Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
+    ScheduleUpdate,
+};
 use crate::session::ManagedAgent;
 use crate::stream_coalescer::StreamCoalescerHost;
 use crate::tasks::{ActiveTurnBehavior, MessageQueue, MessageSenderKind, QueuedMessage};
@@ -1749,6 +1752,79 @@ impl AgentsCore {
 
     pub async fn get_schedule(&self, id: &str) -> Option<Schedule> {
         self.inner.schedules.lock().await.get(id).cloned()
+    }
+
+    async fn mutate_schedule<F>(&self, id: &str, mutate: F) -> Result<Schedule>
+    where
+        F: FnOnce(&mut Schedule) -> Result<()>,
+    {
+        // Reload so cross-process (MCP/CLI) schedules are visible.
+        let _ = self.load_schedules().await;
+        let mut map = self.inner.schedules.lock().await;
+        let stored = map
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::InvalidConfig(format!("schedule '{id}' not found")))?;
+        mutate(stored)?;
+        stored.updated_at = Utc::now();
+        let snapshot = stored.clone();
+        drop(map);
+        self.persist_schedule(&snapshot);
+        Ok(snapshot)
+    }
+
+    pub async fn pause_schedule(&self, id: &str) -> Result<Schedule> {
+        self.mutate_schedule(id, |s| {
+            if s.status == ScheduleStatus::Active {
+                s.status = ScheduleStatus::Paused;
+                s.paused_at = Some(Utc::now());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn resume_schedule(&self, id: &str) -> Result<Schedule> {
+        self.mutate_schedule(id, |s| {
+            if s.status == ScheduleStatus::Paused {
+                s.status = ScheduleStatus::Active;
+                s.paused_at = None;
+                // Avoid a catch-up burst for the paused window.
+                s.last_run_at = Some(Utc::now());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_schedule(&self, id: &str, update: ScheduleUpdate) -> Result<Schedule> {
+        if let Some(cadence) = &update.cadence {
+            cadence.validate()?;
+        }
+        if update
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(AgentsError::InvalidConfig(
+                "schedule prompt must not be empty".into(),
+            ));
+        }
+        self.mutate_schedule(id, |s| {
+            if let Some(name) = update.name {
+                s.name = name;
+            }
+            if let Some(prompt) = update.prompt {
+                s.prompt = prompt;
+            }
+            if let Some(cadence) = update.cadence {
+                s.cadence = cadence;
+            }
+            if let Some(max_runs) = update.max_runs {
+                s.max_runs = max_runs;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
