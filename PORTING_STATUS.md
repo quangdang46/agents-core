@@ -37,7 +37,7 @@ this file keeps only facts that are still load-bearing.
   is chunked; the mock was not), assistant part.updated suffix
   streaming, embedded info.error surfacing, permission.asked
   mapping; resume across server respawn recalled codeword.
-  Muse interactive client remains an unproven default.
+  Claude interactive `--input-format stream-json` proven real and registered as the `claude` default in loop 7 (multi-turn one process, steer queued as next turn and folded into the run, control_request interrupt, cross-process `--resume` codeword recall, file edit via `agents run`); final loop-7 matrix: codex/opencode/pi/claude all reply ok through the core.
   Per-session MCP injection landed: orchestrator injects
   `paseo` -> `agents-mcp --home <home> --provider <id>` into
   session config (policy-disabled or missing binary skips),
@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **766 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 at the end of the loop-6 stack). Kernel
+- Tests: **768 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 at the end of the loop-7 stack). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -190,7 +190,7 @@ this file keeps only facts that are still load-bearing.
   (no self-signed/private-CA acceptance); SQLite timeline/queue
   in `paseo.db` (JSONL is fallback/migration only); MCP server;
   Docker image, auth fail-closed.
-- Providers wired: mock, Claude Code one-shot, Codex AppServer,
+- Providers wired: mock, Claude Code interactive stream-json, Codex AppServer,
   OpenCode serve, Pi RPC, ACP. Muse is catalog-only; the Muse
   MSP client is library-only.
 - Deliberately not ported: terminal/PTY execution and
@@ -251,8 +251,8 @@ this file keeps only facts that are still load-bearing.
   per-target CLI calls).
 - Forge: glab/tea explicit-host pinning and self-hosted/GHES
   probe+pin need real authenticated CLIs (explicit hosts
-  fail closed today except pinned `github.com`). Gitea Actions
-  checks are not read.
+  fail closed today except pinned `github.com`). Gitea checks read combined commit status;
+  Actions run-level detail is not read.
 - `wss://` private-CA/self-signed support and SPKI pinning:
   credentials are sent in the hello before identity pin-check,
   so accept-any TLS is never acceptable.
