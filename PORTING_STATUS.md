@@ -122,6 +122,13 @@ this file keeps only facts that are still load-bearing.
 
 ## Repository history and license
 
+Maintainer: quangdang46. Origin source: Paseo (Copyright (c)
+2025-present Mohamed Boudra); agents-core is a derivative work
+licensed under Apache License 2.0, with the origin copyright and
+attribution retained in LICENSE and NOTICE. The headless core was
+ported from TypeScript to Rust and the original 183-module kernel
+split into 27 domain leaf crates (36 crates total).
+
 This repository is a fresh snapshot created 2026-12-12 from the
 legacy repository's `main` tree at `4b7f6f172` (snapshot commit
 `c632288bd43b4249c74c5cd69961610a8085f9f9`, quangdang46), to

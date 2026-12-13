@@ -1,8 +1,10 @@
 agents-core
-Copyright 2026 quangdang46 for the Rust headless-core modifications
-described below.
+Maintainer: quangdang46.
+Copyright 2026 quangdang46 for the Rust port, kernel splitting, and
+other new work described below.
 
-This product includes software originally developed as Paseo.
+Origin: this product is derived from and includes software
+originally developed as Paseo (the origin source).
 Copyright (c) 2025-present Mohamed Boudra.
 
 Paseo-derived portions are licensed under the Apache License, Version 2.0,
@@ -12,7 +14,11 @@ respective copyright holders.
 
 Modified files and major changes from Paseo, made for this derivative:
 - Removed all user-interface packages and TypeScript runtime code.
-- Ported the headless agent-orchestration core to Rust (crates/ workspace).
+- Ported the headless agent-orchestration core from TypeScript to
+  Rust (crates/ workspace, 36 crates).
+- Split the original 183-module kernel (`paseo-core-protocol`) into
+  27 pure domain leaf crates (`agents-<domain>`); the protocol crate
+  remains a re-export shim hosting the 413 kernel contract tests.
 - Added daemon authentication/pairing, SQLite timeline/queue storage,
   WebSocket daemon and MCP adapters, Docker packaging, skills sync and
   operations, git forge clients (GitHub/GitLab/Gitea), connected-host

@@ -1,11 +1,19 @@
 Copyright (c) 2025-present Mohamed Boudra
+Copyright 2026 quangdang46 for the agents-core Rust port, kernel
+splitting, and other new work in this repository (see NOTICE).
+
+agents-core is maintained by quangdang46. It is a derivative work:
+the origin source is Paseo, whose headless agent-orchestration core
+was ported from TypeScript to Rust and split into the crates/
+workspace in this repository.
 
 Portions of this software are licensed as follows:
 
 * Third-party components incorporated into Paseo remain licensed under
   the licenses provided by their respective copyright holders.
-* Except for those third-party components, Paseo is licensed under the
-  Apache License, Version 2.0, reproduced below.
+* Except for those third-party components, Paseo and the
+  agents-core derivative work are licensed under the Apache
+  License, Version 2.0, reproduced below.
 
 
                                  Apache License

@@ -6,11 +6,16 @@ it with the thin `agents` CLI. Any UI is a consumer of this core, never part
 of it, so other people can build any UI or product on top of the core instead
 of being limited to one UI.
 
-This is a fresh snapshot repository continuing in its own direction as
-a full Rust headless core: the TypeScript implementation and all UI
-were removed during the port. See [PORTING.md](PORTING.md) for the
-port layout, [NOTICE](NOTICE) for Paseo attribution and major changes,
-and [LICENSE](LICENSE) for the Apache License 2.0 terms.
+Maintainer: **quangdang46**. Origin source: **Paseo** — agents-core
+is a derivative work that ported Paseo's headless
+agent-orchestration core from TypeScript to Rust and split the
+original 183-module kernel into 27 domain leaf crates. This is a
+fresh snapshot repository continuing in its own direction as a full
+Rust headless core: the TypeScript implementation and all UI were
+removed during the port. Licensed under Apache License 2.0; see
+[PORTING.md](PORTING.md) for the port layout, [NOTICE](NOTICE) for
+Paseo attribution and major changes, and [LICENSE](LICENSE) for the
+license terms.
 
 ## What you get
 

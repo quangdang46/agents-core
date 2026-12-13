@@ -1,7 +1,15 @@
 # Porting — TypeScript to Rust
 
+Maintainer: quangdang46. Origin source: Paseo. agents-core is a
+derivative work under Apache License 2.0 (see LICENSE and NOTICE;
+the Paseo copyright and attribution are retained).
+
 How the old Paseo TypeScript tree maps to this Rust workspace, and
-the deliberate behaviour deltas. Current status and remaining
+the deliberate behaviour deltas. The port removed all UI and the
+TypeScript runtime, rewrote the headless core in Rust, and split
+the original 183-module kernel into 27 pure domain leaf crates
+under root `crates/` (36 crates total), keeping the 413 kernel
+contract tests as the compatibility truth throughout. Current status and remaining
 work live in `PORTING_STATUS.md`; the binding rules live in
 `MIGRATION_POLICY.md`. Condensed 2026-12-13; the per-file map
 was dropped because the TS tree no longer exists here.
