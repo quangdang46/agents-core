@@ -13,6 +13,12 @@ use crate::ids::new_schedule_id;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Largest accepted rolling interval: 366 days. A longer
+/// `everyMs` is never a meaningful recurring schedule (cron
+/// expresses yearly cadences), and unbounded values overflowed
+/// the `as i64` cast / date addition in `next_after`.
+pub const MAX_EVERY_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
 /// Schedule cadence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -173,10 +179,10 @@ impl ScheduleCadence {
                 }
             }
             ScheduleCadence::Every { every_ms } => {
-                if *every_ms == 0 {
-                    return Err(AgentsError::InvalidConfig(
-                        "everyMs must be greater than 0".into(),
-                    ));
+                if *every_ms == 0 || *every_ms > MAX_EVERY_MS {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "everyMs must be between 1 and {MAX_EVERY_MS}"
+                    )));
                 }
                 Ok(())
             }
@@ -187,7 +193,13 @@ impl ScheduleCadence {
     pub fn next_after(&self, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self {
             ScheduleCadence::Every { every_ms } => {
-                Some(from + chrono::Duration::milliseconds(*every_ms as i64))
+                // Checked even though validate() bounds everyMs:
+                // schedules loaded from disk never passed validate,
+                // and `as i64` wrapped huge values negative while
+                // `from + duration` panicked on overflow.
+                let ms = i64::try_from(*every_ms).ok()?;
+                let delta = chrono::Duration::try_milliseconds(ms)?;
+                from.checked_add_signed(delta)
             }
             ScheduleCadence::Cron { expression, .. } => {
                 let iso = agents_schedule::schedule_cron::compute_next_run_at_utc(
@@ -303,5 +315,24 @@ mod tests {
         assert!(s.next_run_after(from).is_some());
         s.status = ScheduleStatus::Paused;
         assert!(s.next_run_after(from).is_none());
+    }
+
+    #[test]
+    fn every_ms_bound_and_checked_next_after() {
+        let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
+        assert!(every(1).validate().is_ok());
+        assert!(every(MAX_EVERY_MS).validate().is_ok());
+        assert!(every(0).validate().is_err());
+        assert!(every(MAX_EVERY_MS + 1).validate().is_err());
+        assert!(every(u64::MAX).validate().is_err());
+        let from = Utc.with_ymd_and_hms(2026, 12, 11, 9, 0, 0).unwrap();
+        assert_eq!(
+            every(60_000).next_after(from).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 11, 9, 1, 0).unwrap()
+        );
+        // Disk-loaded values that never passed validate must not
+        // wrap negative or panic on overflow.
+        assert!(every(u64::MAX).next_after(from).is_none());
+        assert!(every(i64::MAX as u64).next_after(from).is_none());
     }
 }
