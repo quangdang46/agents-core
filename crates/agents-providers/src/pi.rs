@@ -548,13 +548,7 @@ pub struct PiSession {
 
 impl PiSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
-        AgentStreamEvent::Timeline {
-            item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: self.provider_id.clone(),
-            turn_id: Some(turn_id.to_string()),
-            timestamp: None,
-            turn_metrics: None,
-        }
+        crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 
     /// Map one Pi event frame to core events, accumulating assistant text.
@@ -839,8 +833,7 @@ impl AgentSession for PiSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id("pi", turn_no))
+        Ok(crate::common::mint_turn(&self.turn_counter, "pi"))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -871,14 +864,13 @@ impl AgentSession for PiSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.provider_id.clone(),
-            session_id: self.session_id.lock().unwrap().clone(),
-            model: self.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some("default".into()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.provider_id.clone(),
+            self.session_id.lock().unwrap().clone(),
+            self.model.lock().unwrap().clone(),
+            None,
+            Some("default".into()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {

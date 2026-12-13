@@ -1110,8 +1110,7 @@ impl AgentSession for AcpSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id("acp", turn_no))
+        Ok(crate::common::mint_turn(&self.turn_counter, "acp"))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -1255,12 +1254,10 @@ impl AgentSession for AcpSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        Some(PersistenceHandle {
-            provider: self.provider.clone(),
-            session_id: self.session_id.clone(),
-            native_handle: None,
-            metadata: None,
-        })
+        Some(crate::common::persistence_handle(
+            self.provider.clone(),
+            self.session_id.clone(),
+        ))
     }
 }
 

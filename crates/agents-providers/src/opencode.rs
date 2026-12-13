@@ -1001,13 +1001,7 @@ pub struct OpenCodeSession {
 
 impl OpenCodeSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
-        AgentStreamEvent::Timeline {
-            item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: self.provider_id.clone(),
-            turn_id: Some(turn_id.to_string()),
-            timestamp: None,
-            turn_metrics: None,
-        }
+        crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 
     /// Map one bus event to core events, accumulating assistant text.
@@ -1425,8 +1419,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id("opencode", turn_no))
+        Ok(crate::common::mint_turn(&self.turn_counter, "opencode"))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -1472,14 +1465,13 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.provider_id.clone(),
-            session_id: Some(self.session_id.clone()),
-            model: self.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some(self.mode.lock().unwrap().clone()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.provider_id.clone(),
+            Some(self.session_id.clone()),
+            self.model.lock().unwrap().clone(),
+            None,
+            Some(self.mode.lock().unwrap().clone()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
@@ -1540,12 +1532,10 @@ impl AgentSession for OpenCodeSession {
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
-        Some(PersistenceHandle {
-            provider: self.provider_id.clone(),
-            session_id: self.session_id.clone(),
-            native_handle: None,
-            metadata: None,
-        })
+        Some(crate::common::persistence_handle(
+            self.provider_id.clone(),
+            self.session_id.clone(),
+        ))
     }
 }
 

@@ -413,9 +413,8 @@ impl AgentSession for MockSession {
     }
 
     async fn start_turn(&self, prompt: &str) -> Result<String> {
-        let turn_no = self.state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = prompt;
-        Ok(crate::unique_turn_id("mock", turn_no))
+        Ok(crate::common::mint_turn(&self.state.turn_counter, "mock"))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -443,14 +442,13 @@ impl AgentSession for MockSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.provider.clone(),
-            session_id: self.id.clone(),
-            model: self.state.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some(self.state.mode.lock().unwrap().clone()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.provider.clone(),
+            self.id.clone(),
+            self.state.model.lock().unwrap().clone(),
+            None,
+            Some(self.state.mode.lock().unwrap().clone()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {

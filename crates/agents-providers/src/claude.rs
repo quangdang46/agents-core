@@ -34,7 +34,7 @@
 //! `tool-call-mapper.ts` for the `assistant` message shapes).
 
 use agents_core::provider::{AgentStreamEvent, AgentUsage};
-use agents_core::{TimelineItem, TimelineKind};
+use agents_core::TimelineKind;
 use serde_json::Value;
 
 /// One parsed stream-json event.
@@ -407,13 +407,7 @@ impl ClaudeLineMapper {
 }
 
 fn timeline_event(provider: &str, turn_id: &str, kind: TimelineKind) -> AgentStreamEvent {
-    AgentStreamEvent::Timeline {
-        item: TimelineItem::new(Some(turn_id.to_string()), kind),
-        provider: provider.to_string(),
-        turn_id: Some(turn_id.to_string()),
-        timestamp: None,
-        turn_metrics: None,
-    }
+    crate::common::timeline_event(provider, turn_id, kind)
 }
 
 /// Argv for a persistent interactive Claude session: print mode with
@@ -877,8 +871,10 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(crate::unique_turn_id(&self.provider_id, turn_no))
+        Ok(crate::common::mint_turn(
+            &self.turn_counter,
+            &self.provider_id,
+        ))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -911,14 +907,13 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
-        Ok(RuntimeInfo {
-            provider: self.provider_id.clone(),
-            session_id: self.session_id.lock().unwrap().clone(),
-            model: self.model.lock().unwrap().clone(),
-            thinking_option_id: None,
-            mode_id: Some(self.mode.lock().unwrap().clone()),
-            extra: None,
-        })
+        Ok(crate::common::runtime_info(
+            self.provider_id.clone(),
+            self.session_id.lock().unwrap().clone(),
+            self.model.lock().unwrap().clone(),
+            None,
+            Some(self.mode.lock().unwrap().clone()),
+        ))
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
