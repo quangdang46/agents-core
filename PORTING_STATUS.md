@@ -159,7 +159,7 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **769 passed / 0 failed / 2 ignored** (measured
+- Tests: **772 passed / 0 failed / 2 ignored** (measured
   2026-12-13 at the end of the loop-8 stack). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
@@ -238,7 +238,12 @@ this file keeps only facts that are still load-bearing.
   4-provider dogfood smoke (all reply ok; the smoke found
   custom providers leaking the CLI-default model to a custom
   endpoint, fixed by flagging the first configured model as
-  the session default). Remaining: Muse live streaming
+  the session default). The transport audit found a reader
+  Arc-cycle leaking Pi/JSON-RPC children and keeping event
+  channels open forever; fixed with Weak child ownership, a
+  closed flag checked under the pending lock, and pending
+  cleanup on send-error/timeout. Provider config now parses
+  `models` object form and `enabled: false`. Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
