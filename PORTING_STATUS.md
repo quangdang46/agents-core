@@ -104,11 +104,28 @@ this file keeps only facts that are still load-bearing.
   `workspace.write`, `agents switch` CLI, and the
   `switch_provider` MCP tool with `serverId` routing
   (docs/agent-lifecycle.md).
+- Conversation rewind landed: `AgentSession::rewind_conversation`
+  (typed `RewindUnsupported` default), Pi fork wired
+  (`get_fork_messages` + `fork {entryId}` resolved by exact user
+  text + ordinal, duplicate text without disambiguation refused,
+  `get_state` refreshes session id/file into the record
+  persistence handle), mock trivially true, Codex/Claude/
+  OpenCode/ACP/Muse `supportsRewindConversation: false` (Codex
+  `thread/fork` not wired or proven). Core gate/unknown-message
+  typed errors, interrupt-first with rejected interrupt blocking,
+  provider cut before row retirement, children at/after the cut
+  retire with it, queue left as found. Surface:
+  `features.timelineRewind` + `agent.timeline.rewind.request`
+  (`workspace.write|hub.execute`, `{agentId, retired}` response),
+  host-link forwardable, `agents rewind` CLI, `rewind_agent` MCP
+  tool with `serverId` routing (docs/timeline-sync.md). Real-Pi
+  dogfood of the wired path is still pending; fork itself was
+  proven manually in loop 4.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **746 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 on the provider-switch RPC branch stacked on the
-  provider-switch core branch). Kernel
+- Tests: **753 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 on the rewind branch stacked on the provider-switch
+  RPC branch). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -154,8 +171,8 @@ this file keeps only facts that are still load-bearing.
   authenticated CLI (turn/steer/interrupt/resume). Codex
   AppServer + OpenCode serve proven and registered (loop 3).
   Pi proven and registered (loop 4). Pending: Muse live
-  streaming, provider-side rewind beyond Pi fork, idempotency
-  receipts. Provider-switch RPC/CLI/MCP landed (above). Timeline freshness
+  streaming, provider-side rewind beyond Pi fork (Codex
+  `thread/fork` pending proof), idempotency receipts. Provider-switch RPC/CLI/MCP landed (above). Timeline freshness
   landed: `features.timelineFreshnessCheck` +
   `agent.timeline.set_subscription` (additive attach, exact
   `current` only with a loaded live session at the SQLite head)

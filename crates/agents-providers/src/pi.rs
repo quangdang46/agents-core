@@ -49,7 +49,7 @@ use crate::process::find_binary;
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
     AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog,
+    ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -318,6 +318,37 @@ fn persistence_from_state(provider: &str, state: &Value) -> Option<PersistenceHa
     })
 }
 
+/// Resolve a rewind target to a Pi fork entry id from
+/// `get_fork_messages` (`messages`: `(entryId, text)` user
+/// messages on the active branch, in order). Owned timeline ids
+/// are synthetic, so matching is by exact text: the target's
+/// ordinal among user messages picks the entry when it points at
+/// an exact match, a unique exact match resolves on its own
+/// (ordinals can drift when steered/switch prompts entered Pi
+/// without a timeline user row), and duplicate exact texts the
+/// ordinal does not disambiguate are refused rather than forked
+/// at a guessed point.
+fn resolve_fork_entry(messages: &[(String, String)], target: &RewindTarget) -> Result<String> {
+    if let Some(ordinal) = target.ordinal {
+        if let Some((entry_id, text)) = messages.get(ordinal) {
+            if text == &target.text {
+                return Ok(entry_id.clone());
+            }
+        }
+    }
+    let matches: Vec<&(String, String)> = messages
+        .iter()
+        .filter(|(_, text)| text == &target.text)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].0.clone()),
+        0 => Err(AgentsError::RewindMessageNotFound {
+            message_id: target.message_id.clone(),
+        }),
+        n => Err(AgentsError::RewindAmbiguous { matches: n }),
+    }
+}
+
 /// A Pi client.
 pub struct PiClient {
     id: String,
@@ -413,7 +444,7 @@ impl PiClient {
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(config.model.clone()),
             modes: self.modes.clone(),
-            session_id,
+            session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),
         }))
     }
@@ -508,7 +539,8 @@ pub struct PiSession {
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     modes: Vec<AgentMode>,
-    session_id: Option<String>,
+    /// Native session id; a fork replaces it, hence the lock.
+    session_id: Mutex<Option<String>>,
     /// Captured at spawn from `get_state`, refreshed after each
     /// turn (the session file exists once Pi has messages).
     persistence: Mutex<Option<PersistenceHandle>>,
@@ -626,8 +658,8 @@ impl AgentSession for PiSession {
         &self.provider_id
     }
 
-    fn id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    fn id(&self) -> Option<String> {
+        self.session_id.lock().unwrap().clone()
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -787,7 +819,7 @@ impl AgentSession for PiSession {
                     metrics: None,
                 });
                 Ok(AgentRunResult {
-                    session_id: self.session_id.clone().unwrap_or_default(),
+                    session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
                     final_text,
                     usage: None,
                     timeline: Vec::new(),
@@ -841,7 +873,7 @@ impl AgentSession for PiSession {
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
             provider: self.provider_id.clone(),
-            session_id: self.session_id.clone(),
+            session_id: self.session_id.lock().unwrap().clone(),
             model: self.model.lock().unwrap().clone(),
             thinking_option_id: None,
             mode_id: Some("default".into()),
@@ -904,6 +936,77 @@ impl AgentSession for PiSession {
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         self.persistence.lock().unwrap().clone()
+    }
+
+    async fn rewind_conversation(
+        &self,
+        target: &RewindTarget,
+    ) -> Result<Option<PersistenceHandle>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider("pi", "session is closed"));
+        }
+        // Pi RPC (docs/rpc-commands.md in the Pi package):
+        // `get_fork_messages` -> data.messages [{entryId, text}]
+        // (user messages on the active branch); `fork {entryId}`
+        // creates a new session forked before that user message
+        // and answers data {text, cancelled}.
+        let data = self
+            .transport
+            .request(
+                json!({ "type": "get_fork_messages" }),
+                Some(DEFAULT_TIMEOUT),
+            )
+            .await?;
+        let messages: Vec<(String, String)> = data
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|m| {
+                        Some((
+                            m.get("entryId")?.as_str()?.to_string(),
+                            m.get("text")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entry_id = resolve_fork_entry(&messages, target)?;
+        let forked = self
+            .transport
+            .request(
+                json!({ "type": "fork", "entryId": entry_id }),
+                Some(DEFAULT_TIMEOUT),
+            )
+            .await?;
+        if forked.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
+            // A session_before_fork extension cancelled: provider
+            // history is unchanged, so the core must not retire.
+            return Err(AgentsError::RewindNotApplied);
+        }
+        // The fork is a new session (new id + file): refresh both
+        // so persistence/resume follow the rewound branch. A
+        // failed refresh does not un-apply the fork; the next
+        // turn's get_state refresh repairs the handle, so report
+        // success with the stale handle left in place.
+        match self
+            .transport
+            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .await
+        {
+            Ok(state) => match persistence_from_state(&self.provider_id, &state) {
+                Some(handle) => {
+                    *self.session_id.lock().unwrap() = Some(handle.session_id.clone());
+                    *self.persistence.lock().unwrap() = Some(handle.clone());
+                    Ok(Some(handle))
+                }
+                None => Ok(None),
+            },
+            Err(e) => {
+                eprintln!("warning: Pi fork applied but get_state refresh failed: {e}");
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1008,7 +1111,7 @@ done
             }
         }
         assert!(saw_text && saw_tool_call && saw_tool_result && saw_completed);
-        assert_eq!(session.id(), Some("sess-mock"));
+        assert_eq!(session.id().as_deref(), Some("sess-mock"));
         assert_eq!(
             session
                 .describe_persistence()
@@ -1064,7 +1167,7 @@ done
         let session = client.resume_session(&handle, &config).await.unwrap();
         let argv = std::fs::read_to_string(&argv_file).unwrap();
         assert!(argv.contains("--session\n/tmp/pi-session.jsonl"), "{argv}");
-        assert_eq!(session.id(), Some("sess-9"));
+        assert_eq!(session.id().as_deref(), Some("sess-9"));
         assert_eq!(
             session
                 .describe_persistence()
@@ -1074,6 +1177,156 @@ done
             Some("/tmp/pi-session.jsonl")
         );
         assert!(client.capabilities().supports_session_persistence);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock `pi` for rewind: `get_fork_messages` serves
+    /// `messages_json`, `fork` flips `get_state` to the forked
+    /// session, and every frame is logged for sequence assertions.
+    fn fork_mock(dir: &std::path::Path, messages_json: &str) -> (PathBuf, PathBuf) {
+        let log = dir.join("frames.log");
+        let script_body = r#"#!/bin/sh
+forked=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__LOG__'
+  id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+  case "$line" in
+    *'"type":"get_state"'*)
+      if [ "$forked" = 1 ]; then
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-fork\",\"sessionFile\":\"/tmp/pi-fork.jsonl\"}}"
+      else
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-orig\",\"sessionFile\":\"/tmp/pi-orig.jsonl\"}}"
+      fi
+      ;;
+    *'"type":"get_fork_messages"'*)
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"messages\":__MESSAGES__}}"
+      ;;
+    *'"type":"fork"'*)
+      forked=1
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"text\":\"x\",\"cancelled\":false}}"
+      ;;
+  esac
+done
+"#
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__MESSAGES__", &messages_json.replace('"', "\\\""));
+        let script = crate::write_mock_script(dir, "mock-pi.sh", &script_body);
+        (script, log)
+    }
+
+    #[tokio::test]
+    async fn pi_rewind_forks_and_refreshes_handle() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, log) = fork_mock(
+            &dir,
+            r#"[{"entryId":"e1","text":"first prompt"},{"entryId":"e2","text":"second prompt"}]"#,
+        );
+        let client = PiClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(session.id().as_deref(), Some("sess-orig"));
+        let handle = session
+            .rewind_conversation(&RewindTarget {
+                message_id: "user-2".into(),
+                text: "second prompt".into(),
+                ordinal: Some(1),
+            })
+            .await
+            .unwrap()
+            .expect("fork returns the new handle");
+        assert_eq!(handle.session_id, "sess-fork");
+        assert_eq!(handle.native_handle.as_deref(), Some("/tmp/pi-fork.jsonl"));
+        assert_eq!(session.id().as_deref(), Some("sess-fork"));
+        assert_eq!(
+            session.describe_persistence().unwrap().session_id,
+            "sess-fork"
+        );
+        // Sequence: spawn get_state, get_fork_messages, fork
+        // {entryId:e2}, get_state refresh.
+        let frames = std::fs::read_to_string(&log).unwrap();
+        let types: Vec<&str> = frames
+            .lines()
+            .map(|line| {
+                if line.contains(r#""type":"get_fork_messages""#) {
+                    "get_fork_messages"
+                } else if line.contains(r#""type":"fork""#) {
+                    assert!(line.contains(r#""entryId":"e2""#), "{line}");
+                    "fork"
+                } else if line.contains(r#""type":"get_state""#) {
+                    "get_state"
+                } else {
+                    "other"
+                }
+            })
+            .collect();
+        assert_eq!(
+            types,
+            vec!["get_state", "get_fork_messages", "fork", "get_state"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pi_rewind_refuses_ambiguous_duplicate_text() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-rewind-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, log) = fork_mock(
+            &dir,
+            r#"[{"entryId":"e1","text":"same"},{"entryId":"e2","text":"same"}]"#,
+        );
+        let client = PiClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        // No ordinal: duplicate exact text is refused, no fork sent.
+        let err = session
+            .rewind_conversation(&RewindTarget {
+                message_id: "user-x".into(),
+                text: "same".into(),
+                ordinal: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::RewindAmbiguous { matches: 2 }),
+            "{err}"
+        );
+        // Unknown text is a typed not-found, still no fork.
+        let err = session
+            .rewind_conversation(&RewindTarget {
+                message_id: "user-y".into(),
+                text: "never sent".into(),
+                ordinal: Some(0),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::RewindMessageNotFound { .. }),
+            "{err}"
+        );
+        let frames = std::fs::read_to_string(&log).unwrap();
+        assert!(!frames.contains(r#""type":"fork""#), "{frames}");
+        // The ordinal disambiguates the duplicate.
+        session
+            .rewind_conversation(&RewindTarget {
+                message_id: "user-2".into(),
+                text: "same".into(),
+                ordinal: Some(1),
+            })
+            .await
+            .unwrap();
+        let frames = std::fs::read_to_string(&log).unwrap();
+        assert!(frames.contains(r#""entryId":"e2""#), "{frames}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -911,6 +911,7 @@ impl AgentClient for OpenCodeClient {
             supports_dynamic_modes: true,
             supports_reasoning_stream: true,
             supports_mcp_servers: false,
+            supports_rewind_conversation: Some(false),
             ..Default::default()
         })
     }
@@ -1224,8 +1225,8 @@ impl AgentSession for OpenCodeSession {
         &self.provider_id
     }
 
-    fn id(&self) -> Option<&str> {
-        Some(&self.session_id)
+    fn id(&self) -> Option<String> {
+        Some(self.session_id.clone())
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -1233,6 +1234,7 @@ impl AgentSession for OpenCodeSession {
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_mcp_servers: false,
             supports_reasoning_stream: true,
+            supports_rewind_conversation: Some(false),
             ..Default::default()
         })
     }

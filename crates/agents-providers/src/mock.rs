@@ -10,7 +10,7 @@
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
     AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog,
+    ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -37,6 +37,8 @@ pub struct MockRecorder {
     pub modes_set: Mutex<Vec<(String, String)>>,
     /// `(session_id, model_id)` from `set_model`, in order.
     pub models_set: Mutex<Vec<(String, Option<String>)>>,
+    /// Targets passed to `rewind_conversation`, in order.
+    pub rewinds: Mutex<Vec<RewindTarget>>,
 }
 
 impl MockRecorder {
@@ -50,6 +52,10 @@ impl MockRecorder {
 
     pub fn closed_sessions(&self) -> Vec<String> {
         self.closed_sessions.lock().unwrap().clone()
+    }
+
+    pub fn rewinds(&self) -> Vec<RewindTarget> {
+        self.rewinds.lock().unwrap().clone()
     }
 }
 
@@ -249,6 +255,9 @@ impl MockSession {
             cwd: config.cwd.clone(),
             capabilities: AgentCapabilityFlags {
                 supports_dynamic_modes: true,
+                // The mock holds no provider history, so a rewind
+                // is trivially applied (recorded for assertions).
+                supports_rewind_conversation: Some(true),
                 ..Default::default()
             },
             state: MockState {
@@ -300,8 +309,8 @@ impl AgentSession for MockSession {
         &self.provider
     }
 
-    fn id(&self) -> Option<&str> {
-        self.id.as_deref()
+    fn id(&self) -> Option<String> {
+        self.id.clone()
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -510,6 +519,20 @@ impl AgentSession for MockSession {
 
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(true)
+    }
+
+    async fn rewind_conversation(
+        &self,
+        target: &RewindTarget,
+    ) -> Result<Option<PersistenceHandle>> {
+        if self.state.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                self.provider.clone(),
+                "session is closed",
+            ));
+        }
+        self.recorder.rewinds.lock().unwrap().push(target.clone());
+        Ok(self.describe_persistence())
     }
 }
 

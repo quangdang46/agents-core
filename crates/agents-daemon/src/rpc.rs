@@ -18,8 +18,9 @@
 //!
 //! Permission mapping: `agent.list/logs/subscribe` and
 //! `agent.timeline.set_subscription` need `workspace.read|hub.execute`;
-//! `agent.create/run/prompt/provider.switch/stop/archive` need
-//! `workspace.write|hub.execute`; `agent.delete` needs `workspace.write`;
+//! `agent.create/run/prompt/provider.switch/timeline.rewind/stop/archive`
+//! need `workspace.write|hub.execute`; `agent.delete` needs
+//! `workspace.write`;
 //! `agent.unsubscribe` needs none; `ping` and `server.info` need
 //! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
 //! `principal.list`, `principal.revoke` need `access.manage` (self-revoke
@@ -2241,6 +2242,114 @@ async fn dispatch_admitted(
                         &out,
                         request_id.as_deref(),
                         "agent_provider_switch_failed",
+                        &e.to_string(),
+                    ),
+                }
+            });
+        }
+        "agent.timeline.rewind.request" => {
+            // Conversation rewind (docs/timeline-sync.md): cut the
+            // provider conversation and the owned timeline before
+            // the named user message. Gate on
+            // `features.timelineRewind`; the response carries the
+            // retired row count, and subscribers learn of the
+            // retirement through `agent.timeline.retired`.
+            // Providers without a wired rewind answer
+            // `rewind_unsupported` and retire nothing; an unknown
+            // or non-user messageId is `message_not_found`.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.timeline.rewind requires 'agentId'",
+                );
+                return;
+            };
+            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.timeline.rewind requires 'messageId'",
+                );
+                return;
+            };
+            if ctx.core.snapshot(&agent_id).is_none() {
+                err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{agent_id}'"),
+                );
+                return;
+            }
+            // Spawned like agent.run: interrupting a running turn
+            // must not block this connection's other RPCs.
+            let core = ctx.core.clone();
+            let out = out.clone();
+            let request_id = request_id.map(str::to_string);
+            tokio::spawn(async move {
+                match core.rewind_agent(&agent_id, &message_id).await {
+                    Ok(retired) => send(
+                        &out,
+                        rpc_response(
+                            "agent.timeline.rewind",
+                            request_id.as_deref(),
+                            json!({ "agentId": agent_id, "retired": retired }),
+                        ),
+                    ),
+                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_not_found",
+                        &format!("no agent '{id}'"),
+                    ),
+                    Err(e @ agents_core::AgentsError::RewindUnsupported { .. }) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "rewind_unsupported",
+                        &e.to_string(),
+                    ),
+                    Err(e @ agents_core::AgentsError::RewindMessageNotFound { .. }) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "message_not_found",
+                        &e.to_string(),
+                    ),
+                    Err(e @ agents_core::AgentsError::RewindAmbiguous { .. }) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "rewind_ambiguous",
+                        &e.to_string(),
+                    ),
+                    Err(e @ agents_core::AgentsError::RewindNotApplied) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "rewind_not_applied",
+                        &e.to_string(),
+                    ),
+                    Err(agents_core::AgentsError::ProviderUnavailable(message)) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "provider_unavailable",
+                        &message,
+                    ),
+                    Err(e) => err(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_timeline_rewind_failed",
                         &e.to_string(),
                     ),
                 }

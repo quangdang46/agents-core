@@ -180,6 +180,11 @@ pub struct ServerFeatures {
     /// (`docs/agent-lifecycle.md`).
     #[serde(default)]
     pub provider_switch: bool,
+    /// `agent.timeline.rewind.request` conversation rewind
+    /// (`docs/timeline-sync.md`): provider-backed (Pi fork, mock),
+    /// other providers answer `rewind_unsupported`.
+    #[serde(default)]
+    pub timeline_rewind: bool,
 }
 
 impl Default for ServerFeatures {
@@ -209,6 +214,7 @@ impl Default for ServerFeatures {
             agent_permission_respond: true,
             timeline_freshness_check: true,
             provider_switch: true,
+            timeline_rewind: true,
         }
     }
 }
@@ -335,6 +341,7 @@ mod tests {
         assert_eq!(payload["features"]["dottedRpc"], true);
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);
         assert_eq!(payload["features"]["providerSwitch"], true);
+        assert_eq!(payload["features"]["timelineRewind"], true);
         // Unknown fields are ignored on read (compat rule).
         let hello: HelloMessage =
             serde_json::from_value(json!({"clientId": "c", "futureField": 1})).unwrap();

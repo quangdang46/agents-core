@@ -221,6 +221,9 @@ impl CliProviderClient {
             supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
             supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
             supports_reasoning_stream: spec.base_id == "claude",
+            // One-shot CLIs (Claude included) have no wired
+            // conversation rewind.
+            supports_rewind_conversation: Some(false),
             ..Default::default()
         };
         CliProviderClient {
@@ -569,14 +572,16 @@ impl AgentSession for CliSession {
         self.spec.id
     }
 
-    fn id(&self) -> Option<&str> {
+    fn id(&self) -> Option<String> {
         None // one-shot CLIs mint no stable session id in v1
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        // Static capabilities; the client owns the real flags.
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_rewind_conversation: Some(false),
+            ..Default::default()
+        })
     }
 
     async fn run(

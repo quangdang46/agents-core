@@ -2788,3 +2788,140 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn timeline_rewind_rpc_mock_retires_and_gates() {
+    let home = tempfile::tempdir().expect("temp home");
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core.clone(),
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("bound addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut client = Client::connect(&url).await;
+    let info = hello_local(&mut client, &home).await;
+    assert_eq!(info["features"]["timelineRewind"], true);
+
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "rw-create",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (request_id, prompt) in [("rw-run-1", "first turn"), ("rw-run-2", "second turn")] {
+        client
+            .send(json!({
+                "type": "agent.run.request",
+                "requestId": request_id,
+                "agentId": agent_id,
+                "prompt": prompt,
+            }))
+            .await;
+        client.next_of_type("agent.run.response").await;
+    }
+    let rows = core.fetch_timeline(&agent_id, 0, 200).await;
+    assert_eq!(rows.len(), 4);
+    let user_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| match &r.kind {
+            agents_core::TimelineKind::UserMessage { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_ids.len(), 2);
+
+    // Missing messageId and unknown messageId are typed errors.
+    client
+        .send(json!({
+            "type": "agent.timeline.rewind.request",
+            "requestId": "rw-missing",
+            "agentId": agent_id,
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    client
+        .send(json!({
+            "type": "agent.timeline.rewind.request",
+            "requestId": "rw-unknown",
+            "agentId": agent_id,
+            "messageId": "no-such-message",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "message_not_found", "{err}");
+    assert_eq!(core.fetch_timeline(&agent_id, 0, 200).await.len(), 4);
+
+    // A read-only principal cannot rewind.
+    let (viewer_token, _, _) =
+        pair_via_rpc(&mut client, &url, json!(["daemon.read", "workspace.read"])).await;
+    let mut viewer = Client::connect(&url).await;
+    hello_credential(&mut viewer, &viewer_token).await;
+    viewer
+        .send(json!({
+            "type": "agent.timeline.rewind.request",
+            "requestId": "rw-denied",
+            "agentId": agent_id,
+            "messageId": user_ids[1],
+        }))
+        .await;
+    let denied = viewer.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+    viewer.close().await;
+
+    // hub.execute can: rewind before the second user message
+    // retires its turn, the first turn remains.
+    let (hub_token, _, _) = pair_via_rpc(&mut client, &url, json!(["hub.execute"])).await;
+    let mut hub = Client::connect(&url).await;
+    hello_credential(&mut hub, &hub_token).await;
+    hub.send(json!({
+        "type": "agent.timeline.rewind.request",
+        "requestId": "rw-1",
+        "agentId": agent_id,
+        "messageId": user_ids[1],
+    }))
+    .await;
+    let rewound = hub.next_of_type("agent.timeline.rewind.response").await;
+    assert_eq!(rewound["requestId"], "rw-1");
+    assert_eq!(rewound["payload"]["requestId"], "rw-1");
+    assert_eq!(rewound["payload"]["agentId"], agent_id);
+    assert_eq!(rewound["payload"]["retired"], 2);
+    hub.close().await;
+
+    client
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "rw-logs",
+            "agentId": agent_id,
+        }))
+        .await;
+    let logs = client.next_of_type("agent.logs.response").await;
+    let items = logs["payload"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["type"], "user_message");
+    assert_eq!(items[0]["text"], "first turn");
+
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}

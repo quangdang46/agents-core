@@ -216,6 +216,12 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             true,
         ),
         (
+            "rewind_agent",
+            "Rewind an agent's conversation to before a user message",
+            "orchestration",
+            true,
+        ),
+        (
             "create_workspace",
             "Create a workspace",
             "orchestration",

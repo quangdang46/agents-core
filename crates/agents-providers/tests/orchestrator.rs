@@ -328,12 +328,29 @@ async fn run_writes_timeline_to_sqlite_not_jsonl() {
     assert_eq!(core.fetch_timeline(&agent.id, 2, 200).await.len(), 1);
     assert!(core.fetch_timeline(&agent.id, 3, 200).await.is_empty());
 
-    // Rewind retires durably in SQLite, not just in memory.
-    assert_eq!(core.rewind_agent(&agent.id, "mock-msg-1").await.unwrap(), 1);
-    assert_eq!(core.fetch_timeline(&agent.id, 0, 200).await.len(), 1);
+    // Rewind to before the second user message retires durably
+    // in SQLite, not just in memory: the second turn's rows go,
+    // the first turn stays.
+    core.run_agent(&agent.id, "second turn").await.unwrap();
+    let fetched = core.fetch_timeline(&agent.id, 0, 200).await;
+    let user_ids: Vec<String> = fetched
+        .iter()
+        .filter_map(|r| match &r.kind {
+            agents_core::TimelineKind::UserMessage { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_ids.len(), 2);
+    assert_ne!(user_ids[0], user_ids[1], "user row ids are unique");
+    assert_eq!(core.rewind_agent(&agent.id, &user_ids[1]).await.unwrap(), 2);
+    let remaining = core.fetch_timeline(&agent.id, 0, 200).await;
+    assert_eq!(remaining.len(), 2);
+    assert!(matches!(
+        &remaining[0].kind,
+        agents_core::TimelineKind::UserMessage { text, .. } if text == "Say hello"
+    ));
     let rows = store.read_rows(&agent.id).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["item"]["type"], "user_message");
+    assert_eq!(rows.len(), 2);
     assert_eq!(store.head(&agent.id).unwrap().unwrap().retirement_count, 1);
 }
 
@@ -948,5 +965,177 @@ async fn provider_switch_promote_preflights_then_interrupts_and_dispatches() {
     assert_eq!(b.prompts().len(), 1);
     assert!(b.prompts()[0].contains("promoted switch"));
     assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-b");
+    assert!(core.queued_messages(&agent.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn rewind_mock_records_target_and_unknown_message_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
+    let mock = MockClient::new();
+    let recorder = mock.recorder();
+    core.register_provider(Arc::new(mock)).await;
+    core.start().await.unwrap();
+    let agent = core
+        .agents()
+        .create(AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp/work".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    core.run_agent(&agent.id, "first").await.unwrap();
+    core.run_agent(&agent.id, "second").await.unwrap();
+    let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+    assert_eq!(rows.len(), 4);
+    let user_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| match &r.kind {
+            agents_core::TimelineKind::UserMessage { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let assistant_id = rows
+        .iter()
+        .find_map(|r| match &r.kind {
+            agents_core::TimelineKind::AssistantMessage { message_id, .. } => {
+                Some(message_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    // Unknown and non-user ids are typed errors, never Ok(0),
+    // and retire nothing.
+    for bad in ["no-such-message", assistant_id.as_str()] {
+        let err = core.rewind_agent(&agent.id, bad).await.unwrap_err();
+        assert!(
+            matches!(err, agents_core::AgentsError::RewindMessageNotFound { .. }),
+            "{err}"
+        );
+    }
+    assert_eq!(core.fetch_timeline(&agent.id, 0, 200).await.len(), 4);
+    assert!(recorder.rewinds().is_empty());
+
+    // Rewind to before "second": provider sees text+ordinal,
+    // the second turn's rows retire, the first turn stays.
+    let mut events = core.subscribe();
+    assert_eq!(core.rewind_agent(&agent.id, &user_ids[1]).await.unwrap(), 2);
+    let rewinds = recorder.rewinds();
+    assert_eq!(rewinds.len(), 1);
+    assert_eq!(rewinds[0].message_id, user_ids[1]);
+    assert_eq!(rewinds[0].text, "second");
+    assert_eq!(rewinds[0].ordinal, Some(1));
+    let remaining = core.fetch_timeline(&agent.id, 0, 200).await;
+    assert_eq!(remaining.len(), 2);
+    let mut saw_retirement = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, CoreEvent::TimelineRetirement { .. }) {
+            saw_retirement = true;
+        }
+    }
+    assert!(saw_retirement, "retirement published");
+}
+
+#[tokio::test]
+async fn rewind_capability_gate_refuses_codex() {
+    // Codex advertises supportsRewindConversation: false until
+    // thread/fork is wired and proven; the gate fires before the
+    // unknown-message check and before any session spawn.
+    let dir = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
+    core.register_provider(Arc::new(agents_providers::CodexClient::new()))
+        .await;
+    core.start().await.unwrap();
+    let agent = core
+        .agents()
+        .create(AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp/work".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let err = core
+        .rewind_agent(&agent.id, "any-message")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            agents_core::AgentsError::RewindUnsupported { ref provider } if provider == "codex"
+        ),
+        "{err}"
+    );
+    // Unknown agent is its own typed error.
+    let err = core.rewind_agent("no-agent", "any").await.unwrap_err();
+    assert!(
+        matches!(err, agents_core::AgentsError::AgentNotFound(_)),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn rewind_interrupts_running_turn_and_queue_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
+    let mock = MockClient::new().with_run_delay(std::time::Duration::from_millis(600));
+    let recorder = mock.recorder();
+    core.register_provider(Arc::new(mock)).await;
+    core.start().await.unwrap();
+    let agent = core
+        .agents()
+        .create(AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp/work".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    core.run_agent(&agent.id, "first").await.unwrap();
+    let first_user = core
+        .fetch_timeline(&agent.id, 0, 200)
+        .await
+        .iter()
+        .find_map(|r| match &r.kind {
+            agents_core::TimelineKind::UserMessage { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // Second turn runs; a queued follow-up waits behind it.
+    let run_core = core.clone();
+    let run_id = agent.id.clone();
+    let run = tokio::spawn(async move { run_core.run_agent(&run_id, "second").await });
+    for _ in 0..200 {
+        if recorder.prompts().iter().any(|p| p == "second") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    core.send_message(
+        &agent.id,
+        "queued follow-up",
+        MessageSenderKind::Human,
+        Some(ActiveTurnBehavior::Queue),
+    )
+    .await
+    .unwrap();
+
+    // Rewind interrupts the running turn, cuts before "first",
+    // and does not leave the queue held: the follow-up dispatches
+    // on the next drain instead of waiting for a reopen prompt.
+    let retired = core.rewind_agent(&agent.id, &first_user).await.unwrap();
+    assert!(retired >= 2, "retired {retired}");
+    let _ = run.await.unwrap();
+    assert_eq!(core.fetch_timeline(&agent.id, 0, 200).await.len(), 0);
+    assert_eq!(core.queued_messages(&agent.id).await.len(), 1);
+    core.run_agent(&agent.id, "third").await.unwrap();
+    assert!(
+        recorder.prompts().iter().any(|p| p == "queued follow-up"),
+        "queue was not held: {:?}",
+        recorder.prompts()
+    );
     assert!(core.queued_messages(&agent.id).await.is_empty());
 }

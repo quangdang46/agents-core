@@ -203,6 +203,14 @@ reason is in the daemon log. A failure after the swap surfaces and does not resu
 provider. Turn dispatch, switch execution, and archive/close/delete for one agent are serialized by
 a per-agent operation lock.
 
+**Rewind wire:** gate on `server_info.features.timelineRewind`. The request is
+`agent.timeline.rewind.request` with top-level `agentId` and `messageId`
+naming a user timeline row, and needs `workspace.write|hub.execute`. The
+response is `agent.timeline.rewind.response` with
+`payload: {agentId, retired, requestId}`; subscribers refetch on
+`agent.timeline.retired`. Semantics, provider support, and error codes are in
+[timeline-sync.md](timeline-sync.md#rewind-retires-rows).
+
 The queue is saved in `$PASEO_HOME/paseo.db` ([data model](data-model.md#agent-message-queues)),
 and a message is saved before its receipt is sent. Inline images are first saved as uploads, so the
 queue holds references. An empty message is refused, and a recipient holds at most 100

@@ -339,6 +339,9 @@ impl AgentClient for CodexClient {
             supports_session_persistence: true,
             supports_dynamic_modes: true,
             supports_reasoning_stream: true,
+            // AppServer `thread/fork` exists but is not wired or
+            // proven here; do not advertise rewind until it is.
+            supports_rewind_conversation: Some(false),
             ..Default::default()
         })
     }
@@ -428,14 +431,16 @@ impl AgentSession for CodexSession {
         &self.provider_id
     }
 
-    fn id(&self) -> Option<&str> {
-        // Borrowed id would need the lock held; persistence carries it.
-        None
+    fn id(&self) -> Option<String> {
+        Some(self.thread_id.lock().unwrap().clone())
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_rewind_conversation: Some(false),
+            ..Default::default()
+        })
     }
 
     async fn run(
