@@ -6,9 +6,10 @@
 > enforced on the MCP catalog surface: launch
 > `agents-mcp --provider <id>` and the resolved policy
 > (`daemon.tools` ∩ that provider's `paseoTools`) filters both
-> `tools/list` and `tools/call`. Daemon-launched sessions do not
-> yet receive an injected MCP server, so per-session resolution
-> inside the daemon is still pending. Check
+> `tools/list` and `tools/call`. Daemon-launched sessions receive
+> an injected paseo MCP server (`--provider <id>
+> --caller-agent <id>`) unless policy or
+> `options.supportsMcpServers: false` opts out. Check
 > `agents provider ls` for what the current build offers.
 
 Custom agent providers are configured through `config.json` in the core home (`$AGENTS_CORE_HOME/config.json`, typically `~/.agents-core/config.json`). You can extend built-in providers with different API backends, add ACP-compatible agents, set custom binaries, disable providers, and create multiple profiles for the same underlying provider.

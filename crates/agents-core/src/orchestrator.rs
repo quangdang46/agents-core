@@ -859,7 +859,7 @@ impl AgentsCore {
         }
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
-        self.notify_parent_finished(id, success).await;
+        self.notify_parent_finished(id, success);
 
         Ok(AgentRunResult {
             session_id: session.id().unwrap_or("").to_string(),
@@ -981,34 +981,51 @@ impl AgentsCore {
         });
     }
 
-    async fn notify_parent_finished(&self, child_id: &str, success: bool) {
-        let parent_id = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .get(child_id)
-                .and_then(|r| r.parent_agent_id().map(str::to_string))
-        };
-        let Some(parent_id) = parent_id else {
-            return;
-        };
-        // A finish notice is a queued agent message to the parent; the
-        // parent's queue delivers it on its next turn. (TS: finish
-        // subscriptions; here the queue is the delivery mechanism.)
-        let text = if success {
-            format!("Subagent {child_id} finished its work.")
-        } else {
-            format!("Subagent {child_id} failed its work.")
-        };
-        let mut queues = self.inner.queues.lock().await;
-        let queue = queues.entry(parent_id).or_insert_with(MessageQueue::new);
-        let _ = queue.admit(QueuedMessage {
-            message_id: format!("finish-{child_id}-{}", Utc::now().timestamp_millis()),
-            text,
-            sender: MessageSenderKind::Agent,
-            behavior: ActiveTurnBehavior::Queue,
-            seq: 0,
-            provider_switch: None,
-            dispatching: false,
+    /// Finish notice to the parent, dispatched in a spawned
+    /// task: an idle parent gets a turn at once, a running
+    /// parent gets the notice queued behind its live turn.
+    /// Sync + spawn keeps the child's completion from blocking
+    /// on the parent (and breaks the run/notify future cycle).
+    fn notify_parent_finished(&self, child_id: &str, success: bool) {
+        let core = self.clone();
+        let child_id = child_id.to_string();
+        tokio::spawn(async move {
+            let parent_id = {
+                let registry = core.inner.registry.read().await;
+                registry
+                    .get(&child_id)
+                    .and_then(|r| r.parent_agent_id().map(str::to_string))
+            };
+            let Some(parent_id) = parent_id else {
+                return;
+            };
+            let text = if success {
+                format!("Subagent {child_id} finished its work.")
+            } else {
+                format!("Subagent {child_id} failed its work.")
+            };
+            let parent_running = {
+                let registry = core.inner.registry.read().await;
+                registry
+                    .get(&parent_id)
+                    .map(|r| r.last_status == AgentStatus::Running)
+                    .unwrap_or(true)
+            };
+            if parent_running {
+                let mut queues = core.inner.queues.lock().await;
+                let queue = queues.entry(parent_id).or_insert_with(MessageQueue::new);
+                let _ = queue.admit(QueuedMessage {
+                    message_id: format!("finish-{child_id}-{}", Utc::now().timestamp_millis()),
+                    text,
+                    sender: MessageSenderKind::Agent,
+                    behavior: ActiveTurnBehavior::Queue,
+                    seq: 0,
+                    provider_switch: None,
+                    dispatching: false,
+                });
+            } else {
+                let _ = core.run_agent(&parent_id, &text).await;
+            }
         });
     }
 

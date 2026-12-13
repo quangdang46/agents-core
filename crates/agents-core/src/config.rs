@@ -181,9 +181,11 @@ pub struct ProviderOverride {
     /// Display label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Command used to launch the provider binary.
+    /// Command used to launch the provider binary. Docs write
+    /// it as an argv array (`["my-agent", "acp"]`); a bare
+    /// string is also accepted. Normalized to binary + args.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    pub command: Option<ProviderCommand>,
     /// Extra args for the provider command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -204,6 +206,30 @@ pub struct ProviderOverride {
     /// Unknown fields preserved through load/save.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `command` as written in config: string or argv array.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProviderCommand {
+    Single(String),
+    Argv(Vec<String>),
+}
+
+impl ProviderCommand {
+    pub fn binary(&self) -> Option<&str> {
+        match self {
+            ProviderCommand::Single(s) => Some(s.as_str()),
+            ProviderCommand::Argv(argv) => argv.first().map(String::as_str),
+        }
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        match self {
+            ProviderCommand::Single(_) => Vec::new(),
+            ProviderCommand::Argv(argv) => argv.iter().skip(1).cloned().collect(),
+        }
+    }
 }
 
 impl ProviderOverride {
@@ -499,5 +525,27 @@ mod tests {
             cfg2.plugins["echo"].permissions.as_deref(),
             Some(&["workspace.read".to_string()][..])
         );
+    }
+
+    #[test]
+    fn provider_command_accepts_string_and_argv_array() {
+        let argv: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "extends": "acp",
+            "label": "My Agent",
+            "command": ["my-agent", "acp"],
+            "options": { "supportsMcpServers": false }
+        }))
+        .unwrap();
+        let command = argv.command.as_ref().unwrap();
+        assert_eq!(command.binary(), Some("my-agent"));
+        assert_eq!(command.args(), vec!["acp".to_string()]);
+        assert!(!argv.supports_mcp_servers());
+        let single: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "extends": "pi",
+            "command": "/opt/pi"
+        }))
+        .unwrap();
+        assert_eq!(single.command.as_ref().unwrap().binary(), Some("/opt/pi"));
+        assert!(single.supports_mcp_servers());
     }
 }

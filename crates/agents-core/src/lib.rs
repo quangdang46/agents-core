@@ -70,7 +70,7 @@ pub use agent::{
 };
 pub use config::{
     CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig,
-    PluginSourceConfig, ProviderOverride, SkillsSettings, ToolPolicyConfig,
+    PluginSourceConfig, ProviderCommand, ProviderOverride, SkillsSettings, ToolPolicyConfig,
 };
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};

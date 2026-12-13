@@ -255,6 +255,17 @@ impl CoreToolExecutor {
                 // before the prompt is sent; a definitely-unsent
                 // prompt withdraws it, an ambiguous outcome retains
                 // it (docs/connected-hosts.md).
+                // Identity is not model-asserted: an explicit
+                // notifyAgentId must match the injected caller.
+                if let (Some(requested), Some(caller)) =
+                    (arg(args, "notifyAgentId"), self.caller_agent_id.as_deref())
+                {
+                    if requested != caller {
+                        return Err(ToolCallError(
+                            "notifyAgentId must match the caller agent".to_string(),
+                        ));
+                    }
+                }
                 let notify_agent_id =
                     arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref());
                 if notify_agent_id.is_some()
@@ -412,10 +423,12 @@ impl ToolExecutor for CoreToolExecutor {
                 // Agent-scoped creation stamps the caller as
                 // parent and inherits its workspace when the
                 // caller did not pick one (docs/agent-lifecycle.md).
-                let caller_workspace = self
+                let caller_record = self
                     .caller_agent_id
                     .as_deref()
-                    .and_then(|id| self.core.snapshot(id).and_then(|s| s.record.workspace_id));
+                    .and_then(|id| self.core.snapshot(id))
+                    .map(|s| s.record);
+                let caller_workspace = caller_record.as_ref().and_then(|r| r.workspace_id.clone());
                 let config = AgentSessionConfig {
                     provider: required_arg(&args, "provider")?.to_string(),
                     cwd: required_arg(&args, "cwd")?.to_string(),
@@ -426,6 +439,10 @@ impl ToolExecutor for CoreToolExecutor {
                     workspace_id: arg(&args, "workspaceId")
                         .map(str::to_string)
                         .or(caller_workspace),
+                    background: args
+                        .get("background")
+                        .and_then(|v| v.as_bool())
+                        .or_else(|| caller_record.as_ref().and_then(|r| r.background)),
                     ..Default::default()
                 };
                 let record = self
@@ -824,6 +841,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "model": { "type": "string" },
                 "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
                 "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
+                "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
             }),
