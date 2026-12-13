@@ -6,6 +6,7 @@ use crate::cli::{builtin_specs, CliProviderClient};
 use crate::codex::CodexClient;
 use crate::mock::MockClient;
 use crate::opencode::OpenCodeClient;
+use crate::pi::PiClient;
 use agents_core::provider::AgentModelDefinition;
 use agents_core::{ProviderOverride, ProviderRegistry};
 use std::collections::HashMap;
@@ -57,6 +58,10 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             // Serve is the registered OpenCode driver (per-spawn
             // password, HTTP prompt body; proven real loop 3).
             registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
+        } else if spec.base_id == "pi" {
+            // Pi RPC is the registered Pi driver (turn/steer/
+            // abort/resume/fork proven real, dogfood loop 4).
+            registry.register(Arc::new(PiClient::from_spec(spec)));
         } else {
             registry.register(Arc::new(CliProviderClient::new(spec)));
         }
@@ -121,6 +126,8 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             registry.register(Arc::new(CodexClient::from_spec(spec)));
         } else if spec.base_id == "opencode" {
             registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
+        } else if spec.base_id == "pi" {
+            registry.register(Arc::new(PiClient::from_spec(spec)));
         } else {
             registry.register(Arc::new(CliProviderClient::new(spec)));
         }
