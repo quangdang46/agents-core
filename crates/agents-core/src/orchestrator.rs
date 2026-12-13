@@ -2254,6 +2254,20 @@ impl AgentsCore {
                 };
                 let _ = self.set_attention(agent_id, attention).await;
             }
+            AgentStreamEvent::ProviderSubagent { event, .. } => {
+                self.inner.bus.publish(CoreEvent::ProviderSubagent {
+                    agent_id: agent_id.to_string(),
+                    event: event.clone(),
+                });
+                return;
+            }
+            AgentStreamEvent::BackgroundWork { items, .. } => {
+                self.inner.bus.publish(CoreEvent::BackgroundWork {
+                    agent_id: agent_id.to_string(),
+                    items: items.clone(),
+                });
+                return;
+            }
             _ => {}
         }
         self.inner.bus.publish(CoreEvent::AgentStream {

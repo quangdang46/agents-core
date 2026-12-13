@@ -63,6 +63,13 @@ pub enum ClaudeStreamEvent {
     PartialAssistantText {
         text: String,
     },
+    /// Claude task protocol frame (`system` subtype
+    /// `task_started|task_updated|task_notification|task_progress`),
+    /// raw object for the mapper's declaration table.
+    TaskFrame {
+        subtype: String,
+        frame: Value,
+    },
     TurnResult {
         session_id: Option<String>,
         text: Option<String>,
@@ -83,14 +90,42 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
         return Vec::new();
     };
     match kind {
-        "system" => vec![ClaudeStreamEvent::System {
-            session_id: value
-                .get("session_id")
+        "system" => {
+            let subtype = value.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(
+                subtype,
+                "task_started" | "task_updated" | "task_notification" | "task_progress"
+            ) {
+                vec![ClaudeStreamEvent::TaskFrame {
+                    subtype: subtype.to_string(),
+                    frame: value.clone(),
+                }]
+            } else {
+                vec![ClaudeStreamEvent::System {
+                    session_id: value
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                }]
+            }
+        }
+        "assistant" | "user" => {
+            let mut events = parse_message_blocks(&value, kind == "user");
+            if let Some(parent) = value
+                .get("parent_tool_use_id")
                 .and_then(|v| v.as_str())
-                .map(str::to_string),
-        }],
-        "assistant" => parse_message_blocks(&value, false),
-        "user" => parse_message_blocks(&value, true),
+                .filter(|p| !p.is_empty())
+            {
+                events.insert(
+                    0,
+                    ClaudeStreamEvent::TaskFrame {
+                        subtype: "sidechain".to_string(),
+                        frame: serde_json::json!({ "parent_tool_use_id": parent }),
+                    },
+                );
+            }
+            events
+        }
         "result" => vec![ClaudeStreamEvent::TurnResult {
             session_id: value
                 .get("session_id")
@@ -259,6 +294,39 @@ pub fn print_args(
 
 /// Feeds stream-json lines into core stream events, accumulating the final
 /// text and capturing the provider session id for resume.
+/// Session-scoped Claude task declaration table
+/// (docs/agent-lifecycle.md "Claude provider subagents"): task
+/// ids outlive turns, undeclared tasks get no descriptor, and
+/// background shells are background work, not track rows.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeTaskState {
+    /// task_id -> descriptor fields.
+    tasks: std::collections::HashMap<String, TaskInfo>,
+    /// tool_use_id -> task_id (routing aliases, incl. resumes).
+    aliases: std::collections::HashMap<String, String>,
+    /// tool_use_id of a launching sidechain tool -> owner task_id.
+    owners: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct TaskInfo {
+    title: String,
+    description: String,
+    status: String,
+    tool_call_id: Option<String>,
+    parent_subagent_id: Option<String>,
+    backgrounded: bool,
+    track: bool,
+}
+
+impl ClaudeTaskState {
+    /// Any declared task still running (background wakeup /
+    /// idle-collection veto).
+    pub fn has_running(&self) -> bool {
+        self.tasks.values().any(|t| t.status == "running")
+    }
+}
+
 pub struct ClaudeLineMapper {
     session_id: Option<String>,
     final_text: String,
@@ -266,6 +334,7 @@ pub struct ClaudeLineMapper {
     is_error: bool,
     error_text: Option<String>,
     saw_result: bool,
+    tasks: ClaudeTaskState,
 }
 
 impl ClaudeLineMapper {
@@ -277,7 +346,23 @@ impl ClaudeLineMapper {
             is_error: false,
             error_text: None,
             saw_result: false,
+            tasks: ClaudeTaskState::default(),
         }
+    }
+
+    /// Seed the session-scoped task table (interactive session
+    /// carries it across turns).
+    pub fn with_task_state(mut self, tasks: ClaudeTaskState) -> Self {
+        self.tasks = tasks;
+        self
+    }
+
+    pub fn task_state(&self) -> ClaudeTaskState {
+        self.tasks.clone()
+    }
+
+    pub fn has_running_tasks(&self) -> bool {
+        self.tasks.has_running()
     }
 
     pub fn saw_result(&self) -> bool {
@@ -318,8 +403,42 @@ impl ClaudeLineMapper {
     /// Map one stdout line to core events.
     pub fn feed(&mut self, line: &str, provider: &str, turn_id: &str) -> Vec<AgentStreamEvent> {
         let mut out = Vec::new();
+        // Sidechain owner for this line's blocks, when the frame
+        // carries parent_tool_use_id naming a declared task.
+        let mut sidechain_task: Option<Option<String>> = None;
         for event in parse_stream_json_line(line) {
+            if let ClaudeStreamEvent::TaskFrame { subtype, frame } = &event {
+                if subtype == "sidechain" {
+                    let parent = frame["parent_tool_use_id"].as_str().unwrap_or("");
+                    sidechain_task = Some(self.tasks.aliases.get(parent).cloned());
+                    continue;
+                }
+            }
+            // Sidechain blocks belong to the child timeline, never
+            // the parent's final text; undeclared sidechains drop.
+            if let Some(owner) = &sidechain_task {
+                if let Some(task_id) = owner {
+                    if let Some(item) = sidechain_item(&event, turn_id) {
+                        out.push(AgentStreamEvent::ProviderSubagent {
+                            provider: provider.to_string(),
+                            event: serde_json::json!({
+                                "kind": "timeline",
+                                "subagentId": task_id,
+                                "item": item,
+                            }),
+                        });
+                    }
+                    // A sidechain tool launch owns nested tasks.
+                    if let ClaudeStreamEvent::ToolUse { id, .. } = &event {
+                        self.tasks.owners.insert(id.clone(), task_id.clone());
+                    }
+                }
+                continue;
+            }
             match event {
+                ClaudeStreamEvent::TaskFrame { subtype, frame } => {
+                    out.extend(self.feed_task_frame(&subtype, &frame, provider));
+                }
                 ClaudeStreamEvent::System { session_id } => {
                     if session_id.is_some() {
                         self.session_id = session_id;
@@ -403,6 +522,216 @@ impl ClaudeLineMapper {
             }
         }
         out
+    }
+
+    fn descriptor_event(&self, provider: &str, task_id: &str) -> Option<AgentStreamEvent> {
+        let info = self.tasks.tasks.get(task_id)?;
+        if !info.track {
+            return None;
+        }
+        Some(AgentStreamEvent::ProviderSubagent {
+            provider: provider.to_string(),
+            event: serde_json::json!({
+                "kind": "descriptor",
+                "descriptor": {
+                    "id": task_id,
+                    "parentSubagentId": info.parent_subagent_id,
+                    "provider": provider,
+                    "title": info.title,
+                    "description": info.description,
+                    "status": info.status,
+                    "toolCallId": info.tool_call_id,
+                },
+            }),
+        })
+    }
+
+    fn background_event(&self, provider: &str) -> AgentStreamEvent {
+        let items: Vec<serde_json::Value> = self
+            .tasks
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.status == "running" && (t.backgrounded || !t.track))
+            .map(|(id, t)| {
+                serde_json::json!({
+                    "id": format!("provider:{id}"),
+                    "kind": if t.track { "subagent" } else { "shell" },
+                    "description": t.description,
+                    "canStop": false,
+                })
+            })
+            .collect();
+        AgentStreamEvent::BackgroundWork {
+            provider: provider.to_string(),
+            items: Some(items),
+        }
+    }
+
+    fn feed_task_frame(
+        &mut self,
+        subtype: &str,
+        frame: &Value,
+        provider: &str,
+    ) -> Vec<AgentStreamEvent> {
+        let mut out = Vec::new();
+        let task_id = frame
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if task_id.is_empty() {
+            return out;
+        }
+        match subtype {
+            "task_started" => {
+                let task_type = frame
+                    .get("task_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local_agent");
+                let skip = frame
+                    .get("skip_transcript")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if skip {
+                    return out;
+                }
+                let tool_use_id = frame
+                    .get("tool_use_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                // Resumed task re-announced: alias the new tool id
+                // to the existing descriptor, keep the first.
+                if self.tasks.tasks.contains_key(&task_id) {
+                    if let Some(tool) = &tool_use_id {
+                        self.tasks.aliases.insert(tool.clone(), task_id.clone());
+                    }
+                    if let Some(info) = self.tasks.tasks.get_mut(&task_id) {
+                        info.status = "running".to_string();
+                        info.backgrounded = true;
+                    }
+                } else {
+                    let description = frame
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let track = matches!(task_type, "local_agent" | "local_workflow");
+                    let title = if task_type == "local_workflow" {
+                        "Workflow".to_string()
+                    } else if description.is_empty() {
+                        "Subagent".to_string()
+                    } else {
+                        description.clone()
+                    };
+                    let parent_subagent_id = tool_use_id
+                        .as_ref()
+                        .and_then(|tool| self.tasks.owners.get(tool).cloned());
+                    if let Some(tool) = &tool_use_id {
+                        self.tasks.aliases.insert(tool.clone(), task_id.clone());
+                    }
+                    self.tasks.tasks.insert(
+                        task_id.clone(),
+                        TaskInfo {
+                            title,
+                            description,
+                            status: "running".to_string(),
+                            tool_call_id: tool_use_id,
+                            parent_subagent_id,
+                            backgrounded: frame
+                                .get("is_backgrounded")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            track,
+                        },
+                    );
+                }
+                if let Some(event) = self.descriptor_event(provider, &task_id) {
+                    out.push(event);
+                }
+                out.push(self.background_event(provider));
+            }
+            "task_updated" | "task_progress" => {
+                // Undeclared tasks get no descriptor by any route.
+                if !self.tasks.tasks.contains_key(&task_id) {
+                    return out;
+                }
+                let patch = frame.get("patch").unwrap_or(frame);
+                if let Some(info) = self.tasks.tasks.get_mut(&task_id) {
+                    if let Some(status) = patch.get("status").and_then(|v| v.as_str()) {
+                        info.status = normalize_task_status(status);
+                    }
+                    if let Some(bg) = patch.get("is_backgrounded").and_then(|v| v.as_bool()) {
+                        info.backgrounded = bg;
+                    }
+                    if let Some(desc) = frame.get("description").and_then(|v| v.as_str()) {
+                        if !desc.is_empty() {
+                            info.description = desc.to_string();
+                        }
+                    }
+                }
+                if let Some(event) = self.descriptor_event(provider, &task_id) {
+                    out.push(event);
+                }
+                out.push(self.background_event(provider));
+            }
+            "task_notification" => {
+                if !self.tasks.tasks.contains_key(&task_id) {
+                    return out;
+                }
+                let status = frame
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed");
+                if let Some(info) = self.tasks.tasks.get_mut(&task_id) {
+                    info.status = normalize_task_status(status);
+                    if let Some(summary) = frame.get("summary").and_then(|v| v.as_str()) {
+                        if !summary.is_empty() && info.title == "Workflow" {
+                            info.description = summary.to_string();
+                        }
+                    }
+                }
+                if let Some(event) = self.descriptor_event(provider, &task_id) {
+                    out.push(event);
+                }
+                out.push(self.background_event(provider));
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn normalize_task_status(status: &str) -> String {
+    match status {
+        "completed" | "complete" | "succeeded" | "success" => "completed",
+        "failed" | "error" => "failed",
+        "cancelled" | "canceled" | "stopped" | "killed" => "canceled",
+        _ => "running",
+    }
+    .to_string()
+}
+
+/// One sidechain block as a child-timeline item value.
+fn sidechain_item(event: &ClaudeStreamEvent, turn_id: &str) -> Option<serde_json::Value> {
+    match event {
+        ClaudeStreamEvent::AssistantText { text } => Some(serde_json::json!({
+            "kind": "assistant_message",
+            "messageId": format!("{turn_id}-child-msg"),
+            "text": text,
+        })),
+        ClaudeStreamEvent::ToolUse { id, name, input } => Some(serde_json::json!({
+            "kind": "tool_call", "callId": id, "name": name, "input": input,
+            "status": "running",
+        })),
+        ClaudeStreamEvent::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => Some(serde_json::json!({
+            "kind": "tool_result", "callId": tool_use_id, "output": content,
+            "status": if *is_error { "error" } else { "completed" },
+        })),
+        _ => None,
     }
 }
 
@@ -528,6 +857,7 @@ impl ClaudeClient {
                     .unwrap_or_else(|| "default".to_string()),
             ),
             session_id: Mutex::new(resume),
+            task_state: Mutex::new(ClaudeTaskState::default()),
         }))
     }
 }
@@ -599,6 +929,7 @@ pub struct ClaudeSession {
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
     session_id: Mutex<Option<String>>,
+    task_state: Mutex<ClaudeTaskState>,
 }
 
 impl ClaudeSession {
@@ -708,6 +1039,12 @@ impl AgentSession for ClaudeSession {
     fn capabilities(&self) -> &AgentCapabilityFlags {
         claude_caps()
     }
+    fn has_pending_wakeup(&self) -> bool {
+        self.task_state.lock().unwrap().has_running()
+    }
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(!self.has_pending_wakeup())
+    }
 
     async fn run(
         &self,
@@ -737,7 +1074,8 @@ impl AgentSession for ClaudeSession {
         self.running.store(true, Ordering::SeqCst);
         let outcome = async {
             self.send_line(Self::user_message(prompt)).await?;
-            let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone());
+            let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone())
+                .with_task_state(self.task_state.lock().unwrap().clone());
             let mut segments: Vec<String> = Vec::new();
             let mut interrupt_sent = false;
             let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -827,6 +1165,7 @@ impl AgentSession for ClaudeSession {
                 return Err(e);
             }
         };
+        *self.task_state.lock().unwrap() = mapper.task_state();
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
         }
@@ -1138,6 +1477,68 @@ mod tests {
         );
         assert!(events.is_empty());
         assert_eq!(mapper.final_text(), "Hi there");
+    }
+
+    #[test]
+    fn task_protocol_descriptors_background_and_sidechain() {
+        let mut mapper = ClaudeLineMapper::new(None);
+        // Declared local_agent -> descriptor + background (bg).
+        let events = mapper.feed(
+            r#"{"type":"system","subtype":"task_started","task_id":"task1","tool_use_id":"tu1","task_type":"local_agent","description":"explore repo","is_backgrounded":true}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::ProviderSubagent { event, .. }
+                if event["descriptor"]["id"] == "task1"
+                    && event["descriptor"]["status"] == "running"
+        ));
+        assert!(mapper.has_running_tasks());
+        // Sidechain text goes to child timeline, not final_text.
+        let events = mapper.feed(
+            r#"{"type":"assistant","parent_tool_use_id":"tu1","message":{"content":[{"type":"text","text":"child says"}]}}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::ProviderSubagent { event, .. }
+                if event["kind"] == "timeline" && event["subagentId"] == "task1"
+        ));
+        assert_eq!(mapper.final_text(), "");
+        // Background shell: background work only, no descriptor.
+        let events = mapper.feed(
+            r#"{"type":"system","subtype":"task_started","task_id":"sh1","tool_use_id":"tu2","task_type":"local_bash","description":"sleep 9","is_backgrounded":true}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, AgentStreamEvent::ProviderSubagent { .. })));
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::BackgroundWork { items: Some(items), .. }
+                if items.iter().any(|i| i["kind"] == "shell")
+        ));
+        // Undeclared notification: nothing.
+        let events = mapper.feed(
+            r#"{"type":"system","subtype":"task_notification","task_id":"ghost","status":"completed"}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(events.is_empty());
+        // Completion updates descriptor and clears running for it.
+        let events = mapper.feed(
+            r#"{"type":"system","subtype":"task_notification","task_id":"task1","tool_use_id":"tu1","status":"completed","summary":"done"}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::ProviderSubagent { event, .. }
+                if event["descriptor"]["status"] == "completed"
+        ));
     }
 
     #[tokio::test]
