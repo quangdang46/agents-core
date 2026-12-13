@@ -167,6 +167,12 @@ To add `acme`:
   Keep all real shims tagged with `COMPAT(name)`.
 - Gitea-family facts use `forgeSpecific.forge === "gitea"` even when the
   top-level brand is Forgejo or Codeberg.
+- Gitea checks read the combined commit status of the PR head sha via
+  `tea api /repos/{owner}/{repo}/commits/{sha}/status` (tea >= 0.12;
+  argv verified against tea 0.16.0, live-instance proof pending an
+  authenticated login). `warning` maps to `failure` with the
+  `warning` trait per the kernel contract, unlike GitHub. A failed
+  read degrades to `checksStatus: "none"` plus `checksError`.
 - Gitea's legacy Actions task endpoint cannot filter by commit, may
   enforce a page size below the requested limit, and omits
   rerun-attempt numbers. Walk a bounded number of pages using

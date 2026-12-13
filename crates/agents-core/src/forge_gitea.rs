@@ -124,15 +124,105 @@ impl GiteaClient {
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
 
+    /// Combined commit-status checks for a head sha via
+    /// `tea api` (tea >= 0.12; older tea has no `api` command and
+    /// the read degrades in facts). Covers external CI and
+    /// Actions, which both write commit statuses. Argv verified
+    /// against tea 0.16.0 `tea api --help` (endpoint prefixed
+    /// with /api/v1/, GET default); live-instance proof pending
+    /// an authenticated login, so this is mock-proven.
+    pub fn commit_status_checks(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> crate::Result<Vec<crate::forge_github::NormalizedCheck>> {
+        // Path-injection guard: repo/sha are embedded in the API
+        // path, so both must be plain owner/name + hex.
+        let mut parts = repo.split('/');
+        let valid_repo = matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(o), Some(r), None)
+                if !o.is_empty()
+                    && !r.is_empty()
+                    && [o, r].iter().all(|p| {
+                        p.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && !p.contains("..")
+                    })
+        );
+        if !valid_repo
+            || !(7..=64).contains(&sha.len())
+            || !sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid repo/sha for gitea status read: {repo}@{sha}"
+            )));
+        }
+        #[derive(Deserialize)]
+        struct Combined {
+            #[serde(default)]
+            total_count: u64,
+            #[serde(default)]
+            statuses: Vec<Status>,
+        }
+        #[derive(Deserialize)]
+        struct Status {
+            #[serde(default)]
+            context: String,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            target_url: Option<String>,
+        }
+        let mut checks = Vec::new();
+        let mut page = 1u64;
+        loop {
+            if page > 10 {
+                return Err(crate::AgentsError::Other(
+                    "gitea commit statuses exceed 10 pages".to_string(),
+                ));
+            }
+            let value = self.run_json(&[
+                "api".into(),
+                format!("/repos/{repo}/commits/{sha}/status?limit=50&page={page}"),
+            ])?;
+            let combined: Combined =
+                serde_json::from_value(value).map_err(crate::AgentsError::from)?;
+            let got = combined.statuses.len() as u64;
+            for st in combined.statuses {
+                // Kernel contract: warning -> failure (unlike
+                // GitHub warning -> success); trait records why.
+                let traits = if st.status.eq_ignore_ascii_case("warning") {
+                    vec![crate::forge::CHECK_TRAIT_WARNING.to_string()]
+                } else {
+                    Vec::new()
+                };
+                checks.push(crate::forge_github::NormalizedCheck {
+                    name: st.context,
+                    status: agents_forge::gitea_status::map_gitea_commit_state(&st.status)
+                        .to_string(),
+                    traits,
+                    raw_status: st.status,
+                    link: st.target_url,
+                });
+            }
+            if got == 0 || checks.len() as u64 >= combined.total_count {
+                break;
+            }
+            page += 1;
+        }
+        Ok(checks)
+    }
+
     /// Change-request facts as the open `forgeSpecific` envelope
     /// (docs/forge-providers.md), mirroring the GitHub/GitLab
     /// facts shape. The facts-family tag is always `gitea`, even
     /// for Forgejo/Codeberg instances. Gitea reports merged PRs
     /// as closed plus a `merged` flag, so the normalized state
-    /// prefers `merged`; the raw state is preserved. No checks
-    /// fields are emitted: Actions status is not read here, and
-    /// an absent field is honest where a fabricated `none`
-    /// would read as "no checks ran".
+    /// prefers `merged`; the raw state is preserved. Checks come
+    /// from the combined commit status of the head sha; a failed
+    /// checks read degrades to `checksStatus: "none"` plus
+    /// `checksError`, never hiding the PR itself.
     pub fn pull_request_facts(&self, repo: &str, index: u64) -> crate::Result<Value> {
         let pr = self.pull_request(repo, index)?;
         let state = if pr.merged {
@@ -140,6 +230,28 @@ impl GiteaClient {
         } else {
             pr.state.as_str()
         };
+        let (checks, checks_status, checks_error) = match pr.head.sha.as_deref() {
+            Some(sha) => match self.commit_status_checks(repo, sha) {
+                Ok(checks) => {
+                    let status = crate::forge_github::aggregate_checks(&checks);
+                    (checks, status, None)
+                }
+                Err(e) => (Vec::new(), "none", Some(e.to_string())),
+            },
+            None => (Vec::new(), "none", Some("head sha unavailable".to_string())),
+        };
+        let checks_json: Vec<Value> = checks
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "status": c.status,
+                    "traits": c.traits,
+                    "rawStatus": c.raw_status,
+                    "link": c.link,
+                })
+            })
+            .collect();
         Ok(serde_json::json!({
             "forge": "gitea",
             "number": pr.index,
@@ -154,6 +266,9 @@ impl GiteaClient {
             "mergeable": pr.mergeable,
             "mergedAt": pr.merged_at,
             "updatedAt": pr.updated_at,
+            "checks": checks_json,
+            "checksStatus": checks_status,
+            "checksError": checks_error,
         }))
     }
 
@@ -305,8 +420,14 @@ mod tests {
     fn pull_request_facts_envelope_and_merged_normalization() {
         let runner: TeaRunner = Arc::new(move |args: &[String]| {
             let joined = args.join(" ");
-            if joined.starts_with("pr ") && joined.contains("--output") {
-                Ok(r#"{"index":5,"title":"feat","state":"closed","html_url":"u","head":{"ref":"feat","sha":"abc123"},"base":{"ref":"main","sha":"def456"},"merged":true,"merged_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T01:00:00Z","draft":false,"mergeable":true}"#.to_string())
+            if joined.starts_with("api ") {
+                assert_eq!(
+                    joined,
+                    "api /repos/o/r/commits/abc1234/status?limit=50&page=1"
+                );
+                Ok(r#"{"state":"failure","sha":"abc1234","total_count":3,"statuses":[{"context":"ci/build","status":"success","target_url":"https://ci/1"},{"context":"ci/lint","status":"warning","target_url":null},{"context":"ci/test","status":"running"}]}"#.to_string())
+            } else if joined.starts_with("pr ") && joined.contains("--output") {
+                Ok(r#"{"index":5,"title":"feat","state":"closed","html_url":"u","head":{"ref":"feat","sha":"abc1234"},"base":{"ref":"main","sha":"def456"},"merged":true,"merged_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T01:00:00Z","draft":false,"mergeable":true}"#.to_string())
             } else {
                 Err(crate::AgentsError::Other(format!(
                     "unexpected tea args: {joined}"
@@ -318,12 +439,20 @@ mod tests {
         assert_eq!(facts["forge"], "gitea");
         assert_eq!(facts["state"], "merged");
         assert_eq!(facts["rawState"], "closed");
-        assert_eq!(facts["headRefOid"], "abc123");
+        assert_eq!(facts["headRefOid"], "abc1234");
         assert_eq!(facts["baseRefName"], "main");
         assert_eq!(facts["isDraft"], false);
         assert_eq!(facts["mergeable"], true);
         assert_eq!(facts["mergedAt"], "2026-12-12T00:00:00Z");
-        assert!(facts.get("checksStatus").is_none());
+        // Warning maps to failure per kernel contract, so the
+        // aggregate is failure despite a running check.
+        assert_eq!(facts["checksStatus"], "failure");
+        assert_eq!(facts["checksError"], Value::Null);
+        assert_eq!(facts["checks"][0]["status"], "success");
+        assert_eq!(facts["checks"][1]["status"], "failure");
+        assert_eq!(facts["checks"][1]["traits"][0], "warning");
+        assert_eq!(facts["checks"][1]["rawStatus"], "warning");
+        assert_eq!(facts["checks"][2]["status"], "pending");
     }
 
     #[test]
@@ -343,5 +472,54 @@ mod tests {
         );
         let missing = dir.join("agents-core-no-such-checkout-dir");
         assert!(client.checkout_pull_request("o/r", 5, &missing).is_err());
+    }
+
+    #[test]
+    fn checks_degrade_pagination_and_path_guard() {
+        // tea api failure degrades facts, PR still returned.
+        let runner: TeaRunner = Arc::new(move |args: &[String]| {
+            let joined = args.join(" ");
+            if joined.starts_with("api ") {
+                Err(crate::AgentsError::Other("no api command".into()))
+            } else {
+                Ok(r#"{"index":5,"title":"feat","state":"open","html_url":"u","head":{"ref":"feat","sha":"abc12344"},"base":{"ref":"main"}}"#.to_string())
+            }
+        });
+        let client = GiteaClient::with_runner(runner);
+        let facts = client.pull_request_facts("o/r", 5).unwrap();
+        assert_eq!(facts["checksStatus"], "none");
+        assert!(facts["checksError"].as_str().unwrap().contains("no api"));
+
+        // Pagination walks total_count; empty -> none.
+        let runner: TeaRunner = Arc::new(move |args: &[String]| {
+            let joined = args.join(" ");
+            if joined.contains("page=1") {
+                Ok(
+                    r#"{"total_count":2,"statuses":[{"context":"a","status":"success"}]}"#
+                        .to_string(),
+                )
+            } else if joined.contains("page=2") {
+                Ok(
+                    r#"{"total_count":2,"statuses":[{"context":"b","status":"skipped"}]}"#
+                        .to_string(),
+                )
+            } else {
+                Err(crate::AgentsError::Other(format!("unexpected: {joined}")))
+            }
+        });
+        let client = GiteaClient::with_runner(runner);
+        let checks = client.commit_status_checks("o/r", "abc12344").unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(crate::forge_github::aggregate_checks(&checks), "success");
+
+        // Path injection never reaches tea.
+        let runner: TeaRunner =
+            Arc::new(move |_args: &[String]| panic!("tea must not be called for invalid repo/sha"));
+        let client = GiteaClient::with_runner(runner);
+        assert!(client.commit_status_checks("../etc", "abc12344").is_err());
+        assert!(client.commit_status_checks("o/r/x", "abc12344").is_err());
+        assert!(client
+            .commit_status_checks("o/r", "abc12344/statuses")
+            .is_err());
     }
 }
