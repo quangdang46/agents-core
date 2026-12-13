@@ -75,7 +75,9 @@ pub use config::{
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
-pub use orchestrator::{AgentSnapshot, AgentsCore, AgentsHandle, ProviderRegistry};
+pub use orchestrator::{
+    AgentSnapshot, AgentsCore, AgentsHandle, ProviderRegistry, TimelineHeadInfo,
+};
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
 };

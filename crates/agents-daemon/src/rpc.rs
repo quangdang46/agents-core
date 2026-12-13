@@ -16,8 +16,8 @@
 //! (principal grants attenuated by `hello.sessionPermissions`); denial
 //! is `rpc_error` code `permission_denied`.
 //!
-//! Permission mapping: `agent.list/logs/subscribe` need
-//! `workspace.read|hub.execute`; `agent.create/run/stop/archive` need
+//! Permission mapping: `agent.list/logs/subscribe` and
+//! `agent.timeline.set_subscription` need `workspace.read|hub.execute`; `agent.create/run/stop/archive` need
 //! `workspace.write|hub.execute`; `agent.delete` needs `workspace.write`;
 //! `agent.unsubscribe` needs none; `ping` and `server.info` need
 //! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
@@ -331,6 +331,75 @@ async fn close_session(session: &Arc<Mutex<SessionState>>, out: &Out, code: u16,
 
 fn req_str(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// One validated `agent.timeline.set_subscription` entry: the agent
+/// to attach and the client's cached cursor, if it has one.
+struct FreshnessSubscription {
+    agent_id: String,
+    cursor: Option<(String, i64, Option<i64>)>, // (epoch, seq, retirementCount)
+}
+
+/// Validate the whole `subscriptions` array before anything is
+/// attached, so one malformed entry rejects the request atomically.
+/// Bounds mirror `agent.subscribe`: ids/epochs at most 256 bytes;
+/// `seq`/`retirementCount` are non-negative integers. The
+/// 1024-subscription cap (including existing ones) is checked under
+/// the session lock at attach time.
+fn parse_freshness_subscriptions(body: &Value) -> Result<Vec<FreshnessSubscription>, &'static str> {
+    let Some(entries) = body.get("subscriptions").and_then(Value::as_array) else {
+        return Err("agent.timeline.set_subscription requires 'subscriptions' array");
+    };
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            return Err("subscriptions entries must be objects");
+        };
+        let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
+            return Err("subscriptions entries require string 'agentId'");
+        };
+        if agent_id.is_empty() || agent_id.len() > 256 {
+            return Err("agentId must be 1..=256 bytes");
+        }
+        let cursor = match entry.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(cursor) => {
+                let Some(cursor) = cursor.as_object() else {
+                    return Err("cursor must be an object or null");
+                };
+                let Some(epoch) = cursor.get("epoch").and_then(Value::as_str) else {
+                    return Err("cursor requires string 'epoch'");
+                };
+                if epoch.is_empty() || epoch.len() > 256 {
+                    return Err("epoch must be 1..=256 bytes");
+                }
+                let Some(seq) = cursor.get("seq").and_then(Value::as_i64) else {
+                    return Err("cursor requires integer 'seq'");
+                };
+                if seq < 0 {
+                    return Err("cursor seq must be >= 0");
+                }
+                let retirement_count = match cursor.get("retirementCount") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let Some(count) = value.as_i64() else {
+                            return Err("cursor retirementCount must be an integer");
+                        };
+                        if count < 0 {
+                            return Err("cursor retirementCount must be >= 0");
+                        }
+                        Some(count)
+                    }
+                };
+                Some((epoch.to_string(), seq, retirement_count))
+            }
+        };
+        parsed.push(FreshnessSubscription {
+            agent_id: agent_id.to_string(),
+            cursor,
+        });
+    }
+    Ok(parsed)
 }
 
 /// Parse a `metadata` replace-whole-object payload: a JSON object
@@ -2061,15 +2130,27 @@ async fn dispatch_admitted(
                 );
                 return;
             }
+            // Head before the page: `window` may lag items appended
+            // in between, but never claims coverage past them
+            // (docs/timeline-sync.md). Additive: omitted entirely
+            // when no SQLite head is available.
+            let head = ctx.core.timeline_head(&agent_id).await;
             let items = ctx.core.fetch_timeline(&agent_id, after_seq, limit).await;
-            send(
-                out,
-                rpc_response(
-                    "agent.logs",
-                    request_id,
-                    json!({ "agentId": agent_id, "items": items }),
-                ),
-            );
+            let mut payload = json!({ "agentId": agent_id, "items": items });
+            if let Some(head) = head {
+                let obj = payload.as_object_mut().expect("payload object");
+                obj.insert("epoch".to_string(), json!(head.epoch));
+                obj.insert(
+                    "window".to_string(),
+                    json!({
+                        "minSeq": head.min_seq,
+                        "maxSeq": head.seq,
+                        "nextSeq": head.next_seq,
+                    }),
+                );
+                obj.insert("retirementCount".to_string(), json!(head.retirement_count));
+            }
+            send(out, rpc_response("agent.logs", request_id, payload));
         }
         "agent.stop.request" => {
             if !require_any(
@@ -2247,6 +2328,94 @@ async fn dispatch_admitted(
                     "agent.subscribe",
                     request_id,
                     json!({ "agentId": agent_id, "subscribed": true }),
+                ),
+            );
+        }
+        "agent.timeline.set_subscription.request" => {
+            // Freshness check (docs/timeline-sync.md): same permission
+            // as agent.subscribe. Validate everything first, attach
+            // additively (never removes, never touches the `None`
+            // all-agents subscription), then compare cursors — a row
+            // committed between attach and compare arrives live or
+            // makes the answer `behind`, never silently `current`.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let subscriptions = match parse_freshness_subscriptions(body) {
+                Ok(subscriptions) => subscriptions,
+                Err(message) => {
+                    err(out, request_id, "invalid_request", message);
+                    return;
+                }
+            };
+            {
+                let mut s = session.lock().await;
+                let new_count = subscriptions
+                    .iter()
+                    .map(|sub| Some(sub.agent_id.clone()))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .filter(|id| !s.subscriptions.contains(id))
+                    .count();
+                if s.subscriptions.len() + new_count > 1024 {
+                    drop(s);
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "too many subscriptions on this connection",
+                    );
+                    return;
+                }
+                for sub in &subscriptions {
+                    s.subscriptions.insert(Some(sub.agent_id.clone()));
+                }
+            }
+            let mut results = Vec::with_capacity(subscriptions.len());
+            for sub in &subscriptions {
+                let snapshot = ctx.core.snapshot(&sub.agent_id);
+                let head = ctx.core.timeline_head(&sub.agent_id).await;
+                let current = match (&snapshot, &head, &sub.cursor) {
+                    (Some(_), Some(head), Some((epoch, seq, retirement_count))) => {
+                        head.live_session_loaded
+                            && *epoch == head.epoch
+                            && *seq == head.seq
+                            && retirement_count
+                                .map(|count| count == head.retirement_count)
+                                .unwrap_or(true)
+                    }
+                    _ => false,
+                };
+                let mut result = json!({
+                    "agentId": sub.agent_id,
+                    "status": if current { "current" } else { "behind" },
+                });
+                let obj = result.as_object_mut().expect("result object");
+                if let Some(head) = &head {
+                    obj.insert("epoch".to_string(), json!(head.epoch));
+                    obj.insert("seq".to_string(), json!(head.seq));
+                    obj.insert("retirementCount".to_string(), json!(head.retirement_count));
+                }
+                if current {
+                    if let Some(snapshot) = &snapshot {
+                        obj.insert("agent".to_string(), agent_json(snapshot));
+                    }
+                }
+                results.push(result);
+            }
+            send(
+                out,
+                rpc_response(
+                    "agent.timeline.set_subscription",
+                    request_id,
+                    json!({ "results": results }),
                 ),
             );
         }

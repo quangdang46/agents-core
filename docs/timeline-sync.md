@@ -158,14 +158,62 @@ Opening, reconnecting, and returning from app background establish whether the c
 Switching between continuously subscribed open chats needs no fetch. Focus alone does not mutate
 timeline state; the response is compared with the local authoritative range first.
 
-**Not implemented in the Rust daemon:** there is no `agent.timeline.set_subscription.request` and no `features.timelineFreshnessCheck`; `agent.subscribe.request` only registers the session for fan-out, so clients always fetch. The cursor protocol below is the target contract. A chat with a cached cursor asks the daemon first. The `agent.timeline.set_subscription.request`
-that attaches the chat carries its `{ epoch, seq }`, and the response answers `current` or `behind`
-per chat. The daemon attaches before it compares, so an entry committed in between arrives live or
-counts as behind. `current` means the agent is loaded, the epoch matches, and the cursor is at the
-head; it completes catch-up with no fetch. The response carries the agent row for each `current`
-chat, because the timeline fetch is also what refreshes that row and the replica cache stores only
-part of it. `behind`, or no entry, runs the bounded catch-up. The subscribe handler never loads an
-agent, so an agent the daemon has not loaded answers `behind` and resumes in that fetch. Hosts without `features.timelineFreshnessCheck` get no cursors and always fetch.
+A chat with a cached cursor asks the daemon first. The daemon advertises
+`features.timelineFreshnessCheck: true` in `server_info`; hosts without it get no cursors and
+always fetch. The pinned Rust wire is:
+
+```json
+{ "type": "agent.timeline.set_subscription.request", "requestId": "r1",
+  "subscriptions": [
+    { "agentId": "a1", "cursor": { "epoch": "…", "seq": 42, "retirementCount": 1 } },
+    { "agentId": "a2", "cursor": null }
+  ] }
+{ "type": "agent.timeline.set_subscription.response", "requestId": "r1",
+  "payload": { "requestId": "r1", "results": [
+    { "agentId": "a1", "status": "current", "epoch": "…", "seq": 42,
+      "retirementCount": 1, "agent": { "id": "a1" } },
+    { "agentId": "a2", "status": "behind", "epoch": "…", "seq": 7, "retirementCount": 0 }
+  ] } }
+```
+
+`cursor.retirementCount` is optional; an absent or `null` cursor means no cached position.
+`epoch`/`seq`/`retirementCount` in a result are the daemon's SQLite head and are omitted when
+no head is available (unknown agent, or no stored timeline). `agent` (the agent row, same shape
+as `agent.list`) rides only on `current`, because the timeline fetch is also what refreshes
+that row and the replica cache stores only part of it.
+
+The handler needs `workspace.read|hub.execute`, the same grant as `agent.subscribe`. It
+validates the whole array before attaching anything — `agentId` and `epoch` are 1–256 bytes,
+`seq` and `retirementCount` are non-negative integers, and the session's subscriptions
+(existing plus new) stay within 1024 — so one malformed entry rejects the request with
+`invalid_request` and attaches nothing. It then attaches before it compares, so an entry
+committed in between arrives live or counts as behind.
+
+Deviation from the name: attaching is additive only. `set_subscription` never removes a
+subscription and never touches the all-agents (`agentId`-less) subscription from
+`agent.subscribe.request`; removal stays `agent.unsubscribe.request`. Unknown agent ids attach
+too and answer `behind`.
+
+`current` is exact: the agent exists, a live provider session is loaded in this process, a
+SQLite head exists, the epoch matches, `seq` equals the head seq, and `retirementCount`
+matches when supplied. Anything else — stale or ahead seq, wrong epoch or retirement count,
+null cursor, unknown agent, no head — is `behind` and runs the bounded catch-up. The handler
+never loads an agent, so after a daemon restart every chat answers `behind` until a turn loads
+its session; `agent.logs` does not load one either, so a restarted chat keeps fetching on
+resume rather than certifying `current` from the durable head alone.
+
+`agent.logs.response` carries the same head additively when one is available:
+`epoch`, `window: { minSeq, maxSeq, nextSeq }` (`maxSeq` is the head seq, `nextSeq` one past
+it, `minSeq` 0 while empty), and `retirementCount`, beside the existing `agentId`/`items`.
+That is where a client with no cursor learns the position its fetched page covers.
+
+Lag caveats: `current` certifies the instant of the compare, nothing after it. Later rows
+arrive on the live stream because the attach happened first, but fan-out is a broadcast
+receiver that skips to the newest event when it lags, so a lagged socket can still miss rows —
+sequence-gap detection and paged catch-up stay mandatory, and a reconnect always re-checks.
+On `agent.logs` the head is read before the page, so `window` may lag items appended in
+between; it never claims coverage past the returned items. Advance a cursor only over rows
+actually applied, not over `window.maxSeq` alone.
 
 Cached history remains readable during recovery. The chat shows Reconnecting to host while the host
 is offline and until a reconnected chat's check answers, so an unchanged chat never shows a second

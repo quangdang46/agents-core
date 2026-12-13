@@ -141,6 +141,8 @@ pub struct TimelineSeed {
 pub struct TimelineHead {
     pub epoch: String,
     pub seq: i64,
+    pub min_seq: i64,
+    pub next_seq: i64,
     pub size: i64,
     pub retirement_count: i64,
     pub active_segment_start_seq: i64,
@@ -809,6 +811,8 @@ fn describe(record: &ScopeRecord) -> TimelineHead {
     TimelineHead {
         epoch: record.epoch.clone(),
         seq: record.next_seq - 1,
+        min_seq: record.min_seq,
+        next_seq: record.next_seq,
         size: record.active_count,
         retirement_count: record.retirement_count,
         active_segment_start_seq: record.active_segment_start_seq,
