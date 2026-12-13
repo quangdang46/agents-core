@@ -39,7 +39,7 @@ pub use mock::{MockClient, MockSession};
 pub use msp::MspClient;
 pub use opencode::OpenCodeClient;
 pub use pi::PiClient;
-pub use registry::builtin_registry;
+pub use registry::{builtin_registry, registry_with_overrides};
 
 /// Test helper: write an executable mock script without ETXTBSY races.
 /// Parallel test threads fork while a script fd is open for writing; the

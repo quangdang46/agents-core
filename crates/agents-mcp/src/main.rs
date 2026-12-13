@@ -9,7 +9,7 @@
 
 use agents_core::{AgentsCore, CoreConfig};
 use agents_mcp::core_mcp_server;
-use agents_providers::builtin_registry;
+use agents_providers::registry_with_overrides;
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -30,7 +30,11 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
-    let registry = builtin_registry();
+    let overrides = core
+        .load_daemon_config()
+        .map(|c| c.agents.providers)
+        .unwrap_or_default();
+    let registry = registry_with_overrides(&overrides);
     for id in registry.providers() {
         if let Some(client) = registry.get(&id) {
             core.register_provider(client).await;

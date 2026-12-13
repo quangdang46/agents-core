@@ -12,7 +12,7 @@
 use agents_core::{
     AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent, TimelineKind, WorkspaceKind,
 };
-use agents_providers::builtin_registry;
+use agents_providers::registry_with_overrides;
 use clap::{Parser, Subcommand};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -240,7 +240,11 @@ enum ScheduleCommands {
 
 async fn build_core(home: PathBuf) -> Result<AgentsCore, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
-    let registry = builtin_registry();
+    let overrides = core
+        .load_daemon_config()
+        .map(|c| c.agents.providers)
+        .unwrap_or_default();
+    let registry = registry_with_overrides(&overrides);
     for id in registry.providers() {
         if let Some(client) = registry.get(&id) {
             core.register_provider(client).await;
@@ -994,7 +998,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Provider(ProviderCommands::Ls) => {
             let core = build_core(home).await?;
-            let registry = builtin_registry();
+            let overrides = core
+                .load_daemon_config()
+                .map(|c| c.agents.providers)
+                .unwrap_or_default();
+            let registry = registry_with_overrides(&overrides);
             let mut rows = Vec::new();
             for id in registry.providers() {
                 let available = registry

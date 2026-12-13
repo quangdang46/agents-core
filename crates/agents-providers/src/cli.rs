@@ -44,6 +44,12 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
     pub id: &'static str,
+    /// Underlying built-in this spec behaves as (custom providers
+    /// extending claude/codex/opencode keep the base behaviour
+    /// under their own id).
+    pub base_id: &'static str,
+    /// Extra argv from a custom-provider override.
+    pub extra_args: Vec<String>,
     pub label: &'static str,
     /// Binary name on PATH.
     pub binary: &'static str,
@@ -96,6 +102,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
     vec![
         ProviderSpec {
             id: "claude",
+            base_id: "claude",
+            extra_args: Vec::new(),
             label: "Claude Code",
             binary: "claude",
             one_shot_args: Some(vec!["--print"]),
@@ -112,6 +120,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "codex",
+            base_id: "codex",
+            extra_args: Vec::new(),
             label: "Codex",
             binary: "codex",
             one_shot_args: Some(vec!["exec"]),
@@ -127,6 +137,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "opencode",
+            base_id: "opencode",
+            extra_args: Vec::new(),
             label: "OpenCode",
             binary: "opencode",
             one_shot_args: Some(vec!["run"]),
@@ -142,6 +154,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "pi",
+            base_id: "pi",
+            extra_args: Vec::new(),
             label: "Pi",
             binary: "pi",
             one_shot_args: None,
@@ -153,6 +167,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "copilot",
+            base_id: "copilot",
+            extra_args: Vec::new(),
             label: "GitHub Copilot",
             binary: "copilot",
             one_shot_args: None,
@@ -164,6 +180,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "antigravity",
+            base_id: "antigravity",
+            extra_args: Vec::new(),
             label: "Antigravity",
             binary: "antigravity",
             one_shot_args: None,
@@ -175,6 +193,8 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
         },
         ProviderSpec {
             id: "muse",
+            base_id: "muse",
+            extra_args: Vec::new(),
             label: "Muse Code",
             binary: "muse",
             one_shot_args: None,
@@ -198,9 +218,9 @@ impl CliProviderClient {
     pub fn new(spec: ProviderSpec) -> Self {
         let binary_path = find_binary(spec.binary);
         let capabilities = AgentCapabilityFlags {
-            supports_session_persistence: matches!(spec.id, "claude" | "codex"),
+            supports_session_persistence: matches!(spec.base_id, "claude" | "codex"),
             supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
-            supports_reasoning_stream: spec.id == "claude",
+            supports_reasoning_stream: spec.base_id == "claude",
             ..Default::default()
         };
         CliProviderClient {
@@ -260,7 +280,7 @@ impl AgentClient for CliProviderClient {
             ))
         })?;
         let session = CliSession::new(self.spec.clone(), binary, overrides.clone());
-        if matches!(self.spec.id, "claude" | "codex") && !handle.session_id.is_empty() {
+        if matches!(self.spec.base_id, "claude" | "codex") && !handle.session_id.is_empty() {
             session.set_resume_session_id(handle.session_id.clone());
         }
         Ok(Arc::new(session))
@@ -416,11 +436,12 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let argv = crate::claude::print_args(
+        let mut argv = crate::claude::print_args(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
         );
+        argv.extend(self.spec.extra_args.iter().cloned());
         let env = launch_env(&self.spec.env);
         let cwd = Path::new(&self.config.cwd);
         let provider = self.spec.id.to_string();
@@ -522,7 +543,7 @@ impl AgentSession for CliSession {
     ) -> Result<AgentRunResult> {
         // Claude runs in stream-json mode (see claude.rs): streaming text,
         // tool calls, and a resumable provider session id.
-        if self.spec.id == "claude" {
+        if self.spec.base_id == "claude" {
             return self.run_claude(prompt, events).await;
         }
         let args = self.spec.one_shot_args.clone().ok_or_else(|| {
@@ -543,24 +564,25 @@ impl AgentSession for CliSession {
         // `exec resume <id>` on later turns (proven against
         // codex-cli 0.164, dogfood 2026-12-13); without it every
         // turn was a fresh thread with no memory.
-        let codex_resume = if self.spec.id == "codex" {
+        let codex_resume = if self.spec.base_id == "codex" {
             self.session_id.lock().unwrap().clone()
         } else {
             None
         };
-        if self.spec.id == "codex" {
+        if self.spec.base_id == "codex" {
             if let Some(id) = &codex_resume {
                 argv.extend(["resume".to_string(), id.clone()]);
             }
             argv.push("--json".to_string());
         }
+        argv.extend(self.spec.extra_args.iter().cloned());
         argv.extend(one_shot_extra_args(
-            self.spec.id,
+            self.spec.base_id,
             self.model.lock().unwrap().as_deref(),
             &self.mode.lock().unwrap().clone(),
             &self.config.cwd,
         ));
-        let stdin_prompt = if self.spec.id == "codex" {
+        let stdin_prompt = if self.spec.base_id == "codex" {
             argv.push("-".to_string());
             prompt
         } else if self.spec.prompt_via_stdin {
@@ -575,7 +597,7 @@ impl AgentSession for CliSession {
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut text = String::new();
-        let is_codex = self.spec.id == "codex";
+        let is_codex = self.spec.base_id == "codex";
         let captured_id = std::sync::Arc::new(Mutex::new(None::<String>));
         let captured_id2 = captured_id.clone();
         let status = run_one_shot(
@@ -723,7 +745,7 @@ impl AgentSession for CliSession {
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         // Claude/Codex capture their provider session id from JSON
         // output; resume passes it back to the CLI.
-        if matches!(self.spec.id, "claude" | "codex") {
+        if matches!(self.spec.base_id, "claude" | "codex") {
             self.session_id
                 .lock()
                 .unwrap()
@@ -748,6 +770,8 @@ mod tests {
     async fn missing_binary_is_unavailable() {
         let spec = ProviderSpec {
             id: "nope",
+            base_id: "nope",
+            extra_args: Vec::new(),
             label: "Nope",
             binary: "definitely-not-a-real-binary-xyz",
             one_shot_args: None,
@@ -843,6 +867,8 @@ mod tests {
 
         let spec = ProviderSpec {
             id: "claude",
+            base_id: "claude",
+            extra_args: Vec::new(),
             label: "Claude Code",
             binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
             one_shot_args: Some(vec!["--print"]),

@@ -50,6 +50,16 @@ impl JsonRpcTransport {
         cwd: &str,
         label: &str,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
+        Self::spawn_with_env(binary, args, cwd, label, &std::collections::HashMap::new()).await
+    }
+
+    pub async fn spawn_with_env(
+        binary: &PathBuf,
+        args: &[String],
+        cwd: &str,
+        label: &str,
+        extra_env: &std::collections::HashMap<String, String>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
         let mut child = crate::process::spawn_retrying_etxtbsy(|| {
             let mut cmd = Command::new(binary);
             cmd.args(args)
@@ -58,6 +68,9 @@ impl JsonRpcTransport {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             crate::process::strip_child_secret_env(&mut cmd);
+            for (key, value) in extra_env {
+                cmd.env(key, value);
+            }
             crate::process::configure_provider_child(&mut cmd);
             cmd
         })
