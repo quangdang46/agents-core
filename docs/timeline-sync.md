@@ -300,10 +300,13 @@ a retirement the client already applied is stale and is refetched.
 Provider support is per provider, reported as
 `supportsRewindConversation`: Pi (`get_fork_messages` + `fork {entryId}` cuts
 before the named user message into a new session file; the record's
-persistence handle follows the fork) and the mock report `true`; Codex
-(AppServer `thread/fork` is not wired or proven), Claude, OpenCode, ACP, and
+persistence handle follows the fork), Codex (AppServer `thread/read`
+resolves the target turn, `thread/fork {beforeTurnId}` forks the prefix
+into a new thread, and the fork history is verified before the record's
+persistence handle follows it; a steered mid-turn message refuses), and
+the mock report `true`; Claude, OpenCode, ACP, and
 Muse report `false` and answer `rewind_unsupported`, retiring nothing. Owned
-user-row ids are synthetic, so Pi resolves the fork entry by exact user text
+user-row ids are synthetic, so Pi and Codex resolve by exact user text
 plus the row's ordinal among user messages; duplicate exact texts the ordinal
 does not disambiguate answer `rewind_ambiguous` instead of forking at a
 guessed point, and an unknown or non-user `messageId` answers

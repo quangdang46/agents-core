@@ -1045,10 +1045,11 @@ async fn rewind_mock_records_target_and_unknown_message_errors() {
 }
 
 #[tokio::test]
-async fn rewind_capability_gate_refuses_codex() {
-    // Codex advertises supportsRewindConversation: false until
-    // thread/fork is wired and proven; the gate fires before the
-    // unknown-message check and before any session spawn.
+async fn rewind_capability_gate_open_for_codex() {
+    // Codex advertises supportsRewindConversation: true since
+    // thread/fork { beforeTurnId } was wired and proven real
+    // (2026-12-13); the gate passes and the unknown-message
+    // check fires before any session spawn.
     let dir = tempfile::tempdir().unwrap();
     let core = AgentsCore::new(CoreConfig::new(dir.path().to_path_buf()));
     core.register_provider(Arc::new(agents_providers::CodexClient::new()))
@@ -1070,7 +1071,7 @@ async fn rewind_capability_gate_refuses_codex() {
     assert!(
         matches!(
             err,
-            agents_core::AgentsError::RewindUnsupported { ref provider } if provider == "codex"
+            agents_core::AgentsError::RewindMessageNotFound { ref message_id } if message_id == "any-message"
         ),
         "{err}"
     );
