@@ -41,6 +41,14 @@
 //! providerID/modelID, session memory across turns proven against
 //! opencode 1.19.6 with a custom provider endpoint. The one-shot
 //! `opencode run` path stays in `cli.rs` unregistered.
+//!
+//! MCP: serve has no per-session MCP surface — servers come from
+//! the global/project `opencode.json` (`mcp` config) shared by
+//! every session on the server, so per-session paseo injection
+//! (with caller identity) cannot be offered honestly here and
+//! `supports_mcp_servers` is false. `opencode acp` does accept
+//! `mcpServers` on session/new; that route is the generic ACP
+//! client, not this driver.
 
 use crate::cli::ProviderSpec;
 use agents_core::provider::{
@@ -902,6 +910,7 @@ impl AgentClient for OpenCodeClient {
             supports_session_persistence: true,
             supports_dynamic_modes: true,
             supports_reasoning_stream: true,
+            supports_mcp_servers: false,
             ..Default::default()
         })
     }
@@ -1221,7 +1230,11 @@ impl AgentSession for OpenCodeSession {
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_mcp_servers: false,
+            supports_reasoning_stream: true,
+            ..Default::default()
+        })
     }
 
     async fn run(
