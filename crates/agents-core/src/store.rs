@@ -210,6 +210,7 @@ pub fn queued_message_to_enqueue_input(
         source: Some(json!({
             "sender": serde_json::to_value(message.sender).unwrap_or(Value::Null),
             "behavior": serde_json::to_value(message.behavior).unwrap_or(Value::Null),
+            "hasReceipt": message.has_receipt,
         })),
         session_mode: None,
         // Persisted as an object (`targetProvider` + settings); the
@@ -264,7 +265,10 @@ pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMes
         seq: u64::try_from(message.seq).unwrap_or(0),
         provider_switch,
         dispatching: message.state == QueuedMessageState::Dispatching,
-        has_receipt: false,
+        has_receipt: source
+            .get("hasReceipt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -415,6 +419,76 @@ impl SqliteTimeline {
             )
             .map_err(store_error)?;
         Ok(retired.head)
+    }
+
+    /// Mirror one recipient's in-memory queue into the durable
+    /// queue store: replace the recipient's rows with `items` in
+    /// dispatch order. The in-memory queue stays the runtime
+    /// authority; this is its restart-recovery copy, written
+    /// after every mutation so an admitted message is saved
+    /// before its receipt is acknowledged (docs/agent-lifecycle.md).
+    pub fn sync_queue(
+        &self,
+        recipient_id: &str,
+        items: &[QueuedMessage],
+        held: bool,
+    ) -> Result<()> {
+        let store = self.store.queue_store();
+        store
+            .clear_recipient(recipient_id)
+            .map_err(|e| store_error(e.into()))?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for item in items {
+            let mut input = queued_message_to_enqueue_input(item, recipient_id, &now);
+            input.held = held;
+            match store.enqueue(input).map_err(|e| store_error(e.into()))? {
+                agents_store::EnqueueStoreResult::Inserted(_)
+                | agents_store::EnqueueStoreResult::Duplicate(_) => {}
+                agents_store::EnqueueStoreResult::Conflict => {
+                    return Err(AgentsError::storage(format!(
+                        "queue sync conflict for recipient {recipient_id}"
+                    )));
+                }
+                agents_store::EnqueueStoreResult::Full { limit } => {
+                    return Err(AgentsError::QueueFull {
+                        agent_id: recipient_id.to_string(),
+                        max: usize::try_from(limit).unwrap_or(100),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// All persisted queues, grouped by recipient:
+    /// `(recipient_id, items in dispatch order, held)`.
+    /// Dispatching rows are restored as queued: their turn did
+    /// not settle before the restart, and the prompt receipt
+    /// journal (not the queue) decides outcome-unknown for
+    /// receipted ids, so a restored dispatching item whose
+    /// receipt is `dispatching` from a previous process must
+    /// not be resubmitted by the caller.
+    pub fn load_queues(&self) -> Result<Vec<(String, Vec<QueuedMessage>, bool)>> {
+        let rows = self
+            .store
+            .queue_store()
+            .list_all()
+            .map_err(|e| store_error(e.into()))?;
+        let mut grouped: Vec<(String, Vec<QueuedMessage>, bool)> = Vec::new();
+        for row in rows {
+            let held = row.held;
+            let recipient = row.recipient_id.clone();
+            let mut item = persisted_to_queued(&row)?;
+            item.dispatching = false;
+            match grouped.iter_mut().find(|(id, _, _)| *id == recipient) {
+                Some((_, items, group_held)) => {
+                    items.push(item);
+                    *group_held = *group_held || held;
+                }
+                None => grouped.push((recipient, vec![item], held)),
+            }
+        }
+        Ok(grouped)
     }
 
     /// Delete the agent's timeline scope and all its rows. A scope that

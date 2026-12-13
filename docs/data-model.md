@@ -221,7 +221,10 @@ every update. See [owned history](timeline-sync.md#owned-history).
 
 The message-queue store (`crates/agents-store`) stores undelivered per-recipient messages in `agent_message_queue_items`
 and monotonic per-recipient sequence counters in `agent_message_queue_recipients`. Message text and
-structured payloads are stored as JSON strings so NUL bytes and lone surrogates round-trip exactly. See [agent-lifecycle.md](agent-lifecycle.md).
+structured payloads are stored as JSON strings so NUL bytes and lone surrogates round-trip exactly.
+The core mirrors each recipient's in-memory queue here after every mutation and restores
+it at startup (held state included), so queued prompts survive a daemon restart.
+See [agent-lifecycle.md](agent-lifecycle.md).
 
 ### Agent request receipts
 
@@ -229,7 +232,10 @@ structured payloads are stored as JSON strings so NUL bytes and lone surrogates 
 idempotency receipts keyed by `(namespace, scope_id, key)`: request hash, state
 (`admitted` | `dispatching` | `completed`), timestamps, and the stored result JSON. It never
 stores prompt text. Only prompt receipts (`agent.prompt` namespace, scope the agent id, key the
-client `messageId`) are written today; see [agent-lifecycle.md](agent-lifecycle.md).
+client `messageId`), agent creation (`agent.create`, scope `daemon`, key the
+`idempotencyKey`, result the assigned agent id), and workspace creation
+(`workspace.create`, same scope/key, assigned workspace id) are written; see
+[agent-lifecycle.md](agent-lifecycle.md) and [hub.md](hub.md).
 
 ---
 

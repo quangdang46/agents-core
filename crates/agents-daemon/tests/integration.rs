@@ -3537,3 +3537,99 @@ async fn creation_idempotency_keys_agent_and_workspace() {
     let _ = shutdown.send(());
     serve.await.expect("serve task");
 }
+
+#[tokio::test]
+async fn queued_prompt_survives_restart_and_dispatches() {
+    let home = tempfile::tempdir().expect("temp home");
+    // Slow first turn; Stop holds the queue so the second prompt
+    // stays queued across the restart (held queues are never
+    // dropped, docs/agent-lifecycle.md).
+    let (url, shutdown, serve, core) =
+        start_daemon_in_home_delayed(&home, Duration::from_millis(1500)).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let agent_id = create_mock_agent(&mut client, &home).await;
+    let first = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "q-1",
+            "agentId": agent_id,
+            "prompt": "first slow",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    core.interrupt_agent(&agent_id)
+        .await
+        .expect("stop holds queue");
+    let second = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "q-2",
+            "agentId": agent_id,
+            "prompt": "queued across restart",
+            "messageId": "queued-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(second["payload"]["status"], "queued", "{second}");
+    assert_eq!(core.queued_messages(&agent_id).await.len(), 1);
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("first daemon stops");
+    core.stop().await.expect("core stops");
+    // Let the interrupted slow turn's task settle so it cannot
+    // dispatch into the restarted core's home from this process.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    // Restart: the held queued prompt is restored (not dropped,
+    // not dispatched while held); a retry of its messageId
+    // answers duplicate; a direct prompt reopens the queue and
+    // the restored prompt dispatches.
+    let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
+    assert_eq!(core.queued_messages(&agent_id).await.len(), 1);
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    let retry = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "q-3",
+            "agentId": agent_id,
+            "prompt": "queued across restart",
+            "messageId": "queued-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(retry["payload"]["status"], "duplicate", "{retry}");
+    let direct = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "q-4",
+            "agentId": agent_id,
+            "prompt": "direct reopen",
+            "activeTurnBehavior": "interrupt",
+        }),
+    )
+    .await;
+    assert_eq!(direct["payload"]["status"], "dispatched", "{direct}");
+    // first slow, then the restored queued prompt and the direct
+    // prompt drain together in queue order.
+    let rows = wait_user_rows(&core, &agent_id, 2).await;
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, text)| text.contains("queued across restart"))
+            .count(),
+        1,
+        "{rows:?}"
+    );
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("second daemon stops");
+}

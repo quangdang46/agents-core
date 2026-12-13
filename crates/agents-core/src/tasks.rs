@@ -362,6 +362,18 @@ impl MessageQueue {
         self.queue.remove(pos)
     }
 
+    /// Restore a persisted queue (restart recovery): items in
+    /// dispatch order, held state preserved, sequence continues
+    /// past the restored maximum.
+    pub fn restore(items: Vec<QueuedMessage>, held: bool) -> Self {
+        let next_seq = items.iter().map(|m| m.seq).max().unwrap_or(0);
+        MessageQueue {
+            queue: items.into(),
+            next_seq,
+            held,
+        }
+    }
+
     pub fn peek_all(&self) -> Vec<&QueuedMessage> {
         self.queue.iter().collect()
     }
