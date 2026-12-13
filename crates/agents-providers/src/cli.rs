@@ -218,7 +218,7 @@ impl CliProviderClient {
     pub fn new(spec: ProviderSpec) -> Self {
         let binary_path = find_binary(spec.binary);
         let capabilities = AgentCapabilityFlags {
-            supports_session_persistence: matches!(spec.base_id, "claude" | "codex"),
+            supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
             supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
             supports_reasoning_stream: spec.base_id == "claude",
             ..Default::default()
@@ -280,7 +280,9 @@ impl AgentClient for CliProviderClient {
             ))
         })?;
         let session = CliSession::new(self.spec.clone(), binary, overrides.clone());
-        if matches!(self.spec.base_id, "claude" | "codex") && !handle.session_id.is_empty() {
+        if matches!(self.spec.base_id, "claude" | "codex" | "opencode")
+            && !handle.session_id.is_empty()
+        {
             session.set_resume_session_id(handle.session_id.clone());
         }
         Ok(Arc::new(session))
@@ -377,6 +379,41 @@ fn parse_codex_json_line(line: &str) -> CodexLine {
         }
         Some(_) => CodexLine::Ignore,
         None => CodexLine::Raw,
+    }
+}
+
+/// One `opencode run --format json` output line: events carry
+/// `sessionID`; assistant text arrives as `part.type == "text"`.
+enum OpencodeLine {
+    Text {
+        session: Option<String>,
+        text: String,
+    },
+    Session(String),
+    Ignore,
+    Raw,
+}
+
+fn parse_opencode_json_line(line: &str) -> OpencodeLine {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return OpencodeLine::Raw;
+    };
+    let session = value
+        .get("sessionID")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let part = value.get("part");
+    if part.and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("text") {
+        if let Some(text) = part.and_then(|p| p.get("text")).and_then(|t| t.as_str()) {
+            return OpencodeLine::Text {
+                session,
+                text: text.to_string(),
+            };
+        }
+    }
+    match session {
+        Some(id) => OpencodeLine::Session(id),
+        None => OpencodeLine::Ignore,
     }
 }
 
@@ -575,6 +612,14 @@ impl AgentSession for CliSession {
             }
             argv.push("--json".to_string());
         }
+        // OpenCode: `--format json` events carry `sessionID`;
+        // later turns pass `--session <id>` (CLI 1.19 `--help`).
+        if self.spec.base_id == "opencode" {
+            argv.extend(["--format".to_string(), "json".to_string()]);
+            if let Some(id) = self.session_id.lock().unwrap().clone() {
+                argv.extend(["--session".to_string(), id]);
+            }
+        }
         argv.extend(self.spec.extra_args.iter().cloned());
         argv.extend(one_shot_extra_args(
             self.spec.base_id,
@@ -598,6 +643,7 @@ impl AgentSession for CliSession {
         let events2 = events.clone();
         let mut text = String::new();
         let is_codex = self.spec.base_id == "codex";
+        let is_opencode = self.spec.base_id == "opencode";
         let captured_id = std::sync::Arc::new(Mutex::new(None::<String>));
         let captured_id2 = captured_id.clone();
         let status = run_one_shot(
@@ -608,7 +654,22 @@ impl AgentSession for CliSession {
             stdin_prompt,
             &self.cancelled,
             |line| {
-                let line = if is_codex {
+                let line = if is_opencode {
+                    match parse_opencode_json_line(&line) {
+                        OpencodeLine::Text { session, text } => {
+                            if let Some(id) = session {
+                                *captured_id2.lock().unwrap() = Some(id);
+                            }
+                            text
+                        }
+                        OpencodeLine::Session(id) => {
+                            *captured_id2.lock().unwrap() = Some(id);
+                            return;
+                        }
+                        OpencodeLine::Ignore => return,
+                        OpencodeLine::Raw => line,
+                    }
+                } else if is_codex {
                     match parse_codex_json_line(&line) {
                         CodexLine::Thread(id) => {
                             *captured_id2.lock().unwrap() = Some(id);
@@ -745,7 +806,7 @@ impl AgentSession for CliSession {
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         // Claude/Codex capture their provider session id from JSON
         // output; resume passes it back to the CLI.
-        if matches!(self.spec.base_id, "claude" | "codex") {
+        if matches!(self.spec.base_id, "claude" | "codex" | "opencode") {
             self.session_id
                 .lock()
                 .unwrap()
@@ -810,6 +871,24 @@ mod tests {
         assert!(matches!(
             parse_codex_json_line("plain text"),
             CodexLine::Raw
+        ));
+    }
+
+    #[test]
+    fn opencode_json_lines_parse_session_and_text() {
+        assert!(matches!(
+            parse_opencode_json_line(
+                r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"hi"}}"#
+            ),
+            OpencodeLine::Text { session: Some(id), text } if id == "ses_1" && text == "hi"
+        ));
+        assert!(matches!(
+            parse_opencode_json_line(r#"{"type":"step_start","sessionID":"ses_1","part":{}}"#),
+            OpencodeLine::Session(id) if id == "ses_1"
+        ));
+        assert!(matches!(
+            parse_opencode_json_line("plain"),
+            OpencodeLine::Raw
         ));
     }
 
