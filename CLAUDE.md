@@ -114,7 +114,7 @@ cargo clean            # Clean target/ regularly; never commit target/ (check `g
 
 State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default (issue #8): same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
 
-See [PORTING.md](PORTING.md) for the module map and [docs/development.md](docs/development.md) for setup and debugging.
+See [PORTING.md](PORTING.md) for the port layout and behaviour deltas and [docs/development.md](docs/development.md) for setup and debugging.
 
 ## Release branches
 

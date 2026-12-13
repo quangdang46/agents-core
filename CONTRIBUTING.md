@@ -4,7 +4,7 @@ This guide is here to save us both time and help you find a useful way to contri
 
 agents-core grows through bug reports, testing, workflow discussions, documentation, and people helping each other. The sections below explain where each contribution belongs and what to expect.
 
-This repo is the headless Rust core only — no UI lives here. See `PORTING.md` for the module map and `CLAUDE.md` for the dev workflow (`cargo build/test/fmt`).
+This repo is the headless Rust core only — no UI lives here. See `PORTING.md` for the port layout and behaviour deltas and `CLAUDE.md` for the dev workflow (`cargo build/test/fmt`).
 
 ## Philosophy
 
