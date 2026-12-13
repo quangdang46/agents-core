@@ -491,7 +491,8 @@ impl AgentsCore {
 
     /// Per-session MCP servers: operator-configured servers from
     /// the agent record plus the injected core tools server
-    /// (`paseo` -> `agents-mcp --home <home> --provider <id>`),
+    /// (`paseo` -> `agents-mcp --home <home> --provider <id>
+    /// --caller-agent <agent-id>`),
     /// unless the resolved tool policy disables core tools or no
     /// agents-mcp binary is discoverable. The injected server is
     /// how `paseoTools`/`daemon.tools` reach a live session: the
@@ -517,15 +518,26 @@ impl AgentsCore {
             .unwrap_or_default();
         if record.provider != "mock" && !servers.contains_key("paseo") {
             let daemon = self.load_daemon_config().unwrap_or_default();
-            let policy = crate::tools::ToolPolicy::resolve(
-                daemon.daemon.tools.as_ref(),
-                daemon
-                    .agents
-                    .providers
-                    .get(&record.provider)
-                    .and_then(|p| p.paseo_tools.as_ref()),
+            let provider_override = daemon.agents.providers.get(&record.provider);
+            let policy = crate::tools::ToolPolicy::resolve_daemon(
+                &daemon.daemon,
+                provider_override.and_then(|p| p.paseo_tools.as_ref()),
             );
-            if policy.enabled {
+            // Opt-outs: operator `options.supportsMcpServers:
+            // false`, or a provider client that cannot consume
+            // per-session MCP servers (capability honesty).
+            let opted_out = provider_override
+                .map(|p| !p.supports_mcp_servers())
+                .unwrap_or(false)
+                || self
+                    .inner
+                    .providers
+                    .try_read()
+                    .ok()
+                    .and_then(|providers| providers.get(&record.provider))
+                    .map(|client| !client.capabilities().supports_mcp_servers)
+                    .unwrap_or(false);
+            if policy.enabled && !opted_out {
                 if let Some(binary) = find_agents_mcp_binary() {
                     servers.insert(
                         "paseo".to_string(),
@@ -536,6 +548,8 @@ impl AgentsCore {
                                 self.inner.config.home.to_string_lossy().to_string(),
                                 "--provider".to_string(),
                                 record.provider.clone(),
+                                "--caller-agent".to_string(),
+                                record.id.clone(),
                             ]),
                             env: None,
                             always_load: None,

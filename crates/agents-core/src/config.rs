@@ -196,6 +196,27 @@ pub struct ProviderOverride {
     /// Paseo-tool policy for this provider (see `tools` module).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paseo_tools: Option<ToolPolicyConfig>,
+    /// Provider-specific options (`options.supportsMcpServers`,
+    /// `options.clientCapabilities`, ...; docs/custom-providers.md).
+    /// Preserved verbatim; known keys are read by the core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Unknown fields preserved through load/save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ProviderOverride {
+    /// `options.supportsMcpServers: false` opts this provider out
+    /// of injected MCP servers (some ACP adapters cannot create
+    /// sessions with a non-empty `mcpServers` list).
+    pub fn supports_mcp_servers(&self) -> bool {
+        self.options
+            .as_ref()
+            .and_then(|o| o.get("supportsMcpServers"))
+            .and_then(|v| v.as_bool())
+            != Some(false)
+    }
 }
 
 /// Paseo-tool policy: which tools a provider receives.

@@ -152,6 +152,7 @@ mod tests {
                 env: HashMap::from([("CODEX_HOME".to_string(), "/tmp/x".to_string())]),
                 models: vec!["xxx".to_string()],
                 paseo_tools: None,
+                ..Default::default()
             },
         );
         overrides.insert(

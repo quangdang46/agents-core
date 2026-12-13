@@ -67,6 +67,12 @@ pub trait ToolExecutor: Send + Sync {
 /// RPC requires is presented as the caller grant.
 pub struct CoreToolExecutor {
     core: AgentsCore,
+    /// Agent this MCP server was injected for (`--caller-agent`):
+    /// agent-scoped `create_agent` stamps it as parent, routed
+    /// create/prompt default `notifyAgentId` to it, and
+    /// `send_agent_message` is attributed to it. Identity comes
+    /// from the injection argv, not from model-supplied args.
+    caller_agent_id: Option<String>,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
     /// Finish-subscription ids with a live observer task, so resume
     /// after restart spawns each watch once.
@@ -78,10 +84,16 @@ impl CoreToolExecutor {
     pub fn new(core: AgentsCore) -> Self {
         CoreToolExecutor {
             core,
+            caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
             finish_observers: std::sync::Mutex::new(std::collections::HashSet::new()),
             finish_poll_interval: std::time::Duration::from_secs(2),
         }
+    }
+
+    pub fn with_caller_agent(mut self, caller_agent_id: Option<String>) -> Self {
+        self.caller_agent_id = caller_agent_id.filter(|id| !id.trim().is_empty());
+        self
     }
 
     /// Override the remote finish-observation poll interval (tests).
@@ -243,7 +255,8 @@ impl CoreToolExecutor {
                 // before the prompt is sent; a definitely-unsent
                 // prompt withdraws it, an ambiguous outcome retains
                 // it (docs/connected-hosts.md).
-                let notify_agent_id = arg(args, "notifyAgentId");
+                let notify_agent_id =
+                    arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref());
                 if notify_agent_id.is_some()
                     && !matches!(name, "create_agent" | "send_agent_message")
                 {
@@ -396,12 +409,23 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({ "agents": agents }))
             }
             "create_agent" => {
+                // Agent-scoped creation stamps the caller as
+                // parent and inherits its workspace when the
+                // caller did not pick one (docs/agent-lifecycle.md).
+                let caller_workspace = self
+                    .caller_agent_id
+                    .as_deref()
+                    .and_then(|id| self.core.snapshot(id).and_then(|s| s.record.workspace_id));
                 let config = AgentSessionConfig {
                     provider: required_arg(&args, "provider")?.to_string(),
                     cwd: required_arg(&args, "cwd")?.to_string(),
                     title: arg(&args, "title").map(str::to_string),
                     mode_id: arg(&args, "modeId").map(str::to_string),
                     model: arg(&args, "model").map(str::to_string),
+                    parent_agent_id: self.caller_agent_id.clone(),
+                    workspace_id: arg(&args, "workspaceId")
+                        .map(str::to_string)
+                        .or(caller_workspace),
                     ..Default::default()
                 };
                 let record = self
@@ -423,8 +447,13 @@ impl ToolExecutor for CoreToolExecutor {
             "send_agent_message" => {
                 let agent_id = required_arg(&args, "agentId")?;
                 let message = required_arg(&args, "message")?;
+                let sender = if self.caller_agent_id.is_some() {
+                    MessageSenderKind::Agent
+                } else {
+                    MessageSenderKind::Human
+                };
                 self.core
-                    .send_message(agent_id, message, MessageSenderKind::Human, None)
+                    .send_message(agent_id, message, sender, None)
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "agentId": agent_id, "sent": true }))
@@ -794,6 +823,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "modeId": { "type": "string" },
                 "model": { "type": "string" },
                 "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
+                "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
             }),
@@ -1065,9 +1095,19 @@ pub fn core_mcp_server_with_policy(
     core: AgentsCore,
     policy: &agents_core::tools::ToolPolicy,
 ) -> McpServer {
+    core_mcp_server_with_policy_and_caller(core, policy, None)
+}
+
+/// Policy-filtered server bound to a caller agent identity
+/// (per-session injection passes `--caller-agent <id>`).
+pub fn core_mcp_server_with_policy_and_caller(
+    core: AgentsCore,
+    policy: &agents_core::tools::ToolPolicy,
+    caller_agent_id: Option<String>,
+) -> McpServer {
     McpServer::with_catalog(
         agents_core::tools::builtin_tool_catalog().filtered_catalog(policy),
-        Arc::new(CoreToolExecutor::new(core)),
+        Arc::new(CoreToolExecutor::new(core).with_caller_agent(caller_agent_id)),
     )
 }
 
@@ -1416,5 +1456,40 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn caller_agent_stamps_parent_on_create_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let parent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                workspace_id: Some("ws-parent".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let executor =
+            CoreToolExecutor::new(core.clone()).with_caller_agent(Some(parent.id.clone()));
+        let out = executor
+            .call(
+                "create_agent",
+                json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .unwrap();
+        let child_id = out["agentId"].as_str().unwrap();
+        let child = core.snapshot(child_id).unwrap().record;
+        assert_eq!(child.parent_agent_id(), Some(parent.id.as_str()));
+        assert_eq!(child.workspace_id.as_deref(), Some("ws-parent"));
     }
 }

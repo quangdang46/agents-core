@@ -145,6 +145,30 @@ impl ToolPolicy {
         policy
     }
 
+    /// Resolve from full daemon settings: `daemon.tools` wins;
+    /// when absent, the legacy `daemon.mcp.enabled` /
+    /// `daemon.mcp.injectIntoAgents` fields decide (either
+    /// `false` disables core-tool injection), matching
+    /// docs/data-model.md and the kernel
+    /// `resolve_daemon_tools_from_mutable_config`.
+    pub fn resolve_daemon(
+        daemon: &crate::config::DaemonSettings,
+        provider: Option<&crate::config::ToolPolicyConfig>,
+    ) -> ToolPolicy {
+        if daemon.tools.is_some() {
+            return ToolPolicy::resolve(daemon.tools.as_ref(), provider);
+        }
+        let legacy = daemon.extra.get("mcp");
+        let legacy_off = ["enabled", "injectIntoAgents"]
+            .iter()
+            .any(|key| legacy.and_then(|m| m.get(key)).and_then(|v| v.as_bool()) == Some(false));
+        let mut policy = ToolPolicy::resolve(None, provider);
+        if legacy_off {
+            policy.enabled = false;
+        }
+        policy
+    }
+
     pub fn is_allowed(&self, tool: &ToolDefinition) -> bool {
         if !self.enabled {
             return false;
@@ -297,5 +321,22 @@ mod tests {
             .filtered_catalog(&ToolPolicy::resolve(Some(&off), Some(&provider)))
             .list()
             .is_empty());
+    }
+
+    #[test]
+    fn resolve_daemon_legacy_mcp_fallback() {
+        let mut daemon = crate::config::DaemonSettings::default();
+        assert!(ToolPolicy::resolve_daemon(&daemon, None).enabled);
+        daemon.extra.insert(
+            "mcp".to_string(),
+            serde_json::json!({ "injectIntoAgents": false }),
+        );
+        assert!(!ToolPolicy::resolve_daemon(&daemon, None).enabled);
+        daemon.tools = Some(crate::config::DaemonToolsConfig {
+            enabled: Some(true),
+            groups: None,
+            extra: Default::default(),
+        });
+        assert!(ToolPolicy::resolve_daemon(&daemon, None).enabled);
     }
 }

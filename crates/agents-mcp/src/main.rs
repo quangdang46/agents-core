@@ -5,10 +5,10 @@
 //! supports MCP servers over stdio) or by a provider as the Paseo tool
 //! fallback (`/mcp/agents` in the TS daemon).
 //!
-//! Usage: `agents-mcp [--home <dir>]`
+//! Usage: `agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`
 
 use agents_core::{AgentsCore, CoreConfig};
-use agents_mcp::core_mcp_server_with_policy;
+use agents_mcp::core_mcp_server_with_policy_and_caller;
 use agents_providers::registry_with_overrides;
 use clap::Parser;
 use std::path::PathBuf;
@@ -27,6 +27,10 @@ struct Cli {
     /// `agents.providers` key); absent means global policy only.
     #[arg(long)]
     provider: Option<String>,
+    /// Agent this server was injected for; agent-scoped tools
+    /// stamp/default to this caller identity.
+    #[arg(long)]
+    caller_agent: Option<String>,
 }
 
 #[tokio::main]
@@ -35,8 +39,8 @@ async fn main() -> std::io::Result<()> {
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
     let config = core.load_daemon_config().unwrap_or_default();
-    let policy = agents_core::tools::ToolPolicy::resolve(
-        config.daemon.tools.as_ref(),
+    let policy = agents_core::tools::ToolPolicy::resolve_daemon(
+        &config.daemon,
         cli.provider
             .as_deref()
             .and_then(|id| config.agents.providers.get(id))
@@ -52,6 +56,6 @@ async fn main() -> std::io::Result<()> {
     core.start()
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let server = core_mcp_server_with_policy(core, &policy);
+    let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);
     server.serve_stdio().await
 }
