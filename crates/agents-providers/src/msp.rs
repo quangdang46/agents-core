@@ -208,7 +208,7 @@ pub struct MspTransport {
 impl MspTransport {
     /// Spawn `muse serve` and start the reader task.
     pub async fn spawn(
-        binary: &PathBuf,
+        binary: &std::path::Path,
         args: &[String],
         cwd: &str,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {

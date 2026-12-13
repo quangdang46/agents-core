@@ -389,7 +389,7 @@ pub struct AcpTransport {
 impl AcpTransport {
     /// Spawn the ACP agent process and start the reader task.
     pub async fn spawn_with_env(
-        binary: &PathBuf,
+        binary: &std::path::Path,
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
