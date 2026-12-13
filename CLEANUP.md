@@ -200,7 +200,7 @@ now covers the kernel contract tests too.
 | Path | Files | Decision |
 | --- | --- | --- |
 | Server-only plugin examples (`agent-configuration`, `agent-tools`, `lifecycle-actions`, `lifecycle-logger`, `provider-acp-transformer`, `tunnel-provider`, `worktree-placement`, `worktrunk`) | 32 | KEPT as reference in phase 2; DELETED in the plugin-runtime PR (issue #2) once decision B made the TypeScript plugin API deliberately incompatible — replaced by `plugin-examples/echo-python` |
-| `CHANGELOG.zh-CN.md` | 1 | KEPT as history alongside `CHANGELOG.md` |
+| `CHANGELOG.md` + `CHANGELOG.zh-CN.md` | 2 | Upstream Paseo release history (829 KB); DELETED 2026-12-13 by owner decision during docs cleanup. Apache-2.0 attribution stays in `LICENSE`/`NOTICE` |
 | `docs/product.md` | 1 | KEPT, opening rewritten for the headless core |
 | `docs/testing.md` | 1 | KEPT; rewritten for `cargo test` in phase 3 |
 | `lefthook.yml` | 1 | KEPT, repurposed for `cargo fmt --check` |
