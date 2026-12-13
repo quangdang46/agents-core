@@ -319,10 +319,39 @@ impl WorkspaceRegistry {
     }
 
     pub fn list_workspaces(&self, include_archived: bool) -> Vec<&Workspace> {
+        self.list_workspaces_filtered(include_archived, true)
+    }
+
+    /// Discovery list: background workspaces are excluded unless
+    /// `include_background` (docs/agent-lifecycle.md). Internal
+    /// lifecycle callers keep using `list_workspaces`.
+    pub fn list_workspaces_filtered(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<&Workspace> {
         self.workspaces
             .iter()
             .filter(|w| include_archived || !w.is_archived())
+            .filter(|w| include_background || w.background != Some(true))
             .collect()
+    }
+
+    pub fn set_workspace_background(
+        &mut self,
+        workspace_id: &str,
+        background: bool,
+    ) -> Result<Workspace> {
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        ws.background = Some(background);
+        ws.updated_at = Utc::now();
+        let out = ws.clone();
+        self.save()?;
+        Ok(out)
     }
 
     /// Set or clear the user-visible title override (`title: null`
