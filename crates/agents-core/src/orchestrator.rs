@@ -4052,6 +4052,102 @@ impl AgentsCore {
         Ok(snapshot)
     }
 
+    /// Native git worktree creation (no plugin manager):
+    /// `action` is `branch-off` (new branch `slug` from
+    /// `ref_name`, default HEAD) or `checkout` (existing branch
+    /// `ref_name`, path named by `slug`). The checkout lands
+    /// under config `worktrees.root` (default
+    /// `<home>/worktrees/<slug>`, collision-suffixed) and the
+    /// record persists recovery facts. Git failures map to the
+    /// kernel wire codes where recognizable.
+    pub async fn create_native_worktree_workspace(
+        &self,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+    ) -> Result<Workspace> {
+        if !crate::workspace::is_valid_branch_slug(slug) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "invalid worktree slug '{slug}'"
+            )));
+        }
+        if !matches!(action, "branch-off" | "checkout") {
+            return Err(AgentsError::InvalidConfig(format!(
+                "unknown worktree action '{action}' (branch-off|checkout)"
+            )));
+        }
+        if action == "checkout" && ref_name.is_none_or(|r| r.trim().is_empty()) {
+            return Err(AgentsError::InvalidConfig(
+                "worktree checkout requires refName (existing branch)".into(),
+            ));
+        }
+        let root = self
+            .load_daemon_config()
+            .ok()
+            .and_then(|c| {
+                c.extra
+                    .get("worktrees")
+                    .and_then(|w| w.get("root"))
+                    .and_then(|r| r.as_str())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| self.home().join("worktrees"));
+        let (cwd_owned, slug_owned, ref_owned, action_owned) = (
+            cwd.to_string(),
+            slug.to_string(),
+            ref_name.map(str::to_string),
+            action.to_string(),
+        );
+        let (path, branch, base, main_root) = tokio::task::spawn_blocking(move || {
+            native_worktree_add(
+                &cwd_owned,
+                &root,
+                &slug_owned,
+                ref_owned.as_deref(),
+                &action_owned,
+            )
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("worktree task: {e}")))??;
+        let created = self
+            .inner
+            .workspaces
+            .lock()
+            .await
+            .create_workspace_worktree(
+                project_id,
+                path.clone(),
+                path.clone(),
+                branch.clone(),
+                base,
+                main_root.clone(),
+            );
+        match created {
+            Ok(workspace) => {
+                if self.is_started() {
+                    self.observe_workspace(&workspace).await;
+                }
+                Ok(workspace)
+            }
+            Err(e) => {
+                // Roll back the checkout (and the new branch on
+                // branch-off) so a failed record save leaves no
+                // orphan worktree.
+                let (p, b, m, a) = (path, branch, main_root, action.to_string());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = git_text(&m, &["worktree", "remove", "--force", &p]);
+                    if a == "branch-off" {
+                        let _ = git_text(&m, &["branch", "-D", &b]);
+                    }
+                })
+                .await;
+                Err(e)
+            }
+        }
+    }
+
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         // Unsubscribe barrier first: no observed-status event can
         // publish after archive resolves.
@@ -4544,5 +4640,95 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// Run git through the bounded, neutralized runner; stdout text
+/// or an error carrying stderr.
+pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = crate::subprocess::BoundedCommand::new("git", &owned);
+    cmd.cwd = Some(PathBuf::from(cwd));
+    cmd.git_priority = Some(crate::subprocess::GitPriority::High);
+    let out = crate::subprocess::run_bounded(cmd)
+        .map_err(|e| AgentsError::Other(format!("git {}: {e}", args.join(" "))))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(AgentsError::Other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// `git worktree add` for the native path. Returns
+/// (path, branch, base_branch, main_repo_root).
+fn native_worktree_add(
+    cwd: &str,
+    root: &std::path::Path,
+    slug: &str,
+    ref_name: Option<&str>,
+    action: &str,
+) -> Result<(String, String, Option<String>, String)> {
+    let toplevel = git_text(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        AgentsError::InvalidConfig(format!("worktree cwd is not a git checkout: {e}"))
+    })?;
+    let common = git_text(cwd, &["rev-parse", "--git-common-dir"])?;
+    let common_path = {
+        let p = PathBuf::from(&common);
+        if p.is_absolute() {
+            p
+        } else {
+            PathBuf::from(&toplevel).join(p)
+        }
+    };
+    let main_root = common_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| toplevel.clone());
+    std::fs::create_dir_all(root)?;
+    let mut path = root.join(slug);
+    let mut suffix = 2;
+    while path.exists() {
+        path = root.join(format!("{slug}-{suffix}"));
+        suffix += 1;
+    }
+    let path_str = path.to_string_lossy().into_owned();
+    let (branch, base) = if action == "branch-off" {
+        let base_ref = ref_name.unwrap_or("HEAD");
+        git_text(
+            &main_root,
+            &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
+        )
+        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{base_ref}'")))?;
+        git_text(
+            &main_root,
+            &["worktree", "add", "-b", slug, &path_str, base_ref],
+        )
+        .map_err(|e| map_worktree_error(e, slug))?;
+        (slug.to_string(), Some(base_ref.to_string()))
+    } else {
+        let branch = ref_name.unwrap_or_default();
+        git_text(
+            &main_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{branch}'")))?;
+        git_text(&main_root, &["worktree", "add", &path_str, branch])
+            .map_err(|e| map_worktree_error(e, branch))?;
+        (branch.to_string(), None)
+    };
+    Ok((path_str, branch, base, main_root))
+}
+
+fn map_worktree_error(e: AgentsError, branch: &str) -> AgentsError {
+    let msg = e.to_string();
+    if msg.contains("already checked out")
+        || msg.contains("already exists")
+        || msg.contains("already used by worktree")
+    {
+        AgentsError::Other(format!("branch_already_checked_out: '{branch}': {msg}"))
+    } else {
+        e
     }
 }

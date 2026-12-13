@@ -271,6 +271,47 @@ impl WorkspaceRegistry {
         Ok(ws)
     }
 
+    /// Native core-owned worktree record: recovery facts
+    /// (branch/base/main root) persist so archive can remove and
+    /// recovery can recreate the backing checkout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workspace_worktree(
+        &mut self,
+        project_id: &str,
+        cwd: String,
+        worktree_root: String,
+        branch: String,
+        base_branch: Option<String>,
+        main_repo_root: String,
+    ) -> Result<Workspace> {
+        if self.get_project(project_id).is_none() {
+            return Err(AgentsError::ProjectNotFound(project_id.to_string()));
+        }
+        let mut ws = Workspace::new(project_id.to_string(), cwd, WorkspaceKind::Worktree);
+        ws.worktree_root = Some(worktree_root);
+        ws.branch = Some(branch);
+        ws.base_branch = base_branch;
+        ws.main_repo_root = Some(main_repo_root);
+        ws.is_paseo_owned_worktree = true;
+        self.workspaces.push(ws.clone());
+        self.save()?;
+        Ok(ws)
+    }
+
+    /// Clear `archivedAt` (workspace unarchive/recovery).
+    pub fn unarchive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        ws.archived_at = None;
+        ws.updated_at = Utc::now();
+        let out = ws.clone();
+        self.save()?;
+        Ok(out)
+    }
+
     pub fn get_workspace(&self, workspace_id: &str) -> Option<&Workspace> {
         self.workspaces
             .iter()

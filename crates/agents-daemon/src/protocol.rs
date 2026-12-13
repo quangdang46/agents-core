@@ -204,6 +204,11 @@ pub struct ServerFeatures {
     /// (`docs/agent-lifecycle.md`).
     #[serde(default)]
     pub agent_lifecycle_controls: bool,
+    /// Native git worktree creation: `workspace.create` with
+    /// `kind:"worktree"` + `worktreeSlug` (no plugin manager)
+    /// cuts a core-owned checkout under `worktrees.root`.
+    #[serde(default)]
+    pub native_worktree: bool,
 }
 
 impl Default for ServerFeatures {
@@ -238,6 +243,7 @@ impl Default for ServerFeatures {
             workspace_request_receipts: true,
             timeline_rewind_operations: true,
             agent_lifecycle_controls: true,
+            native_worktree: true,
         }
     }
 }
