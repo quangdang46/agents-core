@@ -202,13 +202,25 @@ fn default_perm_kind() -> String {
 #[serde(tag = "behavior", rename_all = "lowercase")]
 pub enum AgentPermissionResponse {
     Allow {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "selectedActionId",
+            skip_serializing_if = "Option::is_none"
+        )]
         selected_action_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "updatedInput",
+            skip_serializing_if = "Option::is_none"
+        )]
         updated_input: Option<HashMap<String, Value>>,
     },
     Deny {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "selectedActionId",
+            skip_serializing_if = "Option::is_none"
+        )]
         selected_action_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,

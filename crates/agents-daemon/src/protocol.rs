@@ -169,6 +169,9 @@ pub struct ServerFeatures {
     /// `workspace.metadata.update.request` (replace-whole-object).
     #[serde(default)]
     pub metadata_update: bool,
+    /// `agent.permission.respond.request` is available.
+    #[serde(default)]
+    pub agent_permission_respond: bool,
 }
 
 impl Default for ServerFeatures {
@@ -195,6 +198,7 @@ impl Default for ServerFeatures {
             daemon_service_principals: true,
             auto_archive: true,
             metadata_update: true,
+            agent_permission_respond: true,
         }
     }
 }

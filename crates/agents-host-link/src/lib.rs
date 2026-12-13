@@ -122,8 +122,14 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.subscribe"
         | "workspace.list"
         | "workspace.git.status" => Some("workspace.read"),
-        "agent.create" | "agent.run" | "agent.prompt" | "agent.stop" | "agent.archive"
-        | "agent.delete" | "workspace.create" => Some("workspace.write"),
+        "agent.create"
+        | "agent.run"
+        | "agent.prompt"
+        | "agent.stop"
+        | "agent.archive"
+        | "agent.delete"
+        | "agent.permission.respond"
+        | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")
         }
