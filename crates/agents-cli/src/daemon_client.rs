@@ -1,0 +1,175 @@
+//! One-shot daemon WebSocket client for commands that must act on
+//! the *running* daemon's state (plugin logs/restart/tunnel: this
+//! process's own plugin manager would be fake parity).
+//!
+//! Auth is the daemon's per-run local credential
+//! (`<home>/local-credential`, owner-equivalent), so the URL is
+//! restricted to loopback `ws://` — the credential must never be
+//! sent to a remote host.
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+fn err(message: impl Into<String>) -> agents_core::AgentsError {
+    agents_core::AgentsError::Other(message.into())
+}
+
+/// Validate a daemon URL before any credential is read: `ws://`
+/// with a loopback host only.
+pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsError> {
+    let rest = url
+        .strip_prefix("ws://")
+        .ok_or_else(|| err("daemon URL must be ws:// (loopback only)"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit(':').nth(1).unwrap_or(authority)
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if !loopback {
+        return Err(err(format!(
+            "refusing to send the local credential to non-loopback daemon host '{host}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Call one daemon RPC and return its response payload.
+pub async fn call_daemon(
+    home: &Path,
+    url: &str,
+    rpc: &str,
+    params: Value,
+) -> Result<Value, agents_core::AgentsError> {
+    validate_loopback_ws_url(url)?;
+    let credential_path = home.join("local-credential");
+    let token = std::fs::read_to_string(&credential_path)
+        .map_err(|_| {
+            err(format!(
+                "no running daemon for home {} (missing local-credential); start `agents daemon start`",
+                home.display()
+            ))
+        })?
+        .trim()
+        .to_string();
+    if token.len() > 4096 {
+        return Err(err("local-credential file is oversized"));
+    }
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(url),
+    )
+    .await
+    .map_err(|_| err(format!("timed out connecting to daemon at {url}")))?
+    .map_err(|e| err(format!("cannot connect to daemon at {url}: {e}")))?;
+    ws.send(Message::Text(
+        json!({
+            "type": "hello",
+            "clientId": "agents-cli",
+            "clientType": "cli",
+            "protocolVersion": 1,
+            "capabilities": ["evolvable_hello_rejection"],
+            "auth": { "kind": "localCredential", "token": token },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .map_err(|e| err(format!("daemon hello send failed: {e}")))?;
+    // Read until server_info (session-wrapped) or rejection.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let frame = next_frame(&mut ws, deadline).await?;
+        if frame["type"] == "hello.rejected" {
+            return Err(err(format!(
+                "daemon rejected the local credential (stale credential file?): {}",
+                frame["reason"].as_str().unwrap_or("unknown")
+            )));
+        }
+        if frame["message"]["payload"]["status"] == "server_info" {
+            if frame["message"]["payload"]["features"]["pluginRuntime"] != json!(true) {
+                return Err(err("daemon does not advertise pluginRuntime"));
+            }
+            break;
+        }
+    }
+    let request_id = format!("cli-{}-{}", std::process::id(), rpc);
+    let mut body = params;
+    body["type"] = json!(format!("{rpc}.request"));
+    body["requestId"] = json!(request_id);
+    ws.send(Message::Text(body.to_string().into()))
+        .await
+        .map_err(|e| err(format!("daemon request send failed: {e}")))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let frame = next_frame(&mut ws, deadline).await?;
+        let inner = if frame["type"] == "session" {
+            frame["message"].clone()
+        } else {
+            frame
+        };
+        if inner["requestId"] != json!(request_id) {
+            continue;
+        }
+        if inner["type"] == "rpc_error" {
+            return Err(err(format!(
+                "{}: {}",
+                inner["error"]["code"].as_str().unwrap_or("rpc_error"),
+                inner["error"]["message"].as_str().unwrap_or("")
+            )));
+        }
+        if inner["type"] == format!("{rpc}.response") {
+            return Ok(inner["payload"].clone());
+        }
+    }
+}
+
+async fn next_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    deadline: tokio::time::Instant,
+) -> Result<Value, agents_core::AgentsError> {
+    loop {
+        let message = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| err("timed out waiting for daemon frame"))?
+            .ok_or_else(|| err("daemon closed the connection"))?
+            .map_err(|e| err(format!("daemon connection error: {e}")))?;
+        match message {
+            Message::Text(text) => {
+                return serde_json::from_str(&text)
+                    .map_err(|e| err(format!("daemon sent invalid JSON: {e}")));
+            }
+            Message::Ping(payload) => {
+                let _ = ws.send(Message::Pong(payload)).await;
+            }
+            Message::Close(_) => return Err(err("daemon closed the connection")),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_url_validation() {
+        assert!(validate_loopback_ws_url("ws://127.0.0.1:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://localhost:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://[::1]:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://evil.example:6767").is_err());
+        assert!(validate_loopback_ws_url("ws://127.0.0.1.evil.example:6767").is_err());
+        assert!(validate_loopback_ws_url("wss://127.0.0.1:6767").is_err());
+        assert!(validate_loopback_ws_url("http://127.0.0.1:6767").is_err());
+    }
+}

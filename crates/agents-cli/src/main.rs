@@ -14,6 +14,8 @@ use agents_core::{
     ScheduleUpdate, TimelineKind, WorkspaceKind,
 };
 use agents_providers::registry_with_overrides;
+
+mod daemon_client;
 use clap::{Parser, Subcommand};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -35,6 +37,12 @@ struct Cli {
     /// Print machine-readable JSON instead of human text.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Running daemon WebSocket URL for daemon-backed commands
+    /// (plugin logs/restart/tunnel). Loopback only: the local
+    /// credential is owner-equivalent.
+    #[arg(long, global = true, env = "AGENTS_DAEMON_URL", default_value = "ws://127.0.0.1:6767")]
+    daemon_url: String,
 
     #[command(subcommand)]
     command: Commands,
@@ -330,6 +338,33 @@ enum PluginCommands {
     /// Contributed worktree manager.
     #[command(subcommand)]
     Worktree(PluginWorktreeCommands),
+    /// Logs from the running daemon's plugin (daemon-backed).
+    Logs { plugin_id: String },
+    /// Restart a plugin in the running daemon (daemon-backed).
+    Restart { plugin_id: String },
+    /// Tunnel providers in the running daemon (daemon-backed).
+    #[command(subcommand)]
+    Tunnel(PluginTunnelCommands),
+}
+
+#[derive(Subcommand)]
+enum PluginTunnelCommands {
+    Status { plugin_id: String, provider_id: String },
+    Open {
+        plugin_id: String,
+        provider_id: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long)]
+        port: u16,
+    },
+    Close {
+        plugin_id: String,
+        provider_id: String,
+        exposure_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -582,6 +617,7 @@ async fn main() {
 
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
+    let daemon_url = cli.daemon_url.clone();
     match cli.command {
         Commands::Run {
             prompt,
@@ -1072,6 +1108,71 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
         }
         Commands::Plugin(command) => {
+            // Daemon-backed commands act on the running daemon's
+            // plugin manager; this process's own manager would be
+            // fake parity (empty logs, throwaway restart).
+            let daemon_call: Option<(&str, serde_json::Value)> = match &command {
+                PluginCommands::Logs { plugin_id } => {
+                    Some(("plugin.logs", serde_json::json!({ "pluginId": plugin_id })))
+                }
+                PluginCommands::Restart { plugin_id } => {
+                    Some(("plugin.restart", serde_json::json!({ "pluginId": plugin_id })))
+                }
+                PluginCommands::Tunnel(PluginTunnelCommands::Status {
+                    plugin_id,
+                    provider_id,
+                }) => Some((
+                    "plugin.tunnel.status",
+                    serde_json::json!({ "pluginId": plugin_id, "providerId": provider_id }),
+                )),
+                PluginCommands::Tunnel(PluginTunnelCommands::Open {
+                    plugin_id,
+                    provider_id,
+                    id,
+                    host,
+                    port,
+                }) => Some((
+                    "plugin.tunnel.open",
+                    serde_json::json!({
+                        "pluginId": plugin_id, "providerId": provider_id,
+                        "target": { "id": id, "host": host, "port": port },
+                    }),
+                )),
+                PluginCommands::Tunnel(PluginTunnelCommands::Close {
+                    plugin_id,
+                    provider_id,
+                    exposure_id,
+                }) => Some((
+                    "plugin.tunnel.close",
+                    serde_json::json!({
+                        "pluginId": plugin_id, "providerId": provider_id,
+                        "exposureId": exposure_id,
+                    }),
+                )),
+                _ => None,
+            };
+            if let Some((rpc, params)) = daemon_call {
+                let payload =
+                    daemon_client::call_daemon(&home, &daemon_url, rpc, params).await?;
+                if json_mode {
+                    print_json(true, &payload);
+                } else if rpc == "plugin.logs" {
+                    if let Some(lines) = payload["lines"].as_array() {
+                        for line in lines {
+                            println!("{}", line.as_str().unwrap_or_default());
+                        }
+                    }
+                } else if rpc == "plugin.restart" {
+                    println!(
+                        "restarted {} ({:?})",
+                        payload["plugin"]["id"].as_str().unwrap_or_default(),
+                        payload["plugin"]["status"]
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                }
+                return Ok(());
+            }
             let core = AgentsCore::new(CoreConfig::new(home.clone()));
             let config = core.load_daemon_config()?;
             if !config.plugins_enabled {
@@ -1152,9 +1253,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 other => {
                     // Local operator is owner-equivalent (same as
                     // `plugin call`). logs/restart/tunnel are
-                    // deliberately absent: this process spawns its
-                    // own plugin manager, so those would be fake
-                    // parity against a running daemon.
+                    // daemon-backed above, never own-manager.
                     let caller: std::collections::HashSet<String> =
                         agents_core::plugins::known_plugin_permissions()
                             .into_iter()
@@ -1251,7 +1350,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 message: e.to_string(),
                             }),
                         },
-                        PluginCommands::Ls | PluginCommands::Call { .. } => unreachable!(),
+                        PluginCommands::Ls | PluginCommands::Call { .. } | PluginCommands::Logs { .. } | PluginCommands::Restart { .. } | PluginCommands::Tunnel(_) => unreachable!(),
                     };
                     match result {
                         Ok(value) => {
