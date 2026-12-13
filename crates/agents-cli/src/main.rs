@@ -10,7 +10,8 @@
 //! (`agents-daemon`) against the same home.
 
 use agents_core::{
-    AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent, TimelineKind, WorkspaceKind,
+    AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent, ScheduleCadence, ScheduleTarget,
+    ScheduleUpdate, TimelineKind, WorkspaceKind,
 };
 use agents_providers::registry_with_overrides;
 use clap::{Parser, Subcommand};
@@ -265,6 +266,43 @@ enum WorkspaceCommands {
 enum ScheduleCommands {
     /// List schedules.
     Ls,
+    /// Create a schedule (cron cadence; target an existing agent
+    /// with --agent-id, or spawn a new agent per run).
+    Create {
+        #[arg(long)]
+        prompt: String,
+        /// Five-field cron expression.
+        #[arg(long)]
+        cron: String,
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Send each run to this existing agent.
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Provider for a new agent per run.
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Update a schedule's prompt, cadence, name, or max runs.
+    Update {
+        id: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        timezone: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        max_runs: Option<u32>,
+    },
     /// Pause a schedule.
     Pause { id: String },
     /// Resume a paused schedule.
@@ -1191,6 +1229,81 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &ws);
             } else {
                 println!("{}  {}", ws.workspace_id, ws.cwd);
+            }
+            Ok(())
+        }
+        Commands::Schedule(ScheduleCommands::Create {
+            prompt,
+            cron,
+            timezone,
+            agent_id,
+            provider,
+            cwd,
+            model,
+            mode,
+        }) => {
+            let target = match agent_id {
+                Some(agent_id) => ScheduleTarget::Agent { agent_id },
+                None => ScheduleTarget::NewAgent {
+                    provider: provider.ok_or_else(|| {
+                        agents_core::AgentsError::InvalidConfig(
+                            "schedule create requires --agent-id or --provider with --cwd".into(),
+                        )
+                    })?,
+                    cwd: cwd.ok_or_else(|| {
+                        agents_core::AgentsError::InvalidConfig(
+                            "schedule create requires --agent-id or --provider with --cwd".into(),
+                        )
+                    })?,
+                    model,
+                    mode_id: mode,
+                },
+            };
+            let core = build_core(home).await?;
+            let s = core
+                .create_schedule(
+                    prompt,
+                    ScheduleCadence::Cron {
+                        expression: cron,
+                        timezone,
+                    },
+                    target,
+                )
+                .await?;
+            if json_mode {
+                print_json(true, &s);
+            } else {
+                println!("{}  active  {}", s.id, s.prompt);
+            }
+            Ok(())
+        }
+        Commands::Schedule(ScheduleCommands::Update {
+            id,
+            prompt,
+            cron,
+            timezone,
+            name,
+            max_runs,
+        }) => {
+            let core = build_core(home).await?;
+            let s = core
+                .update_schedule(
+                    &id,
+                    ScheduleUpdate {
+                        name: name.map(Some),
+                        prompt,
+                        cadence: cron.map(|expression| ScheduleCadence::Cron {
+                            expression,
+                            timezone,
+                        }),
+                        max_runs: max_runs.map(Some),
+                    },
+                )
+                .await?;
+            if json_mode {
+                print_json(true, &s);
+            } else {
+                println!("{}  updated  {}", s.id, s.prompt);
             }
             Ok(())
         }
