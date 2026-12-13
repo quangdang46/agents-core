@@ -15,10 +15,9 @@ Modified files and major changes from Paseo, made for this derivative:
 - Ported the headless agent-orchestration core to Rust (crates/ workspace).
 - Added daemon authentication/pairing, SQLite timeline/queue storage,
   WebSocket daemon and MCP adapters, Docker packaging, skills sync and
-  operations, and a GitHub forge read-only client.
-- Plugin runtime direction: any-language process plugins over stdio
-  JSON-RPC (decision recorded 2026-12-12; runtime implementation is
-  tracked in this repository's issues).
+  operations, git forge clients (GitHub/GitLab/Gitea), connected-host
+  links, and an any-language process plugin runtime over stdio
+  JSON-RPC.
 
 This is a fresh snapshot repository with its own direction. Historical
 issue and pull-request numbers in PORTING.md, PORTING_STATUS.md and
