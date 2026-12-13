@@ -6,10 +6,25 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Dogfood E2E (2026-12-13, real Codex 0.164 / Claude Code
+  2.1.346 / OpenCode 1.19.6 against a custom OpenAI/Anthropic
+  compatible endpoint): one-shot turn + file edit proven for all
+  three providers through `agents run`, the daemon, and MCP;
+  Codex and Claude resume memory across turns proven (codeword
+  recall); daemon auth/pairing/password/permissions, workspace
+  git status/title/metadata, skills save/uninstall, echo plugin
+  call/restart, forge GitHub facts/PR reads, host registry +
+  probe, MCP tools, and schedule execution all exercised live.
+  Bugs found and fixed in the loop: provider model/mode argv +
+  stderr surfacing (#183), daemon wrapper orphaning + SIGPIPE
+  panic (#184), schedules never firing (#185), Codex thread
+  resume (#186). OpenCode session resume and the interactive
+  provider clients (AppServer/serve/Pi/Muse) remain unproven.
+
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **711 passed / 0 failed / 2 ignored** (measured at
-  `8ed2de6`, preserved through the final-audit batch). Kernel
+- Tests: **715 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 after the dogfood batch, PR #183–#186). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
