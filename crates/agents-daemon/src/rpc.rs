@@ -1870,6 +1870,23 @@ async fn dispatch_admitted(
             return;
         }
     }
+    // Attachment honesty: non-empty images/attachments on a
+    // prompt-bearing request are refused before any receipt is
+    // claimed or agent created, never silently dropped.
+    if matches!(
+        msg_type,
+        "agent.create.request"
+            | "agent.run.request"
+            | "agent.prompt.request"
+            | "agent.provider.switch.request"
+            | "schedule.create.request"
+            | "schedule.update.request"
+    ) {
+        if let Err(message) = agents_core::provider::reject_nonempty_attachments(body) {
+            err(out, request_id, "attachments_unsupported", &message);
+            return;
+        }
+    }
     match msg_type {
         "ping" => {
             if require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

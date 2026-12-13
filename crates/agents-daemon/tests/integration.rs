@@ -3641,3 +3641,58 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     let _ = shutdown.send(());
     serve.await.expect("second daemon stops");
 }
+
+#[tokio::test]
+async fn attachments_rejected_without_burning_receipt_or_creating_agent() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, _core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    // agent.create with images: refused, no agent created.
+    client
+        .send(json!({
+            "type": "agent.create.request", "requestId": "att-create",
+            "provider": "mock", "cwd": home.path().to_string_lossy(),
+            "prompt": "look", "images": [{"data": "AA==", "mimeType": "image/png"}],
+        }))
+        .await;
+    let frame = client.next_of_type("rpc_error").await;
+    assert_eq!(frame["error"]["code"], "attachments_unsupported", "{frame}");
+    client
+        .send(json!({ "type": "agent.list.request", "requestId": "att-list" }))
+        .await;
+    let listed = client.next_of_type("agent.list.response").await;
+    assert_eq!(
+        listed["payload"]["agents"].as_array().map(|a| a.len()),
+        Some(0),
+        "{listed}"
+    );
+    // Prompt with images + messageId: refused pre-receipt, so the
+    // same messageId text-only retry succeeds.
+    let agent_id = create_mock_agent(&mut client, &home).await;
+    let rejected = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request", "requestId": "att-prompt",
+            "agentId": agent_id, "prompt": "look", "messageId": "att-msg-1",
+            "attachments": [{"type": "uploaded_file", "id": "f1"}],
+        }),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"]["code"], "attachments_unsupported",
+        "{rejected}"
+    );
+    let accepted = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request", "requestId": "att-prompt-2",
+            "agentId": agent_id, "prompt": "look", "messageId": "att-msg-1",
+            "images": [],
+        }),
+    )
+    .await;
+    assert_eq!(accepted["type"], "agent.prompt.response", "{accepted}");
+    let _ = shutdown.send(());
+    let _ = serve.await;
+}
