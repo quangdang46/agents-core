@@ -249,6 +249,9 @@ pub struct ServerFeatures {
     /// scope live stream delivery (docs/timeline-sync.md).
     #[serde(default)]
     pub selective_agent_timeline: bool,
+    /// `provider.list.request` catalog (models/modes/available).
+    #[serde(default)]
+    pub provider_catalog: bool,
 }
 
 impl Default for ServerFeatures {
@@ -294,6 +297,7 @@ impl Default for ServerFeatures {
             background_workspaces: true,
             hub_agent_rpc: true,
             selective_agent_timeline: true,
+            provider_catalog: true,
         }
     }
 }

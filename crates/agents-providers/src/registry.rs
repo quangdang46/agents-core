@@ -275,5 +275,8 @@ mod tests {
         assert!(registry.get("claude").is_none());
         assert!(registry.get("hidden-ultra").is_none());
         assert!(registry.get("codex").is_some());
+        // Disabled providers never appear in a catalog listing.
+        assert!(!registry.providers().iter().any(|id| id == "claude"));
+        assert!(!registry.providers().iter().any(|id| id == "hidden-ultra"));
     }
 }

@@ -1653,6 +1653,48 @@ async fn host_link_probe_and_forwarded_agent_list() {
 }
 
 #[tokio::test]
+async fn provider_list_catalog_rpc() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut client, &daemon.home).await;
+    assert_eq!(info["features"]["providerCatalog"], true);
+    client
+        .send(json!({ "type": "provider.list.request", "requestId": "p1" }))
+        .await;
+    let list = client.next_of_type("provider.list.response").await;
+    let providers = list["payload"]["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["provider"], "mock");
+    assert_eq!(providers[0]["available"], true);
+    assert_eq!(providers[0]["models"][0]["id"], "mock-1");
+    assert!(providers[0]["modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "plan"));
+    // Single-provider narrowing + unknown/disabled id.
+    client
+        .send(json!({
+            "type": "provider.list.request",
+            "requestId": "p2",
+            "providerId": "mock",
+        }))
+        .await;
+    let one = client.next_of_type("provider.list.response").await;
+    assert_eq!(one["payload"]["providers"].as_array().unwrap().len(), 1);
+    client
+        .send(json!({
+            "type": "provider.list.request",
+            "requestId": "p3",
+            "providerId": "no-such-provider",
+        }))
+        .await;
+    let denied = client.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "provider_unavailable");
+    client.close().await;
+}
+
+#[tokio::test]
 async fn workspace_list_and_create_rpc() {
     let daemon = start_daemon().await;
     let mut client = Client::connect(&daemon.url).await;

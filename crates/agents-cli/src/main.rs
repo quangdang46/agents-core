@@ -496,6 +496,11 @@ enum DaemonCommands {
 enum ProviderCommands {
     /// List providers and their availability.
     Ls,
+    /// Show one provider's catalog: models, modes, availability.
+    Catalog {
+        /// Provider id (e.g. mock, claude, codex).
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1667,6 +1672,46 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             "unavailable (binary not installed)"
                         }
                     );
+                }
+            }
+            Ok(())
+        }
+        Commands::Provider(ProviderCommands::Catalog { id }) => {
+            let core = build_core(home).await?;
+            let entries = core.provider_catalogs(Some(&id)).await?;
+            let entry = entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| agents_core::AgentsError::ProviderUnavailable(id.clone()))?;
+            if json_mode {
+                print_json(true, &entry);
+            } else {
+                println!(
+                    "{}  {}",
+                    entry.provider,
+                    if entry.available {
+                        "available"
+                    } else {
+                        "unavailable (binary not installed)"
+                    }
+                );
+                if let Some(error) = &entry.error {
+                    println!("catalog error: {error}");
+                }
+                for model in &entry.models {
+                    println!(
+                        "model  {}{}  {}",
+                        model.id,
+                        if model.is_default == Some(true) {
+                            " (default)"
+                        } else {
+                            ""
+                        },
+                        model.label
+                    );
+                }
+                for mode in &entry.modes {
+                    println!("mode   {}  {}", mode.id, mode.label);
                 }
             }
             Ok(())
