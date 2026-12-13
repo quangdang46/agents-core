@@ -159,9 +159,9 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **777 passed / 0 failed / 2 ignored** (775 measured
-  loop 10 baseline + seq-range and idle-collection regression
-  tests; final workspace suite measured loop 10). Kernel
+- Tests: **782 passed / 0 failed / 2 ignored** expected
+  (777 loop 10 baseline + 5 loop 11 tests; full workspace
+  suite green loop 11 before clippy-only fixes). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -261,7 +261,37 @@ this file keeps only facts that are still load-bearing.
   `agent.model.set` RPCs + `features.agentLifecycleControls` +
   host-link forwarding, `agent.create` full field parity
   (background/workspaceId/thinking/systemPrompt/providerOptions/
-  mcpServers no longer silently dropped).
+  mcpServers no longer silently dropped). Loop 11 larger gaps:
+  CLI parity for skills (`agents skills status|select|
+  reconcile|uninstall|import-legacy`, confirm gate on
+  removals), forge (`agents forge github|gitlab|gitea pr|issue
+  ...` with the daemon trust gate before any forge CLI
+  spawns), and plugin settings/usage/provider/worktree
+  (logs/restart/tunnel deliberately absent: the CLI spawns its
+  own plugin manager, so those would be fake parity); native
+  git worktree creation (`workspace.create` kind worktree +
+  `worktreeSlug`, `features.nativeWorktree`, core-owned
+  checkout under `worktrees.root` with branch/base/main-root
+  recovery facts, kernel wire error codes); workspace
+  archive cascade + recovery (`workspace.archive` /
+  `workspace.recovery.inspect` / `workspace.recovery.restore`
+  / `workspace.unarchive`, `features.workspaceRecovery`,
+  provenance label `paseo.archived-by-workspace`, dirty
+  owned worktree refuses archive, restore recreates the
+  checkout and unarchives only stamped agents; undo lane
+  deferred); provider subagent/background emission: Claude
+  task protocol (`task_started/updated/notification/
+  progress`, declaration table session-scoped, local_bash as
+  background work, sidechain frames to child timeline,
+  `has_pending_wakeup`/`can_stop_runtime` from the roster)
+  and Codex child-thread filtering (child deltas/completion
+  emit provider-subagent events, never flatten or terminate
+  the parent turn), both translated by the orchestrator to
+  `agent.provider_subagent` / `agent.background_work` daemon
+  events. Fork-agent (native vs handoff-seed) and native
+  image attachments remain owner design decisions; OpenCode
+  child-session admission and Pi/OMP subagents need live
+  capture / an OMP adapter first.
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
