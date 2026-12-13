@@ -131,6 +131,10 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.permission.respond"
         | "agent.provider.switch"
         | "agent.timeline.rewind"
+        | "agent.detach"
+        | "agent.attention.acknowledge"
+        | "agent.mode.set"
+        | "agent.model.set"
         | "workspace.create" => Some("workspace.write"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")

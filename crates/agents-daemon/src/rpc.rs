@@ -1945,6 +1945,44 @@ async fn dispatch_admitted(
                 );
                 return;
             };
+            // Full AgentSessionConfig parity: silently dropping
+            // background/workspaceId/thinking/systemPrompt/
+            // providerOptions/mcpServers made clients believe they
+            // applied (audit loop 10).
+            let provider_options = match body.get("providerOptions") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    match serde_json::from_value::<std::collections::HashMap<String, Value>>(
+                        v.clone(),
+                    ) {
+                        Ok(map) => Some(map),
+                        Err(_) => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "agent.create 'providerOptions' must be an object",
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
+            let mcp_servers = match body.get("mcpServers") {
+                None | Some(Value::Null) => None,
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(map) => Some(map),
+                    Err(_) => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "agent.create 'mcpServers' must be an object of MCP server configs",
+                        );
+                        return;
+                    }
+                },
+            };
             let config = AgentSessionConfig {
                 provider,
                 cwd,
@@ -1952,6 +1990,12 @@ async fn dispatch_admitted(
                 auto_archive: body.get("autoArchive").and_then(|v| v.as_bool()),
                 mode_id: req_str(body, "modeId"),
                 model: req_str(body, "model"),
+                thinking_option_id: req_str(body, "thinkingOptionId"),
+                system_prompt: req_str(body, "systemPrompt"),
+                workspace_id: req_str(body, "workspaceId"),
+                background: body.get("background").and_then(|v| v.as_bool()),
+                provider_options,
+                mcp_servers,
                 ..Default::default()
             };
             // Optional `idempotencyKey` (1..=256 bytes, daemon-wide;
@@ -2643,6 +2687,68 @@ async fn dispatch_admitted(
                     "agent_metadata_update_failed",
                     &e.to_string(),
                 ),
+            }
+        }
+        "agent.detach.request"
+        | "agent.attention.acknowledge.request"
+        | "agent.mode.set.request"
+        | "agent.model.set.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let rpc = msg_type.trim_end_matches(".request").to_string();
+            let Some(agent_id) = req_str(body, "agentId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    &format!("{rpc} requires 'agentId'"),
+                );
+                return;
+            };
+            let result = match rpc.as_str() {
+                "agent.detach" => ctx.core.detach_agent(&agent_id).await,
+                "agent.attention.acknowledge" => ctx.core.acknowledge_attention(&agent_id).await,
+                "agent.mode.set" => match req_str(body, "modeId") {
+                    Some(mode) => ctx.core.set_mode(&agent_id, &mode).await,
+                    None => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "agent.mode.set requires 'modeId'",
+                        );
+                        return;
+                    }
+                },
+                _ => {
+                    // modelId absent/null clears the model override.
+                    let model = req_str(body, "modelId");
+                    ctx.core.set_model(&agent_id, model.as_deref()).await
+                }
+            };
+            match result {
+                Ok(()) => {
+                    let payload = match ctx.core.snapshot(&agent_id) {
+                        Some(s) => json!({ "agent": agent_json(&s) }),
+                        None => json!({ "agentId": agent_id }),
+                    };
+                    send(out, rpc_response(&rpc, request_id, payload));
+                }
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
+                ),
+                Err(e) => err(out, request_id, "agent_lifecycle_failed", &e.to_string()),
             }
         }
         "agent.archive.request" => {
