@@ -18,12 +18,14 @@ use tokio::sync::oneshot;
     about = "WebSocket daemon for agents-core"
 )]
 struct Cli {
-    /// Interface to listen on.
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    /// Port to listen on.
-    #[arg(long, default_value_t = 6767)]
-    port: u16,
+    /// Interface to listen on. Default: `daemon.listen` from
+    /// config.json, else 127.0.0.1.
+    #[arg(long)]
+    host: Option<String>,
+    /// Port to listen on. Default: `daemon.listen` from
+    /// config.json, else 6767.
+    #[arg(long)]
+    port: Option<u16>,
     /// Home directory for agent records, timelines, workspaces.
     #[arg(long)]
     home: Option<PathBuf>,
@@ -44,10 +46,19 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
-    let overrides = core
-        .load_daemon_config()
-        .map(|c| c.agents.providers)
-        .unwrap_or_default();
+    let daemon_config = core.load_daemon_config().unwrap_or_default();
+    let (host, port) = match agents_core::resolve_listen(
+        cli.host.as_deref(),
+        cli.port,
+        Some(daemon_config.daemon.listen.as_str()),
+    ) {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("agents-daemon: {e}");
+            std::process::exit(2);
+        }
+    };
+    let overrides = daemon_config.agents.providers;
     let registry = registry_with_overrides(&overrides);
     for id in registry.providers() {
         if let Some(client) = registry.get(&id) {
@@ -77,8 +88,8 @@ async fn main() -> std::io::Result<()> {
     let daemon = Daemon::new(
         core,
         DaemonConfig {
-            host: cli.host,
-            port: cli.port,
+            host,
+            port,
             server_id: String::new(), // persistent identity from core home
             auth_required: !cli.unsafe_disable_auth,
             password,

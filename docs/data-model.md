@@ -264,11 +264,11 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
 {
   version: 1,
   daemon: {
-    listen: "127.0.0.1:6767",
+    listen: "127.0.0.1:6767", // bind address when --host/--port are not given (per-field CLI wins)
     hostnames: true | string[],   // legacy alias `allowedHosts` is migrated on load
     trustedProxies: true | string[], // defaults to ["loopback"]; Express proxy names/CIDRs
     tools: { enabled: boolean, groups: { orchestration, schedules, changeRequests, browser: boolean } },
-    mcp: { enabled: boolean, injectIntoAgents: boolean }, // legacy, read only when `tools` is absent
+    mcp: { enabled: boolean, injectIntoAgents: boolean }, // `enabled: false` always disables injection; `injectIntoAgents` is legacy, read only when `tools` is absent
     git: { maxProcessesPerSecond: number, maxProcessConcurrency: number },
     appendSystemPrompt: string,    // appended to supported provider system/developer prompts
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
@@ -374,8 +374,10 @@ agents that can access the host through a shell.
 
 `daemon.tools` is the global override. When `enabled` is `false`, no provider receives core or
 plugin tools; otherwise each group in `daemon.tools.groups` and then the provider policy applies.
-When `daemon.tools` is absent, the daemon reads the legacy `daemon.mcp.injectIntoAgents` and
-`daemon.browserTools.enabled` fields. Provider and global policy are resolved when a
+`daemon.mcp.enabled: false` disables core-tool injection even when `daemon.tools` is present.
+When `daemon.tools` is absent, the daemon also reads the legacy `daemon.mcp.injectIntoAgents` and
+`daemon.browserTools.enabled` fields. `daemon.tools.groups.browser: false` filters the browser
+group; the headless core ships no browser tools, so the group is empty today. Provider and global policy are resolved when a
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
 

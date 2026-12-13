@@ -425,8 +425,62 @@ pub struct DaemonToolGroups {
     pub schedules: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_requests: Option<bool>,
+    /// Parsed for compatibility; the headless core ships no
+    /// browser tools, so `false` filters an empty group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Parse a `daemon.listen` value (`host:port`, `[::1]:port`).
+/// `None` for anything else (empty host, missing/non-numeric or
+/// out-of-range port, extra colons outside brackets).
+pub fn parse_listen(listen: &str) -> Option<(String, u16)> {
+    let listen = listen.trim();
+    let (host, port) = if let Some(rest) = listen.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        (host, rest.strip_prefix(':')?)
+    } else {
+        let (host, port) = listen.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        (host, port)
+    };
+    let host = host.trim();
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let port: u16 = port.trim().parse().ok()?;
+    Some((host.to_string(), port))
+}
+
+/// Resolve the daemon bind address: an explicit CLI `--host` /
+/// `--port` wins per-field; otherwise `daemon.listen` from
+/// config.json; otherwise the loopback default. A present but
+/// unparseable `daemon.listen` is an error, never a silent
+/// fallback to a different address than the operator configured.
+pub fn resolve_listen(
+    cli_host: Option<&str>,
+    cli_port: Option<u16>,
+    config_listen: Option<&str>,
+) -> Result<(String, u16), String> {
+    let configured = match config_listen {
+        Some(listen) if !listen.trim().is_empty() => Some(
+            parse_listen(listen)
+                .ok_or_else(|| format!("invalid daemon.listen {listen:?}: expected host:port"))?,
+        ),
+        _ => None,
+    };
+    let host = cli_host
+        .map(str::to_string)
+        .or_else(|| configured.as_ref().map(|(h, _)| h.clone()))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = cli_port
+        .or_else(|| configured.as_ref().map(|(_, p)| *p))
+        .unwrap_or(6767);
+    Ok((host, port))
 }
 
 /// `daemon.cors` settings (docs/data-model.md).
@@ -588,6 +642,68 @@ mod tests {
             cfg2.plugins["echo"].permissions.as_deref(),
             Some(&["workspace.read".to_string()][..])
         );
+    }
+
+    #[test]
+    fn listen_parse_and_resolve_precedence() {
+        assert_eq!(
+            parse_listen("127.0.0.1:6767"),
+            Some(("127.0.0.1".into(), 6767))
+        );
+        assert_eq!(parse_listen("[::1]:7000"), Some(("::1".into(), 7000)));
+        assert_eq!(parse_listen("localhost:0"), Some(("localhost".into(), 0)));
+        for bad in [
+            "",
+            "6767",
+            ":6767",
+            "host:",
+            "host:99999",
+            "a:b:1",
+            "ho st:1",
+        ] {
+            assert_eq!(parse_listen(bad), None, "{bad}");
+        }
+        // Config wins when CLI is silent; CLI wins per-field.
+        assert_eq!(
+            resolve_listen(None, None, Some("127.0.0.2:7001")).unwrap(),
+            ("127.0.0.2".into(), 7001)
+        );
+        assert_eq!(
+            resolve_listen(Some("127.0.0.3"), None, Some("127.0.0.2:7001")).unwrap(),
+            ("127.0.0.3".into(), 7001)
+        );
+        assert_eq!(
+            resolve_listen(None, Some(7002), Some("127.0.0.2:7001")).unwrap(),
+            ("127.0.0.2".into(), 7002)
+        );
+        assert_eq!(
+            resolve_listen(None, None, None).unwrap(),
+            ("127.0.0.1".into(), 6767)
+        );
+        assert!(resolve_listen(None, None, Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn daemon_tools_browser_group_round_trips() {
+        let cfg: DaemonConfig = serde_json::from_str(
+            r#"{"daemon":{"tools":{"groups":{"browser":false}},"mcp":{"enabled":false},"appendSystemPrompt":"be terse"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.daemon
+                .tools
+                .as_ref()
+                .unwrap()
+                .groups
+                .as_ref()
+                .unwrap()
+                .browser,
+            Some(false)
+        );
+        assert_eq!(cfg.daemon.append_system_prompt.as_deref(), Some("be terse"));
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(back.contains("\"browser\":false"), "{back}");
+        assert!(back.contains("\"enabled\":false"), "{back}");
     }
 
     #[test]
