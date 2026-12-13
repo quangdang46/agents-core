@@ -518,6 +518,49 @@ async fn ping_and_rpc_before_hello_close_4002() {
 }
 
 #[tokio::test]
+async fn session_envelope_depth_is_limited() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+
+    // One and two envelopes around an RPC both dispatch.
+    for (depth, request_id) in [(1, "r-depth-1"), (2, "r-depth-2")] {
+        let mut message = json!({ "type": "agent.list.request", "requestId": request_id });
+        for _ in 0..depth {
+            message = json!({ "type": "session", "message": message });
+        }
+        client.send(message).await;
+        let list = client.next_of_type("agent.list.response").await;
+        assert_eq!(list["requestId"], request_id);
+    }
+
+    // Three or more envelopes are rejected, however deep, and the
+    // connection stays usable afterwards.
+    for depth in [3, 50] {
+        let mut message = json!({ "type": "agent.list.request", "requestId": "r-too-deep" });
+        for _ in 0..depth {
+            message = json!({ "type": "session", "message": message });
+        }
+        client.send(message).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_json", "depth {depth}: {err}");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nested too deeply"),
+            "depth {depth}: {err}"
+        );
+    }
+    client.send(json!({ "type": "ping" })).await;
+    assert_eq!(client.next_of_type("pong").await["type"], "pong");
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn unauthenticated_hello_rejected_no_session_data() {
     let daemon = start_daemon().await;
 
