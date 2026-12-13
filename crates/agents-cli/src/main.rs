@@ -159,6 +159,102 @@ enum Commands {
     /// concurrently with a daemon reconcile on the same home.
     #[command(subcommand)]
     Skills(SkillsCommands),
+    /// Forge commands (parity with daemon `forge.*` RPCs; the
+    /// same repo/host/number trust gate runs before any forge
+    /// CLI is spawned).
+    Forge {
+        /// github | gitlab | gitea
+        forge: String,
+        #[command(subcommand)]
+        command: ForgeCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ForgeCommands {
+    /// Pull/merge request operations.
+    #[command(subcommand)]
+    Pr(ForgePrCommands),
+    /// Issue operations.
+    #[command(subcommand)]
+    Issue(ForgeIssueCommands),
+}
+
+#[derive(Subcommand)]
+enum ForgePrCommands {
+    View {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        /// Explicit host (GitHub pinning only; validated for all).
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Facts {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Merge {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        #[arg(long)]
+        host: Option<String>,
+        /// merge | squash | rebase (GitLab: squash via --method squash)
+        #[arg(long, default_value = "merge")]
+        method: String,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    Checkout {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        cwd: String,
+    },
+    /// GitHub only: one batched poll wave over repo#number targets.
+    Poll {
+        /// Comma-separated owner/repo#number targets.
+        #[arg(long)]
+        targets: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ForgeIssueCommands {
+    Create {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// GitHub only (daemon parity).
+    Close {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1386,6 +1482,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             println!("{id}  deleted");
             Ok(())
         }
+        Commands::Forge { forge, command } => run_forge(forge, command, json_mode).await,
         Commands::Skills(command) => {
             let source = std::env::var("AGENTS_SKILLS_SOURCE")
                 .map(PathBuf::from)
@@ -1499,6 +1596,210 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
     }
+}
+
+/// Forge CLI parity: same trust gate as the daemon dispatch
+/// (repo shape, positive number, explicit host validated before
+/// any forge CLI spawns; host pinning is GitHub-only today).
+async fn run_forge(
+    forge: String,
+    command: ForgeCommands,
+    json_mode: bool,
+) -> Result<(), agents_core::AgentsError> {
+    if !matches!(forge.as_str(), "github" | "gitlab" | "gitea") {
+        return Err(agents_core::AgentsError::InvalidConfig(format!(
+            "unknown forge '{forge}' (github|gitlab|gitea)"
+        )));
+    }
+    let payload: serde_json::Value = tokio::task::spawn_blocking(move || {
+        use serde_json::json;
+    let gate = |repo: &str, number: Option<u64>, host: &Option<String>| {
+        agents_core::forge::validate_forge_repo(&forge, repo)
+            .map_err(agents_core::AgentsError::InvalidConfig)?;
+        if number == Some(0) {
+            return Err(agents_core::AgentsError::InvalidConfig(
+                "forge 'number' must be a positive integer".into(),
+            ));
+        }
+        if let Some(host) = host {
+            agents_core::forge::validate_forge_host(&forge, host)
+                .map_err(agents_core::AgentsError::InvalidConfig)?;
+        }
+        Ok::<(), agents_core::AgentsError>(())
+    };
+        match command {
+            ForgeCommands::Pr(ForgePrCommands::View { repo, number, host }) => {
+                gate(&repo, Some(number), &host)?;
+                match forge.as_str() {
+                    "github" => {
+                        let c = match &host {
+                            Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                            None => agents_core::forge_github::GitHubClient::new(),
+                        };
+                        let pr = c.pull_request(&repo, number)?;
+                        let checks = c.pull_request_checks(&repo, number).unwrap_or_default();
+                        Ok(json!({"number": pr.number, "title": pr.title, "state": pr.state,
+                            "url": pr.url, "headRefName": pr.head_ref_name,
+                            "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
+                            "checks": checks.iter().map(|ch| json!({"name": ch.name, "state": ch.state, "bucket": ch.bucket})).collect::<Vec<_>>()}))
+                    }
+                    "gitlab" => {
+                        let mr = agents_core::forge_gitlab::GitLabClient::new()
+                            .merge_request(&repo, number)?;
+                        Ok(json!({"number": mr.iid, "title": mr.title, "state": mr.state,
+                            "url": mr.web_url, "sourceBranch": mr.source_branch,
+                            "targetBranch": mr.target_branch}))
+                    }
+                    _ => {
+                        let pr = agents_core::forge_gitea::GiteaClient::new()
+                            .pull_request(&repo, number)?;
+                        Ok(json!({"number": pr.index, "title": pr.title, "state": pr.state,
+                            "url": pr.html_url, "headRefName": pr.head.name,
+                            "baseRefName": pr.base.name}))
+                    }
+                }
+            }
+            ForgeCommands::Pr(ForgePrCommands::Facts { repo, number, host }) => {
+                gate(&repo, Some(number), &host)?;
+                let facts = match forge.as_str() {
+                    "github" => match &host {
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        None => agents_core::forge_github::GitHubClient::new(),
+                    }
+                    .pull_request_facts(&repo, number)?,
+                    "gitlab" => agents_core::forge_gitlab::GitLabClient::new()
+                        .merge_request_facts(&repo, number)?,
+                    _ => agents_core::forge_gitea::GiteaClient::new()
+                        .pull_request_facts(&repo, number)?,
+                };
+                Ok(json!({ "forgeSpecific": facts }))
+            }
+            ForgeCommands::Pr(ForgePrCommands::Merge {
+                repo,
+                number,
+                host,
+                method,
+                delete_branch,
+            }) => {
+                gate(&repo, Some(number), &host)?;
+                match forge.as_str() {
+                    "github" => match &host {
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        None => agents_core::forge_github::GitHubClient::new(),
+                    }
+                    .merge_pull_request(&repo, number, &method, delete_branch)?,
+                    "gitlab" => agents_core::forge_gitlab::GitLabClient::new()
+                        .merge_merge_request(&repo, number, method == "squash", delete_branch)?,
+                    _ => agents_core::forge_gitea::GiteaClient::new()
+                        .merge_pull_request(&repo, number, &method, delete_branch)?,
+                }
+                Ok(json!({ "merged": true, "number": number }))
+            }
+            ForgeCommands::Pr(ForgePrCommands::Checkout {
+                repo,
+                number,
+                host,
+                cwd,
+            }) => {
+                gate(&repo, Some(number), &host)?;
+                let path = std::path::Path::new(&cwd);
+                match forge.as_str() {
+                    "github" => match &host {
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        None => agents_core::forge_github::GitHubClient::new(),
+                    }
+                    .checkout_pull_request(&repo, number, path)?,
+                    "gitlab" => agents_core::forge_gitlab::GitLabClient::new()
+                        .checkout_merge_request(&repo, number, path)?,
+                    _ => agents_core::forge_gitea::GiteaClient::new()
+                        .checkout_pull_request(&repo, number, path)?,
+                }
+                Ok(json!({ "checkedOut": true, "number": number, "cwd": cwd }))
+            }
+            ForgeCommands::Pr(ForgePrCommands::Poll { targets, host }) => {
+                if forge != "github" {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "forge pr poll is GitHub-only".into(),
+                    ));
+                }
+                let mut parsed = Vec::new();
+                for raw in targets.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    let (repo, number) = raw.rsplit_once('#').ok_or_else(|| {
+                        agents_core::AgentsError::InvalidConfig(format!(
+                            "poll target '{raw}' must be owner/repo#number"
+                        ))
+                    })?;
+                    let number: u64 = number.parse().map_err(|_| {
+                        agents_core::AgentsError::InvalidConfig(format!(
+                            "poll target '{raw}' number must be a positive integer"
+                        ))
+                    })?;
+                    gate(repo, Some(number), &host)?;
+                    parsed.push(agents_core::forge_github::PollTarget {
+                        repo: repo.to_string(),
+                        number,
+                    });
+                }
+                let client = match &host {
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                    None => agents_core::forge_github::GitHubClient::new(),
+                };
+                let mut budget = agents_core::forge_github::PollBudget::default();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                client.poll_pull_requests(&parsed, &mut budget, now)
+            }
+            ForgeCommands::Issue(ForgeIssueCommands::Create {
+                repo,
+                title,
+                body,
+                host,
+            }) => {
+                gate(&repo, None, &host)?;
+                let url = match forge.as_str() {
+                    "github" => match &host {
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        None => agents_core::forge_github::GitHubClient::new(),
+                    }
+                    .create_issue(&repo, &title, &body)?,
+                    "gitlab" => agents_core::forge_gitlab::GitLabClient::new()
+                        .create_issue(&repo, &title, &body)?,
+                    _ => agents_core::forge_gitea::GiteaClient::new()
+                        .create_issue(&repo, &title, &body)?,
+                };
+                Ok(json!({ "url": url }))
+            }
+            ForgeCommands::Issue(ForgeIssueCommands::Close {
+                repo,
+                number,
+                comment,
+                host,
+            }) => {
+                gate(&repo, Some(number), &host)?;
+                if forge != "github" {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "forge issue close is GitHub-only (daemon parity)".into(),
+                    ));
+                }
+                match &host {
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                    None => agents_core::forge_github::GitHubClient::new(),
+                }
+                .close_issue(&repo, number, comment.as_deref())?;
+                Ok(json!({ "closed": true, "number": number }))
+            }
+        }
+    })
+    .await
+    .map_err(|e| agents_core::AgentsError::Other(format!("forge task: {e}")))??;
+    if json_mode {
+        print_json(true, &payload);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    }
+    Ok(())
 }
 
 /// Agent ids become pid-file names under `<home>/workers/`; only a
