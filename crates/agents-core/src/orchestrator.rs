@@ -3658,29 +3658,6 @@ impl AgentsCore {
         Ok(())
     }
 
-    /// Rewind the conversation to just before the user message
-    /// `message_id`: that row and everything after it leave the
-    /// timeline, and the provider conversation is cut at the same
-    /// point. Returns the number of timeline rows retired.
-    ///
-    /// Order matters. The capability gate comes first
-    /// (`supportsRewindConversation` must be `true` on the live
-    /// session, else the client): providers without a wired
-    /// rewind refuse with [`AgentsError::RewindUnsupported`]
-    /// instead of retiring rows the provider still holds. An
-    /// unknown (or non-user) `message_id` is
-    /// [`AgentsError::RewindMessageNotFound`], never a silent
-    /// zero. A running turn is interrupted before the cut and a
-    /// rejected interrupt blocks the rewind (the provider may
-    /// still own the turn). The provider rewind runs BEFORE the
-    /// rows retire, so a provider failure leaves the timeline
-    /// untouched; the returned persistence handle (Pi forks into
-    /// a new session) replaces the record's before retiring.
-    /// Children spawned at/after the cut retire with it when
-    /// their ids are known. A rewind is not a Stop: the queue is
-    /// left as it was found (the interrupt's hold is undone
-    /// unless the queue was already held).
-
     /// Fork an agent at its current context (docs/glossary.md,
     /// docs/timeline-sync.md): native provider fork only. The new
     /// agent copies provider/cwd/workspace/config and the timeline
@@ -3749,6 +3726,28 @@ impl AgentsCore {
         Ok(forked)
     }
 
+    /// Rewind the conversation to just before the user message
+    /// `message_id`: that row and everything after it leave the
+    /// timeline, and the provider conversation is cut at the same
+    /// point. Returns the number of timeline rows retired.
+    ///
+    /// Order matters. The capability gate comes first
+    /// (`supportsRewindConversation` must be `true` on the live
+    /// session, else the client): providers without a wired
+    /// rewind refuse with [`AgentsError::RewindUnsupported`]
+    /// instead of retiring rows the provider still holds. An
+    /// unknown (or non-user) `message_id` is
+    /// [`AgentsError::RewindMessageNotFound`], never a silent
+    /// zero. A running turn is interrupted before the cut and a
+    /// rejected interrupt blocks the rewind (the provider may
+    /// still own the turn). The provider rewind runs BEFORE the
+    /// rows retire, so a provider failure leaves the timeline
+    /// untouched; the returned persistence handle (Pi forks into
+    /// a new session) replaces the record's before retiring.
+    /// Children spawned at/after the cut retire with it when
+    /// their ids are known. A rewind is not a Stop: the queue is
+    /// left as it was found (the interrupt's hold is undone
+    /// unless the queue was already held).
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
         self.require_started()?;
         let record = self
