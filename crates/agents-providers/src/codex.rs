@@ -296,7 +296,12 @@ impl CodexClient {
             active_turn_id: Mutex::new(None),
             native_turn_id: Mutex::new(None),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
+            model: Mutex::new(
+                config
+                    .model
+                    .clone()
+                    .or_else(|| crate::common::default_model(&self.models)),
+            ),
             mode: Mutex::new(config.mode_id.clone().unwrap_or_else(|| "auto".to_string())),
             cwd: config.cwd.clone(),
             pending_permissions: Mutex::new(HashMap::new()),

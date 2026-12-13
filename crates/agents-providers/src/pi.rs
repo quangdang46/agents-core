@@ -421,7 +421,12 @@ impl PiClient {
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
+            model: Mutex::new(
+                config
+                    .model
+                    .clone()
+                    .or_else(|| crate::common::default_model(&self.models)),
+            ),
             modes: self.modes.clone(),
             session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),

@@ -515,7 +515,12 @@ impl ClaudeClient {
             respawn_needed: AtomicBool::new(false),
             pending_steers: AtomicU64::new(0),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
+            model: Mutex::new(
+                config
+                    .model
+                    .clone()
+                    .or_else(|| crate::common::default_model(&self.models)),
+            ),
             mode: Mutex::new(
                 config
                     .mode_id

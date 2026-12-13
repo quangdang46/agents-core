@@ -116,14 +116,15 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             spec.models = over
                 .models
                 .iter()
-                .map(|m| AgentModelDefinition {
+                .enumerate()
+                .map(|(i, m)| AgentModelDefinition {
                     provider: id.clone(),
                     id: m.clone(),
                     aliases: None,
                     is_selectable: Some(true),
                     label: m.clone(),
                     description: None,
-                    is_default: Some(false),
+                    is_default: Some(i == 0),
                     context_window_max_tokens: None,
                     thinking_options: None,
                     default_thinking_option_id: None,
@@ -163,6 +164,41 @@ mod tests {
         let catalog = acp.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models[0].provider, "opencode-acp");
         assert_eq!(catalog.models[0].label, "OpenCode (ACP)");
+    }
+
+    #[tokio::test]
+    async fn custom_provider_first_model_is_catalog_default() {
+        // A custom provider's first configured model is the
+        // session default; without it the CLI's own default
+        // model leaks to a custom endpoint that may not serve
+        // it (dogfood loop 8, claude-ultra).
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "claude-ultra".to_string(),
+            ProviderOverride {
+                extends: Some("claude".to_string()),
+                models: vec!["xxx".to_string(), "yyy".to_string()],
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        let catalog = registry
+            .get("claude-ultra")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].id, "xxx");
+        assert_eq!(catalog.models[0].is_default, Some(true));
+        assert_eq!(catalog.models[1].is_default, Some(false));
+        // Built-in catalogs flag no default: CLI default stands.
+        let builtin = registry
+            .get("claude")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert!(builtin.models.iter().all(|m| m.is_default != Some(true)));
     }
 
     #[test]
