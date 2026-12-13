@@ -222,6 +222,12 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             true,
         ),
         (
+            "fork_agent",
+            "Fork an agent at its current context (native provider fork only)",
+            "orchestration",
+            true,
+        ),
+        (
             "create_workspace",
             "Create a workspace",
             "orchestration",

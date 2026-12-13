@@ -41,7 +41,12 @@ struct Cli {
     /// Running daemon WebSocket URL for daemon-backed commands
     /// (plugin logs/restart/tunnel). Loopback only: the local
     /// credential is owner-equivalent.
-    #[arg(long, global = true, env = "AGENTS_DAEMON_URL", default_value = "ws://127.0.0.1:6767")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENTS_DAEMON_URL",
+        default_value = "ws://127.0.0.1:6767"
+    )]
     daemon_url: String,
 
     #[command(subcommand)]
@@ -130,6 +135,13 @@ enum Commands {
     Rewind {
         agent_id: String,
         message_id: String,
+    },
+    /// Fork an agent at its current context (native provider
+    /// fork only; unsupported providers refuse).
+    Fork {
+        agent_id: String,
+        #[arg(long)]
+        title: Option<String>,
     },
     /// Delete an agent entirely.
     Delete { agent_id: String },
@@ -349,7 +361,10 @@ enum PluginCommands {
 
 #[derive(Subcommand)]
 enum PluginTunnelCommands {
-    Status { plugin_id: String, provider_id: String },
+    Status {
+        plugin_id: String,
+        provider_id: String,
+    },
     Open {
         plugin_id: String,
         provider_id: String,
@@ -970,6 +985,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
+        Commands::Fork { agent_id, title } => {
+            let core = build_core(home).await?;
+            let forked = core.fork_agent(&agent_id, title).await?;
+            if json_mode {
+                print_json(
+                    true,
+                    &serde_json::json!({
+                        "agentId": forked.id,
+                        "sourceAgentId": agent_id,
+                        "agent": forked,
+                    }),
+                );
+            } else {
+                println!("forked agent {agent_id} -> {}", forked.id);
+            }
+            Ok(())
+        }
         Commands::Delete { agent_id } => {
             let core = build_core(home).await?;
             let record = core.delete_agent(&agent_id).await?;
@@ -1115,9 +1147,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 PluginCommands::Logs { plugin_id } => {
                     Some(("plugin.logs", serde_json::json!({ "pluginId": plugin_id })))
                 }
-                PluginCommands::Restart { plugin_id } => {
-                    Some(("plugin.restart", serde_json::json!({ "pluginId": plugin_id })))
-                }
+                PluginCommands::Restart { plugin_id } => Some((
+                    "plugin.restart",
+                    serde_json::json!({ "pluginId": plugin_id }),
+                )),
                 PluginCommands::Tunnel(PluginTunnelCommands::Status {
                     plugin_id,
                     provider_id,
@@ -1152,8 +1185,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 _ => None,
             };
             if let Some((rpc, params)) = daemon_call {
-                let payload =
-                    daemon_client::call_daemon(&home, &daemon_url, rpc, params).await?;
+                let payload = daemon_client::call_daemon(&home, &daemon_url, rpc, params).await?;
                 if json_mode {
                     print_json(true, &payload);
                 } else if rpc == "plugin.logs" {
@@ -1350,7 +1382,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 message: e.to_string(),
                             }),
                         },
-                        PluginCommands::Ls | PluginCommands::Call { .. } | PluginCommands::Logs { .. } | PluginCommands::Restart { .. } | PluginCommands::Tunnel(_) => unreachable!(),
+                        PluginCommands::Ls
+                        | PluginCommands::Call { .. }
+                        | PluginCommands::Logs { .. }
+                        | PluginCommands::Restart { .. }
+                        | PluginCommands::Tunnel(_) => unreachable!(),
                     };
                     match result {
                         Ok(value) => {

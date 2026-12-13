@@ -253,6 +253,15 @@ impl CoreToolExecutor {
                         "messageId": required_arg(args, "messageId")?,
                     }),
                 ),
+                "fork_agent" => {
+                    let mut params = json!({
+                        "agentId": required_arg(args, "agentId")?,
+                    });
+                    if let Some(title) = arg(args, "title") {
+                        params["title"] = json!(title);
+                    }
+                    ("agent.fork", params)
+                }
                 "list_workspaces" => ("workspace.list", json!({})),
                 "workspace_status" => (
                     "workspace.git.status",
@@ -412,6 +421,11 @@ impl CoreToolExecutor {
                     "rewind_agent" => json!({
                         "agentId": payload["agentId"].as_str().unwrap_or_default(),
                         "retired": payload["retired"].as_u64().unwrap_or(0),
+                        "serverId": server_id,
+                    }),
+                    "fork_agent" => json!({
+                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
+                        "sourceAgentId": payload["sourceAgentId"].as_str().unwrap_or_default(),
                         "serverId": server_id,
                     }),
                     "workspace_status" => {
@@ -642,6 +656,22 @@ impl ToolExecutor for CoreToolExecutor {
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "agentId": agent_id, "retired": retired }))
+            }
+            "fork_agent" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                if agent_id.trim().is_empty() {
+                    return Err(ToolCallError("'agentId' must be non-empty".to_string()));
+                }
+                let forked = self
+                    .core
+                    .fork_agent(agent_id, arg(&args, "title").map(str::to_string))
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({
+                    "agentId": forked.id,
+                    "sourceAgentId": agent_id,
+                    "agent": forked,
+                }))
             }
             "create_workspace" => {
                 let cwd = required_arg(&args, "cwd")?;
@@ -1062,6 +1092,14 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "messageId"],
+        ),
+        "fork_agent" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "title": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId"],
         ),
         "create_workspace" => object(
             json!({

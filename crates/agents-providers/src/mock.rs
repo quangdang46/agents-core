@@ -88,6 +88,7 @@ impl MockClient {
             capabilities: AgentCapabilityFlags {
                 supports_dynamic_modes: true,
                 supports_rewind_conversation: Some(true),
+                supports_fork_current: Some(true),
                 ..Default::default()
             },
             available: true,
@@ -258,6 +259,7 @@ impl MockSession {
                 // The mock holds no provider history, so a rewind
                 // is trivially applied (recorded for assertions).
                 supports_rewind_conversation: Some(true),
+                supports_fork_current: Some(true),
                 ..Default::default()
             },
             state: MockState {
@@ -531,6 +533,15 @@ impl AgentSession for MockSession {
         }
         self.recorder.rewinds.lock().unwrap().push(target.clone());
         Ok(self.describe_persistence())
+    }
+
+    async fn fork_current(&self) -> Result<PersistenceHandle> {
+        Ok(PersistenceHandle {
+            provider: self.provider.clone(),
+            session_id: format!("{}-fork", self.id.clone().unwrap_or_default()),
+            native_handle: None,
+            metadata: None,
+        })
     }
 }
 

@@ -3680,6 +3680,75 @@ impl AgentsCore {
     /// their ids are known. A rewind is not a Stop: the queue is
     /// left as it was found (the interrupt's hold is undone
     /// unless the queue was already held).
+
+    /// Fork an agent at its current context (docs/glossary.md,
+    /// docs/timeline-sync.md): native provider fork only. The new
+    /// agent copies provider/cwd/workspace/config and the timeline
+    /// rows, carries the fork's persistence handle, and is *not*
+    /// stamped as a subagent of the source. Providers without a
+    /// native fork refuse typed (`ForkUnsupported`); handoff-seed
+    /// fork is an owner design decision. A running source refuses
+    /// rather than interrupting the parent turn.
+    pub async fn fork_agent(&self, id: &str, title: Option<String>) -> Result<AgentRecord> {
+        self.require_started()?;
+        let record = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if record.last_status == AgentStatus::Running {
+            return Err(AgentsError::Other(format!(
+                "agent '{id}' is running; fork after the turn settles"
+            )));
+        }
+        let live = self.inner.sessions.lock().await.get(id).cloned();
+        let supported = match &live {
+            Some(session) => session.capabilities().supports_fork_current,
+            None => self
+                .inner
+                .providers
+                .read()
+                .await
+                .get(&record.provider)
+                .map(|client| client.capabilities().supports_fork_current)
+                .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?,
+        };
+        if supported == Some(false) {
+            return Err(AgentsError::ForkUnsupported {
+                provider: record.provider.clone(),
+            });
+        }
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
+        let session = self.ensure_session(id).await?;
+        if session.capabilities().supports_fork_current != Some(true) {
+            return Err(AgentsError::ForkUnsupported {
+                provider: record.provider.clone(),
+            });
+        }
+        let handle = session.fork_current().await?;
+        let rows = self.rewind_rows(id).await;
+        let mut forked =
+            AgentRecord::new(new_agent_id(), record.provider.clone(), record.cwd.clone());
+        forked.workspace_id = record.workspace_id.clone();
+        forked.title = title.or_else(|| record.title.clone());
+        forked.last_mode_id = record.last_mode_id.clone();
+        forked.background = record.background;
+        forked.config = record.config.clone();
+        forked.persistence = Some(handle);
+        let forked = self.inner.registry.write().await.insert(forked)?;
+        for row in rows {
+            self.append_timeline_item(&forked.id, row).await;
+        }
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: forked.id.clone(),
+        });
+        Ok(forked)
+    }
+
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
         self.require_started()?;
         let record = self

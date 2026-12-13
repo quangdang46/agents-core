@@ -217,6 +217,9 @@ pub struct ServerFeatures {
     /// order, undo during archive aborts it (`canceled`).
     #[serde(default)]
     pub workspace_archive_lane: bool,
+    /// `agent.fork` current-context native fork.
+    #[serde(default)]
+    pub agent_fork: bool,
 }
 
 impl Default for ServerFeatures {
@@ -254,6 +257,7 @@ impl Default for ServerFeatures {
             native_worktree: true,
             workspace_recovery: true,
             workspace_archive_lane: true,
+            agent_fork: true,
         }
     }
 }

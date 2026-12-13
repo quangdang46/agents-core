@@ -50,6 +50,8 @@ pub struct AgentCapabilityFlags {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_rewind_conversation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_fork_current: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_rewind_files: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_rewind_both: Option<bool>,
@@ -70,6 +72,7 @@ impl Default for AgentCapabilityFlags {
             supports_reasoning_stream: false,
             supports_tool_invocations: true,
             supports_rewind_conversation: None,
+            supports_fork_current: None,
             supports_rewind_files: None,
             supports_rewind_both: None,
             extra: HashMap::new(),
@@ -558,6 +561,15 @@ pub trait AgentSession: Send + Sync {
         _target: &RewindTarget,
     ) -> Result<Option<PersistenceHandle>> {
         Err(AgentsError::RewindUnsupported {
+            provider: self.provider().to_string(),
+        })
+    }
+    /// Fork the current conversation into a new native session,
+    /// leaving this session untouched; returns the fork's
+    /// persistence handle. Default typed refusal (see
+    /// `AgentsError::ForkUnsupported`).
+    async fn fork_current(&self) -> Result<PersistenceHandle> {
+        Err(AgentsError::ForkUnsupported {
             provider: self.provider().to_string(),
         })
     }

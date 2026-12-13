@@ -775,6 +775,7 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
         supports_session_persistence: true,
         supports_reasoning_stream: true,
         supports_rewind_conversation: Some(false),
+        supports_fork_current: Some(false),
         ..Default::default()
     })
 }

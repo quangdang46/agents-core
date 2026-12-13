@@ -500,6 +500,7 @@ impl AgentClient for PiClient {
             // surface, so paseo MCP is not offered to Pi sessions.
             supports_mcp_servers: false,
             supports_rewind_conversation: Some(true),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }
@@ -698,6 +699,7 @@ impl AgentSession for PiSession {
             supports_reasoning_stream: true,
             supports_mcp_servers: false,
             supports_rewind_conversation: Some(true),
+            supports_fork_current: Some(false),
             ..Default::default()
         })
     }
