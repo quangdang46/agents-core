@@ -3130,6 +3130,47 @@ async fn dispatch_admitted(
                 ),
             }
         }
+        "workspace.archive.request"
+        | "workspace.unarchive.request"
+        | "workspace.recovery.restore.request"
+        | "workspace.recovery.inspect.request" => {
+            let inspect = msg_type == "workspace.recovery.inspect.request";
+            let allowed: &[&str] = if inspect {
+                &[PERM_WORKSPACE_READ, PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE]
+            } else {
+                &[PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE]
+            };
+            if !require_any(session, out, request_id, allowed).await {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace archive/recovery requires 'workspaceId'",
+                );
+                return;
+            };
+            let rpc_name = msg_type.trim_end_matches(".request");
+            let result = if inspect {
+                ctx.core.workspace_recovery_inspect(&workspace_id).await
+            } else if msg_type == "workspace.archive.request" {
+                ctx.core
+                    .archive_workspace(&workspace_id)
+                    .await
+                    .map(|workspace| json!({ "workspace": workspace }))
+            } else {
+                ctx.core
+                    .restore_workspace(&workspace_id)
+                    .await
+                    .map(|workspace| json!({ "workspace": workspace }))
+            };
+            match result {
+                Ok(payload) => send(out, rpc_response(rpc_name, request_id, payload)),
+                Err(e) => err(out, request_id, "workspace_recovery_failed", &e.to_string()),
+            }
+        }
         "workspace.create.request" => {
             if !require_any(
                 session,

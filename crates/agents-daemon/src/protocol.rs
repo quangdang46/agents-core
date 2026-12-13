@@ -209,6 +209,10 @@ pub struct ServerFeatures {
     /// cuts a core-owned checkout under `worktrees.root`.
     #[serde(default)]
     pub native_worktree: bool,
+    /// `workspace.archive` / `workspace.recovery.inspect` /
+    /// `workspace.recovery.restore` / `workspace.unarchive`.
+    #[serde(default)]
+    pub workspace_recovery: bool,
 }
 
 impl Default for ServerFeatures {
@@ -244,6 +248,7 @@ impl Default for ServerFeatures {
             timeline_rewind_operations: true,
             agent_lifecycle_controls: true,
             native_worktree: true,
+            workspace_recovery: true,
         }
     }
 }

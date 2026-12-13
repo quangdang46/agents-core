@@ -4148,18 +4148,254 @@ impl AgentsCore {
         }
     }
 
+    /// Archive a workspace: cascade-archive its active agents
+    /// (stamping `paseo.archived-by-workspace` provenance so
+    /// recovery can tell them from individually archived
+    /// agents), set `archivedAt`, and remove a core-owned
+    /// worktree when no other active workspace references it.
+    /// A dirty owned worktree refuses the whole archive (no
+    /// data loss); ordinary directories stay intact.
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
-        // Unsubscribe barrier first: no observed-status event can
+        let workspace = self
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        if workspace.is_archived() {
+            return Ok(workspace);
+        }
+        let remove_root = if workspace.is_paseo_owned_worktree {
+            match &workspace.worktree_root {
+                Some(root) if std::path::Path::new(root).exists() => {
+                    let others = self.list_workspaces(false).await.iter().any(|w| {
+                        w.workspace_id != workspace_id
+                            && w.worktree_root.as_deref() == Some(root.as_str())
+                    });
+                    if others {
+                        None
+                    } else {
+                        let dirty = {
+                            let root = root.clone();
+                            tokio::task::spawn_blocking(move || {
+                                git_text(&root, &["status", "--porcelain"])
+                            })
+                            .await
+                            .map_err(|e| AgentsError::Other(format!("git status task: {e}")))??
+                        };
+                        if !dirty.is_empty() {
+                            return Err(AgentsError::Other(format!(
+                                "workspace worktree '{root}' has uncommitted changes; refusing archive"
+                            )));
+                        }
+                        Some(root.clone())
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Cascade: archive active agents owned by this workspace.
+        let agent_ids: Vec<String> = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .list(true, true)
+                .into_iter()
+                .filter(|r| {
+                    r.workspace_id.as_deref() == Some(workspace_id) && r.archived_at.is_none()
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        for agent_id in &agent_ids {
+            self.archive_agent(agent_id).await?;
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(agent_id) {
+                record.labels.insert(
+                    "paseo.archived-by-workspace".to_string(),
+                    workspace_id.to_string(),
+                );
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
+            }
+        }
+        // Unsubscribe barrier: no observed-status event can
         // publish after archive resolves.
         let observation = self.inner.observations.lock().await.remove(workspace_id);
         if let Some(observation) = observation {
             observation.unsubscribe().await;
         }
-        self.inner
+        let archived = self
+            .inner
             .workspaces
             .lock()
             .await
-            .archive_workspace(workspace_id)
+            .archive_workspace(workspace_id)?;
+        if let Some(root) = remove_root {
+            let main_root = workspace
+                .main_repo_root
+                .clone()
+                .unwrap_or_else(|| root.clone());
+            tokio::task::spawn_blocking(move || {
+                git_text(&main_root, &["worktree", "remove", &root])
+                    .map(|_| ())
+                    .or_else(|_| {
+                        // Directory already gone / stale admin:
+                        // prune so recovery can re-add the branch.
+                        let _ = git_text(&main_root, &["worktree", "prune"]);
+                        Ok::<(), AgentsError>(())
+                    })
+            })
+            .await
+            .map_err(|e| AgentsError::Other(format!("worktree remove task: {e}")))??;
+        }
+        Ok(archived)
+    }
+
+    /// Read-only recovery state for one workspace
+    /// (`workspace.recovery.inspect.request`, docs/hub.md).
+    pub async fn workspace_recovery_inspect(
+        &self,
+        workspace_id: &str,
+    ) -> Result<serde_json::Value> {
+        let workspace = self
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let cwd_exists = std::path::Path::new(&workspace.cwd).exists();
+        let worktree = match (&workspace.worktree_root, workspace.is_paseo_owned_worktree) {
+            (Some(root), true) if std::path::Path::new(root).exists() => "present",
+            (Some(_), true) if workspace.main_repo_root.is_some() && workspace.branch.is_some() => {
+                "missing-recreatable"
+            }
+            (Some(_), _) => "missing-unrecoverable",
+            _ => "none",
+        };
+        let recoverable: Vec<String> = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .list(true, true)
+                .into_iter()
+                .filter(|r| {
+                    r.labels
+                        .get("paseo.archived-by-workspace")
+                        .map(|v| v.as_str())
+                        == Some(workspace_id)
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        Ok(serde_json::json!({
+            "workspace": workspace,
+            "state": if workspace.is_archived() { "archived" } else { "active" },
+            "cwdExists": cwd_exists,
+            "worktree": worktree,
+            "recoverableAgentIds": recoverable,
+        }))
+    }
+
+    /// Restore an archived workspace (`workspace.recovery.
+    /// restore.request` / unarchive): recreate a missing
+    /// core-owned worktree from `mainRepoRoot` + `branch`
+    /// first (failure leaves everything archived for retry),
+    /// then clear `archivedAt` and unarchive only the agents
+    /// this workspace's archive stamped, running each
+    /// provider's native unarchive hook. Idempotent on an
+    /// already-active workspace.
+    pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        let workspace = self
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        if !workspace.is_archived() {
+            return Ok(workspace);
+        }
+        if workspace.is_paseo_owned_worktree {
+            if let Some(root) = &workspace.worktree_root {
+                if !std::path::Path::new(root).exists() {
+                    let (main_root, branch) = match (&workspace.main_repo_root, &workspace.branch)
+                    {
+                        (Some(m), Some(b)) => (m.clone(), b.clone()),
+                        _ => {
+                            return Err(AgentsError::Other(format!(
+                                "workspace '{workspace_id}' worktree is missing and has no mainRepoRoot/branch to recreate from"
+                            )))
+                        }
+                    };
+                    let root_owned = root.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = git_text(&main_root, &["worktree", "prune"]);
+                        git_text(&main_root, &["worktree", "add", &root_owned, &branch]).map(|_| ())
+                    })
+                    .await
+                    .map_err(|e| AgentsError::Other(format!("worktree restore task: {e}")))??;
+                    // Restore the relative cwd subpath inside the
+                    // recreated checkout when it differs.
+                    if workspace.cwd != *root {
+                        let _ = std::fs::create_dir_all(&workspace.cwd);
+                    }
+                }
+            }
+        }
+        let restored = self
+            .inner
+            .workspaces
+            .lock()
+            .await
+            .unarchive_workspace(workspace_id)?;
+        let agent_ids: Vec<String> = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .list(true, true)
+                .into_iter()
+                .filter(|r| {
+                    r.labels
+                        .get("paseo.archived-by-workspace")
+                        .map(|v| v.as_str())
+                        == Some(workspace_id)
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        for agent_id in &agent_ids {
+            let (provider, handle) = {
+                let registry = self.inner.registry.read().await;
+                match registry.get(agent_id) {
+                    Some(r) => (r.provider.clone(), r.persistence.clone()),
+                    None => continue,
+                }
+            };
+            if let (Some(client), Some(handle)) =
+                (self.inner.providers.read().await.get(&provider), handle)
+            {
+                // Native unarchive hook before resume; failure is
+                // logged, not fatal to the restore.
+                if let Err(e) = client.unarchive_native_session(&handle).await {
+                    eprintln!("workspace restore: unarchive hook for {agent_id} failed: {e}");
+                }
+            }
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(agent_id) {
+                record.archived_at = None;
+                record.labels.remove("paseo.archived-by-workspace");
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
+            }
+            self.inner.bus.publish(CoreEvent::AgentState {
+                agent_id: agent_id.clone(),
+            });
+        }
+        if self.is_started() {
+            self.observe_workspace(&restored).await;
+        }
+        Ok(restored)
     }
 
     /// Read-only git snapshot for one workspace record. The git
@@ -4496,6 +4732,96 @@ fn normalize_cwd(cwd: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// Run git through the bounded, neutralized runner; stdout text
+/// or an error carrying stderr.
+pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = crate::subprocess::BoundedCommand::new("git", &owned);
+    cmd.cwd = Some(PathBuf::from(cwd));
+    cmd.git_priority = Some(crate::subprocess::GitPriority::High);
+    let out = crate::subprocess::run_bounded(cmd)
+        .map_err(|e| AgentsError::Other(format!("git {}: {e}", args.join(" "))))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(AgentsError::Other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// `git worktree add` for the native path. Returns
+/// (path, branch, base_branch, main_repo_root).
+fn native_worktree_add(
+    cwd: &str,
+    root: &std::path::Path,
+    slug: &str,
+    ref_name: Option<&str>,
+    action: &str,
+) -> Result<(String, String, Option<String>, String)> {
+    let toplevel = git_text(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        AgentsError::InvalidConfig(format!("worktree cwd is not a git checkout: {e}"))
+    })?;
+    let common = git_text(cwd, &["rev-parse", "--git-common-dir"])?;
+    let common_path = {
+        let p = PathBuf::from(&common);
+        if p.is_absolute() {
+            p
+        } else {
+            PathBuf::from(&toplevel).join(p)
+        }
+    };
+    let main_root = common_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| toplevel.clone());
+    std::fs::create_dir_all(root)?;
+    let mut path = root.join(slug);
+    let mut suffix = 2;
+    while path.exists() {
+        path = root.join(format!("{slug}-{suffix}"));
+        suffix += 1;
+    }
+    let path_str = path.to_string_lossy().into_owned();
+    let (branch, base) = if action == "branch-off" {
+        let base_ref = ref_name.unwrap_or("HEAD");
+        git_text(
+            &main_root,
+            &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
+        )
+        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{base_ref}'")))?;
+        git_text(
+            &main_root,
+            &["worktree", "add", "-b", slug, &path_str, base_ref],
+        )
+        .map_err(|e| map_worktree_error(e, slug))?;
+        (slug.to_string(), Some(base_ref.to_string()))
+    } else {
+        let branch = ref_name.unwrap_or_default();
+        git_text(
+            &main_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{branch}'")))?;
+        git_text(&main_root, &["worktree", "add", &path_str, branch])
+            .map_err(|e| map_worktree_error(e, branch))?;
+        (branch.to_string(), None)
+    };
+    Ok((path_str, branch, base, main_root))
+}
+
+fn map_worktree_error(e: AgentsError, branch: &str) -> AgentsError {
+    let msg = e.to_string();
+    if msg.contains("already checked out")
+        || msg.contains("already exists")
+        || msg.contains("already used by worktree")
+    {
+        AgentsError::Other(format!("branch_already_checked_out: '{branch}': {msg}"))
+    } else {
+        e
+    }
+}
+
 #[cfg(test)]
 mod idle_collection_tests {
     use super::*;
@@ -4640,95 +4966,5 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
-    }
-}
-
-/// Run git through the bounded, neutralized runner; stdout text
-/// or an error carrying stderr.
-pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
-    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let mut cmd = crate::subprocess::BoundedCommand::new("git", &owned);
-    cmd.cwd = Some(PathBuf::from(cwd));
-    cmd.git_priority = Some(crate::subprocess::GitPriority::High);
-    let out = crate::subprocess::run_bounded(cmd)
-        .map_err(|e| AgentsError::Other(format!("git {}: {e}", args.join(" "))))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(AgentsError::Other(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ))
-    }
-}
-
-/// `git worktree add` for the native path. Returns
-/// (path, branch, base_branch, main_repo_root).
-fn native_worktree_add(
-    cwd: &str,
-    root: &std::path::Path,
-    slug: &str,
-    ref_name: Option<&str>,
-    action: &str,
-) -> Result<(String, String, Option<String>, String)> {
-    let toplevel = git_text(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
-        AgentsError::InvalidConfig(format!("worktree cwd is not a git checkout: {e}"))
-    })?;
-    let common = git_text(cwd, &["rev-parse", "--git-common-dir"])?;
-    let common_path = {
-        let p = PathBuf::from(&common);
-        if p.is_absolute() {
-            p
-        } else {
-            PathBuf::from(&toplevel).join(p)
-        }
-    };
-    let main_root = common_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| toplevel.clone());
-    std::fs::create_dir_all(root)?;
-    let mut path = root.join(slug);
-    let mut suffix = 2;
-    while path.exists() {
-        path = root.join(format!("{slug}-{suffix}"));
-        suffix += 1;
-    }
-    let path_str = path.to_string_lossy().into_owned();
-    let (branch, base) = if action == "branch-off" {
-        let base_ref = ref_name.unwrap_or("HEAD");
-        git_text(
-            &main_root,
-            &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
-        )
-        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{base_ref}'")))?;
-        git_text(
-            &main_root,
-            &["worktree", "add", "-b", slug, &path_str, base_ref],
-        )
-        .map_err(|e| map_worktree_error(e, slug))?;
-        (slug.to_string(), Some(base_ref.to_string()))
-    } else {
-        let branch = ref_name.unwrap_or_default();
-        git_text(
-            &main_root,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-        )
-        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{branch}'")))?;
-        git_text(&main_root, &["worktree", "add", &path_str, branch])
-            .map_err(|e| map_worktree_error(e, branch))?;
-        (branch.to_string(), None)
-    };
-    Ok((path_str, branch, base, main_root))
-}
-
-fn map_worktree_error(e: AgentsError, branch: &str) -> AgentsError {
-    let msg = e.to_string();
-    if msg.contains("already checked out")
-        || msg.contains("already exists")
-        || msg.contains("already used by worktree")
-    {
-        AgentsError::Other(format!("branch_already_checked_out: '{branch}': {msg}"))
-    } else {
-        e
     }
 }
