@@ -576,43 +576,110 @@ pub async fn handle_inbound(
             return;
         }
     };
-    dispatch(ctx, session, out, &msg).await;
+    dispatch(ctx, session, out, msg, 0).await;
+}
+
+/// Most session envelopes that may wrap one message. One wrap is
+/// the TS envelope, a second covers a channel envelope around it;
+/// deeper nesting is never a real client and only served to make
+/// unwrap recursion (and the clone at each level) unbounded.
+const MAX_SESSION_ENVELOPE_DEPTH: usize = 2;
+
+/// Reject a malformed/too-deep session envelope the same way in
+/// both cases: `invalid_json` after admission, close 4002 before.
+async fn reject_session_envelope(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    reason: &str,
+) {
+    if is_authenticated(session).await {
+        err(out, request_id, "invalid_json", reason);
+    } else {
+        close_session(
+            session,
+            out,
+            close_code::INVALID_HELLO,
+            "invalid message before hello",
+        )
+        .await;
+    }
+}
+
+/// Take the `message` field out of an envelope body by value, so
+/// unwrapping moves the inner message instead of cloning it.
+fn take_envelope_message(body: Value) -> Option<Value> {
+    match body {
+        Value::Object(mut map) => map.remove("message"),
+        _ => None,
+    }
 }
 
 async fn dispatch(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
-    msg: &InboundMessage,
+    msg: InboundMessage,
+    envelope_depth: usize,
 ) {
     let request_id = msg.request_id();
-    let body = &msg.rest;
-    match msg.msg_type.as_str() {
-        "hello" => handle_hello(ctx, session, out, body).await,
+    let InboundMessage {
+        msg_type,
+        rest: body,
+        ..
+    } = msg;
+    match msg_type.as_str() {
+        "hello" => handle_hello(ctx, session, out, &body).await,
         // Pairing redeem is the one RPC allowed before admission: the
         // code is the secret. It does not admit the session; the client
         // hellos next with the issued credential.
         "daemon.auth.pairing.redeem.request" => {
-            handle_pairing_redeem(ctx, session, out, request_id.as_deref(), body).await
+            handle_pairing_redeem(ctx, session, out, request_id.as_deref(), &body).await
         }
         // TS session envelope: unwrap and dispatch the inner message.
         // With a `channelId` it is a multiplexed virtual-session
         // envelope admitted under this physical link (issue #3).
         "session" if body.get("channelId").is_some() => {
-            handle_channel_envelope(ctx, session, out, body).await
+            if envelope_depth >= MAX_SESSION_ENVELOPE_DEPTH {
+                reject_session_envelope(
+                    session,
+                    out,
+                    request_id.as_deref(),
+                    "session envelope nested too deeply",
+                )
+                .await;
+                return;
+            }
+            handle_channel_envelope(ctx, session, out, body, envelope_depth).await
         }
-        "session" => match body.get("message") {
-            Some(inner) => match serde_json::from_value::<InboundMessage>(inner.clone()) {
-                Ok(inner_msg) => Box::pin(dispatch(ctx, session, out, &inner_msg)).await,
-                Err(_) => {
-                    if is_authenticated(session).await {
-                        err(
+        "session" => {
+            if envelope_depth >= MAX_SESSION_ENVELOPE_DEPTH {
+                reject_session_envelope(
+                    session,
+                    out,
+                    request_id.as_deref(),
+                    "session envelope nested too deeply",
+                )
+                .await;
+                return;
+            }
+            match take_envelope_message(body) {
+                Some(inner) => match serde_json::from_value::<InboundMessage>(inner) {
+                    Ok(inner_msg) => {
+                        Box::pin(dispatch(ctx, session, out, inner_msg, envelope_depth + 1)).await
+                    }
+                    Err(_) => {
+                        reject_session_envelope(
+                            session,
                             out,
                             request_id.as_deref(),
-                            "invalid_json",
                             "session.message is malformed",
-                        );
-                    } else {
+                        )
+                        .await;
+                    }
+                },
+                None => {
+                    if !is_authenticated(session).await {
                         close_session(
                             session,
                             out,
@@ -622,19 +689,8 @@ async fn dispatch(
                         .await;
                     }
                 }
-            },
-            None => {
-                if !is_authenticated(session).await {
-                    close_session(
-                        session,
-                        out,
-                        close_code::INVALID_HELLO,
-                        "invalid message before hello",
-                    )
-                    .await;
-                }
             }
-        },
+        }
         other => {
             // Pre-admission, anything else (ping included) closes 4002.
             // Health exemption is HTTP-only; this daemon has no HTTP.
@@ -654,7 +710,7 @@ async fn dispatch(
                 .await;
                 return;
             }
-            dispatch_admitted(ctx, session, out, other, request_id.as_deref(), body).await;
+            dispatch_admitted(ctx, session, out, other, request_id.as_deref(), &body).await;
         }
     }
 }
@@ -674,7 +730,8 @@ async fn handle_channel_envelope(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
-    body: &Value,
+    body: Value,
+    envelope_depth: usize,
 ) {
     if !is_authenticated(session).await {
         close_session(
@@ -877,7 +934,7 @@ async fn handle_channel_envelope(
             channel
         }
     };
-    let Some(inner) = body.get("message") else {
+    let Some(inner) = take_envelope_message(body) else {
         let mut permissions: Vec<String> = channel
             .session
             .lock()
@@ -898,7 +955,8 @@ async fn handle_channel_envelope(
         );
         return;
     };
-    let inner_msg = match serde_json::from_value::<InboundMessage>(inner.clone()) {
+    let nested_channel = inner.get("channelId").is_some();
+    let inner_msg = match serde_json::from_value::<InboundMessage>(inner) {
         Ok(msg) => msg,
         Err(_) => {
             err(
@@ -916,7 +974,7 @@ async fn handle_channel_envelope(
     if matches!(
         inner_msg.msg_type.as_str(),
         "hello" | "daemon.auth.pairing.redeem.request"
-    ) || inner.get("channelId").is_some()
+    ) || nested_channel
     {
         err(
             &channel.out,
@@ -926,7 +984,14 @@ async fn handle_channel_envelope(
         );
         return;
     }
-    Box::pin(dispatch(ctx, &channel.session, &channel.out, &inner_msg)).await;
+    Box::pin(dispatch(
+        ctx,
+        &channel.session,
+        &channel.out,
+        inner_msg,
+        envelope_depth + 1,
+    ))
+    .await;
 }
 
 // ---------------------------------------------------------------------------
