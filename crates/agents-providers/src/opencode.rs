@@ -32,14 +32,21 @@
 //! async flow; `session.error` fails it.
 //!
 //! The HTTP client here is hand-rolled over `tokio` TCP (localhost,
-//! plain HTTP, no TLS): the workspace has no HTTP client crate, and
-//! adding `reqwest` is a dependency decision for the coordinator
-//! (see the note in the draft). Chunked and Content-Length bodies are
-//! both supported. The one-shot `opencode run` path stays in `cli.rs`.
+//! plain HTTP, no TLS): the workspace has no HTTP client crate.
+//! Chunked and Content-Length bodies are both supported.
+//!
+//! Registered default for `opencode` (dogfood loop 3, 2026-12-13):
+//! per-spawn `OPENCODE_SERVER_PASSWORD` (unauthenticated health is
+//! 401), prompt in the HTTP body (never argv), model split into
+//! providerID/modelID, session memory across turns proven against
+//! opencode 1.19.6 with a custom provider endpoint. The one-shot
+//! `opencode run` path stays in `cli.rs` unregistered.
 
+use crate::cli::ProviderSpec;
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
-    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, ProviderCatalog,
+    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage,
+    ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -325,8 +332,12 @@ impl OpenCodeHttp {
                 format!("event stream rejected: {}", status_line.trim()),
             ));
         }
-        // Skip headers (bounded total).
+        // Headers (bounded total). Real opencode serve answers
+        // SSE with Transfer-Encoding: chunked — the stream must
+        // dechunk or chunk-size lines corrupt every event block
+        // (dogfood loop 3: "event stream ended mid-turn").
         let mut header_bytes = status_line.len();
+        let mut chunked = false;
         loop {
             let line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
                 .await?
@@ -338,8 +349,20 @@ impl OpenCodeHttp {
             if line.trim().is_empty() {
                 break;
             }
+            if let Some((name, value)) = line.trim().split_once(':') {
+                if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && value.contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
         }
-        Ok(OpenCodeSseStream { reader })
+        Ok(OpenCodeSseStream {
+            reader,
+            chunked,
+            chunk_remaining: 0,
+            pending: Vec::new(),
+        })
     }
 
     /// Wait until the server answers `GET /global/health`.
@@ -365,34 +388,100 @@ impl OpenCodeHttp {
     }
 }
 
-/// A live SSE stream over an OpenCode server.
+/// A live SSE stream over an OpenCode server, dechunking
+/// `Transfer-Encoding: chunked` bodies line by line.
 pub struct OpenCodeSseStream {
     reader: BufReader<TcpStream>,
+    chunked: bool,
+    chunk_remaining: usize,
+    pending: Vec<u8>,
 }
 
 impl OpenCodeSseStream {
-    /// Read the next event block. `Ok(None)` means the stream ended.
-    pub async fn next_event(&mut self) -> Result<Option<OpenCodeEvent>> {
-        let mut block = String::new();
+    /// Next dechunked line (without newline), `None` at stream end.
+    async fn next_line(&mut self) -> Result<Option<String>> {
+        if !self.chunked {
+            return read_bounded_line(&mut self.reader, MAX_HTTP_BODY_BYTES).await;
+        }
         loop {
-            let line = match read_bounded_line(&mut self.reader, MAX_HTTP_BODY_BYTES).await? {
-                Some(line) => line,
-                None => {
-                    return Ok(if block.trim().is_empty() {
+            if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                return Ok(Some(String::from_utf8_lossy(&line).trim_end().to_string()));
+            }
+            if self.pending.len() > MAX_HTTP_BODY_BYTES {
+                return Err(provider_err("SSE line exceeds size cap"));
+            }
+            if self.chunk_remaining == 0 {
+                let size_line = read_bounded_line(&mut self.reader, MAX_HTTP_HEADER_BYTES)
+                    .await?
+                    .unwrap_or_default();
+                let size = usize::from_str_radix(size_line.trim(), 16)
+                    .map_err(|_| provider_err("bad chunked size in event stream"))?;
+                if size == 0 {
+                    return Ok(if self.pending.is_empty() {
                         None
                     } else {
-                        parse_sse_block(&block)
+                        Some(
+                            String::from_utf8_lossy(&std::mem::take(&mut self.pending)).to_string(),
+                        )
                     });
                 }
-            };
-            if line.trim().is_empty() {
-                return Ok(parse_sse_block(&block));
+                if size > MAX_HTTP_BODY_BYTES {
+                    return Err(provider_err("SSE chunk exceeds size cap"));
+                }
+                self.chunk_remaining = size;
             }
-            if block.len() + line.len() + 1 > MAX_HTTP_BODY_BYTES {
-                return Err(provider_err("SSE event exceeds size cap"));
+            let want = self.chunk_remaining.min(8192);
+            let mut buf = vec![0u8; want];
+            let read = self
+                .reader
+                .read(&mut buf)
+                .await
+                .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
+            if read == 0 {
+                return Ok(None);
             }
-            block.push_str(&line);
-            block.push('\n');
+            buf.truncate(read);
+            self.chunk_remaining -= read;
+            self.pending.extend_from_slice(&buf);
+            if self.chunk_remaining == 0 {
+                // Consume the CRLF after the chunk.
+                let mut crlf = [0u8; 2];
+                let _ = self.reader.read_exact(&mut crlf).await;
+            }
+        }
+    }
+
+    /// Read the next event block. `Ok(None)` means the stream ended.
+    /// Unparseable blocks (heartbeats, comments) are skipped, not
+    /// reported as stream end.
+    pub async fn next_event(&mut self) -> Result<Option<OpenCodeEvent>> {
+        loop {
+            let mut block = String::new();
+            loop {
+                let line = match self.next_line().await? {
+                    Some(line) => line,
+                    None => {
+                        return Ok(if block.trim().is_empty() {
+                            None
+                        } else {
+                            parse_sse_block(&block)
+                        });
+                    }
+                };
+                if line.trim().is_empty() {
+                    break;
+                }
+                if block.len() + line.len() + 1 > MAX_HTTP_BODY_BYTES {
+                    return Err(provider_err("SSE event exceeds size cap"));
+                }
+                block.push_str(&line);
+                block.push('\n');
+            }
+            if let Some(event) = parse_sse_block(&block) {
+                return Ok(Some(event));
+            }
+            // Heartbeat/comment block: keep reading.
         }
     }
 }
@@ -497,33 +586,82 @@ async fn read_http_response(
 /// the returned handle; dropping it kills the server process group
 /// (the TS manager refcounts a shared server instead — that
 /// ownership lives with the daemon milestone).
+/// Per-spawn server password: 32 random bytes hex. Never logged;
+/// only the child env and this process's HTTP client hold it.
+fn generate_server_password() -> String {
+    let mut buf = [0u8; 32];
+    // Read exactly 32 bytes: /dev/urandom never EOFs, so a
+    // whole-file read would OOM (caught by the unit test).
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read;
+            f.read_exact(&mut buf)
+        })
+        .is_ok();
+    if filled {
+    } else {
+        // Fallback entropy: pid + time (still per-spawn unique).
+        let seed = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        for (i, b) in seed.bytes().enumerate() {
+            buf[i % 32] ^= b;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub async fn spawn_server(
     binary: &PathBuf,
     cwd: &str,
 ) -> Result<(OpenCodeHttp, tokio::process::Child)> {
+    spawn_server_with_env(binary, cwd, &HashMap::new(), &[]).await
+}
+
+pub async fn spawn_server_with_env(
+    binary: &PathBuf,
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+    extra_args: &[String],
+) -> Result<(OpenCodeHttp, tokio::process::Child)> {
     let port = free_port().await?;
     let port_arg = port.to_string();
+    let password = generate_server_password();
     let mut child = crate::process::spawn_retrying_etxtbsy(|| {
         let mut cmd = tokio::process::Command::new(binary);
-        cmd.args(["serve", "--port", &port_arg, "--hostname", "127.0.0.1"])
+        cmd.args(extra_args)
+            .args(["serve", "--port", &port_arg, "--hostname", "127.0.0.1"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         crate::process::strip_child_secret_env(&mut cmd);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        // Per-spawn password wins over any inherited/configured one:
+        // an unauthenticated loopback server would accept prompts
+        // from any local process that wins the port race.
+        cmd.env("OPENCODE_SERVER_PASSWORD", &password);
         crate::process::configure_provider_child(&mut cmd);
         cmd
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    let http = OpenCodeHttp::new("127.0.0.1", port);
+    crate::process::drain_child_stderr(&mut child);
+    let mut http = OpenCodeHttp::new("127.0.0.1", port);
+    http.password = Some(password);
     // Poll child liveness while waiting: free_port() drops its
     // listener before spawn (TOCTOU), so a local squatter can win
     // the port and answer /global/health itself. If our serve
     // child died (e.g. EADDRINUSE), fail fast instead of trusting
-    // whoever answers. NOTE: this client is not registered yet;
-    // per-spawn server password + real-CLI proof are still
-    // required before wiring it into the registry.
+    // whoever answers. The per-spawn password also closes the
+    // race: a squatter cannot answer authenticated health.
     let ready = async {
         let start = tokio::time::Instant::now();
         loop {
@@ -578,26 +716,184 @@ async fn free_port() -> Result<u16> {
     Ok(listener.local_addr().map(|a| a.port()).unwrap_or(0))
 }
 
-/// An OpenCode client bound to one server.
+/// Model body for /message: the API requires providerID+modelID
+/// (verified 400 with modelID alone, opencode 1.19.6). A bare
+/// model id with no provider prefix is omitted so the server's
+/// configured default model applies instead of erroring.
+pub fn model_body(model: Option<&str>) -> Option<Value> {
+    let model = model?;
+    let (provider, id) = model.split_once('/')?;
+    if provider.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(json!({ "providerID": provider, "modelID": id }))
+}
+
+/// Mode -> serve `agent` name.
+pub fn agent_for_mode(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("plan") => "plan",
+        _ => "build",
+    }
+}
+
+pub fn prompt_body(prompt: &str, model: Option<&str>, mode: Option<&str>) -> Value {
+    let mut body = json!({
+        "parts": [{ "type": "text", "text": prompt }],
+        "agent": agent_for_mode(mode),
+    });
+    if let Some(model) = model_body(model) {
+        body["model"] = model;
+    }
+    body
+}
+
+/// Usage from a /message response `info.tokens`.
+pub fn usage_from_message(value: &Value) -> Option<AgentUsage> {
+    let tokens = value.get("info")?.get("tokens")?;
+    Some(AgentUsage {
+        input_tokens: tokens.get("input").and_then(|v| v.as_u64()),
+        cached_input_tokens: tokens
+            .get("cache")
+            .and_then(|c| c.get("read"))
+            .and_then(|v| v.as_u64()),
+        output_tokens: tokens.get("output").and_then(|v| v.as_u64()),
+        ..Default::default()
+    })
+}
+
+/// Error message from a /message response `info.error` (the API
+/// returns HTTP 200 with an embedded error for provider failures).
+pub fn message_error(value: &Value) -> Option<String> {
+    let error = value.get("info")?.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    Some(
+        error
+            .get("data")
+            .and_then(|d| d.get("message"))
+            .and_then(|v| v.as_str())
+            .or_else(|| error.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("OpenCode provider error")
+            .to_string(),
+    )
+}
+
+/// An OpenCode client: either bound to a fixed server (tests /
+/// operator-run) or lazily spawning its own password-protected
+/// `opencode serve` on first use and retaining the child.
 pub struct OpenCodeClient {
-    http: OpenCodeHttp,
+    id: String,
+    fixed_http: Option<OpenCodeHttp>,
+    binary: Option<PathBuf>,
+    binary_name: String,
+    extra_args: Vec<String>,
+    env: HashMap<String, String>,
+    models: Vec<agents_core::provider::AgentModelDefinition>,
+    modes: Vec<AgentMode>,
+    server: tokio::sync::Mutex<Option<(OpenCodeHttp, tokio::process::Child)>>,
 }
 
 impl OpenCodeClient {
     pub fn new(http: OpenCodeHttp) -> Self {
-        OpenCodeClient { http }
+        OpenCodeClient {
+            id: "opencode".to_string(),
+            fixed_http: Some(http),
+            binary: None,
+            binary_name: "opencode".to_string(),
+            extra_args: Vec::new(),
+            env: HashMap::new(),
+            models: Vec::new(),
+            modes: Vec::new(),
+            server: tokio::sync::Mutex::new(None),
+        }
     }
 
     /// Build a client for an already-running server.
     pub fn for_server(host: &str, port: u16) -> Self {
         OpenCodeClient::new(OpenCodeHttp::new(host, port))
     }
+
+    /// Registered client from the CLI spec: custom providers
+    /// extending `opencode` keep id/binary/args/env/models; the
+    /// server spawns lazily on first session.
+    pub fn from_spec(spec: ProviderSpec) -> Self {
+        OpenCodeClient {
+            id: spec.id.to_string(),
+            fixed_http: None,
+            binary: crate::process::find_binary(spec.binary),
+            binary_name: spec.binary.to_string(),
+            extra_args: spec.extra_args.clone(),
+            env: spec.env.clone(),
+            models: spec.models.clone(),
+            modes: spec.modes.clone(),
+            server: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn ensure_http(&self, cwd: &str) -> Result<OpenCodeHttp> {
+        if let Some(http) = &self.fixed_http {
+            let mut http = http.clone();
+            http.directory = Some(cwd.to_string());
+            return Ok(http);
+        }
+        let mut guard = self.server.lock().await;
+        if let Some((http, child)) = guard.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                let mut http = http.clone();
+                http.directory = Some(cwd.to_string());
+                return Ok(http);
+            }
+            *guard = None; // server died; respawn below
+        }
+        let binary = self.binary.clone().ok_or_else(|| {
+            AgentsError::ProviderUnavailable(format!(
+                "provider '{}' CLI binary '{}' not found on PATH",
+                self.id, self.binary_name
+            ))
+        })?;
+        let (http, child) =
+            spawn_server_with_env(&binary, cwd, &self.env, &self.extra_args).await?;
+        let mut scoped = http.clone();
+        scoped.directory = Some(cwd.to_string());
+        *guard = Some((http, child));
+        Ok(scoped)
+    }
+
+    fn session(
+        &self,
+        config: &AgentSessionConfig,
+        session_id: String,
+        http: OpenCodeHttp,
+    ) -> Arc<OpenCodeSession> {
+        Arc::new(OpenCodeSession {
+            provider_id: self.id.clone(),
+            modes: self.modes.clone(),
+            session_id,
+            http,
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(config.model.clone()),
+            mode: Mutex::new(
+                config
+                    .mode_id
+                    .clone()
+                    .unwrap_or_else(|| "build".to_string()),
+            ),
+            pending_permissions: Mutex::new(Vec::new()),
+            assistant_messages: Mutex::new(std::collections::HashSet::new()),
+            part_seen: Mutex::new(HashMap::new()),
+        })
+    }
 }
 
 #[async_trait]
 impl AgentClient for OpenCodeClient {
     fn provider(&self) -> &str {
-        "opencode"
+        &self.id
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -611,31 +907,22 @@ impl AgentClient for OpenCodeClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let http = self.http.clone();
-        let mut http = http;
-        http.directory = Some(config.cwd.clone());
-        let (_status, value) = http
+        let http = self.ensure_http(&config.cwd).await?;
+        let (status, value) = http
             .request("POST", "/session", Some(json!({})), Some(DEFAULT_TIMEOUT))
             .await?;
+        if !(200..300).contains(&status) {
+            return Err(AgentsError::provider(
+                &self.id,
+                format!("POST /session failed with HTTP {status}"),
+            ));
+        }
         let session_id = value
             .get("id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AgentsError::provider("opencode", "session create gave no id"))?
+            .ok_or_else(|| AgentsError::provider(&self.id, "session create gave no id"))?
             .to_string();
-        Ok(Arc::new(OpenCodeSession {
-            session_id,
-            http,
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            turn_counter: AtomicU64::new(0),
-            model: Mutex::new(config.model.clone()),
-            mode: Mutex::new(
-                config
-                    .mode_id
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
-            ),
-        }))
+        Ok(self.session(config, session_id, http))
     }
 
     async fn resume_session(
@@ -643,8 +930,7 @@ impl AgentClient for OpenCodeClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        let mut http = self.http.clone();
-        http.directory = Some(overrides.cwd.clone());
+        let http = self.ensure_http(&overrides.cwd).await?;
         let (status, _value) = http
             .request(
                 "GET",
@@ -655,83 +941,59 @@ impl AgentClient for OpenCodeClient {
             .await?;
         if !(200..300).contains(&status) {
             return Err(AgentsError::provider(
-                "opencode",
+                &self.id,
                 format!(
                     "session {} no longer exists (HTTP {status})",
                     handle.session_id
                 ),
             ));
         }
-        Ok(Arc::new(OpenCodeSession {
-            session_id: handle.session_id.clone(),
-            http,
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            turn_counter: AtomicU64::new(0),
-            model: Mutex::new(overrides.model.clone()),
-            mode: Mutex::new(
-                overrides
-                    .mode_id
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
-            ),
-        }))
+        Ok(self.session(overrides, handle.session_id.clone(), http))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
-        // The TS client lists providers + models + agents from the server;
-        // v1 reports the modes and an incomplete model list.
         Ok(ProviderCatalog {
-            models: vec![],
-            modes: vec![
-                AgentMode {
-                    id: "default".into(),
-                    label: "Build".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "plan".into(),
-                    label: "Plan".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-            ],
-            default_mode_id: Some("default".into()),
-            incomplete: Some(true),
+            models: self.models.clone(),
+            modes: self.modes.clone(),
+            default_mode_id: Some("build".into()),
+            incomplete: Some(self.models.is_empty()),
         })
     }
 
     async fn is_available(&self) -> bool {
-        // Availability is the server, not the binary: probe health.
-        self.http
-            .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
-            .await
-            .map(|(status, _)| (200..300).contains(&status))
-            .unwrap_or(false)
+        if let Some(http) = &self.fixed_http {
+            return http
+                .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
+                .await
+                .map(|(status, _)| (200..300).contains(&status))
+                .unwrap_or(false);
+        }
+        self.binary.is_some()
     }
 }
 
 /// One OpenCode session.
 pub struct OpenCodeSession {
+    provider_id: String,
+    modes: Vec<AgentMode>,
     session_id: String,
     http: OpenCodeHttp,
     cancelled: AtomicBool,
     closed: AtomicBool,
+    active: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
+    pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
+    assistant_messages: Mutex<std::collections::HashSet<String>>,
+    part_seen: Mutex<HashMap<String, usize>>,
 }
 
 impl OpenCodeSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         AgentStreamEvent::Timeline {
             item: agents_core::TimelineItem::new(Some(turn_id.to_string()), kind),
-            provider: "opencode".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.to_string()),
             timestamp: None,
             turn_metrics: None,
@@ -761,35 +1023,56 @@ impl OpenCodeSession {
                 let part = event.properties.get("part");
                 let part_type = part.and_then(|p| p.get("type")).and_then(|v| v.as_str());
                 match part_type {
-                    Some("text") => {
-                        // Delta events carry the increment; updated events
-                        // carry the whole part so far — only deltas stream.
-                        if event.event_type == "message.part.delta" {
+                    Some("text") | Some("reasoning") => {
+                        // Real serve (1.19.6) emits no part.delta
+                        // events: message.part.updated carries the
+                        // whole part text so far, for user parts
+                        // too. Stream only the unseen suffix of
+                        // assistant-message parts.
+                        // Delta events only fire for assistant
+                        // streaming; updated events need the
+                        // assistant-message check (user parts too).
+                        let is_assistant = event.event_type == "message.part.delta"
+                            || part
+                                .and_then(|p| p.get("messageID"))
+                                .and_then(|v| v.as_str())
+                                .map(|id| self.assistant_messages.lock().unwrap().contains(id))
+                                .unwrap_or(false);
+                        if is_assistant {
                             if let Some(text) =
                                 part.and_then(|p| p.get("text")).and_then(|v| v.as_str())
                             {
-                                final_text.push_str(text);
-                                let _ = events.send(self.timeline_event(
-                                    turn_id,
-                                    agents_core::TimelineKind::AssistantMessage {
-                                        message_id: format!("{turn_id}-msg"),
-                                        text: text.to_string(),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    Some("reasoning") => {
-                        if event.event_type == "message.part.delta" {
-                            if let Some(text) =
-                                part.and_then(|p| p.get("text")).and_then(|v| v.as_str())
-                            {
-                                let _ = events.send(self.timeline_event(
-                                    turn_id,
-                                    agents_core::TimelineKind::Reasoning {
-                                        text: text.to_string(),
-                                    },
-                                ));
+                                let part_id = part
+                                    .and_then(|p| p.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let mut seen = self.part_seen.lock().unwrap();
+                                let already = seen.get(&part_id).copied().unwrap_or(0);
+                                if text.len() > already {
+                                    let suffix = text[already..].to_string();
+                                    seen.insert(part_id.clone(), text.len());
+                                    drop(seen);
+                                    if part_type == Some("text") {
+                                        final_text.push_str(&suffix);
+                                        let _ = events.send(self.timeline_event(
+                                            turn_id,
+                                            agents_core::TimelineKind::AssistantMessage {
+                                                message_id: if part_id.is_empty() {
+                                                    format!("{turn_id}-msg")
+                                                } else {
+                                                    part_id
+                                                },
+                                                text: suffix,
+                                            },
+                                        ));
+                                    } else {
+                                        let _ = events.send(self.timeline_event(
+                                            turn_id,
+                                            agents_core::TimelineKind::Reasoning { text: suffix },
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -842,6 +1125,16 @@ impl OpenCodeSession {
                 false
             }
             "message.updated" => {
+                if let Some(info) = event.properties.get("info") {
+                    if info.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                        if let Some(id) = info.get("id").and_then(|v| v.as_str()) {
+                            self.assistant_messages
+                                .lock()
+                                .unwrap()
+                                .insert(id.to_string());
+                        }
+                    }
+                }
                 // The final message carries the complete parts; take the
                 // text parts as the authoritative final text when we have
                 // no streamed deltas.
@@ -863,7 +1156,53 @@ impl OpenCodeSession {
                 }
                 false
             }
+            "permission.asked" => {
+                let request_id = event
+                    .properties
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| event.properties.get("requestID").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                if !request_id.is_empty() {
+                    let name = event
+                        .properties
+                        .get("permission")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    let request = AgentPermissionRequest {
+                        id: request_id,
+                        provider: self.provider_id.clone(),
+                        name,
+                        kind: "tool".into(),
+                        title: None,
+                        description: None,
+                        input: None,
+                        detail: None,
+                    };
+                    self.pending_permissions
+                        .lock()
+                        .unwrap()
+                        .push(request.clone());
+                    let _ = events.send(AgentStreamEvent::PermissionRequested {
+                        provider: self.provider_id.clone(),
+                        request,
+                        turn_id: Some(turn_id.to_string()),
+                    });
+                }
+                false
+            }
             "session.idle" => true,
+            "session.status" => {
+                event
+                    .properties
+                    .get("status")
+                    .and_then(|s| s.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("idle")
+                    && !final_text.is_empty()
+            }
             "session.error" => false,
             _ => false,
         }
@@ -873,11 +1212,11 @@ impl OpenCodeSession {
 #[async_trait]
 impl AgentSession for OpenCodeSession {
     fn provider(&self) -> &str {
-        "opencode"
+        &self.provider_id
     }
 
     fn id(&self) -> Option<&str> {
-        None
+        Some(&self.session_id)
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -891,30 +1230,52 @@ impl AgentSession for OpenCodeSession {
         events: &mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("opencode", "session is closed"));
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
         }
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = format!("opencode-turn-{turn_no}");
+        self.active.store(true, Ordering::SeqCst);
         let _ = events.send(AgentStreamEvent::TurnStarted {
-            provider: "opencode".to_string(),
+            provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
         // Open the SSE stream BEFORE sending the prompt (early events
-        // are otherwise lost).
+        // are otherwise lost). A reader task owns the stream:
+        // polling next_event() with a timeout in select! is not
+        // cancel-safe and loses buffered bytes.
         let mut stream = self.http.event_stream().await?;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Result<Option<OpenCodeEvent>>>();
+        tokio::spawn(async move {
+            loop {
+                match stream.next_event().await {
+                    Ok(Some(event)) => {
+                        if event_tx.send(Ok(Some(event))).is_err() {
+                            break;
+                        }
+                    }
+                    other => {
+                        let _ = event_tx.send(other);
+                        break;
+                    }
+                }
+            }
+        });
         let session_id = self.session_id.clone();
         let http = self.http.clone();
-        let mut body = json!({ "parts": [{ "type": "text", "text": prompt }] });
-        if let Some(model) = self.model.lock().unwrap().clone() {
-            body["model"] = json!({ "modelID": model });
-        }
+        let model = self.model.lock().unwrap().clone();
+        let mode = self.mode.lock().unwrap().clone();
+        let body = prompt_body(prompt, model.as_deref(), Some(&mode));
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
         let message_fut = http.request("POST", &message_path, Some(body), None);
         tokio::pin!(message_fut);
         let mut final_text = String::new();
+        let mut usage: Option<AgentUsage> = None;
         let mut outcome: Result<()> = Ok(());
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
@@ -926,18 +1287,23 @@ impl AgentSession for OpenCodeSession {
                         Some(DEFAULT_TIMEOUT),
                     )
                     .await;
-                outcome = Err(AgentsError::provider("opencode", "turn interrupted"));
+                outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
                 break;
             }
             tokio::select! {
-                next = stream.next_event() => {
+                next = timeout(Duration::from_millis(100), event_rx.recv()) => {
+                    let next = match next {
+                        Ok(Some(next)) => next,
+                        Ok(None) => Ok(None),
+                        Err(_) => continue, // tick: re-check cancel flag
+                    };
                     match next {
                         Ok(Some(event)) => {
                             if event.event_type == "session.error"
                                 && event.session_id.as_deref() == Some(session_id.as_str())
                             {
                                 outcome = Err(AgentsError::provider(
-                                    "opencode",
+                                    &self.provider_id,
                                     event.properties.get("error")
                                         .and_then(|e| e.get("message"))
                                         .and_then(|m| m.as_str())
@@ -951,7 +1317,7 @@ impl AgentSession for OpenCodeSession {
                         }
                         Ok(None) => {
                             outcome = Err(AgentsError::provider(
-                                "opencode",
+                                &self.provider_id,
                                 "event stream ended mid-turn",
                             ));
                             break;
@@ -967,9 +1333,15 @@ impl AgentSession for OpenCodeSession {
                         Ok((status, value)) => {
                             if !(200..300).contains(&status) {
                                 outcome = Err(AgentsError::provider(
-                                    "opencode",
+                                    &self.provider_id,
                                     format!("POST /session/:id/message failed with HTTP {status}"),
                                 ));
+                                break;
+                            }
+                            usage = usage_from_message(&value);
+                            if let Some(message) = message_error(&value) {
+                                outcome =
+                                    Err(AgentsError::provider(&self.provider_id, message));
                                 break;
                             }
                             // The blocking call returns the final message;
@@ -984,6 +1356,19 @@ impl AgentSession for OpenCodeSession {
                                         }
                                     }
                                 }
+                                // The response can beat the SSE
+                                // part.updated events; emit the
+                                // timeline item here or the turn
+                                // looks empty to consumers.
+                                if !final_text.is_empty() {
+                                    let _ = events.send(self.timeline_event(
+                                        &turn_id,
+                                        agents_core::TimelineKind::AssistantMessage {
+                                            message_id: format!("{turn_id}-msg"),
+                                            text: final_text.clone(),
+                                        },
+                                    ));
+                                }
                             }
                         }
                         Err(e) => {
@@ -995,25 +1380,26 @@ impl AgentSession for OpenCodeSession {
                 }
             }
         }
+        self.active.store(false, Ordering::SeqCst);
         match outcome {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
-                    provider: "opencode".to_string(),
-                    usage: None,
+                    provider: self.provider_id.clone(),
+                    usage: usage.clone(),
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
                 Ok(AgentRunResult {
                     session_id: session_id.clone(),
                     final_text,
-                    usage: None,
+                    usage,
                     timeline: Vec::new(),
                     canceled: false,
                 })
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
-                    provider: "opencode".to_string(),
+                    provider: self.provider_id.clone(),
                     error: e.to_string(),
                     code: None,
                     turn_id: Some(turn_id),
@@ -1035,7 +1421,11 @@ impl AgentSession for OpenCodeSession {
             .request(
                 "POST",
                 &session_path(&self.session_id, "/prompt_async"),
-                Some(json!({ "parts": [{ "type": "text", "text": prompt }] })),
+                Some({
+                    let model = self.model.lock().unwrap().clone();
+                    let mode = self.mode.lock().unwrap().clone();
+                    prompt_body(prompt, model.as_deref(), Some(&mode))
+                }),
                 Some(DEFAULT_TIMEOUT),
             )
             .await
@@ -1047,6 +1437,17 @@ impl AgentSession for OpenCodeSession {
 
     async fn interrupt(&self) -> Result<()> {
         self.cancelled.store(true, Ordering::SeqCst);
+        if self.active.load(Ordering::SeqCst) {
+            let _ = self
+                .http
+                .request(
+                    "POST",
+                    &session_path(&self.session_id, "/abort"),
+                    None,
+                    Some(DEFAULT_TIMEOUT),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -1057,7 +1458,7 @@ impl AgentSession for OpenCodeSession {
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
-            provider: "opencode".to_string(),
+            provider: self.provider_id.clone(),
             session_id: Some(self.session_id.clone()),
             model: self.model.lock().unwrap().clone(),
             thinking_option_id: None,
@@ -1067,24 +1468,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        Ok(vec![
-            AgentMode {
-                id: "default".into(),
-                label: "Build".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "plan".into(),
-                label: "Plan".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-        ])
+        Ok(self.modes.clone())
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
@@ -1102,20 +1486,47 @@ impl AgentSession for OpenCodeSession {
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
-        Vec::new()
+        self.pending_permissions.lock().unwrap().clone()
     }
 
     async fn respond_to_permission(
         &self,
-        _request_id: &str,
-        _response: AgentPermissionResponse,
+        request_id: &str,
+        response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
+        let reply = match response {
+            AgentPermissionResponse::Allow { .. } => "once",
+            AgentPermissionResponse::Deny { .. } => "reject",
+        };
+        let path = format!(
+            "/permission/{}/reply",
+            agents_js::js_text::encode_uri_component(request_id)
+        );
+        let (status, _) = self
+            .http
+            .request(
+                "POST",
+                &path,
+                Some(json!({ "reply": reply })),
+                Some(DEFAULT_TIMEOUT),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                format!("permission reply failed with HTTP {status}"),
+            ));
+        }
+        self.pending_permissions
+            .lock()
+            .unwrap()
+            .retain(|r| r.id != request_id);
         Ok(None)
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         Some(PersistenceHandle {
-            provider: "opencode".to_string(),
+            provider: self.provider_id.clone(),
             session_id: self.session_id.clone(),
             native_handle: None,
             metadata: None,
@@ -1135,6 +1546,36 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"opencode:secret"), "b3BlbmNvZGU6c2VjcmV0");
+    }
+
+    #[test]
+    fn model_body_and_prompt_shape() {
+        assert_eq!(
+            model_body(Some("ultra/xxx")),
+            Some(json!({"providerID": "ultra", "modelID": "xxx"}))
+        );
+        // Bare id: omitted (API 400s on modelID alone; server
+        // default applies).
+        assert_eq!(model_body(Some("xxx")), None);
+        assert_eq!(model_body(None), None);
+        let body = prompt_body("hi", Some("ultra/xxx"), Some("plan"));
+        assert_eq!(body["agent"], "plan");
+        assert_eq!(body["model"]["providerID"], "ultra");
+        assert_eq!(prompt_body("hi", None, None)["agent"], "build");
+        assert_eq!(
+            message_error(&json!({"info":{"error":{"name":"APIError",
+                "data":{"message":"Unauthorized"}}}}))
+            .as_deref(),
+            Some("Unauthorized")
+        );
+        assert_eq!(message_error(&json!({"info":{"error":null}})), None);
+        let usage = usage_from_message(&json!({"info":{"tokens":{
+            "input":10,"output":2,"cache":{"read":4}}}}))
+        .unwrap();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.cached_input_tokens, Some(4));
+        assert_eq!(generate_server_password().len(), 64);
+        assert_ne!(generate_server_password(), generate_server_password());
     }
 
     #[test]

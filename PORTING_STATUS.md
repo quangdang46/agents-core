@@ -31,7 +31,13 @@ this file keeps only facts that are still load-bearing.
   `codex` default, custom `extends: codex` included; mode
   sandbox/approval mapping matches the one-shot behaviour,
   approval server-requests surface as pending permissions.
-  Serve/Pi/Muse interactive clients remain unproven defaults.
+  OpenCode serve likewise proven + registered: per-spawn
+  password (401 unauthenticated), prompt in HTTP body,
+  providerID/modelID split, chunked-SSE dechunking (real serve
+  is chunked; the mock was not), assistant part.updated suffix
+  streaming, embedded info.error surfacing, permission.asked
+  mapping; resume across server respawn recalled codeword.
+  Pi/Muse interactive clients remain unproven defaults.
 
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
@@ -66,9 +72,9 @@ this file keeps only facts that are still load-bearing.
   (no self-signed/private-CA acceptance); SQLite timeline/queue
   in `paseo.db` (JSONL is fallback/migration only); MCP server;
   Docker image, auth fail-closed.
-- Providers wired: mock, Claude Code / OpenCode one-shot, Codex
-  AppServer, ACP. Pi/Muse are catalog-only; interactive OpenCode
-  server, Pi RPC and Muse MSP clients are library-only.
+- Providers wired: mock, Claude Code one-shot, Codex AppServer,
+  OpenCode serve, ACP. Pi/Muse are catalog-only; interactive Pi
+  RPC and Muse MSP clients are library-only.
 - Deliberately not ported: terminal/PTY execution and
   browser-tab tools (UI concerns; pure decision helpers live in
   leaf crates). Bundled skills content is operator-supplied
@@ -80,9 +86,8 @@ this file keeps only facts that are still load-bearing.
 - **#1 providers authenticated proof** — interactive clients do
   not become registry defaults until proven against a real,
   authenticated CLI (turn/steer/interrupt/resume). Codex
-  AppServer is proven and registered (loop 3 above). Pending: OpenCode
-  serve password + prompt transport (prompt is positional
-  today), Pi new-session handle capture
+  AppServer + OpenCode serve proven and registered (loop 3).
+  Pending: Pi new-session handle capture
   (`supports_session_persistence=false` until proven), Muse
   live streaming, provider-switch executor, provider-side
   rewind, timeline freshness, idempotency receipts.
