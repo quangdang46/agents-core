@@ -228,7 +228,7 @@ files + 2,651 legacy-TS-tree files (phase 2); full inventory in
 Kept as reference (see `CLEANUP.md` "kept, uncertain" resolutions):
 `skills/` content is
 preserved in git history at `7fae83ff1` as seed data for the skill-sync
-port, `CHANGELOG.zh-CN.md` as history.
+port.
 
 ## What remains as follow-up
 

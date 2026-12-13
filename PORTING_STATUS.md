@@ -490,8 +490,7 @@ batch merges: **671 passed, 0 failed, 2 ignored**.
 Still deferred: macOS/Windows native file inventory, git-dir
 canary, health metrics, setup-timeout ladder, rename topology
 repair for a moved/recreated root in native mode, 250k inventory
-cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
-keep/delete, Discord link for templates, protocol fmt exclusion
+cap. Owner decisions pending: Discord link for templates, protocol fmt exclusion
 permanence, dead public wrappers in agents-core.
 
 ## Rename topology + envelope batch
@@ -520,8 +519,7 @@ Expected after this batch merges: **680 passed, 0 failed,
 
 Still deferred: macOS/Windows native file inventory, git-dir
 canary, health metrics, setup-timeout ladder, 250k inventory
-cap. Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
-keep/delete, Discord link for templates, protocol fmt exclusion
+cap. Owner decisions pending: Discord link for templates, protocol fmt exclusion
 permanence, dead public wrappers in agents-core.
 
 ## Hardening batch (WS bounds, subprocess, forge gate, stdio, modes)
@@ -555,7 +553,7 @@ Still deferred: explicit self-hosted forge host probe+pin (needs
 real `gh`/`glab`/`tea` verification), macOS/Windows native file
 inventory, git-dir canary, health metrics, setup-timeout ladder,
 250k inventory cap, plugin clone disk cap. Owner decisions
-pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
+pending: Discord
 link for templates, protocol fmt exclusion permanence, dead
 public wrappers in agents-core.
 
@@ -589,7 +587,7 @@ macOS/Windows native file inventory, git-dir canary, health
 metrics, setup-timeout ladder, 250k inventory cap, plugin clone
 disk cap, workspace/agent idempotency receipts, timeline
 freshness check, provider-switch executor. Owner decisions
-pending: upstream `CHANGELOG.md` + zh-CN keep/delete, Discord
+pending: Discord
 link for templates, protocol fmt exclusion permanence, dead
 public wrappers in agents-core.
 
@@ -635,8 +633,7 @@ disk cap, workspace/agent idempotency receipts, timeline
 freshness check, provider-switch executor, OpenCode prompt
 transport, wildcard git filter/textconv/merge-driver residual
 in untrusted repos.
-Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
-keep/delete, Discord link for templates, protocol fmt
+Owner decisions pending: Discord link for templates, protocol fmt
 exclusion permanence, dead public wrappers in agents-core,
 plugin registry protocol/hosting, relay/hub hosting,
 GitLab/Gitea polling shape, contributed-provider lifecycle.
@@ -677,8 +674,7 @@ signed decision), explicit forge host pinning, OpenCode prompt
 transport (needs real-CLI proof), wildcard git
 filter/textconv/merge-driver residual in untrusted repos,
 macOS/Windows native file inventory, provider-switch executor.
-Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
-keep/delete, Discord link, protocol fmt exclusion permanence,
+Owner decisions pending: Discord link, protocol fmt exclusion permanence,
 dead public wrappers in agents-core, plugin registry
 protocol/hosting, relay/hub hosting, GitLab/Gitea polling
 shape, contributed-provider lifecycle, authenticated provider
@@ -725,8 +721,7 @@ untrusted repos (enumerate-override would break LFS),
 timeline retention and agent/workspace count caps (policy
 values unsettled), macOS/Windows native file inventory,
 provider-switch executor.
-Owner decisions pending: upstream `CHANGELOG.md` + zh-CN
-keep/delete, Discord link, protocol fmt exclusion permanence,
+Owner decisions pending: Discord link, protocol fmt exclusion permanence,
 dead public wrappers in agents-core, plugin registry
 protocol/hosting, relay/hub hosting, GitLab/Gitea polling
 shape, contributed-provider lifecycle, authenticated provider
