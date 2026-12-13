@@ -2538,8 +2538,12 @@ async fn dispatch_admitted(
             // (docs/timeline-sync.md). Additive: omitted entirely
             // when no SQLite head is available.
             let head = ctx.core.timeline_head(&agent_id).await;
-            let items = ctx.core.fetch_timeline(&agent_id, after_seq, limit).await;
-            let mut payload = json!({ "agentId": agent_id, "items": items });
+            let (items, retirements) = ctx
+                .core
+                .fetch_timeline_page(&agent_id, after_seq, limit)
+                .await;
+            let mut payload =
+                json!({ "agentId": agent_id, "items": items, "retirements": retirements });
             if let Some(head) = head {
                 let obj = payload.as_object_mut().expect("payload object");
                 obj.insert("epoch".to_string(), json!(head.epoch));

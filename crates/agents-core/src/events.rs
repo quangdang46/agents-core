@@ -28,8 +28,14 @@ pub enum CoreEvent {
         agent_id: String,
         event: AgentStreamEvent,
     },
-    /// Timeline rows were retired (rewind / provider switch).
-    TimelineRetirement { agent_id: String },
+    /// Timeline rows were retired (rewind): rows anchored in
+    /// `[retire_from_seq, seq)` left the conversation. `seq` is
+    /// the retirement's own position when SQLite recorded one.
+    TimelineRetirement {
+        agent_id: String,
+        retire_from_seq: u64,
+        seq: Option<u64>,
+    },
     /// A provider-owned subagent event.
     ProviderSubagent {
         agent_id: String,
@@ -57,7 +63,7 @@ impl CoreEvent {
             CoreEvent::AgentState { agent_id }
             | CoreEvent::AgentRemoved { agent_id }
             | CoreEvent::AgentStream { agent_id, .. }
-            | CoreEvent::TimelineRetirement { agent_id }
+            | CoreEvent::TimelineRetirement { agent_id, .. }
             | CoreEvent::ProviderSubagent { agent_id, .. }
             | CoreEvent::BackgroundWork { agent_id, .. }
             | CoreEvent::Attention { agent_id, .. } => Some(agent_id),

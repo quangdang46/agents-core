@@ -194,6 +194,11 @@ pub struct ServerFeatures {
     /// (`workspace.create.request` `idempotencyKey`).
     #[serde(default)]
     pub workspace_request_receipts: bool,
+    /// Retirement delivery: `agent.timeline.rewind` live event
+    /// with the retired range + `retirements` on `agent.logs`
+    /// pages (docs/timeline-sync.md).
+    #[serde(default)]
+    pub timeline_rewind_operations: bool,
 }
 
 impl Default for ServerFeatures {
@@ -226,6 +231,7 @@ impl Default for ServerFeatures {
             timeline_rewind: true,
             agent_request_receipts: true,
             workspace_request_receipts: true,
+            timeline_rewind_operations: true,
         }
     }
 }
