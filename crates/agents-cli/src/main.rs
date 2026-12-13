@@ -498,6 +498,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             format!("(permission requested: {name})")
                         }
                         TimelineKind::TurnMetrics { .. } => "(metrics)".to_string(),
+                        TimelineKind::ProviderSwitch {
+                            from_provider,
+                            to_provider,
+                            ..
+                        } => format!("(switched provider: {from_provider} -> {to_provider})"),
                     };
                     println!("[{} seq={}] {}", row.timestamp.to_rfc3339(), row.seq, text);
                 }

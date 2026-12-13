@@ -25,7 +25,10 @@ use crate::schedule::{
 };
 use crate::session::ManagedAgent;
 use crate::stream_coalescer::StreamCoalescerHost;
-use crate::tasks::{ActiveTurnBehavior, MessageQueue, MessageSenderKind, QueuedMessage};
+use crate::tasks::{
+    ActiveTurnBehavior, MessageQueue, MessageSenderKind, ProviderSwitch, ProviderSwitchBehavior,
+    ProviderSwitchSettings, QueuedMessage,
+};
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
 use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
 use chrono::{DateTime, Utc};
@@ -119,6 +122,45 @@ pub struct TimelineHeadInfo {
     pub live_session_loaded: bool,
 }
 
+/// Receipt for [`AgentsCore::queue_provider_switch`] /
+/// [`AgentsCore::promote_provider_switch`]: the queued message id,
+/// whether the switch is still queued (mid-turn, held, or behind a
+/// dispatch in flight), and the last drain result when this call
+/// dispatched synchronously.
+#[derive(Debug, Clone)]
+pub struct ProviderSwitchReceipt {
+    pub message_id: String,
+    pub queued: bool,
+    pub result: Option<AgentRunResult>,
+}
+
+/// A queue dispatch failure. `return_batch` distinguishes a
+/// pre-dispatch failure (batch returns to the held queue: a
+/// provider switch that failed before the swap leaves the current
+/// provider untouched and its message queued) from a post-swap
+/// prompt failure (batch consumed, the old provider is not
+/// resurrected).
+struct DispatchFailure {
+    error: AgentsError,
+    return_batch: bool,
+}
+
+impl DispatchFailure {
+    fn return_batch(error: AgentsError) -> Self {
+        DispatchFailure {
+            error,
+            return_batch: true,
+        }
+    }
+
+    fn consumed(error: AgentsError) -> Self {
+        DispatchFailure {
+            error,
+            return_batch: false,
+        }
+    }
+}
+
 /// What `agents()` returns — mirrors the TS `core.agents` facade.
 pub struct AgentsHandle {
     core: AgentsCore,
@@ -148,6 +190,13 @@ struct Inner {
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
+    /// Per-agent operation lock: serializes turn dispatch (run +
+    /// queue drain, provider-switch execution) against archive /
+    /// close / delete for the same agent, so a switch can never
+    /// swap the record/session under a running turn or an archive
+    /// in flight. Entries are kept for the process lifetime (one
+    /// small lock per agent id ever dispatched).
+    op_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
     workspaces: Mutex<WorkspaceRegistry>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
@@ -177,6 +226,7 @@ impl AgentsCore {
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
+                op_locks: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
                 observations: Mutex::new(HashMap::new()),
@@ -228,6 +278,17 @@ impl AgentsCore {
         } else {
             Err(AgentsError::NotStarted)
         }
+    }
+
+    /// The per-agent operation lock (see `Inner::op_locks`).
+    async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.inner
+            .op_locks
+            .lock()
+            .await
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Start the core: create the home layout, load registries and
@@ -642,8 +703,13 @@ impl AgentsCore {
     }
 
     /// Run one turn on an agent, then drain any queued follow-ups.
+    /// Serialized per agent by the operation lock: a concurrent
+    /// run / switch dispatch / archive for the same agent waits
+    /// instead of racing the record and session swap.
     pub async fn run_agent(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
         self.require_started()?;
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
         let mut result = self.run_turn(id, prompt).await?;
         // autoArchive: archive after the first terminal turn event
         // (completed/failed/canceled all settle through run_turn),
@@ -652,6 +718,22 @@ impl AgentsCore {
             return Ok(result);
         }
         // Drain the queue: queued messages dispatch after the turn settles.
+        if let Some(drained) = self.drain_queue_locked(id).await? {
+            result = drained;
+        }
+        Ok(result)
+    }
+
+    /// Drain the agent's queue batch by batch. Caller holds the
+    /// per-agent operation lock. A switch batch always dispatches
+    /// alone through the switch executor — its prompt is never
+    /// text-joined into a batch for the current provider. On a
+    /// pre-dispatch failure (including a pre-swap switch failure)
+    /// the batch returns to the front of the queue and the queue
+    /// is held, never dropped; a post-swap prompt failure surfaces
+    /// with the batch consumed and the queue held behind it.
+    async fn drain_queue_locked(&self, id: &str) -> Result<Option<AgentRunResult>> {
+        let mut last = None;
         loop {
             let batch = {
                 let mut queues = self.inner.queues.lock().await;
@@ -664,30 +746,594 @@ impl AgentsCore {
             if batch.is_empty() {
                 break;
             }
-            let joined = batch
-                .iter()
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            match self.run_turn(id, &joined).await {
-                Ok(r) => result = r,
-                Err(e) => {
-                    // Transient dispatch failure returns the batch to the
-                    // queue instead of deleting it.
+            match self.dispatch_batch_locked(id, &batch).await {
+                Ok(result) => last = Some(result),
+                Err(failure) => {
                     let mut queues = self.inner.queues.lock().await;
                     if let Some(q) = queues.get_mut(id) {
-                        q.return_batch(batch);
+                        if failure.return_batch {
+                            q.return_batch(batch);
+                        }
                         q.hold();
                     }
-                    return Err(e);
+                    return Err(failure.error);
                 }
             }
         }
-        Ok(result)
+        Ok(last)
+    }
+
+    /// Dispatch one queue batch. Caller holds the operation lock.
+    async fn dispatch_batch_locked(
+        &self,
+        id: &str,
+        batch: &[QueuedMessage],
+    ) -> std::result::Result<AgentRunResult, DispatchFailure> {
+        if batch.iter().any(|m| m.provider_switch.is_some()) {
+            // The divider invariant: a switch shares a prompt with
+            // nothing. `take_dispatch_batch` guarantees this; if a
+            // batch ever violates it, hold it rather than joining
+            // the switch prompt into the wrong provider's turn.
+            if batch.len() != 1 {
+                return Err(DispatchFailure::return_batch(AgentsError::Other(
+                    "provider switch batch must dispatch alone".into(),
+                )));
+            }
+            return self.execute_provider_switch_locked(id, &batch[0]).await;
+        }
+        let joined = batch
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.run_turn(id, &joined)
+            .await
+            .map_err(DispatchFailure::return_batch)
+    }
+
+    /// The agent's queued messages, in dispatch order.
+    pub async fn queued_messages(&self, id: &str) -> Vec<QueuedMessage> {
+        self.inner
+            .queues
+            .lock()
+            .await
+            .get(id)
+            .map(|q| q.peek_all().into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Admit a provider switch for an agent. `Queue` appends behind
+    /// everything already queued; `Direct` inserts right behind
+    /// the items queued for the current provider. The switch
+    /// message divides the queue: items ahead go to the current
+    /// provider, the switch prompt and what follows go to the
+    /// target. Mid-turn the switch stays queued (whatever the
+    /// behaviour) and dispatches when the running turn settles and
+    /// drains; on an idle agent this call drains synchronously and
+    /// returns the last drain result. A switch that fails before
+    /// the swap keeps its message in the held queue and the error
+    /// surfaces here (and in the daemon log when it fails during a
+    /// background drain). The daemon RPC for this is pending; this
+    /// is the core admission API it will call.
+    pub async fn queue_provider_switch(
+        &self,
+        id: &str,
+        target_provider: &str,
+        settings: ProviderSwitchSettings,
+        prompt: &str,
+        behavior: ProviderSwitchBehavior,
+    ) -> Result<ProviderSwitchReceipt> {
+        self.require_started()?;
+        if target_provider.trim().is_empty() {
+            return Err(AgentsError::ProviderUnavailable(
+                "provider switch target is empty".into(),
+            ));
+        }
+        {
+            let registry = self.inner.registry.read().await;
+            let record = registry
+                .get(id)
+                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+            if record.is_archived() {
+                return Err(AgentsError::Other(format!(
+                    "agent {id} is archived; cannot switch provider"
+                )));
+            }
+        }
+        let message_id = format!(
+            "switch-{}-{}",
+            id,
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let message = QueuedMessage {
+            message_id: message_id.clone(),
+            text: prompt.to_string(),
+            sender: MessageSenderKind::Human,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 0,
+            provider_switch: Some(settings.into_switch(target_provider)),
+            dispatching: false,
+        };
+        {
+            let mut queues = self.inner.queues.lock().await;
+            let queue = queues
+                .entry(id.to_string())
+                .or_insert_with(MessageQueue::new);
+            match behavior {
+                ProviderSwitchBehavior::Queue => queue.admit(message)?,
+                ProviderSwitchBehavior::Direct => queue.admit_direct_switch(message)?,
+            }
+        }
+        // Dispatch now if no turn/dispatch holds the agent; the
+        // holder's drain normally picks a mid-turn switch up when
+        // the turn settles, and the spawned waiter covers the race
+        // where the switch was admitted after that drain's final
+        // queue check but before the lock was released.
+        let lock = self.agent_op_lock(id).await;
+        match lock.clone().try_lock_owned() {
+            Ok(_guard) => {
+                let result = self.drain_queue_locked(id).await?;
+                let queued = self
+                    .queued_messages(id)
+                    .await
+                    .iter()
+                    .any(|m| m.message_id == message_id);
+                Ok(ProviderSwitchReceipt {
+                    message_id,
+                    queued,
+                    result,
+                })
+            }
+            Err(_) => {
+                let core = self.clone();
+                let agent_id = id.to_string();
+                tokio::spawn(async move {
+                    let _guard = lock.lock().await;
+                    if !core.is_started() {
+                        return;
+                    }
+                    if let Err(e) = core.drain_queue_locked(&agent_id).await {
+                        eprintln!(
+                            "warning: queued provider switch dispatch for agent {agent_id} failed: {e}"
+                        );
+                    }
+                });
+                Ok(ProviderSwitchReceipt {
+                    message_id,
+                    queued: true,
+                    result: None,
+                })
+            }
+        }
+    }
+
+    /// Promote a queued provider switch ("send now"): preflight
+    /// the target (exists + available) before cutting anything,
+    /// then interrupt the running turn, reopen the queue, and
+    /// dispatch in queue order — current-provider items ahead of
+    /// the switch still go to the current provider first. A failed
+    /// preflight leaves the running turn and the queue untouched.
+    pub async fn promote_provider_switch(
+        &self,
+        id: &str,
+        message_id: &str,
+    ) -> Result<ProviderSwitchReceipt> {
+        self.require_started()?;
+        let switch = self
+            .queued_messages(id)
+            .await
+            .into_iter()
+            .find(|m| m.message_id == message_id)
+            .and_then(|m| m.provider_switch)
+            .ok_or_else(|| {
+                AgentsError::Other(format!(
+                    "no queued provider switch {message_id} for agent {id}"
+                ))
+            })?;
+        let current_provider = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .get(id)
+                .map(|r| r.provider.clone())
+                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
+        };
+        if switch.target_provider != current_provider {
+            self.preflight_provider_switch(&switch.target_provider)
+                .await?;
+        }
+        // The switch may have dispatched while preflight ran; do
+        // not interrupt a turn that is no longer ahead of it.
+        if !self
+            .queued_messages(id)
+            .await
+            .iter()
+            .any(|m| m.message_id == message_id)
+        {
+            return Err(AgentsError::Other(format!(
+                "queued provider switch {message_id} for agent {id} already dispatched"
+            )));
+        }
+        self.interrupt_agent(id).await?;
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
+        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+            q.reopen();
+        }
+        let result = self.drain_queue_locked(id).await?;
+        let queued = self
+            .queued_messages(id)
+            .await
+            .iter()
+            .any(|m| m.message_id == message_id);
+        Ok(ProviderSwitchReceipt {
+            message_id: message_id.to_string(),
+            queued,
+            result,
+        })
+    }
+
+    /// Target preflight for a cross-provider switch: the client
+    /// must be registered and report available. Runs before the
+    /// current session is closed or cut, so a refusal leaves the
+    /// current provider untouched.
+    async fn preflight_provider_switch(
+        &self,
+        target_provider: &str,
+    ) -> Result<Arc<dyn AgentClient>> {
+        let client = self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(target_provider)
+            .ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "no provider client registered for '{target_provider}'"
+                ))
+            })?;
+        if !client.is_available().await {
+            return Err(AgentsError::ProviderUnavailable(format!(
+                "provider '{target_provider}' is not available"
+            )));
+        }
+        Ok(client)
+    }
+
+    /// Execute one staged provider switch. Caller holds the
+    /// operation lock; `message` is the switch batch alone.
+    ///
+    /// Same provider: apply the supplied settings and run the
+    /// prompt as a plain prompt (no marker, no handoff).
+    /// Cross-provider: preflight the target, build the handoff
+    /// from the timeline, create the target session, swap the
+    /// record (provider/config, persistence cleared), close the
+    /// old session, append the `provider_switch` marker, then run
+    /// the prompt with the handoff prepended. Any failure before
+    /// the swap returns the batch to the held queue with the old
+    /// provider untouched; a failure after the swap surfaces with
+    /// the batch consumed — the old provider is not resurrected.
+    async fn execute_provider_switch_locked(
+        &self,
+        id: &str,
+        message: &QueuedMessage,
+    ) -> std::result::Result<AgentRunResult, DispatchFailure> {
+        let switch = message
+            .provider_switch
+            .clone()
+            .expect("switch batch carries a switch");
+        let record = {
+            let registry = self.inner.registry.read().await;
+            match registry.get(id) {
+                Some(record) => record.clone(),
+                None => {
+                    return Err(DispatchFailure::return_batch(AgentsError::AgentNotFound(
+                        id.to_string(),
+                    )))
+                }
+            }
+        };
+        if record.is_archived() {
+            return Err(DispatchFailure::return_batch(AgentsError::Other(format!(
+                "agent {id} is archived; cannot switch provider"
+            ))));
+        }
+        if switch.target_provider == record.provider {
+            return self
+                .execute_same_provider_switch_locked(id, message, &switch, &record)
+                .await;
+        }
+        match self
+            .execute_cross_provider_switch_locked(id, message, &switch, &record)
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(failure) => {
+                if failure.return_batch {
+                    eprintln!(
+                        "warning: provider switch for agent {id} from {} to {} failed before the swap, queue held: {}",
+                        record.provider, switch.target_provider, failure.error
+                    );
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    async fn execute_same_provider_switch_locked(
+        &self,
+        id: &str,
+        message: &QueuedMessage,
+        switch: &ProviderSwitch,
+        record: &AgentRecord,
+    ) -> std::result::Result<AgentRunResult, DispatchFailure> {
+        // Apply supplied settings to the live session first; a
+        // refusal here is pre-prompt, so the batch returns held.
+        // Thinking has no live-session setter in the provider
+        // contract: it lands in the record config and applies to
+        // the next session creation.
+        let session = self.inner.sessions.lock().await.get(id).cloned();
+        if let Some(session) = &session {
+            if let Some(mode_id) = &switch.mode_id {
+                session
+                    .set_mode(mode_id)
+                    .await
+                    .map_err(DispatchFailure::return_batch)?;
+            }
+            if let Some(model) = &switch.model {
+                session
+                    .set_model(Some(model))
+                    .await
+                    .map_err(DispatchFailure::return_batch)?;
+            }
+        }
+        let mut prospective = record.clone();
+        let mut config = prospective.config.clone().unwrap_or_default();
+        if switch.model.is_some() {
+            config.model = switch.model.clone();
+        }
+        if switch.mode_id.is_some() {
+            config.mode_id = switch.mode_id.clone();
+            prospective.last_mode_id = switch.mode_id.clone();
+        }
+        if switch.thinking_option_id.is_some() {
+            config.thinking_option_id = switch.thinking_option_id.clone();
+        }
+        prospective.config = Some(config);
+        prospective.touch();
+        self.inner
+            .registry
+            .write()
+            .await
+            .save(&prospective)
+            .map_err(DispatchFailure::return_batch)?;
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        self.run_turn(id, &message.text)
+            .await
+            .map_err(DispatchFailure::consumed)
+    }
+
+    async fn execute_cross_provider_switch_locked(
+        &self,
+        id: &str,
+        message: &QueuedMessage,
+        switch: &ProviderSwitch,
+        record: &AgentRecord,
+    ) -> std::result::Result<AgentRunResult, DispatchFailure> {
+        let target = switch.target_provider.as_str();
+        // Preflight before closing/cutting anything.
+        let client = self
+            .preflight_provider_switch(target)
+            .await
+            .map_err(DispatchFailure::return_batch)?;
+        let from_model = record
+            .config
+            .as_ref()
+            .and_then(|c| c.model.clone())
+            .or_else(|| record.runtime_info.as_ref().and_then(|r| r.model.clone()));
+        // Handoff from the timeline as it stands before the switch
+        // prompt is recorded, flattened and prepended to the prompt
+        // the target provider receives. The timeline user row keeps
+        // the plain prompt text, so a later switch does not nest
+        // this handoff inside the next one.
+        let (provider_prompt, context_summary) = self
+            .build_switch_handoff(record, target, &message.text)
+            .await;
+        // Prospective record: provider-specific settings (model,
+        // mode, thinking, feature values) drop unless the switch
+        // supplies them; persistence clears so the old handle can
+        // never resume under the new provider.
+        let mut prospective = record.clone();
+        prospective.provider = target.to_string();
+        let mut config = prospective.config.clone().unwrap_or_default();
+        config.model = switch.model.clone();
+        config.mode_id = switch.mode_id.clone();
+        config.thinking_option_id = switch.thinking_option_id.clone();
+        config.feature_values = None;
+        prospective.config = Some(config);
+        prospective.last_mode_id = switch.mode_id.clone();
+        prospective.persistence = None;
+        prospective.runtime_info = None;
+        prospective.features = None;
+        prospective.session_metrics = None;
+        prospective.touch();
+        // Session config overrides from the prospective record, so
+        // MCP injection/policy resolve for the target provider.
+        let session_config = self.session_config_for(&prospective);
+        let new_session = client
+            .create_session(&session_config)
+            .await
+            .map_err(DispatchFailure::return_batch)?;
+        prospective.runtime_info = Some(RuntimeInfo {
+            provider: target.to_string(),
+            session_id: new_session.id().map(str::to_string),
+            model: switch.model.clone(),
+            thinking_option_id: switch.thinking_option_id.clone(),
+            mode_id: switch.mode_id.clone(),
+            extra: None,
+        });
+        // Swap the record (durable + in-memory in one save). A
+        // failure here is still pre-swap: close the new session
+        // and leave the old provider untouched.
+        if let Err(e) = self.inner.registry.write().await.save(&prospective) {
+            let _ = new_session.close().await;
+            return Err(DispatchFailure::return_batch(e));
+        }
+        // --- point of no return: failures below are post-swap ---
+        let old_session = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .insert(id.to_string(), new_session.clone());
+        let from_session_id = old_session
+            .as_ref()
+            .and_then(|s| s.id().map(str::to_string))
+            .or_else(|| record.persistence.as_ref().map(|p| p.session_id.clone()));
+        self.inner.pending_permissions.lock().await.remove(id);
+        if let Some(old_session) = old_session {
+            if let Err(e) = old_session.close().await {
+                eprintln!(
+                    "warning: closing previous {} session for agent {id} after provider switch failed: {e}",
+                    record.provider
+                );
+            }
+        }
+        let marker = TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: record.provider.clone(),
+                to_provider: target.to_string(),
+                from_model,
+                to_model: switch.model.clone(),
+                from_session_id,
+                to_session_id: new_session.id().map(str::to_string),
+                context: Some(context_summary),
+            },
+        );
+        self.append_provider_switch_marker(id, marker)
+            .await
+            .map_err(DispatchFailure::consumed)?;
+        self.inner.bus.publish(CoreEvent::AgentState {
+            agent_id: id.to_string(),
+        });
+        self.run_turn_recorded(id, &provider_prompt, &message.text)
+            .await
+            .map_err(DispatchFailure::consumed)
+    }
+
+    /// Build the handoff prompt for a cross-provider switch: the
+    /// contract-tested handoff builder over the flattened timeline
+    /// rows, its attachment prepended to the switch prompt and
+    /// flattened back to provider prompt text. Returns the prompt
+    /// text and the builder's context summary for the marker.
+    async fn build_switch_handoff(
+        &self,
+        record: &AgentRecord,
+        target_provider: &str,
+        prompt: &str,
+    ) -> (String, serde_json::Value) {
+        use agents_activity::provider_switch_handoff_context::{
+            build_provider_switch_handoff, prepend_handoff_attachment, render_provider_prompt_text,
+        };
+        let rows: Vec<serde_json::Value> = self
+            .handoff_timeline_rows(&record.id)
+            .await
+            .iter()
+            .map(|item| {
+                let mut flat = serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
+                if let Some(object) = flat.as_object_mut() {
+                    object.remove("seq");
+                    object.remove("timestamp");
+                    object.remove("turnId");
+                    // Kernel aliases the curator/handoff shape reads.
+                    if let Some(message_id) = object.get("message_id").cloned() {
+                        object.insert("messageId".into(), message_id);
+                    }
+                    if let Some(call_id) = object.get("call_id").cloned() {
+                        object.insert("callId".into(), call_id);
+                    }
+                }
+                serde_json::json!({
+                    "seq": item.seq,
+                    "seqStart": item.seq,
+                    "seqEnd": item.seq,
+                    "timestamp": item.timestamp.to_rfc3339(),
+                    "item": flat,
+                })
+            })
+            .collect();
+        let built = build_provider_switch_handoff(&serde_json::json!({
+            "rows": rows,
+            "hasOlder": false,
+            "fromProvider": record.provider,
+            "toProvider": target_provider,
+            "agentTitle": record.title,
+            "cwd": record.cwd,
+        }));
+        let summary = built
+            .get("summary")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let attachment = built
+            .get("attachment")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let combined =
+            prepend_handoff_attachment(&serde_json::Value::String(prompt.to_string()), &attachment);
+        let text = render_provider_prompt_text(&combined);
+        if text.is_empty() {
+            (prompt.to_string(), summary)
+        } else {
+            (text, summary)
+        }
+    }
+
+    /// Timeline rows for the handoff: the tail window the builder
+    /// consumes (its tail limit plus one, so truncation is
+    /// reported), authoritative from SQLite when present, else the
+    /// JSONL rows merged with the live mirror.
+    async fn handoff_timeline_rows(&self, id: &str) -> Vec<TimelineItem> {
+        let limit = agents_activity::provider_switch_handoff_context::HANDOFF_TAIL_LIMIT + 1;
+        #[cfg(feature = "sqlite")]
+        {
+            let has_sqlite = self.inner.sqlite_timeline.lock().await.is_some();
+            if has_sqlite {
+                // `fetch_timeline` with `after_seq` 0 is the tail page.
+                return self.fetch_timeline(id, 0, limit).await;
+            }
+        }
+        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
+            std::collections::BTreeMap::new();
+        for item in self.inner.timelines.load(id).unwrap_or_default() {
+            by_seq.insert(item.seq, item);
+        }
+        for item in self.timeline_snapshot(id).await {
+            by_seq.insert(item.seq, item);
+        }
+        let mut rows: Vec<TimelineItem> = by_seq.into_values().collect();
+        if rows.len() > limit {
+            rows.drain(..rows.len() - limit);
+        }
+        rows
     }
 
     /// Execute a single turn (no queue draining).
     async fn run_turn(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
+        self.run_turn_recorded(id, prompt, prompt).await
+    }
+
+    /// Execute a single turn where the provider receives `prompt`
+    /// but the timeline user row records `record_text` (provider
+    /// switch: the provider gets the handoff-prepended prompt, the
+    /// timeline keeps the plain switch prompt).
+    async fn run_turn_recorded(
+        &self,
+        id: &str,
+        prompt: &str,
+        record_text: &str,
+    ) -> Result<AgentRunResult> {
         // A failed session open lands the agent in `error` with the
         // failure recorded, mirroring the TS manager.
         let session = self.ensure_session(id).await?;
@@ -707,7 +1353,7 @@ impl AgentsCore {
             machine.start_turn().map(|_| machine.run_generation)?
         };
         self.set_status(id, AgentStatus::Running, None).await?;
-        self.record_user_message(id, prompt).await;
+        self.record_user_message(id, record_text).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentStreamEvent>();
         let run_session = session.clone();
@@ -1077,29 +1723,63 @@ impl AgentsCore {
     /// durable row is lost, matching the previous `let _ =` posture for
     /// JSONL write failures.
     async fn append_timeline_item(&self, agent_id: &str, item: TimelineItem) {
+        let _ = self.append_timeline_item_inner(agent_id, item, false).await;
+    }
+
+    /// Append a `provider_switch` marker. On SQLite this commits
+    /// through the store's `commit_provider_switch` (marker row +
+    /// staged-intent clear in one transaction) and a failure
+    /// surfaces without advancing the mirror; on the JSONL
+    /// fallback it appends like any row and surfaces write errors.
+    /// Unlike ordinary stream rows, a lost marker would leave the
+    /// timeline without its provider divider, so the caller treats
+    /// failure as a post-swap switch failure.
+    async fn append_provider_switch_marker(
+        &self,
+        agent_id: &str,
+        item: TimelineItem,
+    ) -> Result<()> {
+        self.append_timeline_item_inner(agent_id, item, true).await
+    }
+
+    async fn append_timeline_item_inner(
+        &self,
+        agent_id: &str,
+        item: TimelineItem,
+        commit_switch: bool,
+    ) -> Result<()> {
+        let _ = commit_switch;
         #[cfg(feature = "sqlite")]
         {
             let sqlite_result = {
                 let guard = self.inner.sqlite_timeline.lock().await;
-                guard
-                    .as_ref()
-                    .map(|sqlite| sqlite.append_item(agent_id, &item))
+                guard.as_ref().map(|sqlite| {
+                    if commit_switch {
+                        sqlite.commit_provider_switch_marker(agent_id, &item)
+                    } else {
+                        sqlite.append_item(agent_id, &item)
+                    }
+                })
             };
             if let Some(result) = sqlite_result {
                 let mut projections = self.inner.projections.lock().await;
                 let projection = projections
                     .entry(agent_id.to_string())
                     .or_insert_with(TimelineProjection::new);
-                match result {
+                return match result {
                     Ok(stored) => {
                         projection.append_stored(item, stored.seq);
+                        Ok(())
                     }
+                    // A failed marker commit must not advance the
+                    // mirror past the durable timeline.
+                    Err(e) if commit_switch => Err(e),
                     Err(_) => {
                         // SQLite write failed (see doc above): mirror only.
                         projection.append(item);
+                        Ok(())
                     }
-                }
-                return;
+                };
             }
             // No SQLite handle for this process: JSONL fallback below.
         }
@@ -1122,7 +1802,10 @@ impl AgentsCore {
             let projection = projections.get_mut(agent_id).unwrap();
             projection.append(item).clone()
         };
-        let _ = self.inner.timelines.append(agent_id, &stored);
+        self.inner
+            .timelines
+            .append(agent_id, &stored)
+            .map_err(AgentsError::from)
     }
 
     /// Timeline head for a freshness compare, reusing
@@ -1326,7 +2009,10 @@ impl AgentsCore {
         };
         if status != AgentStatus::Running {
             // Idle: admit and dispatch at once (a queued human message
-            // skips the quiet window and starts a turn).
+            // skips the quiet window and starts a turn). Dispatch
+            // goes through the queue drain so a staged provider
+            // switch ahead of this message executes alone on its
+            // target instead of being text-joined into this turn.
             {
                 let mut queues = self.inner.queues.lock().await;
                 queues
@@ -1334,18 +2020,9 @@ impl AgentsCore {
                     .or_insert_with(MessageQueue::new)
                     .admit(message)?;
             }
-            let batch = {
-                let mut queues = self.inner.queues.lock().await;
-                queues.get_mut(id).and_then(|q| q.take_dispatch_batch())
-            };
-            if let Some(batch) = batch {
-                let joined = batch
-                    .iter()
-                    .map(|m| m.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.run_agent(id, &joined).await?;
-            }
+            let lock = self.agent_op_lock(id).await;
+            let _guard = lock.lock().await;
+            self.drain_queue_locked(id).await?;
             return Ok(());
         }
         // Agent is running.
@@ -1452,9 +2129,30 @@ impl AgentsCore {
         Ok(follow_up)
     }
 
+    /// Interrupt a running turn so an operation-lock holder
+    /// (archive/close/delete) is not stuck behind it: the turn
+    /// settles, its drain sees the held queue and stops, and the
+    /// lock frees. Best-effort: a failed interrupt still proceeds
+    /// to the lock, which waits for the turn to settle on its own.
+    async fn interrupt_if_running(&self, id: &str) {
+        let running = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .get(id)
+                .map(|r| r.last_status == AgentStatus::Running)
+                .unwrap_or(false)
+        };
+        if running {
+            let _ = self.interrupt_agent(id).await;
+        }
+    }
+
     /// Close the live runtime, keeping the durable record (resumable).
     pub async fn close_agent(&self, id: &str) -> Result<()> {
         self.require_started()?;
+        self.interrupt_if_running(id).await;
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             session.close().await?;
         }
@@ -1483,7 +2181,8 @@ impl AgentsCore {
                 None => (false, None),
             }
         };
-        if !opted_in || self.archive_agent(id).await.is_err() {
+        // Caller (`run_agent`) already holds the operation lock.
+        if !opted_in || self.archive_agent_locked(id).await.is_err() {
             return false;
         }
         if let Some(workspace_id) = workspace_id {
@@ -1516,7 +2215,19 @@ impl AgentsCore {
 
     /// Archive (soft delete) an agent, cascading to managed children.
     /// Cross-workspace / open-tab children detach instead of archiving.
+    /// Serialized against turn/switch dispatch for the same agent
+    /// by the operation lock (a running turn is interrupted first).
     pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
+        self.require_started()?;
+        self.interrupt_if_running(id).await;
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
+        self.archive_agent_locked(id).await
+    }
+
+    /// Archive body; caller holds the agent's operation lock.
+    /// Children archive through the public path (their own locks).
+    async fn archive_agent_locked(&self, id: &str) -> Result<AgentRecord> {
         self.require_started()?;
         let (workspace_id, children) = {
             let registry = self.inner.registry.read().await;
@@ -1595,6 +2306,9 @@ impl AgentsCore {
     /// Delete an agent entirely (record + timeline + queue).
     pub async fn delete_agent(&self, id: &str) -> Result<AgentRecord> {
         self.require_started()?;
+        self.interrupt_if_running(id).await;
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }

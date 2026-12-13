@@ -38,7 +38,7 @@ use agents_store::{
 use serde_json::{json, Value};
 
 use crate::error::{AgentsError, Result};
-use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, QueuedMessage};
+use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, ProviderSwitch, QueuedMessage};
 use crate::timeline::TimelineItem;
 
 pub use agents_store::MessageQueueStore as SqliteMessageQueueStore;
@@ -174,12 +174,17 @@ pub fn timeline_row_to_item(row: &Value) -> Result<TimelineItem> {
 }
 
 /// Fingerprint for queue duplicate detection: the kernel compares
-/// fingerprints, so it must cover id + text — the same rule as the
-/// in-memory queue (same id + same text is an idempotent retry, same id
-/// with different text conflicts).
+/// fingerprints, so it must cover id + text + staged switch — the
+/// same rule as the in-memory queue (same id + same text + same
+/// switch is an idempotent retry, same id with a different text or
+/// switch conflicts).
 fn queue_fingerprint(message: &QueuedMessage) -> String {
-    serde_json::to_string(&(message.message_id.clone(), message.text.clone()))
-        .unwrap_or_else(|_| message.message_id.clone())
+    serde_json::to_string(&(
+        message.message_id.clone(),
+        message.text.clone(),
+        message.provider_switch.clone(),
+    ))
+    .unwrap_or_else(|_| message.message_id.clone())
 }
 
 /// Convert an in-memory queued message to a kernel enqueue input.
@@ -206,10 +211,12 @@ pub fn queued_message_to_enqueue_input(
             "behavior": serde_json::to_value(message.behavior).unwrap_or(Value::Null),
         })),
         session_mode: None,
+        // Persisted as an object (`targetProvider` + settings); the
+        // reader accepts the legacy bare-string form.
         provider_switch: message
             .provider_switch
             .as_ref()
-            .map(|target| Value::String(target.clone())),
+            .and_then(|switch| serde_json::to_value(switch).ok()),
         unarchive: false,
         clear_pending_permissions: false,
         urgency,
@@ -240,12 +247,12 @@ pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMes
         "interrupt" => ActiveTurnBehavior::Interrupt,
         _ => ActiveTurnBehavior::Queue,
     };
+    // Object form (`targetProvider` + settings) and the legacy
+    // bare-string form both read through `ProviderSwitch`.
     let provider_switch = match &message.provider_switch {
-        Some(Value::String(target)) => Some(target.clone()),
-        Some(value) => value
-            .get("targetProvider")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        Some(value) => Some(
+            serde_json::from_value::<ProviderSwitch>(value.clone()).map_err(AgentsError::from)?,
+        ),
         None => None,
     };
     Ok(QueuedMessage {
@@ -312,6 +319,32 @@ impl SqliteTimeline {
             .next()
             .ok_or_else(|| AgentsError::storage("sqlite append returned no row"))?;
         timeline_row_to_item(&row)
+    }
+
+    /// Commit a provider-switch marker: appends the marker row and
+    /// clears the scope's staged switch intent in one transaction
+    /// (the store's `commit_provider_switch`), creating the scope on
+    /// first use like [`SqliteTimeline::append_item`]. Returns the
+    /// stored marker row with its assigned sequence.
+    pub fn commit_provider_switch_marker(
+        &self,
+        agent_id: &str,
+        item: &TimelineItem,
+    ) -> Result<TimelineItem> {
+        let entry = timeline_item_to_entry(item)?;
+        let committed = match self.store.commit_provider_switch(agent_id, &entry, None) {
+            Ok(committed) => committed,
+            Err(e) if is_unknown_timeline(&e) => {
+                self.store
+                    .create_timeline(agent_id, TimelineSeed::default())
+                    .map_err(store_error)?;
+                self.store
+                    .commit_provider_switch(agent_id, &entry, None)
+                    .map_err(store_error)?
+            }
+            Err(e) => return Err(store_error(e)),
+        };
+        timeline_row_to_item(&committed.row)
     }
 
     /// All active rows for the agent, oldest first. A timeline that was
@@ -504,16 +537,28 @@ mod tests {
     fn queued_message_conversion_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_sqlite_store(dir.path()).unwrap();
+        let switch = ProviderSwitch {
+            target_provider: "codex".into(),
+            model: Some("gpt-x".into()),
+            mode_id: Some("plan".into()),
+            thinking_option_id: Some("high".into()),
+        };
         let message = QueuedMessage {
             message_id: "qm1".into(),
             text: "steer me".into(),
             sender: MessageSenderKind::Agent,
             behavior: ActiveTurnBehavior::Steer,
             seq: 0,
-            provider_switch: Some("codex".into()),
+            provider_switch: Some(switch.clone()),
             dispatching: false,
         };
         let input = queued_message_to_enqueue_input(&message, "agent-1", &Utc::now().to_rfc3339());
+        // Persisted as an object with targetProvider + settings.
+        assert_eq!(
+            input.provider_switch.as_ref().unwrap()["targetProvider"],
+            "codex"
+        );
+        assert_eq!(input.provider_switch.as_ref().unwrap()["modeId"], "plan");
         let persisted = match store.enqueue(input).unwrap() {
             agents_store::EnqueueStoreResult::Inserted(m) => m,
             other => panic!("{other:?}"),
@@ -524,8 +569,69 @@ mod tests {
         assert_eq!(back.text, "steer me");
         assert_eq!(back.sender, MessageSenderKind::Agent);
         assert_eq!(back.behavior, ActiveTurnBehavior::Steer);
-        assert_eq!(back.provider_switch.as_deref(), Some("codex"));
+        assert_eq!(back.provider_switch, Some(switch));
         assert_eq!(back.seq, 1);
         assert!(!back.dispatching);
+
+        // The fingerprint covers the switch: same id + text with a
+        // different switch is a different fingerprint (conflict),
+        // not an idempotent retry.
+        let mut other = message.clone();
+        other.provider_switch = Some(ProviderSwitch::new("pi"));
+        assert_ne!(queue_fingerprint(&message), queue_fingerprint(&other));
+        assert_eq!(queue_fingerprint(&message), queue_fingerprint(&message));
+
+        // Legacy bare-string persisted form still reads.
+        let mut legacy = persisted.clone();
+        legacy.provider_switch = Some(Value::String("codex".into()));
+        assert_eq!(
+            persisted_to_queued(&legacy).unwrap().provider_switch,
+            Some(ProviderSwitch::new("codex"))
+        );
+    }
+
+    #[test]
+    fn provider_switch_marker_store_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        timeline
+            .append_item("a1", &assistant("m1", "hello", "t1"))
+            .unwrap();
+        let marker = TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: "mock-a".into(),
+                to_provider: "mock-b".into(),
+                from_model: Some("a-1".into()),
+                to_model: None,
+                from_session_id: Some("sess-a".into()),
+                to_session_id: Some("sess-b".into()),
+                context: Some(json!({"includedItems": 1, "truncated": false})),
+            },
+        );
+        let stored = timeline
+            .commit_provider_switch_marker("a1", &marker)
+            .unwrap();
+        assert_eq!(stored.seq, 2);
+        let loaded = timeline.load_items("a1").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(matches!(
+            &loaded[1].kind,
+            TimelineKind::ProviderSwitch {
+                from_provider,
+                to_provider,
+                from_model,
+                to_model: None,
+                context,
+                ..
+            } if from_provider == "mock-a"
+                && to_provider == "mock-b"
+                && from_model.as_deref() == Some("a-1")
+                && context.as_ref().unwrap()["includedItems"] == 1
+        ));
+        // The marker opens the new provider segment in the head.
+        let head = timeline.head("a1").unwrap().unwrap();
+        assert_eq!(head.active_segment_start_seq, 2);
+        assert_eq!(head.provider_switch, None);
     }
 }

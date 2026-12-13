@@ -170,13 +170,26 @@ A command the provider accepts out of band is the one exception to admission ord
 
 One provider prompt has one session mode. A batch released by a steer, an interrupt, or a person's prompt uses the latest explicit choice in it, the person's own first. Queued messages with conflicting choices keep separate ordered dispatches.
 
-**Not implemented in the Rust daemon:** there is no `agent.provider.switch.request` RPC and no switch executor yet; only the queue model's staged-switch divider exists. The paragraph below is the target contract. A provider switch can wait in the queue too (`agent.provider.switch.request` with
-`activeTurnBehavior: "queue"`). The message carries the target provider and settings, shares a prompt
-with nothing, and divides the queue: what is ahead of it goes to the current provider, and it and
-what follows go to the target. A direct provider switch queues right behind any items queued for
-the current provider so those items dispatch first. Promoting the switch cuts the running turn once the target is known to be usable. A chat
-already on the target takes the message and its settings as a plain prompt. A switch that fails keeps
-the message and holds the queue; the reason is in the daemon log.
+**Core implemented, daemon RPC pending:** the switch executor and admission API
+(`AgentsCore::queue_provider_switch` / `promote_provider_switch`) are in `agents-core`; there is no
+`agent.provider.switch.request` RPC yet, so no client can stage a switch until that lands. A provider
+switch can wait in the queue too (`activeTurnBehavior: "queue"` in the planned RPC). The message
+carries the target provider and settings (model, mode, thinking option; an absent setting drops the
+current provider's value instead of carrying it across), shares a prompt with nothing, and divides
+the queue: what is ahead of it goes to the current provider, and it and what follows go to the
+target. A direct provider switch queues right behind any items queued for the current provider so
+those items dispatch first; a switch admitted mid-turn stays queued whatever the behaviour and
+dispatches when the turn settles. Promoting the switch preflights the target (registered and
+available) before cutting the running turn, then dispatches in queue order. A chat already on the
+target takes the message and its settings as a plain prompt, with no marker and no handoff. A
+cross-provider switch builds the handoff from the timeline, creates the target session, swaps the
+record (provider/config, persistence cleared), closes the old session, appends a `provider_switch`
+timeline marker, and runs the prompt with the handoff prepended; the timeline user row keeps the
+plain prompt. A switch that fails before the swap (unknown/unavailable target, target session
+creation failure) keeps the message, holds the queue, and leaves the current provider untouched; the
+reason is in the daemon log. A failure after the swap surfaces and does not resurrect the old
+provider. Turn dispatch, switch execution, and archive/close/delete for one agent are serialized by
+a per-agent operation lock.
 
 The queue is saved in `$PASEO_HOME/paseo.db` ([data model](data-model.md#agent-message-queues)),
 and a message is saved before its receipt is sent. Inline images are first saved as uploads, so the

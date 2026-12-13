@@ -54,6 +54,112 @@ impl MessageSenderKind {
     }
 }
 
+/// A provider switch staged on a queued message: the target provider
+/// plus the session settings to apply on it. Settings are
+/// provider-specific, so an absent field means "drop the current
+/// provider's value", never "carry it across".
+///
+/// Persisted as an object (`{"targetProvider": …, "model": …}`); the
+/// reader also accepts the legacy bare-string form (`"codex"`), which
+/// is how the divider was first stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSwitch {
+    pub target_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_option_id: Option<String>,
+}
+
+impl ProviderSwitch {
+    pub fn new(target_provider: impl Into<String>) -> Self {
+        ProviderSwitch {
+            target_provider: target_provider.into(),
+            model: None,
+            mode_id: None,
+            thinking_option_id: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderSwitch {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProviderSwitchObject {
+            #[serde(alias = "provider")]
+            target_provider: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            mode_id: Option<String>,
+            #[serde(default)]
+            thinking_option_id: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum ProviderSwitchWire {
+            // COMPAT(provider-switch-string): rows persisted before
+            // the switch carried settings stored the bare target id.
+            Target(String),
+            Object(ProviderSwitchObject),
+        }
+        Ok(match ProviderSwitchWire::deserialize(deserializer)? {
+            ProviderSwitchWire::Target(target_provider) => ProviderSwitch::new(target_provider),
+            ProviderSwitchWire::Object(object) => ProviderSwitch {
+                target_provider: object.target_provider,
+                model: object.model,
+                mode_id: object.mode_id,
+                thinking_option_id: object.thinking_option_id,
+            },
+        })
+    }
+}
+
+/// Session settings for a provider switch, without the target.
+/// Absent fields drop the current provider's value (see
+/// [`ProviderSwitch`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSwitchSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_option_id: Option<String>,
+}
+
+impl ProviderSwitchSettings {
+    pub fn into_switch(self, target_provider: impl Into<String>) -> ProviderSwitch {
+        ProviderSwitch {
+            target_provider: target_provider.into(),
+            model: self.model,
+            mode_id: self.mode_id,
+            thinking_option_id: self.thinking_option_id,
+        }
+    }
+}
+
+/// How a provider switch is admitted to the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSwitchBehavior {
+    /// Append behind everything already queued.
+    Queue,
+    /// Insert right behind the items queued for the current
+    /// provider (ahead of any staged switch and what follows it),
+    /// so current-provider items dispatch first and the switch
+    /// does not wait behind target-provider items.
+    Direct,
+}
+
 /// One queued message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,9 +172,12 @@ pub struct QueuedMessage {
     pub behavior: ActiveTurnBehavior,
     /// Monotonic sequence within the recipient's queue.
     pub seq: u64,
-    /// A provider switch staged on this message (target provider id).
+    /// A provider switch staged on this message. The message is the
+    /// queue divider: it shares a prompt with nothing, items ahead
+    /// of it go to the current provider, it and what follows go to
+    /// the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_switch: Option<String>,
+    pub provider_switch: Option<ProviderSwitch>,
     /// Set while the message is being dispatched to the provider.
     #[serde(default)]
     pub dispatching: bool,
@@ -102,8 +211,56 @@ impl MessageQueue {
     }
 
     /// Admit a message. Empty text is refused; a duplicate `message_id`
-    /// with different text conflicts; the queue caps at 100.
+    /// with different text or a different staged switch conflicts; the
+    /// queue caps at 100.
     pub fn admit(&mut self, mut message: QueuedMessage) -> Result<()> {
+        if !self.check_admissible(&message)? {
+            return Ok(()); // idempotent retry: acknowledge again
+        }
+        self.next_seq += 1;
+        message.seq = self.next_seq;
+        self.queue.push_back(message);
+        Ok(())
+    }
+
+    /// Admit a direct provider switch: insert it right behind the
+    /// items queued for the current provider — everything ahead of
+    /// the first staged switch — so those items dispatch to the
+    /// current provider first and the switch then runs alone.
+    /// Items behind an earlier staged switch belong to that switch's
+    /// target and stay behind the direct switch. Sequences of the
+    /// shifted tail are renumbered so `seq` order stays queue order
+    /// (the store's `insert_before_id` allocation does the same).
+    pub fn admit_direct_switch(&mut self, mut message: QueuedMessage) -> Result<()> {
+        if !self.check_admissible(&message)? {
+            return Ok(()); // idempotent retry: acknowledge again
+        }
+        let pos = self
+            .queue
+            .iter()
+            .position(|m| m.provider_switch.is_some())
+            .unwrap_or(self.queue.len());
+        let mut seq = match self.queue.get(pos) {
+            Some(next) => next.seq,
+            None => self.next_seq + 1,
+        };
+        message.seq = seq;
+        for queued in self.queue.iter_mut().skip(pos) {
+            seq += 1;
+            if queued.seq < seq {
+                queued.seq = seq;
+            } else {
+                seq = queued.seq;
+            }
+        }
+        self.next_seq = self.next_seq.max(seq).max(message.seq);
+        self.queue.insert(pos, message);
+        Ok(())
+    }
+
+    /// Shared admission checks. `Ok(false)` is an idempotent retry
+    /// of an already-queued message (same id, text, and switch).
+    fn check_admissible(&self, message: &QueuedMessage) -> Result<bool> {
         if message.text.trim().is_empty() {
             return Err(AgentsError::Other("cannot queue an empty message".into()));
         }
@@ -112,13 +269,14 @@ impl MessageQueue {
             .iter()
             .find(|m| m.message_id == message.message_id)
         {
-            if existing.text != message.text {
+            if existing.text != message.text || existing.provider_switch != message.provider_switch
+            {
                 return Err(AgentsError::DuplicateMessage(format!(
                     "messageId {} already queued with different text",
                     message.message_id
                 )));
             }
-            return Ok(()); // idempotent retry: acknowledge again
+            return Ok(false);
         }
         if self.queue.len() >= MAX_QUEUE_DEPTH {
             return Err(AgentsError::QueueFull {
@@ -126,10 +284,7 @@ impl MessageQueue {
                 max: MAX_QUEUE_DEPTH,
             });
         }
-        self.next_seq += 1;
-        message.seq = self.next_seq;
-        self.queue.push_back(message);
-        Ok(())
+        Ok(true)
     }
 
     /// Hold the queue (Stop): messages stay, dispatch pauses.
@@ -233,14 +388,113 @@ mod tests {
         let mut q = MessageQueue::new();
         q.admit(msg("m1", "one")).unwrap();
         let mut sw = msg("m2", "switch to codex");
-        sw.provider_switch = Some("codex".into());
+        sw.provider_switch = Some(ProviderSwitch::new("codex"));
         q.admit(sw).unwrap();
         q.admit(msg("m3", "after")).unwrap();
         let batch = q.take_dispatch_batch().unwrap();
         assert_eq!(batch.len(), 1); // only m1: ahead of the switch
         let batch = q.take_dispatch_batch().unwrap();
         assert_eq!(batch.len(), 1); // the switch, alone
-        assert_eq!(batch[0].provider_switch.as_deref(), Some("codex"));
+        assert_eq!(
+            batch[0]
+                .provider_switch
+                .as_ref()
+                .map(|s| s.target_provider.as_str()),
+            Some("codex")
+        );
+        // What follows the switch is its own batch, never joined
+        // with the switch prompt.
+        let batch = q.take_dispatch_batch().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message_id, "m3");
+    }
+
+    #[test]
+    fn provider_switch_serde_object_and_string_compat() {
+        let switch = ProviderSwitch {
+            target_provider: "codex".into(),
+            model: Some("gpt-x".into()),
+            mode_id: Some("plan".into()),
+            thinking_option_id: Some("high".into()),
+        };
+        let value = serde_json::to_value(&switch).unwrap();
+        assert_eq!(value["targetProvider"], "codex");
+        assert_eq!(value["model"], "gpt-x");
+        assert_eq!(value["modeId"], "plan");
+        assert_eq!(value["thinkingOptionId"], "high");
+        assert_eq!(
+            serde_json::from_value::<ProviderSwitch>(value).unwrap(),
+            switch
+        );
+        // Legacy bare-string form reads as a target-only switch.
+        assert_eq!(
+            serde_json::from_value::<ProviderSwitch>(serde_json::json!("codex")).unwrap(),
+            ProviderSwitch::new("codex")
+        );
+        // A queued message carrying the legacy form reads too.
+        let queued: QueuedMessage = serde_json::from_value(serde_json::json!({
+            "messageId": "m1",
+            "text": "go",
+            "sender": "human",
+            "behavior": "queue",
+            "seq": 1,
+            "providerSwitch": "codex",
+        }))
+        .unwrap();
+        assert_eq!(queued.provider_switch, Some(ProviderSwitch::new("codex")));
+    }
+
+    #[test]
+    fn direct_switch_inserts_behind_current_provider_items() {
+        let mut q = MessageQueue::new();
+        q.admit(msg("m1", "one")).unwrap();
+        q.admit(msg("m2", "two")).unwrap();
+        let mut staged = msg("m3", "switch later");
+        staged.provider_switch = Some(ProviderSwitch::new("codex"));
+        q.admit(staged).unwrap();
+        q.admit(msg("m4", "for codex")).unwrap();
+        let mut direct = msg("m5", "switch now");
+        direct.provider_switch = Some(ProviderSwitch::new("pi"));
+        q.admit_direct_switch(direct).unwrap();
+        let order: Vec<(&str, u64)> = q
+            .peek_all()
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.seq))
+            .collect();
+        assert_eq!(
+            order.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec!["m1", "m2", "m5", "m3", "m4"]
+        );
+        // seq order is queue order after the insertion shift.
+        assert!(order.windows(2).all(|w| w[0].1 < w[1].1), "{order:?}");
+        // Dispatch: current-provider items first, then the direct
+        // switch alone.
+        let batch = q.take_dispatch_batch().unwrap();
+        assert_eq!(
+            batch
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        let batch = q.take_dispatch_batch().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message_id, "m5");
+    }
+
+    #[test]
+    fn duplicate_id_with_different_switch_conflicts() {
+        let mut q = MessageQueue::new();
+        let mut sw = msg("m1", "go");
+        sw.provider_switch = Some(ProviderSwitch::new("codex"));
+        q.admit(sw.clone()).unwrap();
+        q.admit(sw).unwrap(); // idempotent retry
+        let mut other = msg("m1", "go");
+        other.provider_switch = Some(ProviderSwitch::new("pi"));
+        assert!(matches!(
+            q.admit(other),
+            Err(AgentsError::DuplicateMessage(_))
+        ));
     }
 
     #[test]
