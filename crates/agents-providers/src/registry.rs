@@ -82,6 +82,10 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
         if !valid_custom_id(id) {
             continue;
         }
+        if over.enabled == Some(false) {
+            registry.unregister(id);
+            continue;
+        }
         let extends = over.extends.as_deref().unwrap_or(id.as_str());
         if extends == "acp" {
             let Some(command) = over.command.as_ref().and_then(|c| c.binary()) else {
@@ -119,12 +123,14 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
                 .enumerate()
                 .map(|(i, m)| AgentModelDefinition {
                     provider: id.clone(),
-                    id: m.clone(),
+                    id: m.id().to_string(),
                     aliases: None,
                     is_selectable: Some(true),
-                    label: m.clone(),
+                    label: m.label().to_string(),
                     description: None,
-                    is_default: Some(i == 0),
+                    // Explicit isDefault wins; otherwise first
+                    // configured model is the session default.
+                    is_default: Some(m.is_default().unwrap_or(i == 0)),
                     context_window_max_tokens: None,
                     thinking_options: None,
                     default_thinking_option_id: None,
@@ -177,7 +183,7 @@ mod tests {
             "claude-ultra".to_string(),
             ProviderOverride {
                 extends: Some("claude".to_string()),
-                models: vec!["xxx".to_string(), "yyy".to_string()],
+                models: vec!["xxx".into(), "yyy".into()],
                 ..Default::default()
             },
         );
@@ -212,7 +218,7 @@ mod tests {
                 command: None,
                 args: vec!["--profile".to_string(), "ultra".to_string()],
                 env: HashMap::from([("CODEX_HOME".to_string(), "/tmp/x".to_string())]),
-                models: vec!["xxx".to_string()],
+                models: vec!["xxx".into()],
                 paseo_tools: None,
                 ..Default::default()
             },
@@ -235,6 +241,30 @@ mod tests {
         assert!(registry.get("codex-ultra").is_some());
         assert!(registry.get("Bad Id").is_none());
         assert!(registry.get("mystery").is_none());
+        assert!(registry.get("codex").is_some());
+    }
+
+    #[test]
+    fn disabled_provider_is_hidden_from_registry() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "claude".to_string(),
+            ProviderOverride {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            "hidden-ultra".to_string(),
+            ProviderOverride {
+                extends: Some("codex".to_string()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        assert!(registry.get("claude").is_none());
+        assert!(registry.get("hidden-ultra").is_none());
         assert!(registry.get("codex").is_some());
     }
 }

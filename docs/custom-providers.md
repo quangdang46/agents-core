@@ -11,6 +11,14 @@
 > --caller-agent <id>`) unless policy or
 > `options.supportsMcpServers: false` opts out. Check
 > `agents provider ls` for what the current build offers.
+> `enabled: false` hides a provider; `models` accepts bare ids
+> or `{id, label, isDefault}` objects. The rest of this file is
+> partly the upstream target contract: `omp`, `options.*`
+> beyond `supportsMcpServers`, catalog-refresh timeouts,
+> OpenCode v2 server reuse, `additionalModels`/
+> `disallowedTools`, and Claude settings model discovery are
+> NOT wired in the Rust build yet — unknown fields are
+> preserved on load/save but have no effect.
 
 Custom agent providers are configured through `config.json` in the core home (`$AGENTS_CORE_HOME/config.json`, typically `~/.agents-core/config.json`). You can extend built-in providers with different API backends, add ACP-compatible agents, set custom binaries, disable providers, and create multiple profiles for the same underlying provider.
 

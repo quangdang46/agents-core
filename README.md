@@ -20,9 +20,9 @@ license terms.
 ## What you get
 
 - **Multi-provider agents** — one agent lifecycle over the providers that
-  are wired today (see the provider status table below): mock, Claude Code /
-  Codex / OpenCode one-shot CLI sessions, and generic ACP agents (GitHub
-  Copilot, Antigravity, Cursor, Kimi, Kiro, Trae). Create, run, inspect,
+  are wired today (see the provider status table below): mock, Claude Code
+  interactive, Codex AppServer, OpenCode serve, Pi RPC, and generic ACP
+  agents (GitHub Copilot, Antigravity, Cursor, Kimi, Kiro, Trae). Create, run, inspect,
   interrupt, archive agents through a single interface.
 - **One lifecycle** — `initializing → idle ⇄ running → error → closed`,
   with archive (soft delete, cascades to managed children), close/resume

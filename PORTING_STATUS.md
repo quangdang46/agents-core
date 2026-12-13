@@ -146,8 +146,8 @@ this file keeps only facts that are still load-bearing.
   a previous process reports
   `agent_request_outcome_unknown`. Pre-handoff rejections
   leave no receipt; admission is awaited before the
-  acknowledgement, dispatch is not. `agentRequestReceipts`
-  stays unadvertised until creation keys are covered.
+  acknowledgement, dispatch is not. (Creation keys landed in
+  loop 6 and both receipt flags are advertised; see #1.)
 - Turn ids are globally unique across session resume:
   per-session counters reset in a new process, so a resumed
   turn reused e.g. `pi-turn-1` and the timeline fold

@@ -6,7 +6,7 @@ Edit this file, not the symlink.
 
 agents-core is a headless Rust core for monitoring and controlling local AI coding agents. There is no UI in this repo — any UI is a consumer of this core, never part of it.
 
-**Wired providers today:** mock, Claude Code one-shot, Codex AppServer, OpenCode serve, Pi RPC, ACP (Copilot, Antigravity, Cursor, Kimi, Kiro, Trae, OpenCode as `opencode-acp`; `opencode` stays on serve). Muse is catalog-only; the Muse MSP client is library-only pending authenticated proof (issue #1).
+**Wired providers today:** mock, Claude Code interactive stream-json, Codex AppServer, OpenCode serve, Pi RPC, ACP (Copilot, Antigravity, Cursor, Kimi, Kiro, Trae, OpenCode as `opencode-acp`; `opencode` stays on serve). Muse is catalog-only; the Muse MSP client is library-only pending authenticated proof (issue #1).
 
 ## Repository map
 

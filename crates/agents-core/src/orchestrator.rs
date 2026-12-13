@@ -85,6 +85,10 @@ impl ProviderRegistry {
         self.clients.insert(client.provider().to_string(), client);
     }
 
+    pub fn unregister(&mut self, provider: &str) {
+        self.clients.remove(provider);
+    }
+
     pub fn get(&self, provider: &str) -> Option<Arc<dyn AgentClient>> {
         self.clients.get(provider).cloned()
     }
