@@ -199,6 +199,11 @@ pub struct ServerFeatures {
     /// pages (docs/timeline-sync.md).
     #[serde(default)]
     pub timeline_rewind_operations: bool,
+    /// `agent.detach` / `agent.attention.acknowledge` /
+    /// `agent.mode.set` / `agent.model.set` lifecycle controls
+    /// (`docs/agent-lifecycle.md`).
+    #[serde(default)]
+    pub agent_lifecycle_controls: bool,
 }
 
 impl Default for ServerFeatures {
@@ -232,6 +237,7 @@ impl Default for ServerFeatures {
             agent_request_receipts: true,
             workspace_request_receipts: true,
             timeline_rewind_operations: true,
+            agent_lifecycle_controls: true,
         }
     }
 }
