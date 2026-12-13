@@ -222,18 +222,7 @@ impl GiteaClient {
             },
             None => (Vec::new(), "none", Some("head sha unavailable".to_string())),
         };
-        let checks_json: Vec<Value> = checks
-            .iter()
-            .map(|c| {
-                serde_json::json!({
-                    "name": c.name,
-                    "status": c.status,
-                    "traits": c.traits,
-                    "rawStatus": c.raw_status,
-                    "link": c.link,
-                })
-            })
-            .collect();
+        let checks_json = serde_json::to_value(&checks).unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "forge": "gitea",
             "number": pr.index,
