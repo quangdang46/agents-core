@@ -132,6 +132,14 @@ impl JsonRpcTransport {
         Ok((transport, incoming_rx))
     }
 
+    /// Kill the child process group (session close). Pending
+    /// requests fail via the reader task's EOF path.
+    pub fn kill_child(&self) {
+        if let Some(child) = self._child.lock().unwrap().as_mut() {
+            crate::process::kill_child_group(child);
+        }
+    }
+
     fn handle_line(&self, line: &str) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
