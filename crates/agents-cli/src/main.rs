@@ -452,6 +452,14 @@ enum ProviderCommands {
 enum WorkspaceCommands {
     /// List workspaces.
     Ls,
+    /// Archive a workspace (cascades to its agents; removes a
+    /// clean core-owned worktree, refuses a dirty one).
+    Archive { workspace_id: String },
+    /// Restore/unarchive a workspace (recreates a missing
+    /// core-owned worktree, recovers its archived agents).
+    Restore { workspace_id: String },
+    /// Recovery state for a workspace.
+    Inspect { workspace_id: String },
     /// Create a workspace (and its project, if needed).
     Create {
         path: String,
@@ -1526,6 +1534,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 }
             }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Archive { workspace_id }) => {
+            let core = build_core(home).await?;
+            let ws = core.archive_workspace(&workspace_id).await?;
+            if json_mode {
+                print_json(true, &ws);
+            } else {
+                println!("{}  archived", ws.workspace_id);
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Restore { workspace_id }) => {
+            let core = build_core(home).await?;
+            let ws = core.restore_workspace(&workspace_id).await?;
+            if json_mode {
+                print_json(true, &ws);
+            } else {
+                println!("{}  restored  {}", ws.workspace_id, ws.cwd);
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Inspect { workspace_id }) => {
+            let core = build_core(home).await?;
+            let state = core.workspace_recovery_inspect(&workspace_id).await?;
+            println!("{}", serde_json::to_string_pretty(&state).unwrap());
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Ls) => {

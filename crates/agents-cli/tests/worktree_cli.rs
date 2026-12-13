@@ -102,5 +102,59 @@ fn native_worktree_branch_off_and_checkout_conflict() {
     assert!(!out.status.success());
     assert!(!base.join("evil").exists());
 
+    // Dirty owned worktree refuses archive; clean archives and
+    // removes the checkout; restore recreates it.
+    let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(cwd).join("dirty.txt"), "x").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .args(["workspace", "archive", &ws_id])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "dirty archive must refuse");
+    std::fs::remove_file(std::path::Path::new(cwd).join("dirty.txt")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args(["workspace", "archive", &ws_id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !std::path::Path::new(cwd).exists(),
+        "owned worktree removed"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .args(["workspace", "inspect", &ws_id])
+        .output()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(state["state"], "archived");
+    assert_eq!(state["worktree"], "missing-recreatable");
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args(["workspace", "restore", &ws_id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        std::path::Path::new(cwd).join("f.txt").exists(),
+        "worktree recreated"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }
