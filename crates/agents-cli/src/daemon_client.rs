@@ -24,6 +24,13 @@ pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsErro
         .strip_prefix("ws://")
         .ok_or_else(|| err("daemon URL must be ws:// (loopback only)"))?;
     let authority = rest.split('/').next().unwrap_or("");
+    // Userinfo (`ws://127.0.0.1:6767@evil.example`) makes the
+    // apparent loopback prefix the credentials and the real host
+    // whatever follows the `@` — the local credential would be
+    // sent there. The daemon URL never needs userinfo; reject it.
+    if authority.contains('@') {
+        return Err(err("daemon URL must not contain userinfo"));
+    }
     let host = if let Some(v6) = authority.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
@@ -42,6 +49,25 @@ pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsErro
     Ok(())
 }
 
+/// Read the per-run local credential with a hard size cap
+/// enforced before the file is slurped into memory: the file is
+/// a short token, so anything larger is corrupt or hostile.
+fn read_local_credential(home: &Path) -> Result<String, agents_core::AgentsError> {
+    const MAX_CREDENTIAL_BYTES: u64 = 4096;
+    let credential_path = home.join("local-credential");
+    match agents_core::read_to_string_capped(&credential_path, MAX_CREDENTIAL_BYTES) {
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(err(format!(
+            "no running daemon for home {} (missing local-credential); start `agents daemon start`",
+            home.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(err("local-credential file is oversized or invalid"))
+        }
+        Err(e) => Err(err(format!("cannot read local-credential: {e}"))),
+    }
+}
+
 /// Call one daemon RPC and return its response payload.
 pub async fn call_daemon(
     home: &Path,
@@ -50,19 +76,7 @@ pub async fn call_daemon(
     params: Value,
 ) -> Result<Value, agents_core::AgentsError> {
     validate_loopback_ws_url(url)?;
-    let credential_path = home.join("local-credential");
-    let token = std::fs::read_to_string(&credential_path)
-        .map_err(|_| {
-            err(format!(
-                "no running daemon for home {} (missing local-credential); start `agents daemon start`",
-                home.display()
-            ))
-        })?
-        .trim()
-        .to_string();
-    if token.len() > 4096 {
-        return Err(err("local-credential file is oversized"));
-    }
+    let token = read_local_credential(home)?;
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async(url),
@@ -171,5 +185,39 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://127.0.0.1.evil.example:6767").is_err());
         assert!(validate_loopback_ws_url("wss://127.0.0.1:6767").is_err());
         assert!(validate_loopback_ws_url("http://127.0.0.1:6767").is_err());
+    }
+
+    #[test]
+    fn loopback_url_rejects_userinfo() {
+        // The loopback-looking prefix is userinfo; the real host
+        // follows the `@` and would receive the local credential.
+        assert!(validate_loopback_ws_url("ws://127.0.0.1:6767@evil.example").is_err());
+        assert!(validate_loopback_ws_url("ws://127.0.0.1:6767@evil.example:6767").is_err());
+        assert!(validate_loopback_ws_url("ws://user:pass@127.0.0.1:6767").is_err());
+        assert!(validate_loopback_ws_url("ws://localhost@evil.example").is_err());
+        assert!(validate_loopback_ws_url("ws://[::1]@evil.example").is_err());
+        // An `@` in the path is not userinfo.
+        assert!(validate_loopback_ws_url("ws://127.0.0.1:6767/@x").is_ok());
+    }
+
+    #[test]
+    fn local_credential_read_is_capped() {
+        let home =
+            std::env::temp_dir().join(format!("agents-cli-credential-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let missing = read_local_credential(&home).unwrap_err();
+        assert!(
+            missing.to_string().contains("missing local-credential"),
+            "{missing}"
+        );
+        std::fs::write(home.join("local-credential"), "  token-123\n").unwrap();
+        assert_eq!(read_local_credential(&home).unwrap(), "token-123");
+        std::fs::write(home.join("local-credential"), "x".repeat(4097)).unwrap();
+        let oversized = read_local_credential(&home).unwrap_err();
+        assert!(oversized.to_string().contains("oversized"), "{oversized}");
+        std::fs::write(home.join("local-credential"), "x".repeat(4096)).unwrap();
+        assert_eq!(read_local_credential(&home).unwrap().len(), 4096);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
