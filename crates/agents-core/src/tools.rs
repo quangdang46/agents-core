@@ -69,6 +69,16 @@ impl ToolCatalog {
             .filter(|t| policy.is_allowed(t))
             .collect()
     }
+
+    /// Owned catalog containing only policy-allowed tools; a
+    /// disabled tool is then absent from both list and call.
+    pub fn filtered_catalog(&self, policy: &ToolPolicy) -> ToolCatalog {
+        let mut out = ToolCatalog::new();
+        for tool in self.filtered(policy) {
+            out.register(tool.clone());
+        }
+        out
+    }
 }
 
 /// Global + per-provider tool policy.
@@ -94,6 +104,45 @@ impl ToolPolicy {
             disabled_tools: None,
             disabled_groups: None,
         }
+    }
+
+    /// Intersect global `daemon.tools` with per-provider
+    /// `paseoTools` (docs/data-model.md): global off wins, group
+    /// flags disable groups, provider lists disabled tools.
+    pub fn resolve(
+        global: Option<&crate::config::DaemonToolsConfig>,
+        provider: Option<&crate::config::ToolPolicyConfig>,
+    ) -> ToolPolicy {
+        let mut policy = ToolPolicy::allow_all();
+        if let Some(global) = global {
+            if global.enabled == Some(false) {
+                policy.enabled = false;
+            }
+            if let Some(groups) = &global.groups {
+                let mut disabled = HashSet::new();
+                if groups.orchestration == Some(false) {
+                    disabled.insert("orchestration".to_string());
+                }
+                if groups.schedules == Some(false) {
+                    disabled.insert("schedules".to_string());
+                }
+                if groups.change_requests == Some(false) {
+                    disabled.insert("change_requests".to_string());
+                }
+                if !disabled.is_empty() {
+                    policy.disabled_groups = Some(disabled);
+                }
+            }
+        }
+        if let Some(provider) = provider {
+            if !provider.enabled {
+                policy.enabled = false;
+            }
+            if !provider.disabled_tools.is_empty() {
+                policy.disabled_tools = Some(provider.disabled_tools.iter().cloned().collect());
+            }
+        }
+        policy
     }
 
     pub fn is_allowed(&self, tool: &ToolDefinition) -> bool {
@@ -211,5 +260,36 @@ mod tests {
             ..Default::default()
         };
         assert!(catalog.filtered(&off).is_empty());
+    }
+
+    #[test]
+    fn resolve_intersects_global_and_provider_policy() {
+        use crate::config::{DaemonToolGroups, DaemonToolsConfig, ToolPolicyConfig};
+        let catalog = builtin_tool_catalog();
+        let global = DaemonToolsConfig {
+            enabled: Some(true),
+            groups: Some(DaemonToolGroups {
+                schedules: Some(false),
+                ..Default::default()
+            }),
+            extra: Default::default(),
+        };
+        let provider = ToolPolicyConfig {
+            enabled: true,
+            disabled_tools: vec!["create_agent".to_string()],
+        };
+        let filtered =
+            catalog.filtered_catalog(&ToolPolicy::resolve(Some(&global), Some(&provider)));
+        assert!(filtered.get("create_agent").is_none());
+        assert!(filtered.get("schedule_list").is_none());
+        assert!(filtered.get("list_agents").is_some());
+        let off = DaemonToolsConfig {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(catalog
+            .filtered_catalog(&ToolPolicy::resolve(Some(&off), Some(&provider)))
+            .list()
+            .is_empty());
     }
 }

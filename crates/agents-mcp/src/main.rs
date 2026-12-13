@@ -8,7 +8,7 @@
 //! Usage: `agents-mcp [--home <dir>]`
 
 use agents_core::{AgentsCore, CoreConfig};
-use agents_mcp::core_mcp_server;
+use agents_mcp::core_mcp_server_with_policy;
 use agents_providers::registry_with_overrides;
 use clap::Parser;
 use std::path::PathBuf;
@@ -23,6 +23,10 @@ struct Cli {
     /// Home directory for agent records, timelines, workspaces.
     #[arg(long)]
     home: Option<PathBuf>,
+    /// Provider id whose `paseoTools` policy applies (exact
+    /// `agents.providers` key); absent means global policy only.
+    #[arg(long)]
+    provider: Option<String>,
 }
 
 #[tokio::main]
@@ -30,10 +34,15 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
-    let overrides = core
-        .load_daemon_config()
-        .map(|c| c.agents.providers)
-        .unwrap_or_default();
+    let config = core.load_daemon_config().unwrap_or_default();
+    let policy = agents_core::tools::ToolPolicy::resolve(
+        config.daemon.tools.as_ref(),
+        cli.provider
+            .as_deref()
+            .and_then(|id| config.agents.providers.get(id))
+            .and_then(|p| p.paseo_tools.as_ref()),
+    );
+    let overrides = config.agents.providers;
     let registry = registry_with_overrides(&overrides);
     for id in registry.providers() {
         if let Some(client) = registry.get(&id) {
@@ -43,6 +52,6 @@ async fn main() -> std::io::Result<()> {
     core.start()
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let server = core_mcp_server(core);
+    let server = core_mcp_server_with_policy(core, &policy);
     server.serve_stdio().await
 }
