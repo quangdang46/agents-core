@@ -71,7 +71,16 @@ impl ManagedAgent {
         match self.status {
             AgentStatus::Idle | AgentStatus::Error => {
                 self.run_generation += 1;
-                let turn_id = format!("turn-{}-{}", self.id, self.run_generation);
+                // Uuid suffix: (agent id, generation) repeats after a
+                // process restart resumes the same agent, and turn
+                // ids must never be reused (see
+                // `unique_turn_id` in agents-providers). Opaque id.
+                let turn_id = format!(
+                    "turn-{}-{}-{}",
+                    self.id,
+                    self.run_generation,
+                    uuid::Uuid::new_v4().simple()
+                );
                 self.active_turn_id = Some(turn_id.clone());
                 self.status = AgentStatus::Running;
                 Ok(turn_id)
@@ -195,7 +204,21 @@ mod tests {
         assert_eq!(a.status, AgentStatus::Running);
         assert!(a.settle_turn(1, true));
         assert_eq!(a.status, AgentStatus::Idle);
-        assert_eq!(turn, "turn-a1-1");
+        // Opaque id: prefix + generation only, uuid suffix makes it
+        // unique across process restarts.
+        assert!(turn.starts_with("turn-a1-1-"), "{turn}");
+    }
+
+    #[test]
+    fn resumed_agent_mints_distinct_turn_id() {
+        // Same agent id, generation counter reset by a process
+        // restart: turn ids must still differ.
+        let turn_of = || {
+            let mut a = ManagedAgent::new("a1".into());
+            a.transition_to(AgentStatus::Idle).unwrap();
+            a.start_turn().unwrap()
+        };
+        assert_ne!(turn_of(), turn_of());
     }
 
     #[test]

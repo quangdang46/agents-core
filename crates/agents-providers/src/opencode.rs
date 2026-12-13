@@ -1252,7 +1252,7 @@ impl AgentSession for OpenCodeSession {
         }
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("opencode-turn-{turn_no}");
+        let turn_id = crate::unique_turn_id("opencode", turn_no);
         self.active.store(true, Ordering::SeqCst);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.provider_id.clone(),
@@ -1426,7 +1426,7 @@ impl AgentSession for OpenCodeSession {
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(format!("opencode-turn-{turn_no}"))
+        Ok(crate::unique_turn_id("opencode", turn_no))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {

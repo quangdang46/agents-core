@@ -456,7 +456,7 @@ impl AgentSession for CodexSession {
         }
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("codex-turn-{turn_no}");
+        let turn_id = crate::unique_turn_id("codex", turn_no);
         *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
         *self.native_turn_id.lock().unwrap() = None;
         let _ = events.send(AgentStreamEvent::TurnStarted {
@@ -669,7 +669,7 @@ impl AgentSession for CodexSession {
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(format!("codex-turn-{turn_no}"))
+        Ok(crate::unique_turn_id("codex", turn_no))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {

@@ -404,32 +404,41 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Ok(());
             }
             // Foreground: stream assistant text as it arrives.
+            // In --json mode stdout must carry only the JSON result,
+            // so the stream echo is suppressed entirely (dogfood
+            // 2026-12-13: `stored{...}` polluted the JSON).
             let done = Arc::new(AtomicBool::new(false));
             let mut sub = core.subscribe_agent(agent_id.clone());
             let done2 = done.clone();
-            let stream_task = tokio::spawn(async move {
-                loop {
-                    if done2.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    match tokio::time::timeout(Duration::from_millis(200), sub.recv()).await {
-                        Ok(Ok(CoreEvent::AgentStream { event, .. })) => {
-                            if let agents_core::AgentStreamEvent::Timeline { item, .. } = event {
-                                if let TimelineKind::AssistantMessage { text, .. } = &item.kind {
-                                    print!("{text}");
-                                    let _ = std::io::stdout().flush();
+            let stream_task = (!json_mode).then(|| {
+                tokio::spawn(async move {
+                    loop {
+                        if done2.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match tokio::time::timeout(Duration::from_millis(200), sub.recv()).await {
+                            Ok(Ok(CoreEvent::AgentStream { event, .. })) => {
+                                if let agents_core::AgentStreamEvent::Timeline { item, .. } = event
+                                {
+                                    if let TimelineKind::AssistantMessage { text, .. } = &item.kind
+                                    {
+                                        print!("{text}");
+                                        let _ = std::io::stdout().flush();
+                                    }
                                 }
                             }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => continue,
                         }
-                        Ok(Ok(_)) => {}
-                        Ok(Err(_)) => break,
-                        Err(_) => continue,
                     }
-                }
+                })
             });
             let result = core.run_agent(&agent_id, &prompt).await;
             done.store(true, Ordering::SeqCst);
-            let _ = stream_task.await;
+            if let Some(stream_task) = stream_task {
+                let _ = stream_task.await;
+            }
             match result {
                 Ok(r) => {
                     if !json_mode {

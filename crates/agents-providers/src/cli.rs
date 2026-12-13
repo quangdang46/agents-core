@@ -470,7 +470,7 @@ impl CliSession {
     ) -> Result<AgentRunResult> {
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("{}-turn-{turn_no}", self.spec.id);
+        let turn_id = crate::unique_turn_id(self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.spec.id.to_string(),
             turn_id: Some(turn_id.clone()),
@@ -602,7 +602,7 @@ impl AgentSession for CliSession {
         })?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = format!("{}-turn-{turn_no}", self.spec.id);
+        let turn_id = crate::unique_turn_id(self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.spec.id.to_string(),
             turn_id: Some(turn_id.clone()),
@@ -755,7 +755,7 @@ impl AgentSession for CliSession {
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(format!("{}-turn-{turn_no}", self.spec.id))
+        Ok(crate::unique_turn_id(self.spec.id, turn_no))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {

@@ -41,6 +41,23 @@ pub use opencode::OpenCodeClient;
 pub use pi::PiClient;
 pub use registry::{builtin_registry, registry_with_overrides};
 
+/// Mint a turn id for a provider session.
+///
+/// Turn ids (and the assistant `message_id`s derived as
+/// `{turn_id}-msg`) are persisted in the timeline and used as fold
+/// keys, so they must be globally unique — not just unique within
+/// one session instance. A bare per-session counter resets whenever
+/// a session is resumed in a new process (each CLI invocation), so
+/// the resumed turn reused e.g. `pi-turn-1` / `pi-turn-1-msg` and
+/// the timeline fold concatenated the new reply onto the stored
+/// one (dogfood 2026-12-13). The counter stays for readability /
+/// ordering hints; the uuid suffix carries uniqueness. Ids are
+/// opaque: nothing parses them, steer matching compares the exact
+/// string handed out for the active turn.
+pub(crate) fn unique_turn_id(prefix: &str, turn_no: u64) -> String {
+    format!("{prefix}-turn-{turn_no}-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// Test helper: write an executable mock script without ETXTBSY races.
 /// Parallel test threads fork while a script fd is open for writing; the
 /// child inherits the fd and exec of that path fails with "Text file
