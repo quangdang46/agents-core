@@ -1,0 +1,106 @@
+//! Native git worktree creation through the CLI: branch-off
+//! cuts a core-owned checkout with recovery facts persisted;
+//! checkout of a checked-out branch fails with the wire code.
+
+use std::process::Command;
+
+fn git(cwd: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn native_worktree_branch_off_and_checkout_conflict() {
+    let base = std::env::temp_dir().join(format!("agents-cli-worktree-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let home = base.join("home");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "hi\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args([
+            "workspace",
+            "create",
+            repo.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--slug",
+            "feat-x",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ws["branch"], "feat-x");
+    assert_eq!(ws["isPaseoOwnedWorktree"], true);
+    let cwd = ws["cwd"].as_str().unwrap();
+    assert!(std::path::Path::new(cwd).join("f.txt").exists());
+    assert_eq!(ws["worktreeRoot"], cwd);
+    assert!(ws["mainRepoRoot"].as_str().unwrap().ends_with("repo"));
+
+    // main is checked out in the main repo: checkout must refuse.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args([
+            "workspace",
+            "create",
+            repo.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--slug",
+            "feat-y",
+            "--action",
+            "checkout",
+            "--ref-name",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("branch_already_checked_out"));
+
+    // Invalid slug creates nothing.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .args([
+            "workspace",
+            "create",
+            repo.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--slug",
+            "../evil",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!base.join("evil").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

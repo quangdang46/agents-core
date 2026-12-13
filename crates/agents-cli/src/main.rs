@@ -457,6 +457,15 @@ enum WorkspaceCommands {
         path: String,
         #[arg(long, default_value = "directory")]
         kind: String,
+        /// Native worktree: new branch slug (kind=worktree cuts a
+        /// core-owned git worktree under <home>/worktrees).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Base ref (branch-off) or existing branch (checkout).
+        #[arg(long)]
+        ref_name: Option<String>,
+        #[arg(long, default_value = "branch-off", value_parser = ["branch-off", "checkout"])]
+        action: String,
     },
 }
 
@@ -1533,7 +1542,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
-        Commands::Workspace(WorkspaceCommands::Create { path, kind }) => {
+        Commands::Workspace(WorkspaceCommands::Create {
+            path,
+            kind,
+            slug,
+            ref_name,
+            action,
+        }) => {
             let core = build_core(home).await?;
             let kind = match kind.as_str() {
                 "worktree" => WorkspaceKind::Worktree,
@@ -1541,9 +1556,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 _ => WorkspaceKind::Directory,
             };
             let project = core.create_project(&path).await?;
-            let ws = core
-                .create_workspace(&project.project_id, path, kind)
-                .await?;
+            let ws = match (kind, slug) {
+                (WorkspaceKind::Worktree, Some(slug)) => {
+                    core.create_native_worktree_workspace(
+                        &project.project_id,
+                        &path,
+                        &slug,
+                        ref_name.as_deref(),
+                        &action,
+                    )
+                    .await?
+                }
+                _ => {
+                    core.create_workspace(&project.project_id, path, kind)
+                        .await?
+                }
+            };
             if json_mode {
                 print_json(true, &ws);
             } else {

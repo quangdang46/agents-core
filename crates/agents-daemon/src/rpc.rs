@@ -3294,6 +3294,43 @@ async fn dispatch_admitted(
                 }
                 return;
             }
+            // Native worktree: kind worktree + worktreeSlug and
+            // no plugin manager cuts a core-owned git worktree.
+            // Without a slug the record-only path below keeps
+            // meaning "worktree already on disk".
+            if kind == agents_core::WorkspaceKind::Worktree {
+                if let Some(slug) = req_str(body, "worktreeSlug") {
+                    let action =
+                        req_str(body, "action").unwrap_or_else(|| "branch-off".to_string());
+                    let action = if action == "checkout-branch" {
+                        "checkout".to_string()
+                    } else {
+                        action
+                    };
+                    match ctx
+                        .core
+                        .create_native_worktree_workspace(
+                            &project_id,
+                            &cwd,
+                            &slug,
+                            req_str(body, "refName").as_deref(),
+                            &action,
+                        )
+                        .await
+                    {
+                        Ok(workspace) => send(
+                            out,
+                            rpc_response(
+                                "workspace.create",
+                                request_id,
+                                json!({ "workspace": workspace }),
+                            ),
+                        ),
+                        Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
+                    }
+                    return;
+                }
+            }
             let created = match &idempotency_key {
                 Some(key) => ctx
                     .core
