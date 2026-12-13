@@ -65,8 +65,8 @@ use tokio::time::{timeout, Duration};
 
 /// Default wall-clock timeout for control-plane RPCs (TS
 /// `JSONL_RPC_DEFAULT_TIMEOUT_MS`).
-/// 60s per `docs/custom-providers.md` (`options.rpcTimeoutMs`
-/// default); options plumbing is not wired yet.
+/// 60s per `docs/custom-providers.md`; `options.rpcTimeoutMs`
+/// overrides it (registry -> spec -> client -> session).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tick for re-checking the cancel flag while a turn runs.
 const RECV_TICK_MS: u64 = 100;
@@ -379,6 +379,7 @@ pub struct PiClient {
     env: HashMap<String, String>,
     models: Vec<AgentModelDefinition>,
     modes: Vec<AgentMode>,
+    rpc_timeout: Duration,
 }
 
 impl PiClient {
@@ -403,6 +404,11 @@ impl PiClient {
             env: spec.env.clone(),
             models: spec.models.clone(),
             modes: spec.modes.clone(),
+            rpc_timeout: spec
+                .rpc_timeout_ms
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_TIMEOUT),
         }
     }
 
@@ -416,6 +422,7 @@ impl PiClient {
             env: HashMap::new(),
             models: Vec::new(),
             modes: Vec::new(),
+            rpc_timeout: DEFAULT_TIMEOUT,
         }
     }
 
@@ -451,7 +458,7 @@ impl PiClient {
         let (transport, events) =
             PiTransport::spawn(&binary, &args, &config.cwd, &self.env).await?;
         let state = transport
-            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
             .await?;
         // Proven shape (Pi 1.10.0): data.sessionId + data.sessionFile.
         let captured = persistence_from_state(&self.id, &state).or(resume);
@@ -472,6 +479,7 @@ impl PiClient {
             modes: self.modes.clone(),
             session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),
+            rpc_timeout: self.rpc_timeout,
         }))
     }
 }
@@ -570,6 +578,7 @@ pub struct PiSession {
     /// Captured at spawn from `get_state`, refreshed after each
     /// turn (the session file exists once Pi has messages).
     persistence: Mutex<Option<PersistenceHandle>>,
+    rpc_timeout: Duration,
 }
 
 impl PiSession {
@@ -721,7 +730,7 @@ impl AgentSession for PiSession {
             .transport
             .request(
                 json!({ "type": "prompt", "message": prompt }),
-                Some(DEFAULT_TIMEOUT),
+                Some(self.rpc_timeout),
             )
             .await;
         let mut final_text = String::new();
@@ -823,7 +832,7 @@ impl AgentSession for PiSession {
         // only guaranteed to exist after the first turn.
         if let Ok(state) = self
             .transport
-            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
             .await
         {
             if let Some(handle) = persistence_from_state(&self.provider_id, &state) {
@@ -869,7 +878,7 @@ impl AgentSession for PiSession {
             .transport
             .request(
                 json!({ "type": "steer", "message": prompt }),
-                Some(DEFAULT_TIMEOUT),
+                Some(self.rpc_timeout),
             )
             .await
         {
@@ -931,7 +940,7 @@ impl AgentSession for PiSession {
                 self.transport
                     .request(
                         json!({ "type": "set_model", "provider": provider, "modelId": model }),
-                        Some(DEFAULT_TIMEOUT),
+                        Some(self.rpc_timeout),
                     )
                     .await?;
             }
@@ -972,7 +981,7 @@ impl AgentSession for PiSession {
             .transport
             .request(
                 json!({ "type": "get_fork_messages" }),
-                Some(DEFAULT_TIMEOUT),
+                Some(self.rpc_timeout),
             )
             .await?;
         let messages: Vec<(String, String)> = data
@@ -994,7 +1003,7 @@ impl AgentSession for PiSession {
             .transport
             .request(
                 json!({ "type": "fork", "entryId": entry_id }),
-                Some(DEFAULT_TIMEOUT),
+                Some(self.rpc_timeout),
             )
             .await?;
         if forked.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
@@ -1009,7 +1018,7 @@ impl AgentSession for PiSession {
         // success with the stale handle left in place.
         match self
             .transport
-            .request(json!({ "type": "get_state" }), Some(DEFAULT_TIMEOUT))
+            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
             .await
         {
             Ok(state) => match persistence_from_state(&self.provider_id, &state) {
@@ -1031,6 +1040,25 @@ impl AgentSession for PiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_timeout_ms_option_overrides_default() {
+        let mut spec = crate::cli::builtin_specs()
+            .into_iter()
+            .find(|s| s.base_id == "pi")
+            .unwrap();
+        assert_eq!(
+            PiClient::from_spec(spec.clone()).rpc_timeout,
+            DEFAULT_TIMEOUT
+        );
+        spec.rpc_timeout_ms = Some(1500);
+        assert_eq!(
+            PiClient::from_spec(spec.clone()).rpc_timeout,
+            Duration::from_millis(1500)
+        );
+        spec.rpc_timeout_ms = Some(0);
+        assert_eq!(PiClient::from_spec(spec).rpc_timeout, DEFAULT_TIMEOUT);
+    }
 
     #[test]
     fn launch_args_match_ts() {
