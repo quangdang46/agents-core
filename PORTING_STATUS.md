@@ -37,25 +37,47 @@ this file keeps only facts that are still load-bearing.
   is chunked; the mock was not), assistant part.updated suffix
   streaming, embedded info.error surfacing, permission.asked
   mapping; resume across server respawn recalled codeword.
-  Pi/Muse interactive clients remain unproven defaults.
+  Muse interactive client remains an unproven default.
   Per-session MCP injection landed: orchestrator injects
   `paseo` -> `agents-mcp --home <home> --provider <id>` into
   session config (policy-disabled or missing binary skips),
   consumed by Codex thread/start+resume config, Claude
   `--mcp-config`, ACP session/new+load mcpServers; OpenCode
   serve has no per-session MCP surface (server-global config
-  only). Proven: Codex mcpServer/startupStatus paseo
-  starting->ready; model `xxx` could not emit the MCP tool-call
-  format through the custom endpoint, so tool invocation itself
-  is unproven. Muse MSP proof blocked: no `muse` binary on the
-  VM, official installer returns 403 from here, and Muse Code
-  needs a Meta account login.
+  only; `opencode acp` accepts `mcpServers` per session, and
+  the serve capability is now honestly false). Proven: Codex
+  mcpServer/startupStatus paseo starting->ready. Muse MSP
+  proof blocked: no `muse` binary on the VM, official
+  installer returns 403 from here, and Muse Code needs a Meta
+  account login. Loop 4: Pi 1.10.0
+  (`@earendil-works/pi-coding-agent`) proven real against the
+  same endpoint (turn + file edit, steer queue, clear_queue +
+  abort, stdin-EOF close, cross-process resume codeword
+  recall, fork from a previous user message) and registered
+  as the `pi` default, custom `extends: pi` included; the
+  client treats the prompt response as an acceptance ack and
+  waits for `agent_settled`, captures
+  `sessionId`/`sessionFile` from `get_state` as the
+  persistence handle, and shuts the child down on close. MCP
+  caller identity landed: per-session injection passes
+  `--caller-agent <id>`, agent-scoped `create_agent` stamps
+  `paseo.parent-agent-id` and inherits the caller workspace,
+  routed create/prompt default `notifyAgentId` to the caller;
+  `options.supportsMcpServers: false` and capability-false
+  providers are skipped by injection, and legacy
+  `daemon.mcp.injectIntoAgents` is the fallback when
+  `daemon.tools` is absent. MCP tool invocation proven real:
+  model `xxx` emits tool calls over chat completions (not
+  over the responses/messages shapes, which return
+  empty/text), and a Pi session called the paseo
+  `create_agent` MCP tool, creating a child agent stamped
+  with the caller as parent.
 
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **722 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 after dogfood loop 3: Codex AppServer + OpenCode
-  serve registered, per-session MCP injection). Kernel
+- Tests: **725 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 after dogfood loop 4: Pi registered, MCP caller
+  identity). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -86,8 +108,8 @@ this file keeps only facts that are still load-bearing.
   in `paseo.db` (JSONL is fallback/migration only); MCP server;
   Docker image, auth fail-closed.
 - Providers wired: mock, Claude Code one-shot, Codex AppServer,
-  OpenCode serve, ACP. Pi/Muse are catalog-only; interactive Pi
-  RPC and Muse MSP clients are library-only.
+  OpenCode serve, Pi RPC, ACP. Muse is catalog-only; the Muse
+  MSP client is library-only.
 - Deliberately not ported: terminal/PTY execution and
   browser-tab tools (UI concerns; pure decision helpers live in
   leaf crates). Bundled skills content is operator-supplied
@@ -100,10 +122,9 @@ this file keeps only facts that are still load-bearing.
   not become registry defaults until proven against a real,
   authenticated CLI (turn/steer/interrupt/resume). Codex
   AppServer + OpenCode serve proven and registered (loop 3).
-  Pending: Pi new-session handle capture
-  (`supports_session_persistence=false` until proven), Muse
-  live streaming, provider-switch executor, provider-side
-  rewind, timeline freshness, idempotency receipts.
+  Pi proven and registered (loop 4). Pending: Muse live
+  streaming, provider-switch executor, provider-side rewind
+  beyond Pi fork, timeline freshness, idempotency receipts.
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions.
