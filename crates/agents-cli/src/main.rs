@@ -271,10 +271,13 @@ enum ScheduleCommands {
     Create {
         #[arg(long)]
         prompt: String,
-        /// Five-field cron expression.
+        /// Five-field cron expression (UTC; timezone stored).
+        #[arg(long, conflicts_with = "every_ms")]
+        cron: Option<String>,
+        /// Rolling interval cadence in milliseconds.
         #[arg(long)]
-        cron: String,
-        #[arg(long)]
+        every_ms: Option<u64>,
+        #[arg(long, requires = "cron")]
         timezone: Option<String>,
         /// Send each run to this existing agent.
         #[arg(long)]
@@ -294,14 +297,20 @@ enum ScheduleCommands {
         id: String,
         #[arg(long)]
         prompt: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "every_ms")]
         cron: Option<String>,
         #[arg(long)]
+        every_ms: Option<u64>,
+        #[arg(long, requires = "cron")]
         timezone: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "clear_name")]
         name: Option<String>,
         #[arg(long)]
+        clear_name: bool,
+        #[arg(long, conflicts_with = "clear_max_runs")]
         max_runs: Option<u32>,
+        #[arg(long)]
+        clear_max_runs: bool,
     },
     /// Pause a schedule.
     Pause { id: String },
@@ -1235,6 +1244,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         Commands::Schedule(ScheduleCommands::Create {
             prompt,
             cron,
+            every_ms,
             timezone,
             agent_id,
             provider,
@@ -1260,16 +1270,19 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 },
             };
             let core = build_core(home).await?;
-            let s = core
-                .create_schedule(
-                    prompt,
-                    ScheduleCadence::Cron {
-                        expression: cron,
-                        timezone,
-                    },
-                    target,
-                )
-                .await?;
+            let cadence = match (cron, every_ms) {
+                (Some(expression), None) => ScheduleCadence::Cron {
+                    expression,
+                    timezone,
+                },
+                (None, Some(every_ms)) => ScheduleCadence::Every { every_ms },
+                _ => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "schedule create requires --cron or --every-ms".into(),
+                    ))
+                }
+            };
+            let s = core.create_schedule(prompt, cadence, target).await?;
             if json_mode {
                 print_json(true, &s);
             } else {
@@ -1281,22 +1294,37 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             id,
             prompt,
             cron,
+            every_ms,
             timezone,
             name,
+            clear_name,
             max_runs,
+            clear_max_runs,
         }) => {
             let core = build_core(home).await?;
             let s = core
                 .update_schedule(
                     &id,
                     ScheduleUpdate {
-                        name: name.map(Some),
+                        name: if clear_name {
+                            Some(None)
+                        } else {
+                            name.map(Some)
+                        },
                         prompt,
-                        cadence: cron.map(|expression| ScheduleCadence::Cron {
-                            expression,
-                            timezone,
-                        }),
-                        max_runs: max_runs.map(Some),
+                        cadence: match (cron, every_ms) {
+                            (Some(expression), None) => Some(ScheduleCadence::Cron {
+                                expression,
+                                timezone,
+                            }),
+                            (None, Some(every_ms)) => Some(ScheduleCadence::Every { every_ms }),
+                            _ => None,
+                        },
+                        max_runs: if clear_max_runs {
+                            Some(None)
+                        } else {
+                            max_runs.map(Some)
+                        },
                     },
                 )
                 .await?;
