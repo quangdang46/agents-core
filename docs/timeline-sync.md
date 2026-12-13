@@ -280,14 +280,38 @@ A conversation rewind commits a retirement `{ seq, retireFromSeq }`: active rows
 sequence. The provider children spawned by retired tool calls, and their descendants, are retired
 in the same commit. They leave the listing, keep their history, and drop late provider events.
 
-In the Rust daemon clients learn of a retirement live through `agent.timeline.retired` (`{agentId}` only — no retirement range on the wire) and must refetch; `agent.timeline.rewind` does not exist. Target contract: clients learn of a retirement live through `agent.timeline.rewind`, and on pages through
+In the Rust daemon a rewind is requested with `agent.timeline.rewind.request`
+(`{agentId, messageId}`, `workspace.write|hub.execute`, gate on
+`server_info.features.timelineRewind`); the response is
+`agent.timeline.rewind.response` with `payload: {agentId, retired, requestId}`.
+`messageId` names a user row: that row and everything after it retire, and the
+provider conversation is cut at the same point before any row retires, so a
+provider failure leaves the timeline untouched. A running turn is interrupted
+first and a rejected interrupt blocks the rewind; the queue is left as it was
+found. Clients learn of a retirement live through `agent.timeline.retired`
+(`{agentId}` only — no retirement range on the wire) and must refetch. Target
+contract: clients learn of a retirement live through `agent.timeline.rewind`, and on pages through
 `retirements`, which lists the retirements whose `seq` lies inside the page's span. The client
 drops the rows it holds in that range; rows without a timeline position are unechoed local sends
 and stay. Retired ranges and the retirement's `seq` count as covered, so forward cursors advance
 through them. Tail, before and prompt-jump pages are served from active rows, so one served before
 a retirement the client already applied is stale and is refetched.
 
-There is no `timeline_rewind_operations` feature or wire-epoch shim in the Rust daemon yet. Target contract: clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
+Provider support is per provider, reported as
+`supportsRewindConversation`: Pi (`get_fork_messages` + `fork {entryId}` cuts
+before the named user message into a new session file; the record's
+persistence handle follows the fork) and the mock report `true`; Codex
+(AppServer `thread/fork` is not wired or proven), Claude, OpenCode, ACP, and
+Muse report `false` and answer `rewind_unsupported`, retiring nothing. Owned
+user-row ids are synthetic, so Pi resolves the fork entry by exact user text
+plus the row's ordinal among user messages; duplicate exact texts the ordinal
+does not disambiguate answer `rewind_ambiguous` instead of forking at a
+guessed point, and an unknown or non-user `messageId` answers
+`message_not_found`. The same operation is `agents rewind <agent-id>
+<message-id>` on the CLI and the `rewind_agent` MCP tool (`serverId` routing;
+the RPC is host-link forwardable under `workspace.write`).
+
+There is no `timeline_rewind_operations` feature or wire-epoch shim in the Rust daemon yet (`features.timelineRewind` gates the request RPC above, not retirement delivery). Target contract: clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
 a wire epoch that changes with each retirement, so they take the destructive replacement they
 always took on rewind. The shim is tagged `COMPAT(timelineRewindOperations)`.
 

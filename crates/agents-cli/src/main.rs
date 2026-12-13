@@ -115,6 +115,13 @@ enum Commands {
         #[arg(long, default_value = "direct", value_parser = ["queue", "direct", "interrupt"])]
         behavior: String,
     },
+    /// Rewind an agent's conversation to before a user message
+    /// (its timeline message id; see `agents logs`). Providers
+    /// without a wired rewind refuse.
+    Rewind {
+        agent_id: String,
+        message_id: String,
+    },
     /// Delete an agent entirely.
     Delete { agent_id: String },
     /// Inspect one agent in detail.
@@ -637,6 +644,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         println!("{}", result.final_text);
                     }
                 }
+            }
+            Ok(())
+        }
+        Commands::Rewind {
+            agent_id,
+            message_id,
+        } => {
+            let core = build_core(home).await?;
+            let retired = core.rewind_agent(&agent_id, &message_id).await?;
+            if json_mode {
+                print_json(
+                    true,
+                    &serde_json::json!({ "agentId": agent_id, "retired": retired }),
+                );
+            } else {
+                println!("rewound agent {agent_id}: {retired} timeline rows retired");
             }
             Ok(())
         }

@@ -444,6 +444,9 @@ fn acp_capabilities() -> AgentCapabilityFlags {
         supports_mcp_servers: true,
         supports_reasoning_stream: true,
         supports_tool_invocations: true,
+        // No ACP rewind/fork-to-message is wired (session/fork
+        // clones at the current position, it does not cut).
+        supports_rewind_conversation: Some(false),
         ..Default::default()
     }
 }
@@ -965,8 +968,8 @@ impl AgentSession for AcpSession {
         &self.provider
     }
 
-    fn id(&self) -> Option<&str> {
-        Some(&self.session_id)
+    fn id(&self) -> Option<String> {
+        Some(self.session_id.clone())
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -1342,7 +1345,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        assert_eq!(session.id(), Some("acp-sess-1"));
+        assert_eq!(session.id().as_deref(), Some("acp-sess-1"));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hello ");
@@ -1642,7 +1645,7 @@ done
             metadata: None,
         };
         let session = client.resume_session(&handle, &config).await.unwrap();
-        assert_eq!(session.id(), Some("acp-sess-9"));
+        assert_eq!(session.id().as_deref(), Some("acp-sess-9"));
         let bad = PersistenceHandle {
             session_id: "nope".into(),
             ..handle

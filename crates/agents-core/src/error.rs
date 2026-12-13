@@ -67,6 +67,22 @@ pub enum AgentsError {
     #[error("rewind was not applied: conversation unchanged")]
     RewindNotApplied,
 
+    /// The agent's provider cannot rewind its conversation
+    /// (`supportsRewindConversation` is not `true`): the core
+    /// refuses rather than retiring rows the provider still holds.
+    #[error("provider '{provider}' does not support conversation rewind")]
+    RewindUnsupported { provider: String },
+
+    /// No active timeline row carries the rewind target id.
+    #[error("rewind target message not found: {message_id}")]
+    RewindMessageNotFound { message_id: String },
+
+    /// The target text matches several provider user messages and
+    /// the ordinal does not disambiguate them; forking any one
+    /// could cut the conversation at the wrong point.
+    #[error("rewind target is ambiguous: {matches} provider user messages match")]
+    RewindAmbiguous { matches: usize },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

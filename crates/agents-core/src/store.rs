@@ -395,11 +395,22 @@ impl SqliteTimeline {
         self.store.head(agent_id).map_err(store_error)
     }
 
-    /// Retire rows from `seq` on (rewind). Returns the new head.
-    pub fn retire_from(&self, agent_id: &str, seq: u64) -> Result<TimelineHead> {
+    /// Retire rows from `seq` on (rewind), flagging
+    /// `retired_child_ids` subagent scopes retired in the same
+    /// commit. Returns the new head.
+    pub fn retire_from(
+        &self,
+        agent_id: &str,
+        seq: u64,
+        retired_child_ids: &[String],
+    ) -> Result<TimelineHead> {
         let retired = self
             .store
-            .retire(agent_id, i64::try_from(seq).unwrap_or(i64::MAX), &[])
+            .retire(
+                agent_id,
+                i64::try_from(seq).unwrap_or(i64::MAX),
+                retired_child_ids,
+            )
             .map_err(store_error)?;
         Ok(retired.head)
     }
@@ -444,7 +455,7 @@ mod tests {
         assert_eq!(page.len(), 1);
         let head = timeline.head("a1").unwrap().unwrap();
         assert_eq!(head.seq, 1);
-        let head = timeline.retire_from("a1", 1).unwrap();
+        let head = timeline.retire_from("a1", 1, &[]).unwrap();
         assert_eq!(head.retirement_count, 1);
         assert!(timeline.load_items("a1").unwrap().is_empty());
     }

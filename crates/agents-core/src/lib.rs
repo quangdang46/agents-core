@@ -85,7 +85,7 @@ pub use plugins::{
 pub use provider::{
     AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
     AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog,
+    AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog, RewindTarget,
 };
 pub use schedule::{
     Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,

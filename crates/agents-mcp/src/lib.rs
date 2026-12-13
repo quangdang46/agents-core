@@ -244,6 +244,15 @@ impl CoreToolExecutor {
                     }
                     ("agent.provider.switch", params)
                 }
+                // Remote rewind forwards agent.timeline.rewind;
+                // the destination answers {agentId, retired}.
+                "rewind_agent" => (
+                    "agent.timeline.rewind",
+                    json!({
+                        "agentId": required_arg(args, "agentId")?,
+                        "messageId": required_arg(args, "messageId")?,
+                    }),
+                ),
                 "list_workspaces" => ("workspace.list", json!({})),
                 "workspace_status" => (
                     "workspace.git.status",
@@ -398,6 +407,11 @@ impl CoreToolExecutor {
                         "queued": payload["queued"].as_bool().unwrap_or(false),
                         "messageId": payload["messageId"].as_str().unwrap_or_default(),
                         "provider": payload["provider"].as_str().unwrap_or_default(),
+                        "serverId": server_id,
+                    }),
+                    "rewind_agent" => json!({
+                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
+                        "retired": payload["retired"].as_u64().unwrap_or(0),
                         "serverId": server_id,
                     }),
                     "workspace_status" => {
@@ -596,6 +610,21 @@ impl ToolExecutor for CoreToolExecutor {
                     "messageId": receipt.message_id,
                     "provider": provider,
                 }))
+            }
+            "rewind_agent" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let message_id = required_arg(&args, "messageId")?;
+                if agent_id.trim().is_empty() || message_id.trim().is_empty() {
+                    return Err(ToolCallError(
+                        "'agentId' and 'messageId' must be non-empty".to_string(),
+                    ));
+                }
+                let retired = self
+                    .core
+                    .rewind_agent(agent_id, message_id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "agentId": agent_id, "retired": retired }))
             }
             "create_workspace" => {
                 let cwd = required_arg(&args, "cwd")?;
@@ -1000,6 +1029,14 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId", "provider", "prompt"],
         ),
+        "rewind_agent" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "messageId": { "type": "string", "description": "Timeline id of the user message to rewind to before (that message and everything after it leave the conversation)" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId", "messageId"],
+        ),
         "create_workspace" => object(
             json!({
                 "projectId": { "type": "string" },
@@ -1308,6 +1345,7 @@ mod tests {
             "cancel_agent",
             "archive_agent",
             "switch_provider",
+            "rewind_agent",
             "create_workspace",
             "list_workspaces",
             "schedule_create",
@@ -1690,6 +1728,59 @@ mod tests {
             schema["properties"]["activeTurnBehavior"]["enum"],
             json!(["queue", "direct", "interrupt"])
         );
+        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn rewind_agent_tool_retires_and_schema() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let agent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&agent.id, "first").await.unwrap();
+        core.run_agent(&agent.id, "second").await.unwrap();
+        let rows = core.fetch_timeline(&agent.id, 0, 200).await;
+        let second_user = rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                agents_core::TimelineKind::UserMessage { message_id, .. } => {
+                    Some(message_id.clone())
+                }
+                _ => None,
+            })
+            .nth(1)
+            .unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+        let err = executor
+            .call(
+                "rewind_agent",
+                json!({ "agentId": agent.id, "messageId": "nope" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("not found"), "{}", err.0);
+        let out = executor
+            .call(
+                "rewind_agent",
+                json!({ "agentId": agent.id, "messageId": second_user }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["agentId"], agent.id);
+        assert_eq!(out["retired"], 2);
+        assert_eq!(core.fetch_timeline(&agent.id, 0, 200).await.len(), 2);
+        let schema = tool_input_schema("rewind_agent");
+        assert_eq!(schema["required"], json!(["agentId", "messageId"]));
         assert_eq!(schema["properties"]["serverId"]["type"], "string");
     }
 }

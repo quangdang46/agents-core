@@ -326,6 +326,7 @@ impl AgentClient for MspClient {
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_session_persistence: true,
             supports_dynamic_modes: true,
+            supports_rewind_conversation: Some(false),
             ..Default::default()
         })
     }
@@ -623,13 +624,16 @@ impl AgentSession for MspSession {
         "muse"
     }
 
-    fn id(&self) -> Option<&str> {
+    fn id(&self) -> Option<String> {
         None
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(AgentCapabilityFlags::default)
+        CAPS.get_or_init(|| AgentCapabilityFlags {
+            supports_rewind_conversation: Some(false),
+            ..Default::default()
+        })
     }
 
     async fn run(

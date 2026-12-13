@@ -11,7 +11,7 @@
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
 > `list_agents`, `create_agent`, `cancel_agent`, `archive_agent`,
-> `switch_provider`, `list_workspaces`, and `create_workspace` accept `serverId` and
+> `switch_provider`, `rewind_agent`, `list_workspaces`, and `create_workspace` accept `serverId` and
 > forward the mapped allowlisted RPC (`workspace.list` /
 > `workspace.create` on the destination; omitting `projectId` opens
 > the project rooted at `cwd` there) to the host whose identity was
@@ -20,7 +20,8 @@
 > `send_agent_message` forwards `agent.prompt`, which acknowledges
 > acceptance at once (unknown agent errors before acceptance);
 > `switch_provider` forwards `agent.provider.switch` and answers
-> with the destination's admission receipt. Transient connect failures retry with capped
+> with the destination's admission receipt; `rewind_agent` forwards
+> `agent.timeline.rewind` and answers `{agentId, retired}`. Transient connect failures retry with capped
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next

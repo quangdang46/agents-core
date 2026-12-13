@@ -16,7 +16,7 @@ use crate::events::{CoreEvent, EventBus};
 use crate::ids::new_agent_id;
 use crate::provider::{
     AgentClient, AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentStreamEvent, McpServerConfig,
+    AgentStreamEvent, McpServerConfig, RewindTarget,
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{
@@ -1168,7 +1168,7 @@ impl AgentsCore {
             .map_err(DispatchFailure::return_batch)?;
         prospective.runtime_info = Some(RuntimeInfo {
             provider: target.to_string(),
-            session_id: new_session.id().map(str::to_string),
+            session_id: new_session.id(),
             model: switch.model.clone(),
             thinking_option_id: switch.thinking_option_id.clone(),
             mode_id: switch.mode_id.clone(),
@@ -1190,7 +1190,7 @@ impl AgentsCore {
             .insert(id.to_string(), new_session.clone());
         let from_session_id = old_session
             .as_ref()
-            .and_then(|s| s.id().map(str::to_string))
+            .and_then(|s| s.id())
             .or_else(|| record.persistence.as_ref().map(|p| p.session_id.clone()));
         self.inner.pending_permissions.lock().await.remove(id);
         if let Some(old_session) = old_session {
@@ -1209,7 +1209,7 @@ impl AgentsCore {
                 from_model,
                 to_model: switch.model.clone(),
                 from_session_id,
-                to_session_id: new_session.id().map(str::to_string),
+                to_session_id: new_session.id(),
                 context: Some(context_summary),
             },
         );
@@ -1526,7 +1526,7 @@ impl AgentsCore {
         self.notify_parent_finished(id, success);
 
         Ok(AgentRunResult {
-            session_id: session.id().unwrap_or("").to_string(),
+            session_id: session.id().unwrap_or_default(),
             final_text,
             usage,
             timeline: self.timeline_snapshot(id).await,
@@ -1887,7 +1887,10 @@ impl AgentsCore {
         let item = TimelineItem::new(
             None,
             TimelineKind::UserMessage {
-                message_id: format!("user-{}", Utc::now().timestamp_millis()),
+                // Unique per row: the id is the rewind address,
+                // so a millisecond timestamp (colliding on fast
+                // successive turns) is not enough.
+                message_id: format!("user-{}", uuid::Uuid::new_v4().simple()),
                 text: text.to_string(),
             },
         );
@@ -2355,70 +2358,201 @@ impl AgentsCore {
         Ok(())
     }
 
-    /// Rewind: retire timeline rows after `message_id` (the provider
-    /// conversation rewind itself is a provider operation; the core retires
-    /// the owned rows and notifies subscribers).
+    /// Rewind the conversation to just before the user message
+    /// `message_id`: that row and everything after it leave the
+    /// timeline, and the provider conversation is cut at the same
+    /// point. Returns the number of timeline rows retired.
+    ///
+    /// Order matters. The capability gate comes first
+    /// (`supportsRewindConversation` must be `true` on the live
+    /// session, else the client): providers without a wired
+    /// rewind refuse with [`AgentsError::RewindUnsupported`]
+    /// instead of retiring rows the provider still holds. An
+    /// unknown (or non-user) `message_id` is
+    /// [`AgentsError::RewindMessageNotFound`], never a silent
+    /// zero. A running turn is interrupted before the cut and a
+    /// rejected interrupt blocks the rewind (the provider may
+    /// still own the turn). The provider rewind runs BEFORE the
+    /// rows retire, so a provider failure leaves the timeline
+    /// untouched; the returned persistence handle (Pi forks into
+    /// a new session) replaces the record's before retiring.
+    /// Children spawned at/after the cut retire with it when
+    /// their ids are known. A rewind is not a Stop: the queue is
+    /// left as it was found (the interrupt's hold is undone
+    /// unless the queue was already held).
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
-        #[cfg(feature = "sqlite")]
-        {
-            if self.inner.sqlite_timeline.lock().await.is_some() {
-                return self.rewind_agent_sqlite(id, message_id).await;
+        self.require_started()?;
+        let record = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        // Capability gate, before touching the turn or the rows.
+        let live = self.inner.sessions.lock().await.get(id).cloned();
+        let supported = match &live {
+            Some(session) => session.capabilities().supports_rewind_conversation,
+            None => self
+                .inner
+                .providers
+                .read()
+                .await
+                .get(&record.provider)
+                .map(|client| client.capabilities().supports_rewind_conversation)
+                .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?,
+        };
+        if supported != Some(true) {
+            return Err(AgentsError::RewindUnsupported {
+                provider: record.provider.clone(),
+            });
+        }
+        // Unknown target fails before interrupting anything.
+        let rows = self.rewind_rows(id).await;
+        Self::rewind_cut(&rows, message_id)?;
+        let held_before = self
+            .inner
+            .queues
+            .lock()
+            .await
+            .get(id)
+            .map(|q| q.is_held())
+            .unwrap_or(false);
+        if record.last_status == AgentStatus::Running {
+            // Rejected interrupt blocks: propagate, cut nothing.
+            self.interrupt_agent(id).await?;
+        }
+        let result = self.rewind_agent_locked(id, message_id).await;
+        if !held_before {
+            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                q.reopen();
             }
         }
-        self.rewind_agent_memory(id, message_id).await
+        result
     }
 
-    /// Position of the row carrying `message_id`, if any.
-    fn message_cut(rows: &[TimelineItem], message_id: &str) -> Option<usize> {
-        rows.iter().position(|r| match &r.kind {
-            TimelineKind::UserMessage { message_id: m, .. } => m == message_id,
-            TimelineKind::AssistantMessage { message_id: m, .. } => m == message_id,
-            _ => false,
+    /// The cut for `message_id`: row position plus the provider
+    /// target (exact user text + ordinal among user messages).
+    /// Only user rows are rewind points — providers fork before a
+    /// user message, so an assistant row cannot be cut at.
+    fn rewind_cut(rows: &[TimelineItem], message_id: &str) -> Result<(usize, RewindTarget)> {
+        let mut ordinal = 0usize;
+        for (pos, row) in rows.iter().enumerate() {
+            if let TimelineKind::UserMessage {
+                message_id: m,
+                text,
+            } = &row.kind
+            {
+                if m == message_id {
+                    return Ok((
+                        pos,
+                        RewindTarget {
+                            message_id: message_id.to_string(),
+                            text: text.clone(),
+                            ordinal: Some(ordinal),
+                        },
+                    ));
+                }
+                ordinal += 1;
+            }
+        }
+        Err(AgentsError::RewindMessageNotFound {
+            message_id: message_id.to_string(),
         })
     }
 
-    /// Rewind against SQLite: retire durably, then rebuild the live
-    /// mirror from the remaining rows. The cut is found in the mirror
-    /// when it knows the message, otherwise in the durable rows (a cold
-    /// rewind, or a message from before this process started). A failed
-    /// retire leaves the mirror untouched so the live view cannot
-    /// diverge from the durable state.
-    #[cfg(feature = "sqlite")]
-    async fn rewind_agent_sqlite(&self, id: &str, message_id: &str) -> Result<usize> {
-        let (cut_seq, removed) = {
-            let projections = self.inner.projections.lock().await;
-            let mirror_cut = projections.get(id).and_then(|p| {
-                Self::message_cut(p.rows(), message_id)
-                    .map(|pos| (p.rows()[pos].seq, p.rows().len() - pos))
-            });
-            if let Some(cut) = mirror_cut {
-                cut
-            } else {
-                drop(projections);
-                let guard = self.inner.sqlite_timeline.lock().await;
-                let Some(sqlite) = guard.as_ref() else {
-                    return Ok(0);
-                };
-                let rows = sqlite.load_items(id).unwrap_or_default();
-                let Some(pos) = Self::message_cut(&rows, message_id) else {
-                    return Ok(0);
-                };
-                (rows[pos].seq, rows.len() - pos)
-            }
-        };
+    /// Authoritative active rows for a rewind: SQLite when
+    /// present (it holds pre-restart history the mirror lacks),
+    /// else the JSONL rows merged with the live mirror by seq.
+    async fn rewind_rows(&self, id: &str) -> Vec<TimelineItem> {
+        #[cfg(feature = "sqlite")]
         {
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
-                sqlite.retire_from(id, cut_seq)?;
+                return sqlite.load_items(id).unwrap_or_default();
             }
         }
-        {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let rows = sqlite.load_items(id).unwrap_or_default();
-                let mut projections = self.inner.projections.lock().await;
-                projections.insert(id.to_string(), TimelineProjection::from_stored_rows(rows));
+        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
+            std::collections::BTreeMap::new();
+        for item in self.inner.timelines.load(id).unwrap_or_default() {
+            by_seq.insert(item.seq, item);
+        }
+        for item in self.timeline_snapshot(id).await {
+            by_seq.insert(item.seq, item);
+        }
+        by_seq.into_values().collect()
+    }
+
+    /// Rewind under the per-agent operation lock (the interrupted
+    /// turn has settled by the time the lock is ours): re-resolve
+    /// the cut, rewind the provider, persist its new handle, then
+    /// retire the rows and publish the retirement.
+    async fn rewind_agent_locked(&self, id: &str, message_id: &str) -> Result<usize> {
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
+        let rows = self.rewind_rows(id).await;
+        let (pos, target) = Self::rewind_cut(&rows, message_id)?;
+        let cut_seq = rows[pos].seq;
+        let cut_at = rows[pos].timestamp;
+        let removed = rows.len() - pos;
+        let session = self.ensure_session(id).await?;
+        if session.capabilities().supports_rewind_conversation != Some(true) {
+            return Err(AgentsError::RewindUnsupported {
+                provider: session.provider().to_string(),
+            });
+        }
+        // Provider first: a failure here leaves rows untouched.
+        let handle = session.rewind_conversation(&target).await?;
+        if let Some(handle) = handle {
+            let mut registry = self.inner.registry.write().await;
+            if let Some(record) = registry.get_mut(id) {
+                if let Some(info) = record.runtime_info.as_mut() {
+                    info.session_id = Some(handle.session_id.clone());
+                }
+                record.persistence = Some(handle);
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
             }
+        }
+        // Children spawned at/after the cut (and their
+        // descendants) retire with the rows that spawned them,
+        // when the registry knows them.
+        let child_ids = {
+            let registry = self.inner.registry.read().await;
+            let mut ids = Vec::new();
+            let mut stack: Vec<String> = registry
+                .children_of(id)
+                .into_iter()
+                .filter(|c| c.created_at >= cut_at)
+                .map(|c| c.id.clone())
+                .collect();
+            while let Some(child) = stack.pop() {
+                stack.extend(
+                    registry
+                        .children_of(&child)
+                        .into_iter()
+                        .map(|c| c.id.clone()),
+                );
+                ids.push(child);
+            }
+            ids
+        };
+        self.retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
+            .await?;
+        // The interrupted turn settled under the lock; do not
+        // leave a stale `running` status behind.
+        let running = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .map(|r| r.last_status == AgentStatus::Running)
+            .unwrap_or(false);
+        if running {
+            self.set_status(id, AgentStatus::Idle, None).await?;
         }
         self.inner.bus.publish(CoreEvent::TimelineRetirement {
             agent_id: id.to_string(),
@@ -2426,27 +2560,39 @@ impl AgentsCore {
         Ok(removed)
     }
 
-    /// Rewind without SQLite: in-memory only, as before. The JSONL file
-    /// is append-only, so a rewound row stays in the file and reappears
-    /// on the next cold load — the pre-existing JSONL limitation, kept
-    /// while SQLite is unavailable for the process.
-    async fn rewind_agent_memory(&self, id: &str, message_id: &str) -> Result<usize> {
-        let mut removed = 0;
+    /// Retire rows from `pos`/`cut_seq` on, durably when SQLite
+    /// is present (then rebuild the mirror from what remains; a
+    /// failed retire leaves the mirror untouched). Without
+    /// SQLite the mirror is truncated in memory only — the JSONL
+    /// file is append-only, so retired rows reappear on a cold
+    /// load, the pre-existing JSONL limitation.
+    async fn retire_rows_from(
+        &self,
+        id: &str,
+        rows: &[TimelineItem],
+        pos: usize,
+        cut_seq: u64,
+        child_ids: &[String],
+    ) -> Result<()> {
+        #[cfg(feature = "sqlite")]
         {
-            let mut projections = self.inner.projections.lock().await;
-            if let Some(projection) = projections.get_mut(id) {
-                let rows = projection.rows().to_vec();
-                if let Some(pos) = Self::message_cut(&rows, message_id) {
-                    removed = rows.len() - pos;
-                    let kept: Vec<TimelineItem> = rows[..pos].to_vec();
-                    *projection = TimelineProjection::from_stored_rows(kept);
-                }
+            let guard = self.inner.sqlite_timeline.lock().await;
+            if let Some(sqlite) = guard.as_ref() {
+                sqlite.retire_from(id, cut_seq, child_ids)?;
+                let remaining = sqlite.load_items(id).unwrap_or_default();
+                drop(guard);
+                let mut projections = self.inner.projections.lock().await;
+                projections.insert(
+                    id.to_string(),
+                    TimelineProjection::from_stored_rows(remaining),
+                );
+                return Ok(());
             }
         }
-        self.inner.bus.publish(CoreEvent::TimelineRetirement {
-            agent_id: id.to_string(),
-        });
-        Ok(removed)
+        let kept: Vec<TimelineItem> = rows[..pos].to_vec();
+        let mut projections = self.inner.projections.lock().await;
+        projections.insert(id.to_string(), TimelineProjection::from_stored_rows(kept));
+        Ok(())
     }
 
     // -- workspaces ----------------------------------------------------------

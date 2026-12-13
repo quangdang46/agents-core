@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use crate::agent::{AgentMetric, AgentMode, AgentSelectOption, PersistenceHandle};
-use crate::error::Result;
+use crate::error::{AgentsError, Result};
 
 /// A provider id. `AgentProvider = string` in TS.
 pub type AgentProvider = String;
@@ -481,6 +481,22 @@ pub struct AgentRunResult {
     pub canceled: bool,
 }
 
+/// Where a conversation rewind cuts: the owned timeline row the
+/// caller picked, plus what the provider needs to find the same
+/// point in its own history. Owned message ids are synthetic
+/// (`user-<uuid>`), so providers that fork by native entry id
+/// resolve through the exact user `text` and its 0-based
+/// `ordinal` among the timeline's user messages; `ordinal` is
+/// `None` only for direct session callers that cannot supply it,
+/// and a provider must then refuse duplicate exact texts instead
+/// of guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindTarget {
+    pub message_id: String,
+    pub text: String,
+    pub ordinal: Option<usize>,
+}
+
 /// A live provider session.
 ///
 /// Port of the `AgentSession` interface in `agent-sdk-types.ts`. The
@@ -490,7 +506,10 @@ pub struct AgentRunResult {
 #[async_trait]
 pub trait AgentSession: Send + Sync {
     fn provider(&self) -> &str;
-    fn id(&self) -> Option<&str>;
+    /// Native session id, when the provider mints one. Owned
+    /// because a rewind/fork can replace the session (and its id)
+    /// under a live `AgentSession`.
+    fn id(&self) -> Option<String>;
     fn capabilities(&self) -> &AgentCapabilityFlags;
 
     async fn run(
@@ -524,6 +543,24 @@ pub trait AgentSession: Send + Sync {
     ) -> Result<Option<String>>;
 
     fn describe_persistence(&self) -> Option<PersistenceHandle>;
+
+    /// Rewind the provider conversation to just before `target`
+    /// (the target message itself leaves the conversation, with
+    /// everything after it). Returns the persistence handle for
+    /// the rewound session when it changed (Pi forks into a new
+    /// session file), `None` when the existing handle still
+    /// describes it. The default is a typed refusal: a session
+    /// only overrides this when it can really cut provider
+    /// history, and only then may it advertise
+    /// `supports_rewind_conversation: Some(true)`.
+    async fn rewind_conversation(
+        &self,
+        _target: &RewindTarget,
+    ) -> Result<Option<PersistenceHandle>> {
+        Err(AgentsError::RewindUnsupported {
+            provider: self.provider().to_string(),
+        })
+    }
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(true)
     }
