@@ -213,6 +213,10 @@ pub struct ServerFeatures {
     /// `workspace.recovery.restore` / `workspace.unarchive`.
     #[serde(default)]
     pub workspace_recovery: bool,
+    /// Workspace archive lane: archive/undo serialize in arrival
+    /// order, undo during archive aborts it (`canceled`).
+    #[serde(default)]
+    pub workspace_archive_lane: bool,
 }
 
 impl Default for ServerFeatures {
@@ -249,6 +253,7 @@ impl Default for ServerFeatures {
             agent_lifecycle_controls: true,
             native_worktree: true,
             workspace_recovery: true,
+            workspace_archive_lane: true,
         }
     }
 }

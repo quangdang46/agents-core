@@ -78,6 +78,12 @@ pub enum AgentsError {
     #[error("turn was canceled before starting")]
     TurnStartCanceled,
 
+    /// A workspace archive aborted at a checkpoint because an
+    /// undo arrived in its lane (docs/agent-lifecycle.md).
+    /// Wire code `canceled`.
+    #[error("workspace archive canceled by undo")]
+    WorkspaceArchiveCanceled,
+
     #[error("rewind was not applied: conversation unchanged")]
     RewindNotApplied,
 

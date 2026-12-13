@@ -1147,3 +1147,36 @@ async fn rewind_interrupts_running_turn_and_queue_not_held() {
     );
     assert!(core.queued_messages(&agent.id).await.is_empty());
 }
+
+#[tokio::test]
+async fn workspace_archive_undo_lane_latest_intent_wins() {
+    let (core, _dir) = started_core().await;
+    let project = core.create_project("/tmp/work").await.unwrap();
+    let ws = core
+        .create_workspace(
+            &project.project_id,
+            "/tmp/work".into(),
+            agents_core::WorkspaceKind::LocalCheckout,
+        )
+        .await
+        .unwrap();
+    // Archive then undo concurrently: whichever interleaving, the
+    // undo (latest intent) must not be silently lost.
+    let (archive, undo) = tokio::join!(core.archive_workspace(&ws.workspace_id), async {
+        tokio::task::yield_now().await;
+        core.restore_workspace(&ws.workspace_id).await
+    });
+    let _ = archive; // Ok, or Canceled when the undo aborted it.
+    undo.unwrap();
+    assert_eq!(
+        core.list_workspaces(false).await.len(),
+        1,
+        "workspace active after undo"
+    );
+    // Archive again then archive (join/idempotent), then restore.
+    core.archive_workspace(&ws.workspace_id).await.unwrap();
+    core.archive_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(core.list_workspaces(false).await.len(), 0);
+    core.restore_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(core.list_workspaces(false).await.len(), 1);
+}
