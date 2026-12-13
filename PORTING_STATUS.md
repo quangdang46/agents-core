@@ -83,7 +83,20 @@ this file keeps only facts that are still load-bearing.
   over the responses/messages shapes, which return
   empty/text), and a Pi session called the paseo
   `create_agent` MCP tool, creating a child agent stamped
-  with the caller as parent.
+  with the caller as parent. Loop 5: timeline freshness
+  (`features.timelineFreshnessCheck` +
+  `agent.timeline.set_subscription`, additive attach, exact
+  `current` only with a loaded live session at the SQLite
+  head, additive `epoch`/`window`/`retirementCount` on
+  `agent.logs`); `opencode-acp` proven real for prompt +
+  memory (codeword recall) with `configOptions`,
+  permission answering, and cancel (detail above);
+  provider-switch executor + RPC/CLI/MCP proven real with a
+  Pi -> OpenCode ACP handoff that recalled the codeword;
+  rewind via Pi fork proven real (alpha-not-beta) across
+  RPC/CLI/MCP; idempotent `agent.prompt` receipts via
+  `messageId`; globally unique turn ids across session
+  resume plus the CLI `--json` foreground-echo fix.
 
 - Provider-switch core executor landed: queue divider dispatch
   (switch batch alone, never text-joined into the current
@@ -103,7 +116,9 @@ this file keeps only facts that are still load-bearing.
   core-generated message id), host-link forwardable under
   `workspace.write`, `agents switch` CLI, and the
   `switch_provider` MCP tool with `serverId` routing
-  (docs/agent-lifecycle.md).
+  (docs/agent-lifecycle.md). Proven real in loop 5:
+  Pi -> OpenCode ACP handoff recalled the codeword from
+  the Pi side of the conversation.
 - Conversation rewind landed: `AgentSession::rewind_conversation`
   (typed `RewindUnsupported` default), Pi fork wired
   (`get_fork_messages` + `fork {entryId}` resolved by exact user
@@ -118,14 +133,34 @@ this file keeps only facts that are still load-bearing.
   `features.timelineRewind` + `agent.timeline.rewind.request`
   (`workspace.write|hub.execute`, `{agentId, retired}` response),
   host-link forwardable, `agents rewind` CLI, `rewind_agent` MCP
-  tool with `serverId` routing (docs/timeline-sync.md). Real-Pi
-  dogfood of the wired path is still pending; fork itself was
-  proven manually in loop 4.
+  tool with `serverId` routing (docs/timeline-sync.md).
+  Proven real in loop 5 through RPC/CLI/MCP: after rewinding
+  past the beta turn, Pi recalled alpha and not beta
+  (alpha-not-beta).
+- Prompt receipts landed: idempotent `agent.prompt` via
+  client `messageId` — a durable receipt in `paseo.db`
+  (`agent_request_receipts`, namespace `agent.prompt`, scope
+  agent id) is claimed atomically before dispatch; retries
+  answer duplicate without resubmitting, a reused id with a
+  different request conflicts, and an id left dispatching by
+  a previous process reports
+  `agent_request_outcome_unknown`. Pre-handoff rejections
+  leave no receipt; admission is awaited before the
+  acknowledgement, dispatch is not. `agentRequestReceipts`
+  stays unadvertised until creation keys are covered.
+- Turn ids are globally unique across session resume:
+  per-session counters reset in a new process, so a resumed
+  turn reused e.g. `pi-turn-1` and the timeline fold
+  concatenated the new reply onto the stored row. Turn ids
+  are now minted as `{provider}-turn-{n}-{uuid}` via a
+  shared helper across pi/acp/cli/codex/mock/msp/opencode,
+  with the same suffix on the ManagedAgent turn id. The CLI
+  foreground stream echo is suppressed in `--json` mode so
+  stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **753 passed / 0 failed / 2 ignored** (measured
-  2026-12-13 on the rewind branch stacked on the provider-switch
-  RPC branch). Kernel
+- Tests: **762 passed / 0 failed / 2 ignored** (measured
+  2026-12-13 at the end of the loop-5 stack). Kernel
   contract tests: **413 passed**, preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -170,19 +205,24 @@ this file keeps only facts that are still load-bearing.
   not become registry defaults until proven against a real,
   authenticated CLI (turn/steer/interrupt/resume). Codex
   AppServer + OpenCode serve proven and registered (loop 3).
-  Pi proven and registered (loop 4). Pending: Muse live
-  streaming, provider-side rewind beyond Pi fork (Codex
-  `thread/fork` pending proof), idempotency receipts. Provider-switch RPC/CLI/MCP landed (above). Timeline freshness
-  landed: `features.timelineFreshnessCheck` +
-  `agent.timeline.set_subscription` (additive attach, exact
-  `current` only with a loaded live session at the SQLite head)
-  and additive `epoch`/`window`/`retirementCount` on
-  `agent.logs` (docs/timeline-sync.md).
+  Pi proven and registered (loop 4). Loop 5 landed timeline
+  freshness, `opencode-acp` proof, provider-switch
+  executor + RPC/CLI/MCP (proven real Pi -> OpenCode ACP
+  handoff, codeword recall), Pi-fork rewind across
+  RPC/CLI/MCP (proven real alpha-not-beta), `agent.prompt`
+  `messageId` receipts, and unique turn ids + CLI `--json`
+  fix (above). Remaining: Muse live streaming; Codex
+  `thread/fork` proof for provider-side rewind beyond Pi;
+  creation/workspace idempotency keys (`agentRequestReceipts`
+  stays unadvertised until then); queue durability;
+  timeline fetch wire / rewind shim.
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
-  binary routed frames are unsettled design decisions.
+  binary routed frames are unsettled design decisions
+  (owner/design).
 - **#4 kernel split / converge** — split is complete; converge
-  and cleanup continue one unit at a time.
+  and cleanup continue one unit at a time, plus the owner
+  decisions below.
 
 ## Remaining gaps and blockers
 
