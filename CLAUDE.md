@@ -1,4 +1,8 @@
-# CLAUDE.md
+# CLAUDE.md / AGENTS.md
+
+`AGENTS.md` is a symlink to this file: one canonical copy for
+Claude Code (`CLAUDE.md`) and other coding agents (`AGENTS.md`).
+Edit this file, not the symlink.
 
 agents-core is a headless Rust core for monitoring and controlling local AI coding agents. There is no UI in this repo — any UI is a consumer of this core, never part of it.
 
@@ -53,7 +57,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 
 | Doc                                                                  | What's in it                                                                                                                   |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| [docs/product.md](docs/product.md)                                   | What Paseo is, who it's for, where it's going                                                                                  |
+| [docs/product.md](docs/product.md)                                   | What agents-core is, who it's for, where it's going                                                                                  |
 | [docs/architecture.md](docs/architecture.md)                         | Crate map, daemon RPCs, storage, what is not ported                                                |
 | [docs/agent-lifecycle.md](docs/agent-lifecycle.md)                   | Agent states, parent/child relationships, archive semantics, tabs vs archive, subagents track                                  |
 | [docs/data-model.md](docs/data-model.md)                             | Persisted state: agent records, config, SQLite timeline/queue                                                         |
@@ -112,7 +116,7 @@ cargo clean            # Clean target/ regularly; never commit target/ (check `g
 ./target/debug/agents-mcp             # MCP server on stdio
 ```
 
-State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default (issue #8): same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
+State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default: same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
 
 See [PORTING.md](PORTING.md) for the port layout and behaviour deltas and [docs/development.md](docs/development.md) for setup and debugging.
 
