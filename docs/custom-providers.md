@@ -1,11 +1,10 @@
 # Custom Provider Configuration
 
-> **Status:** the config shape below is modelled in the Rust core
-> (`ProviderOverride` in `crates/agents-core/src/config.rs`: `extends`,
-> `label`, `command`, `args`, `env`, `models`, `paseoTools`), but wiring
-> these overrides into the provider registry is not finished. Treat the
-> examples as the configuration contract, and check
-> `agents provider ls` for what the current build actually offers.
+> **Status:** `extends`/`label`/`command`/`args`/`env`/`models`
+> overrides are wired into the provider registry (daemon, CLI, and
+> MCP all load them from `agents.providers`); `paseoTools` is
+> modelled but not yet enforced. Check `agents provider ls` for
+> what the current build offers.
 
 Custom agent providers are configured through `config.json` in the core home (`$AGENTS_CORE_HOME/config.json`, typically `~/.agents-core/config.json`). You can extend built-in providers with different API backends, add ACP-compatible agents, set custom binaries, disable providers, and create multiple profiles for the same underlying provider.
 

@@ -33,6 +33,10 @@ pub struct AcpSpec {
     pub label: &'static str,
     pub binary: &'static str,
     pub args: Vec<&'static str>,
+    /// Extra env from a custom-provider override.
+    pub env: HashMap<String, String>,
+    /// Extra argv from a custom-provider override.
+    pub extra_args: Vec<String>,
 }
 
 pub fn builtin_acp_specs() -> Vec<AcpSpec> {
@@ -42,24 +46,32 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             label: "Cursor (ACP)",
             binary: "cursor-agent",
             args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
         AcpSpec {
             id: "kimi",
             label: "Kimi (ACP)",
             binary: "kimi",
             args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
         AcpSpec {
             id: "kiro",
             label: "Kiro (ACP)",
             binary: "kiro",
             args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
         AcpSpec {
             id: "trae",
             label: "Trae (ACP)",
             binary: "trae",
             args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
         // GitHub Copilot CLI over its official ACP mode (`copilot --acp`).
         // TS: `providers/copilot-acp-agent.ts`
@@ -70,6 +82,8 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             label: "GitHub Copilot (ACP)",
             binary: "copilot",
             args: vec!["--acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
         // Antigravity over the official `agy acp` CLI (docs/providers.md,
         // public-docs/supported-providers/antigravity.md; the TS adapter
@@ -83,6 +97,8 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             label: "Antigravity (ACP)",
             binary: "agy",
             args: vec!["acp"],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         },
     ]
 }
@@ -111,12 +127,14 @@ pub struct AcpTransport {
 
 impl AcpTransport {
     /// Spawn the ACP agent process and start the reader task.
-    pub async fn spawn(
+    pub async fn spawn_with_env(
         binary: &PathBuf,
         args: &[String],
         cwd: &str,
+        env: &HashMap<String, String>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AcpIncoming>)> {
-        let (inner, mut rx) = JsonRpcTransport::spawn(binary, args, cwd, "acp").await?;
+        let (inner, mut rx) =
+            JsonRpcTransport::spawn_with_env(binary, args, cwd, "acp", env).await?;
         let (tx, incoming_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -185,8 +203,10 @@ impl AcpClient {
                 self.spec.binary
             ))
         })?;
-        let args: Vec<String> = self.spec.args.iter().map(|s| s.to_string()).collect();
-        let (transport, incoming) = AcpTransport::spawn(&binary, &args, &config.cwd).await?;
+        let mut args: Vec<String> = self.spec.args.iter().map(|s| s.to_string()).collect();
+        args.extend(self.spec.extra_args.iter().cloned());
+        let (transport, incoming) =
+            AcpTransport::spawn_with_env(&binary, &args, &config.cwd, &self.spec.env).await?;
         transport
             .request(
                 "initialize",
@@ -777,6 +797,8 @@ done
             label: "Mock ACP",
             binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
             args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         };
         let client = AcpClient::new(spec);
         assert!(client.is_available().await);
@@ -850,6 +872,8 @@ done
             label: "Mock ACP",
             binary: "mock-acp",
             args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
         };
         let client = AcpClient::with_binary(spec, script);
         let config = AgentSessionConfig {

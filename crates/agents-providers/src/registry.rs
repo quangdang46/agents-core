@@ -1,10 +1,27 @@
-//! Built-in provider registry: mock + CLI providers + ACP providers.
+//! Built-in provider registry: mock + CLI providers + ACP providers,
+//! plus custom providers from `agents.providers` in config.json.
 
-use crate::acp::{builtin_acp_specs, AcpClient};
+use crate::acp::{builtin_acp_specs, AcpClient, AcpSpec};
 use crate::cli::{builtin_specs, CliProviderClient};
 use crate::mock::MockClient;
-use agents_core::ProviderRegistry;
+use agents_core::provider::AgentModelDefinition;
+use agents_core::{ProviderOverride, ProviderRegistry};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+fn leak(s: &str) -> &'static str {
+    // Custom provider ids/labels/binaries come from the operator's
+    // config file, bounded in count; specs are 'static by design.
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+fn valid_custom_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
 
 /// Build the registry with every built-in provider client.
 ///
@@ -15,6 +32,17 @@ use std::sync::Arc;
 /// (interactive turns, streaming tool calls, permissions); the CLI
 /// one-shot path for those two returns `ProviderUnavailable`.
 pub fn builtin_registry() -> ProviderRegistry {
+    registry_with_overrides(&HashMap::new())
+}
+
+/// Built-ins plus custom providers (`agents.providers` overrides):
+/// `extends` a built-in CLI provider (claude/codex/opencode/…) or
+/// `"acp"`, with optional label/command/args/env/models. Overrides
+/// with an invalid id or unknown `extends` are skipped (the config
+/// is operator-authored; a typo must not take the daemon down).
+/// An override whose id matches a built-in reconfigures that
+/// built-in in place.
+pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(MockClient::new()));
     for spec in builtin_specs() {
@@ -23,5 +51,101 @@ pub fn builtin_registry() -> ProviderRegistry {
     for spec in builtin_acp_specs() {
         registry.register(Arc::new(AcpClient::new(spec)));
     }
+    let mut ids: Vec<&String> = overrides.keys().collect();
+    ids.sort();
+    for id in ids {
+        let over = &overrides[id];
+        if !valid_custom_id(id) {
+            continue;
+        }
+        let extends = over.extends.as_deref().unwrap_or(id.as_str());
+        if extends == "acp" {
+            let Some(command) = over.command.as_deref() else {
+                continue;
+            };
+            registry.register(Arc::new(AcpClient::new(AcpSpec {
+                id: leak(id),
+                label: leak(over.label.as_deref().unwrap_or(id)),
+                binary: leak(command),
+                args: Vec::new(),
+                env: over.env.clone(),
+                extra_args: over.args.clone(),
+            })));
+            continue;
+        }
+        let Some(mut spec) = builtin_specs().into_iter().find(|s| s.id == extends) else {
+            continue;
+        };
+        spec.id = leak(id);
+        if let Some(label) = &over.label {
+            spec.label = leak(label);
+        }
+        if let Some(command) = &over.command {
+            spec.binary = leak(command);
+        }
+        spec.extra_args = over.args.clone();
+        spec.env.extend(over.env.clone());
+        if !over.models.is_empty() {
+            spec.models = over
+                .models
+                .iter()
+                .map(|m| AgentModelDefinition {
+                    provider: id.clone(),
+                    id: m.clone(),
+                    aliases: None,
+                    is_selectable: Some(true),
+                    label: m.clone(),
+                    description: None,
+                    is_default: Some(false),
+                    context_window_max_tokens: None,
+                    thinking_options: None,
+                    default_thinking_option_id: None,
+                    legacy: None,
+                })
+                .collect();
+        }
+        registry.register(Arc::new(CliProviderClient::new(spec)));
+    }
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_provider_extends_codex_with_env_and_models() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "codex-ultra".to_string(),
+            ProviderOverride {
+                extends: Some("codex".to_string()),
+                label: Some("Codex Ultra".to_string()),
+                command: None,
+                args: vec!["--profile".to_string(), "ultra".to_string()],
+                env: HashMap::from([("CODEX_HOME".to_string(), "/tmp/x".to_string())]),
+                models: vec!["xxx".to_string()],
+                paseo_tools: None,
+            },
+        );
+        overrides.insert(
+            "Bad Id".to_string(),
+            ProviderOverride {
+                extends: Some("codex".to_string()),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            "mystery".to_string(),
+            ProviderOverride {
+                extends: Some("nope".to_string()),
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        assert!(registry.get("codex-ultra").is_some());
+        assert!(registry.get("Bad Id").is_none());
+        assert!(registry.get("mystery").is_none());
+        assert!(registry.get("codex").is_some());
+    }
 }
