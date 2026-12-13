@@ -479,6 +479,12 @@ impl CliSession {
             Some(&self.mode.lock().unwrap().clone()),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
+        if let Some(servers) = &self.config.mcp_servers {
+            if !servers.is_empty() {
+                argv.push("--mcp-config".to_string());
+                argv.push(agents_core::provider::mcp_servers_claude_json(servers));
+            }
+        }
         let env = launch_env(&self.spec.env);
         let cwd = Path::new(&self.config.cwd);
         let provider = self.spec.id.to_string();

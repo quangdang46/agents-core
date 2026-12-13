@@ -38,6 +38,18 @@ this file keeps only facts that are still load-bearing.
   streaming, embedded info.error surfacing, permission.asked
   mapping; resume across server respawn recalled codeword.
   Pi/Muse interactive clients remain unproven defaults.
+  Per-session MCP injection landed: orchestrator injects
+  `paseo` -> `agents-mcp --home <home> --provider <id>` into
+  session config (policy-disabled or missing binary skips),
+  consumed by Codex thread/start+resume config, Claude
+  `--mcp-config`, ACP session/new+load mcpServers; OpenCode
+  serve has no per-session MCP surface (server-global config
+  only). Proven: Codex mcpServer/startupStatus paseo
+  starting->ready; model `xxx` could not emit the MCP tool-call
+  format through the custom endpoint, so tool invocation itself
+  is unproven. Muse MSP proof blocked: no `muse` binary on the
+  VM, official installer returns 403 from here, and Muse Code
+  needs a Meta account login.
 
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.

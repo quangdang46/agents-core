@@ -16,7 +16,7 @@ use crate::events::{CoreEvent, EventBus};
 use crate::ids::new_agent_id;
 use crate::provider::{
     AgentClient, AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentStreamEvent,
+    AgentStreamEvent, McpServerConfig,
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{
@@ -34,6 +34,36 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
+
+/// Locate the `agents-mcp` binary for per-session injection:
+/// `$AGENTS_MCP_BIN`, then a sibling of the current executable
+/// (the installed layout), then PATH. `None` skips injection —
+/// a missing tools server must not break provider sessions.
+pub fn find_agents_mcp_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AGENTS_MCP_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("agents-mcp");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("agents-mcp");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
 /// Registry of provider clients, keyed by provider id.
 /// The core never depends on a concrete provider; adapters register here
@@ -384,7 +414,14 @@ impl AgentsCore {
             feature_values: None,
             extra: None,
             system_prompt: config.system_prompt.clone(),
-            mcp_servers: None,
+            mcp_servers: config.mcp_servers.as_ref().map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(|(name, server)| {
+                        serde_json::to_value(server).ok().map(|v| (name.clone(), v))
+                    })
+                    .collect()
+            }),
         });
         if let Some(parent) = &config.parent_agent_id {
             record.labels.insert(
@@ -452,8 +489,71 @@ impl AgentsCore {
             .collect()
     }
 
+    /// Per-session MCP servers: operator-configured servers from
+    /// the agent record plus the injected core tools server
+    /// (`paseo` -> `agents-mcp --home <home> --provider <id>`),
+    /// unless the resolved tool policy disables core tools or no
+    /// agents-mcp binary is discoverable. The injected server is
+    /// how `paseoTools`/`daemon.tools` reach a live session: the
+    /// MCP process re-resolves the same policy for the provider.
+    fn session_mcp_servers(
+        &self,
+        record: &AgentRecord,
+        cfg: &SerializableConfig,
+    ) -> Option<HashMap<String, McpServerConfig>> {
+        let mut servers: HashMap<String, McpServerConfig> = cfg
+            .mcp_servers
+            .as_ref()
+            .map(|stored| {
+                stored
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        serde_json::from_value::<McpServerConfig>(value.clone())
+                            .ok()
+                            .map(|server| (name.clone(), server))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if record.provider != "mock" && !servers.contains_key("paseo") {
+            let daemon = self.load_daemon_config().unwrap_or_default();
+            let policy = crate::tools::ToolPolicy::resolve(
+                daemon.daemon.tools.as_ref(),
+                daemon
+                    .agents
+                    .providers
+                    .get(&record.provider)
+                    .and_then(|p| p.paseo_tools.as_ref()),
+            );
+            if policy.enabled {
+                if let Some(binary) = find_agents_mcp_binary() {
+                    servers.insert(
+                        "paseo".to_string(),
+                        McpServerConfig::Stdio {
+                            command: binary.to_string_lossy().to_string(),
+                            args: Some(vec![
+                                "--home".to_string(),
+                                self.inner.config.home.to_string_lossy().to_string(),
+                                "--provider".to_string(),
+                                record.provider.clone(),
+                            ]),
+                            env: None,
+                            always_load: None,
+                        },
+                    );
+                }
+            }
+        }
+        if servers.is_empty() {
+            None
+        } else {
+            Some(servers)
+        }
+    }
+
     fn session_config_for(&self, record: &AgentRecord) -> AgentSessionConfig {
         let cfg = record.config.clone().unwrap_or_default();
+        let mcp_servers = self.session_mcp_servers(record, &cfg);
         AgentSessionConfig {
             provider: record.provider.clone(),
             cwd: record.cwd.clone(),
@@ -463,7 +563,7 @@ impl AgentsCore {
             thinking_option_id: cfg.thinking_option_id,
             title: record.title.clone(),
             provider_options: cfg.feature_values,
-            mcp_servers: None,
+            mcp_servers,
             internal: record.internal,
             parent_agent_id: record.parent_agent_id().map(str::to_string),
             workspace_id: record.workspace_id.clone(),

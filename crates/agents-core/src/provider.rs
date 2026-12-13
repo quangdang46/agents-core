@@ -106,6 +106,131 @@ pub enum McpServerConfig {
     },
 }
 
+/// ACP `mcpServers` array shape: stdio servers as
+/// `{name, command, args, env:[{name,value}]}`, http/sse as
+/// `{name, type, url, headers:[{name,value}]}`.
+pub fn mcp_servers_acp(servers: &HashMap<String, McpServerConfig>) -> Value {
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        match &servers[name] {
+            McpServerConfig::Stdio {
+                command, args, env, ..
+            } => {
+                let env_list: Vec<Value> = env
+                    .as_ref()
+                    .map(|env| {
+                        let mut pairs: Vec<(&String, &String)> = env.iter().collect();
+                        pairs.sort();
+                        pairs
+                            .into_iter()
+                            .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(serde_json::json!({
+                    "name": name,
+                    "command": command,
+                    "args": args.clone().unwrap_or_default(),
+                    "env": env_list,
+                }));
+            }
+            McpServerConfig::Http { url, headers, .. } => {
+                out.push(serde_json::json!({
+                    "name": name, "type": "http", "url": url,
+                    "headers": header_list(headers),
+                }));
+            }
+            McpServerConfig::Sse { url, headers, .. } => {
+                out.push(serde_json::json!({
+                    "name": name, "type": "sse", "url": url,
+                    "headers": header_list(headers),
+                }));
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn header_list(headers: &Option<HashMap<String, String>>) -> Vec<Value> {
+    headers
+        .as_ref()
+        .map(|headers| {
+            let mut pairs: Vec<(&String, &String)> = headers.iter().collect();
+            pairs.sort();
+            pairs
+                .into_iter()
+                .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Codex thread/start `config.mcp_servers` map (stdio only;
+/// http servers use `url`).
+pub fn mcp_servers_codex_config(servers: &HashMap<String, McpServerConfig>) -> Value {
+    let mut map = serde_json::Map::new();
+    for (name, server) in servers {
+        let value = match server {
+            McpServerConfig::Stdio {
+                command, args, env, ..
+            } => {
+                let mut v = serde_json::json!({
+                    "command": command,
+                    "args": args.clone().unwrap_or_default(),
+                });
+                if let Some(env) = env {
+                    v["env"] = serde_json::json!(env);
+                }
+                v
+            }
+            McpServerConfig::Http { url, .. } | McpServerConfig::Sse { url, .. } => {
+                serde_json::json!({ "url": url })
+            }
+        };
+        map.insert(name.clone(), value);
+    }
+    Value::Object(map)
+}
+
+/// Claude `--mcp-config` JSON: `{"mcpServers": {...}}`.
+pub fn mcp_servers_claude_json(servers: &HashMap<String, McpServerConfig>) -> String {
+    let mut map = serde_json::Map::new();
+    for (name, server) in servers {
+        let value = match server {
+            McpServerConfig::Stdio {
+                command, args, env, ..
+            } => {
+                let mut v = serde_json::json!({
+                    "command": command,
+                    "args": args.clone().unwrap_or_default(),
+                });
+                if let Some(env) = env {
+                    v["env"] = serde_json::json!(env);
+                }
+                v
+            }
+            McpServerConfig::Http { url, headers, .. } => {
+                let mut v = serde_json::json!({ "type": "http", "url": url });
+                if let Some(headers) = headers {
+                    v["headers"] = serde_json::json!(headers);
+                }
+                v
+            }
+            McpServerConfig::Sse { url, headers, .. } => {
+                let mut v = serde_json::json!({ "type": "sse", "url": url });
+                if let Some(headers) = headers {
+                    v["headers"] = serde_json::json!(headers);
+                }
+                v
+            }
+        };
+        map.insert(name.clone(), value);
+    }
+    serde_json::json!({ "mcpServers": Value::Object(map) }).to_string()
+}
+
 /// Configuration for creating an agent session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -485,6 +610,27 @@ pub trait AgentClient: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_server_shapes_per_provider() {
+        let servers = HashMap::from([(
+            "paseo".to_string(),
+            McpServerConfig::Stdio {
+                command: "/bin/agents-mcp".into(),
+                args: Some(vec!["--home".into(), "/h".into()]),
+                env: None,
+                always_load: None,
+            },
+        )]);
+        let acp = mcp_servers_acp(&servers);
+        assert_eq!(acp[0]["name"], "paseo");
+        assert_eq!(acp[0]["command"], "/bin/agents-mcp");
+        assert_eq!(acp[0]["args"][1], "/h");
+        let codex = mcp_servers_codex_config(&servers);
+        assert_eq!(codex["paseo"]["command"], "/bin/agents-mcp");
+        let claude: Value = serde_json::from_str(&mcp_servers_claude_json(&servers)).unwrap();
+        assert_eq!(claude["mcpServers"]["paseo"]["args"][0], "--home");
+    }
 
     #[test]
     fn stream_event_json_shape() {
