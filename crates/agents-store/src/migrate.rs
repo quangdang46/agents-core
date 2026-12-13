@@ -22,6 +22,8 @@ use crate::error::StoreError;
 use crate::timeline::TimelineStore as _;
 use crate::{SqliteStore, TimelineSeed};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 /// What one JSONL file's migration did.
@@ -97,15 +99,20 @@ pub fn jsonl_item_to_kernel_row(item: &Value) -> Option<Value> {
 /// same `seq` winning, rows sorted by ascending `seq`. Returns the rows
 /// plus the number of non-blank lines read (before same-`seq` folding).
 pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
-    let text = std::fs::read_to_string(path)?;
+    // Stream line by line with a seq index: timelines are legitimately
+    // large, so neither whole-file RAM nor O(n^2) same-seq scans.
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::new(file);
     let mut by_seq: Vec<(i64, usize, Value)> = Vec::new();
+    let mut index_by_seq: HashMap<i64, usize> = HashMap::new();
     let mut lines_read = 0;
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         lines_read += 1;
-        let item: Value = serde_json::from_str(line).map_err(|e| {
+        let item: Value = serde_json::from_str(&line).map_err(|e| {
             StoreError::Message(format!(
                 "invalid JSON on line {} of {}: {e}",
                 index + 1,
@@ -114,15 +121,18 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
         })?;
         let Some(row) = jsonl_item_to_kernel_row(&item) else {
             return Err(StoreError::Message(format!(
-                "line {} of {} has no integer seq: {line}",
+                "line {} of {} has no integer seq",
                 index + 1,
                 path.display()
             )));
         };
         let seq = row.get("seq").and_then(Value::as_i64).unwrap_or(0);
-        match by_seq.iter().position(|(s, _, _)| *s == seq) {
-            Some(pos) => by_seq[pos] = (seq, index, row),
-            None => by_seq.push((seq, index, row)),
+        match index_by_seq.get(&seq) {
+            Some(&pos) => by_seq[pos] = (seq, index, row),
+            None => {
+                index_by_seq.insert(seq, by_seq.len());
+                by_seq.push((seq, index, row));
+            }
         }
     }
     by_seq.sort_by_key(|(seq, _, _)| *seq);
@@ -146,7 +156,12 @@ pub fn migrate_jsonl_file(
         .filter_map(|r| r.get("seq").and_then(Value::as_i64))
         .max()
         .unwrap_or(0);
-    let next_seq = max_seq + 1;
+    let next_seq = max_seq.checked_add(1).ok_or_else(|| {
+        StoreError::Message(format!(
+            "timeline seq {max_seq} in {} has no successor",
+            path.display()
+        ))
+    })?;
     store.create_timeline(
         agent_id,
         TimelineSeed {
