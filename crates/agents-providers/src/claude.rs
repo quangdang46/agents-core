@@ -933,6 +933,32 @@ pub struct ClaudeSession {
     task_state: Mutex<ClaudeTaskState>,
 }
 
+/// Build the Claude child command. Inherited daemon/operator
+/// secrets are stripped from the command itself: `launch_env`
+/// only filters the map it returns, and keys absent from that map
+/// would otherwise still be inherited from the parent process.
+/// Explicitly configured env entries are applied after the strip,
+/// so they still win.
+fn spawn_command(
+    binary: &std::path::Path,
+    argv: &[String],
+    cwd: &str,
+    env: &HashMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(argv)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::process::strip_child_secret_env(&mut cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    crate::process::configure_provider_child(&mut cmd);
+    cmd
+}
+
 impl ClaudeSession {
     async fn ensure_process(&self) -> Result<()> {
         if self.stdin.lock().await.is_some() && !self.respawn_needed.load(Ordering::SeqCst) {
@@ -954,17 +980,7 @@ impl ClaudeSession {
         }
         let env = crate::process::launch_env(&self.env);
         let mut child = crate::process::spawn_retrying_etxtbsy(|| {
-            let mut cmd = Command::new(&self.binary);
-            cmd.args(&argv)
-                .current_dir(&self.cwd)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            for (k, v) in &env {
-                cmd.env(k, v);
-            }
-            crate::process::configure_provider_child(&mut cmd);
-            cmd
+            spawn_command(&self.binary, &argv, &self.cwd, &env)
         })
         .await
         .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
@@ -1634,5 +1650,34 @@ done
         assert!(logged.contains("--input-format stream-json"), "{logged}");
         assert!(logged.contains("--resume sess-7"), "{logged}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_command_strips_inherited_secrets_but_explicit_env_wins() {
+        let sh = crate::process::find_binary("sh").expect("sh on PATH");
+        std::env::set_var("PASEO_PASSWORD", "inherited-secret");
+        std::env::set_var("GH_TOKEN", "inherited-secret");
+        let script = "echo \"paseo=${PASEO_PASSWORD:-absent} gh=${GH_TOKEN:-absent}\"";
+        let argv = vec!["-c".to_string(), script.to_string()];
+        let inherited = spawn_command(&sh, &argv, "/tmp", &HashMap::new())
+            .output()
+            .await;
+        // launch_env keeps an explicitly configured entry; the
+        // command-level strip must not remove it again.
+        let explicit_env =
+            crate::process::launch_env(&[("GH_TOKEN".to_string(), "explicit".to_string())].into());
+        let explicit = spawn_command(&sh, &argv, "/tmp", &explicit_env)
+            .output()
+            .await;
+        std::env::remove_var("PASEO_PASSWORD");
+        std::env::remove_var("GH_TOKEN");
+        assert_eq!(
+            String::from_utf8_lossy(&inherited.unwrap().stdout).trim(),
+            "paseo=absent gh=absent"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&explicit.unwrap().stdout).trim(),
+            "paseo=absent gh=explicit"
+        );
     }
 }

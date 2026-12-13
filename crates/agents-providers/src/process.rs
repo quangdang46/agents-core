@@ -106,10 +106,7 @@ pub fn drain_child_stderr(child: &mut tokio::process::Child) -> tokio::task::Joi
                     Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                         tail.push_str(&line);
                         tail.push('\n');
-                        if tail.len() > 4096 {
-                            let cut = tail.len() - 4096;
-                            tail.drain(..cut);
-                        }
+                        trim_stderr_tail(&mut tail);
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {}
                     _ => break,
@@ -118,6 +115,21 @@ pub fn drain_child_stderr(child: &mut tokio::process::Child) -> tokio::task::Joi
         }
         tail.trim().to_string()
     })
+}
+
+/// Keep only the last ~4 KiB of stderr. The cut must land on a
+/// char boundary: draining at a raw byte offset inside a
+/// multi-byte character panics, which silently dropped the whole
+/// tail (the drain task died and callers saw no stderr at all).
+fn trim_stderr_tail(tail: &mut String) {
+    const MAX_TAIL_BYTES: usize = 4096;
+    if tail.len() > MAX_TAIL_BYTES {
+        let mut cut = tail.len() - MAX_TAIL_BYTES;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
 }
 
 /// Strip inherited secret keys from a provider child command.
@@ -144,10 +156,13 @@ pub async fn run_one_shot(
         let mut cmd = Command::new(binary);
         cmd.args(args)
             .current_dir(cwd)
-            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Strip inherited daemon/operator secrets first; an
+        // explicitly configured env entry still wins.
+        strip_child_secret_env(&mut cmd);
+        cmd.envs(env);
         configure_provider_child(&mut cmd);
         cmd
     })
@@ -447,5 +462,84 @@ mod tests {
         assert!(result.is_err());
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "grandchild survived group kill");
+    }
+
+    #[tokio::test]
+    async fn one_shot_strips_inherited_secrets_but_explicit_env_wins() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        // Inherited daemon/operator secrets must not reach the
+        // child; an explicitly configured entry still wins.
+        std::env::set_var("PASEO_PASSWORD", "inherited-secret");
+        std::env::set_var("GH_TOKEN", "inherited-secret");
+        let script = "echo \"paseo=${PASEO_PASSWORD:-absent} gh=${GH_TOKEN:-absent}\"";
+        let mut inherited = Vec::new();
+        let inherited_result = run_one_shot(
+            &sh,
+            &["-c".to_string(), script.to_string()],
+            Path::new("/tmp"),
+            &HashMap::new(),
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            |line| inherited.push(line),
+        )
+        .await;
+        let explicit_env: HashMap<String, String> =
+            [("GH_TOKEN".to_string(), "explicit".to_string())].into();
+        let mut explicit = Vec::new();
+        let explicit_result = run_one_shot(
+            &sh,
+            &["-c".to_string(), script.to_string()],
+            Path::new("/tmp"),
+            &explicit_env,
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            |line| explicit.push(line),
+        )
+        .await;
+        std::env::remove_var("PASEO_PASSWORD");
+        std::env::remove_var("GH_TOKEN");
+        inherited_result.unwrap();
+        explicit_result.unwrap();
+        assert_eq!(inherited, vec!["paseo=absent gh=absent"]);
+        assert_eq!(explicit, vec!["paseo=absent gh=explicit"]);
+    }
+
+    #[test]
+    fn stderr_tail_trim_respects_char_boundaries() {
+        // 5000 two-byte chars: the raw 4096-byte cut lands inside
+        // a character and must advance to the next boundary
+        // instead of panicking in drain(..cut).
+        let mut tail = "\u{e9}".repeat(5000);
+        tail.push('\n');
+        trim_stderr_tail(&mut tail);
+        assert!(tail.len() <= 4096, "{}", tail.len());
+        assert!(tail.starts_with('\u{e9}'));
+        assert!(tail.ends_with('\n'));
+        let mut short = "abc".to_string();
+        trim_stderr_tail(&mut short);
+        assert_eq!(short, "abc");
+    }
+
+    #[tokio::test]
+    async fn one_shot_multibyte_stderr_tail_survives() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        // One long multi-byte stderr line, then fail: the tail
+        // must reach the error instead of dying in the drain task.
+        let err = run_one_shot(
+            &sh,
+            &[
+                "-c".to_string(),
+                "python3 -c 'import sys; sys.stderr.write(chr(233) * 5000 + chr(10))'; exit 3"
+                    .to_string(),
+            ],
+            Path::new("/tmp"),
+            &HashMap::new(),
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains('\u{e9}'), "{err}");
     }
 }
