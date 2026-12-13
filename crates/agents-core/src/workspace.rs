@@ -115,13 +115,24 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(project_id: String, cwd: String, kind: WorkspaceKind) -> Self {
+        Self::with_id(new_workspace_id(), project_id, cwd, kind)
+    }
+
+    /// Workspace with a caller-assigned id (idempotent creation
+    /// journals the assigned id before the record exists).
+    pub fn with_id(
+        workspace_id: String,
+        project_id: String,
+        cwd: String,
+        kind: WorkspaceKind,
+    ) -> Self {
         let now = Utc::now();
         let display_name = PathBuf::from(&cwd)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.clone());
         Workspace {
-            workspace_id: new_workspace_id(),
+            workspace_id,
             project_id,
             cwd,
             kind,
@@ -228,10 +239,31 @@ impl WorkspaceRegistry {
         worktree_root: Option<String>,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.create_workspace_detailed_with_id(
+            new_workspace_id(),
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+        )
+    }
+
+    /// Detailed creation with a caller-assigned workspace id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workspace_detailed_with_id(
+        &mut self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: HashMap<String, Value>,
+    ) -> Result<Workspace> {
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
-        let mut ws = Workspace::new(project_id.to_string(), cwd, kind);
+        let mut ws = Workspace::with_id(workspace_id, project_id.to_string(), cwd, kind);
         ws.worktree_root = worktree_root;
         ws.metadata = metadata;
         self.workspaces.push(ws.clone());

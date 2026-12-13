@@ -3034,11 +3034,9 @@ async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
     let (url, shutdown, serve, core) = start_daemon_in_home(&home).await;
     let mut client = Client::connect(&url).await;
     let info = hello_local(&mut client, &home).await;
-    // Creation keys are not covered, so the feature stays unadvertised.
-    assert!(
-        info["features"].get("agentRequestReceipts").is_none(),
-        "{info}"
-    );
+    // Prompt + creation receipts are covered and advertised.
+    assert_eq!(info["features"]["agentRequestReceipts"], true, "{info}");
+    assert_eq!(info["features"]["workspaceRequestReceipts"], true, "{info}");
     let agent_id = create_mock_agent(&mut client, &home).await;
 
     // Validation: oversized/empty/non-string messageId and an
@@ -3447,6 +3445,94 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     ids.sort_unstable();
     assert_eq!(ids, vec!["interrupt-1", "queue-1", "slow-1"], "{rows:?}");
 
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn creation_idempotency_keys_agent_and_workspace() {
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = home.path().to_string_lossy().to_string();
+    let (url, shutdown, serve, _core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    let _info = hello_local(&mut client, &home).await;
+
+    let create_agent = |request_id: &str, key: &str, title: &str| {
+        json!({
+            "type": "agent.create.request",
+            "requestId": request_id,
+            "provider": "mock",
+            "cwd": cwd,
+            "title": title,
+            "idempotencyKey": key,
+        })
+    };
+    client.send(create_agent("c1", "draft-1", "one")).await;
+    let first = client.next_of_type("agent.create.response").await;
+    let agent_id = first["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Retry: same key + same arguments returns the same agent.
+    client.send(create_agent("c2", "draft-1", "one")).await;
+    let retry = client.next_of_type("agent.create.response").await;
+    assert_eq!(retry["payload"]["agent"]["id"], agent_id, "{retry}");
+    // Same key, different arguments: conflict.
+    client.send(create_agent("c3", "draft-1", "two")).await;
+    let conflict = client.next_of_type("rpc_error").await;
+    assert_eq!(
+        conflict["error"]["code"], "message_id_conflict",
+        "{conflict}"
+    );
+    // Key + prompt is rejected by contract.
+    let mut with_prompt = create_agent("c4", "draft-2", "one");
+    with_prompt["prompt"] = json!("hi");
+    client.send(with_prompt).await;
+    let rejected = client.next_of_type("rpc_error").await;
+    assert_eq!(rejected["error"]["code"], "invalid_request", "{rejected}");
+
+    let create_ws = |request_id: &str, key: &str| {
+        json!({
+            "type": "workspace.create.request",
+            "requestId": request_id,
+            "cwd": cwd,
+            "idempotencyKey": key,
+        })
+    };
+    client.send(create_ws("w1", "draft-1")).await;
+    let ws_first = client.next_of_type("workspace.create.response").await;
+    let workspace_id = ws_first["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(create_ws("w2", "draft-1")).await;
+    let ws_retry = client.next_of_type("workspace.create.response").await;
+    assert_eq!(
+        ws_retry["payload"]["workspace"]["workspaceId"], workspace_id,
+        "{ws_retry}"
+    );
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+
+    // Restart: retries still return the durable records.
+    let (url, shutdown, serve, _core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    let _info = hello_local(&mut client, &home).await;
+    client.send(create_agent("c5", "draft-1", "one")).await;
+    let after_restart = client.next_of_type("agent.create.response").await;
+    assert_eq!(
+        after_restart["payload"]["agent"]["id"], agent_id,
+        "{after_restart}"
+    );
+    client.send(create_ws("w3", "draft-1")).await;
+    let ws_after = client.next_of_type("workspace.create.response").await;
+    assert_eq!(
+        ws_after["payload"]["workspace"]["workspaceId"], workspace_id,
+        "{ws_after}"
+    );
     client.close().await;
     let _ = shutdown.send(());
     serve.await.expect("serve task");
