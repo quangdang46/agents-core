@@ -159,9 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **782 passed / 0 failed / 2 ignored** expected
-  (777 loop 10 baseline + 5 loop 11 tests; full workspace
-  suite green loop 11 before clippy-only fixes). Kernel
+- Tests: **787 passed / 0 failed / 2 ignored** measured loop 12
+  (782 loop 11 expected + 5 loop 12 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -288,10 +287,23 @@ this file keeps only facts that are still load-bearing.
   emit provider-subagent events, never flatten or terminate
   the parent turn), both translated by the orchestrator to
   `agent.provider_subagent` / `agent.background_work` daemon
-  events. Fork-agent (native vs handoff-seed) and native
-  image attachments remain owner design decisions; OpenCode
-  child-session admission and Pi/OMP subagents need live
-  capture / an OMP adapter first.
+  events. Loop 12: attachment rejection honesty (non-empty
+  `images`/`attachments` refused `attachments_unsupported`
+  pre-receipt on daemon + MCP; storage remains owner design);
+  workspace archive undo lane (arrival-order serialize, undo
+  aborts archive at checkpoints with rollback, `canceled`
+  wire code, `features.workspaceArchiveLane`); plugin
+  logs/restart/tunnel CLI against the running daemon
+  (loopback-only local-credential client, `--daemon-url`);
+  native current-context fork (`agent.fork` RPC/CLI/MCP,
+  `features.agentFork`; Codex `thread/fork` history-verified,
+  ACP `session/fork` when advertised, mock; others refuse
+  `fork_unsupported` — handoff-seed and fork-at-checkpoint
+  remain owner design); OpenCode child-session admission
+  (schema captured from serve `/doc`: `session.created`
+  `info.parentID` linkage only, descriptor/timeline/
+  permission surfacing, foreign sessions dropped). Pi/OMP
+  subagents need an OMP adapter first.
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
