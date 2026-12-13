@@ -899,6 +899,7 @@ impl OpenCodeClient {
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -1003,6 +1004,11 @@ pub struct OpenCodeSession {
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     assistant_messages: Mutex<std::collections::HashSet<String>>,
     part_seen: Mutex<HashMap<String, usize>>,
+    /// Admitted child sessions: child id -> (parent subagent id,
+    /// title). Admission requires `session.created` linkage
+    /// (`info.parentID` is this session or an admitted child);
+    /// foreign sessions on the shared server are never admitted.
+    children: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
 }
 
 impl OpenCodeSession {
@@ -1013,6 +1019,113 @@ impl OpenCodeSession {
     /// Map one bus event to core events, accumulating assistant text.
     /// Returns true when the turn is over (`session.idle` for this
     /// session).
+
+    fn map_child_event(
+        &self,
+        event: &OpenCodeEvent,
+        child_id: &str,
+        turn_id: &str,
+        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> bool {
+        let (parent_subagent, title) = self
+            .children
+            .lock()
+            .unwrap()
+            .get(child_id)
+            .cloned()
+            .unwrap_or((None, None));
+        let descriptor = |status: &str| AgentStreamEvent::ProviderSubagent {
+            provider: self.provider_id.clone(),
+            event: serde_json::json!({
+                "kind": "descriptor",
+                "descriptor": {
+                    "id": child_id,
+                    "parentSubagentId": parent_subagent,
+                    "provider": self.provider_id,
+                    "title": title,
+                    "status": status,
+                },
+            }),
+        };
+        match event.event_type.as_str() {
+            "session.idle" => {
+                let _ = events.send(descriptor("completed"));
+            }
+            "session.error" => {
+                let _ = events.send(descriptor("failed"));
+            }
+            "permission.asked" => {
+                // Surface instead of dropping: a child permission
+                // nobody sees would hang the parent turn.
+                let request_id = event
+                    .properties
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !request_id.is_empty() {
+                    let request = AgentPermissionRequest {
+                        id: request_id,
+                        provider: self.provider_id.clone(),
+                        name: event
+                            .properties
+                            .get("permission")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_string(),
+                        kind: "tool".into(),
+                        title: None,
+                        description: None,
+                        input: None,
+                        detail: None,
+                    };
+                    self.pending_permissions
+                        .lock()
+                        .unwrap()
+                        .push(request.clone());
+                    let _ = events.send(AgentStreamEvent::PermissionRequested {
+                        provider: self.provider_id.clone(),
+                        request,
+                        turn_id: Some(turn_id.to_string()),
+                    });
+                }
+            }
+            "message.part.updated" | "message.part.delta" => {
+                let part = event.properties.get("part");
+                if part.and_then(|p| p.get("type")).and_then(|v| v.as_str()) == Some("text") {
+                    if let Some(text) = part.and_then(|p| p.get("text")).and_then(|v| v.as_str()) {
+                        let part_id = part
+                            .and_then(|p| p.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut seen = self.part_seen.lock().unwrap();
+                        let already = seen.get(&part_id).copied().unwrap_or(0);
+                        if text.len() > already {
+                            let suffix = text[already..].to_string();
+                            seen.insert(part_id.clone(), text.len());
+                            drop(seen);
+                            let _ = events.send(AgentStreamEvent::ProviderSubagent {
+                                provider: self.provider_id.clone(),
+                                event: serde_json::json!({
+                                    "kind": "timeline",
+                                    "subagentId": child_id,
+                                    "item": {
+                                        "kind": "assistant_message",
+                                        "messageId": part_id,
+                                        "text": suffix,
+                                    },
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn map_event(
         &self,
         event: &OpenCodeEvent,
@@ -1020,13 +1133,64 @@ impl OpenCodeSession {
         events: &mpsc::UnboundedSender<AgentStreamEvent>,
         final_text: &mut String,
     ) -> bool {
-        if event.session_id.as_deref() != Some(self.session_id.as_str())
-            && !matches!(
+        // Child-session admission (schema captured from serve
+        // 1.19.6 `/doc`: `session.created` properties
+        // `{sessionID, info: Session}` with `info.parentID`).
+        if event.event_type == "session.created" {
+            if let Some(info) = event.properties.get("info") {
+                let child_id = info.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let parent_id = info.get("parentID").and_then(|v| v.as_str());
+                let parent_subagent = match parent_id {
+                    Some(p) if p == self.session_id => Some(None),
+                    Some(p) if self.children.lock().unwrap().contains_key(p) => {
+                        Some(Some(p.to_string()))
+                    }
+                    _ => None,
+                };
+                if let (Some(parent_subagent), false) = (parent_subagent, child_id.is_empty()) {
+                    let title = info
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    self.children.lock().unwrap().insert(
+                        child_id.to_string(),
+                        (parent_subagent.clone(), title.clone()),
+                    );
+                    let _ = events.send(AgentStreamEvent::ProviderSubagent {
+                        provider: self.provider_id.clone(),
+                        event: serde_json::json!({
+                            "kind": "descriptor",
+                            "descriptor": {
+                                "id": child_id,
+                                "parentSubagentId": parent_subagent,
+                                "provider": self.provider_id,
+                                "title": title,
+                                "status": "running",
+                            },
+                        }),
+                    });
+                }
+            }
+            return false;
+        }
+        let is_own = event.session_id.as_deref() == Some(self.session_id.as_str());
+        let child_id = event
+            .session_id
+            .as_deref()
+            .filter(|id| self.children.lock().unwrap().contains_key(*id))
+            .map(str::to_string);
+        if !is_own && child_id.is_none() {
+            if matches!(
                 event.event_type.as_str(),
                 "server.connected" | "server.heartbeat"
-            )
-        {
-            return false;
+            ) {
+                // fall through
+            } else {
+                return false;
+            }
+        }
+        if let Some(child_id) = child_id {
+            return self.map_child_event(event, &child_id, turn_id, events);
         }
         match event.event_type.as_str() {
             "message.part.delta" | "message.part.updated" => {
@@ -1731,6 +1895,12 @@ mod tests {
                         let _ = stream
                             .write_all(b"data: {\"type\":\"message.part.delta\",\"properties\":{\"sessionID\":\"ses_1\",\"part\":{\"type\":\"text\",\"text\":\"Hello \"}}}\n\n")
                             .await;
+                        // Child session admitted via parentID linkage;
+                        // a foreign session is never admitted.
+                        let _ = stream.write_all(b"data: {\"type\":\"session.created\",\"properties\":{\"sessionID\":\"ses_child\",\"info\":{\"id\":\"ses_child\",\"parentID\":\"ses_1\",\"title\":\"kid\"}}}\n\n").await;
+                        let _ = stream.write_all(b"data: {\"type\":\"session.created\",\"properties\":{\"sessionID\":\"ses_foreign\",\"info\":{\"id\":\"ses_foreign\",\"parentID\":\"ses_other\"}}}\n\n").await;
+                        let _ = stream.write_all(b"data: {\"type\":\"message.part.updated\",\"properties\":{\"sessionID\":\"ses_child\",\"part\":{\"id\":\"prt_c\",\"type\":\"text\",\"text\":\"child hi\"}}}\n\n").await;
+                        let _ = stream.write_all(b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_child\"}}\n\n").await;
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let _ = stream
                             .write_all(b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_1\"}}\n\n")
@@ -1804,6 +1974,7 @@ mod tests {
         drop(tx);
         let mut saw_text = false;
         let mut saw_completed = false;
+        let mut child_events: Vec<serde_json::Value> = Vec::new();
         while let Some(event) = rx.recv().await {
             match event {
                 AgentStreamEvent::Timeline { item, .. } => {
@@ -1813,9 +1984,16 @@ mod tests {
                     }
                 }
                 AgentStreamEvent::TurnCompleted { .. } => saw_completed = true,
+                AgentStreamEvent::ProviderSubagent { event, .. } => child_events.push(event),
                 _ => {}
             }
         }
         assert!(saw_text && saw_completed);
+        // Child descriptor running -> timeline -> completed; the
+        // foreign session produced nothing.
+        assert_eq!(child_events.len(), 3, "{child_events:?}");
+        assert_eq!(child_events[0]["descriptor"]["status"], "running");
+        assert_eq!(child_events[1]["item"]["text"], "child hi");
+        assert_eq!(child_events[2]["descriptor"]["status"], "completed");
     }
 }
