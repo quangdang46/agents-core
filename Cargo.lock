@@ -40,10 +40,12 @@ dependencies = [
  "agents-plugins",
  "agents-providers",
  "clap",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
