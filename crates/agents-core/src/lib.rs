@@ -85,6 +85,7 @@ pub use provider::{
 };
 pub use schedule::{
     Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
+    ScheduleUpdate,
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};

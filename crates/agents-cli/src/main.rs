@@ -236,6 +236,12 @@ enum WorkspaceCommands {
 enum ScheduleCommands {
     /// List schedules.
     Ls,
+    /// Pause a schedule.
+    Pause { id: String },
+    /// Resume a paused schedule.
+    Resume { id: String },
+    /// Delete a schedule.
+    Delete { id: String },
 }
 
 async fn build_core(home: PathBuf) -> Result<AgentsCore, agents_core::AgentsError> {
@@ -1066,6 +1072,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             } else {
                 println!("{}  {}", ws.workspace_id, ws.cwd);
             }
+            Ok(())
+        }
+        Commands::Schedule(ScheduleCommands::Pause { id }) => {
+            let core = build_core(home).await?;
+            let s = core.pause_schedule(&id).await?;
+            println!("{}  paused", s.id);
+            Ok(())
+        }
+        Commands::Schedule(ScheduleCommands::Resume { id }) => {
+            let core = build_core(home).await?;
+            let s = core.resume_schedule(&id).await?;
+            println!("{}  active", s.id);
+            Ok(())
+        }
+        Commands::Schedule(ScheduleCommands::Delete { id }) => {
+            let core = build_core(home).await?;
+            core.delete_schedule(&id).await?;
+            println!("{id}  deleted");
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Ls) => {
