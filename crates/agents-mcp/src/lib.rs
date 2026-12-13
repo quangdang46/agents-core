@@ -182,109 +182,7 @@ impl CoreToolExecutor {
             Ok(_) => {}
             Err(e) => return Some(Err(e)),
         }
-        // Tool -> (forwarded RPC, params). Only tools whose semantics
-        // fit one request/response round-trip route today.
-        let mapped: Result<(&str, Value), ToolCallError> = (|| {
-            Ok(match name {
-                "list_agents" => ("agent.list", json!({})),
-                "create_agent" => {
-                    let mut params = json!({
-                        "provider": required_arg(args, "provider")?,
-                        "cwd": required_arg(args, "cwd")?,
-                    });
-                    for field in ["title", "modeId", "model", "prompt", "idempotencyKey"] {
-                        if let Some(value) = arg(args, field) {
-                            params[field] = json!(value);
-                        }
-                    }
-                    ("agent.create", params)
-                }
-                "cancel_agent" => (
-                    "agent.stop",
-                    json!({ "agentId": required_arg(args, "agentId")? }),
-                ),
-                "archive_agent" => (
-                    "agent.archive",
-                    json!({ "agentId": required_arg(args, "agentId")? }),
-                ),
-                // Remote prompt forwards agent.prompt, which
-                // acknowledges acceptance at once instead of blocking
-                // on agent.run until the turn settles (link timeout,
-                // unknown outcome). With `notifyAgentId`, durable
-                // finish-notification intent is registered before
-                // the prompt and observed on this daemon.
-                "send_agent_message" => (
-                    "agent.prompt",
-                    json!({
-                        "agentId": required_arg(args, "agentId")?,
-                        "prompt": required_arg(args, "message")?,
-                    }),
-                ),
-                // Remote switch forwards agent.provider.switch; the
-                // destination answers with the admission receipt.
-                "switch_provider" => {
-                    // Validate behavior/prompt locally so a steer or
-                    // empty prompt fails before any frame is sent.
-                    switch_behavior(args)?;
-                    let prompt = arg(args, "prompt")
-                        .filter(|v| !v.trim().is_empty())
-                        .or_else(|| arg(args, "message").filter(|v| !v.trim().is_empty()))
-                        .ok_or_else(|| {
-                            ToolCallError("'prompt' is required and must be non-empty".to_string())
-                        })?;
-                    let mut params = json!({
-                        "agentId": required_arg(args, "agentId")?,
-                        "provider": required_arg(args, "provider")?,
-                        "prompt": prompt,
-                    });
-                    for field in ["model", "modeId", "thinkingOptionId", "activeTurnBehavior"] {
-                        if let Some(value) = arg(args, field) {
-                            params[field] = json!(value);
-                        }
-                    }
-                    ("agent.provider.switch", params)
-                }
-                // Remote rewind forwards agent.timeline.rewind;
-                // the destination answers {agentId, retired}.
-                "rewind_agent" => (
-                    "agent.timeline.rewind",
-                    json!({
-                        "agentId": required_arg(args, "agentId")?,
-                        "messageId": required_arg(args, "messageId")?,
-                    }),
-                ),
-                "fork_agent" => {
-                    let mut params = json!({
-                        "agentId": required_arg(args, "agentId")?,
-                    });
-                    if let Some(title) = arg(args, "title") {
-                        params["title"] = json!(title);
-                    }
-                    ("agent.fork", params)
-                }
-                "list_workspaces" => ("workspace.list", json!({})),
-                "workspace_status" => (
-                    "workspace.git.status",
-                    json!({ "cwd": required_arg(args, "cwd")? }),
-                ),
-                "create_workspace" => {
-                    // projectId is destination-local; omission lets the
-                    // destination open the project rooted at cwd.
-                    let mut params = json!({ "cwd": required_arg(args, "cwd")? });
-                    for field in ["projectId", "kind", "idempotencyKey"] {
-                        if let Some(value) = arg(args, field) {
-                            params[field] = json!(value);
-                        }
-                    }
-                    ("workspace.create", params)
-                }
-                _ => {
-                    return Err(ToolCallError(format!(
-                        "tool '{name}' does not accept serverId routing"
-                    )))
-                }
-            })
-        })();
+        let mapped = routed_params(name, args);
         Some(
             async {
                 let (rpc, params) = mapped?;
@@ -447,6 +345,132 @@ impl CoreToolExecutor {
     }
 }
 
+/// Tool -> (forwarded RPC, params) for `serverId` routing.
+/// Only tools whose semantics fit one request/response
+/// round-trip route today; anything else is an explicit error.
+fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), ToolCallError> {
+    Ok(match name {
+        "list_agents" => ("agent.list", json!({})),
+        "create_agent" => {
+            let mut params = json!({
+                "provider": required_arg(args, "provider")?,
+                "cwd": required_arg(args, "cwd")?,
+            });
+            for field in [
+                "title",
+                "modeId",
+                "model",
+                "prompt",
+                "idempotencyKey",
+                "workspaceId",
+            ] {
+                if let Some(value) = arg(args, field) {
+                    params[field] = json!(value);
+                }
+            }
+            if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
+                params["background"] = json!(background);
+            }
+            ("agent.create", params)
+        }
+        "cancel_agent" => (
+            "agent.stop",
+            json!({ "agentId": required_arg(args, "agentId")? }),
+        ),
+        "archive_agent" => (
+            "agent.archive",
+            json!({ "agentId": required_arg(args, "agentId")? }),
+        ),
+        // Remote prompt forwards agent.prompt, which
+        // acknowledges acceptance at once instead of blocking
+        // on agent.run until the turn settles (link timeout,
+        // unknown outcome). With `notifyAgentId`, durable
+        // finish-notification intent is registered before
+        // the prompt and observed on this daemon.
+        "send_agent_message" => (
+            "agent.prompt",
+            json!({
+                "agentId": required_arg(args, "agentId")?,
+                "prompt": required_arg(args, "message")?,
+            }),
+        ),
+        // Remote switch forwards agent.provider.switch; the
+        // destination answers with the admission receipt.
+        "switch_provider" => {
+            // Validate behavior/prompt locally so a steer or
+            // empty prompt fails before any frame is sent.
+            switch_behavior(args)?;
+            let prompt = arg(args, "prompt")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| arg(args, "message").filter(|v| !v.trim().is_empty()))
+                .ok_or_else(|| {
+                    ToolCallError("'prompt' is required and must be non-empty".to_string())
+                })?;
+            let mut params = json!({
+                "agentId": required_arg(args, "agentId")?,
+                "provider": required_arg(args, "provider")?,
+                "prompt": prompt,
+            });
+            for field in ["model", "modeId", "thinkingOptionId", "activeTurnBehavior"] {
+                if let Some(value) = arg(args, field) {
+                    params[field] = json!(value);
+                }
+            }
+            ("agent.provider.switch", params)
+        }
+        // Remote rewind forwards agent.timeline.rewind;
+        // the destination answers {agentId, retired}.
+        "rewind_agent" => (
+            "agent.timeline.rewind",
+            json!({
+                "agentId": required_arg(args, "agentId")?,
+                "messageId": required_arg(args, "messageId")?,
+            }),
+        ),
+        "fork_agent" => {
+            let mut params = json!({
+                "agentId": required_arg(args, "agentId")?,
+            });
+            if let Some(title) = arg(args, "title") {
+                params["title"] = json!(title);
+            }
+            ("agent.fork", params)
+        }
+        "list_workspaces" => (
+            "workspace.list",
+            json!({
+                "includeBackground": args
+                    .get("includeBackground")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            }),
+        ),
+        "workspace_status" => (
+            "workspace.git.status",
+            json!({ "cwd": required_arg(args, "cwd")? }),
+        ),
+        "create_workspace" => {
+            // projectId is destination-local; omission lets the
+            // destination open the project rooted at cwd.
+            let mut params = json!({ "cwd": required_arg(args, "cwd")? });
+            for field in ["projectId", "kind", "idempotencyKey"] {
+                if let Some(value) = arg(args, field) {
+                    params[field] = json!(value);
+                }
+            }
+            if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
+                params["background"] = json!(background);
+            }
+            ("workspace.create", params)
+        }
+        _ => {
+            return Err(ToolCallError(format!(
+                "tool '{name}' does not accept serverId routing"
+            )))
+        }
+    })
+}
+
 /// Map the wire `activeTurnBehavior` for a provider switch, shared
 /// by the local executor and `serverId` routing so both reject the
 /// same values: absent/`direct` inserts behind current-provider
@@ -481,9 +505,136 @@ fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallErr
     arg(args, field).ok_or_else(|| ToolCallError(format!("'{field}' is required")))
 }
 
+/// Tools whose argument surface this adapter owns (the schema
+/// table below). Unknown keys and wrong-typed values are
+/// rejected instead of silently dropped: a caller who typo'd
+/// `backgroud` or sent `background: "yes"` must learn the call
+/// did not do what they asked. Custom-catalog tools (no schema
+/// here) pass through unvalidated.
+const KNOWN_TOOLS: &[&str] = &[
+    "create_agent",
+    "list_agents",
+    "send_agent_message",
+    "cancel_agent",
+    "archive_agent",
+    "switch_provider",
+    "rewind_agent",
+    "fork_agent",
+    "create_workspace",
+    "list_workspaces",
+    "workspace_status",
+    "run_script",
+    "schedule_create",
+    "schedule_list",
+    "schedule_pause",
+    "schedule_resume",
+    "schedule_delete",
+    "schedule_update",
+    "list_hosts",
+    "respond_to_permission",
+];
+
+pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError> {
+    if !KNOWN_TOOLS.contains(&name) {
+        return Ok(());
+    }
+    let Some(obj) = args.as_object() else {
+        return Err(ToolCallError(format!(
+            "tool '{name}' arguments must be an object"
+        )));
+    };
+    let schema = tool_input_schema(name);
+    let properties = schema["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !properties.contains_key(*key))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ToolCallError(format!(
+            "tool '{name}' does not accept argument(s): {}",
+            unknown.join(", ")
+        )));
+    }
+    for (key, value) in obj {
+        let Some(spec) = properties.get(key) else {
+            continue;
+        };
+        let types: Vec<&str> = match &spec["type"] {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(items) => items.iter().filter_map(|t| t.as_str()).collect(),
+            _ => continue,
+        };
+        let ok = types.iter().any(|t| match *t {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            "null" => value.is_null(),
+            _ => true,
+        });
+        if !ok {
+            return Err(ToolCallError(format!(
+                "tool '{name}' argument '{key}' must be {}",
+                types.join(" or ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn opt_u64_arg(args: &Value, field: &str) -> Result<Option<u64>, ToolCallError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| ToolCallError(format!("'{field}' must be a non-negative integer"))),
+    }
+}
+
+fn opt_u32_arg(args: &Value, field: &str) -> Result<Option<u32>, ToolCallError> {
+    match opt_u64_arg(args, field)? {
+        None => Ok(None),
+        Some(v) => u32::try_from(v)
+            .map(Some)
+            .map_err(|_| ToolCallError(format!("'{field}' is too large"))),
+    }
+}
+
+/// Cadence from `cron`/`timezone` xor `everyMs` (schedule tools).
+fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCallError> {
+    let cron = arg(args, "cron");
+    let every_ms = opt_u64_arg(args, "everyMs")?;
+    match (cron, every_ms) {
+        (Some(_), Some(_)) => Err(ToolCallError(
+            "'cron' and 'everyMs' are mutually exclusive".to_string(),
+        )),
+        (Some(expression), None) => Ok(Some(ScheduleCadence::Cron {
+            expression: expression.to_string(),
+            timezone: arg(args, "timezone").map(str::to_string),
+        })),
+        (None, Some(every_ms)) => {
+            if arg(args, "timezone").is_some() {
+                return Err(ToolCallError(
+                    "'timezone' only applies with 'cron'".to_string(),
+                ));
+            }
+            Ok(Some(ScheduleCadence::Every { every_ms }))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 #[async_trait]
 impl ToolExecutor for CoreToolExecutor {
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        validate_tool_args(name, &args)?;
         // Attachment honesty, before routing rebuilds params from
         // a whitelist and would drop the field silently.
         if matches!(
@@ -708,21 +859,34 @@ impl ToolExecutor for CoreToolExecutor {
                     }
                 }
                 .map_err(|e| ToolCallError(e.to_string()))?;
-                Ok(json!({ "workspaceId": ws.workspace_id }))
+                let ws = match args.get("background").and_then(|v| v.as_bool()) {
+                    Some(background) => self
+                        .core
+                        .set_workspace_background(&ws.workspace_id, background)
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?,
+                    None => ws,
+                };
+                Ok(json!({ "workspaceId": ws.workspace_id, "background": ws.background }))
             }
             "list_workspaces" => {
+                let include_background = args
+                    .get("includeBackground")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let workspaces: Vec<Value> = self
                     .core
-                    .list_workspaces(false)
+                    .list_workspaces_filtered(false, include_background)
                     .await
                     .iter()
-                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd }))
+                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd, "background": w.background }))
                     .collect();
                 Ok(json!({ "workspaces": workspaces }))
             }
             "schedule_create" => {
                 let prompt = required_arg(&args, "prompt")?.to_string();
-                let cron = required_arg(&args, "cron")?.to_string();
+                let cadence = schedule_cadence_arg(&args)?
+                    .ok_or_else(|| ToolCallError("'cron' or 'everyMs' is required".to_string()))?;
                 let target = match arg(&args, "agentId") {
                     Some(agent_id) => ScheduleTarget::Agent {
                         agent_id: agent_id.to_string(),
@@ -736,17 +900,16 @@ impl ToolExecutor for CoreToolExecutor {
                 };
                 let schedule = self
                     .core
-                    .create_schedule(
+                    .create_schedule_detailed(
                         prompt,
-                        ScheduleCadence::Cron {
-                            expression: cron,
-                            timezone: arg(&args, "timezone").map(str::to_string),
-                        },
+                        cadence,
                         target,
+                        arg(&args, "name").map(str::to_string),
+                        opt_u32_arg(&args, "maxRuns")?,
                     )
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
-                Ok(json!({ "scheduleId": schedule.id }))
+                Ok(json!({ "scheduleId": schedule.id, "schedule": schedule }))
             }
             "schedule_list" => {
                 let schedules: Vec<Value> = self
@@ -781,13 +944,44 @@ impl ToolExecutor for CoreToolExecutor {
             }
             "schedule_update" => {
                 let id = required_arg(&args, "scheduleId")?.to_string();
+                // timezone alone retimes an existing cron cadence.
+                let cadence = match schedule_cadence_arg(&args)? {
+                    Some(cadence) => Some(cadence),
+                    None if arg(&args, "timezone").is_some() => {
+                        let existing =
+                            self.core.get_schedule(&id).await.ok_or_else(|| {
+                                ToolCallError(format!("schedule '{id}' not found"))
+                            })?;
+                        match existing.cadence {
+                            ScheduleCadence::Cron { expression, .. } => {
+                                Some(ScheduleCadence::Cron {
+                                    expression,
+                                    timezone: arg(&args, "timezone").map(str::to_string),
+                                })
+                            }
+                            ScheduleCadence::Every { .. } => {
+                                return Err(ToolCallError(
+                                    "'timezone' only applies to a cron schedule".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 let update = agents_core::ScheduleUpdate {
+                    name: match args.get("name") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(Value::String(name)) => Some(Some(name.clone())),
+                        Some(_) => unreachable!("validated"),
+                    },
                     prompt: arg(&args, "prompt").map(str::to_string),
-                    cadence: arg(&args, "cron").map(|cron| ScheduleCadence::Cron {
-                        expression: cron.to_string(),
-                        timezone: arg(&args, "timezone").map(str::to_string),
-                    }),
-                    ..Default::default()
+                    cadence,
+                    max_runs: match args.get("maxRuns") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(_) => Some(opt_u32_arg(&args, "maxRuns")?),
+                    },
                 };
                 let schedule = self
                     .core
@@ -799,7 +993,9 @@ impl ToolExecutor for CoreToolExecutor {
             "respond_to_permission" => {
                 let agent_id = required_arg(&args, "agentId")?.to_string();
                 let request_id = required_arg(&args, "requestId")?.to_string();
-                let behavior = arg(&args, "behavior").unwrap_or("allow");
+                // No default: an omitted behavior must not read
+                // as consent.
+                let behavior = required_arg(&args, "behavior")?;
                 let response = match behavior {
                     "allow" => agents_core::AgentPermissionResponse::Allow {
                         selected_action_id: arg(&args, "selectedActionId").map(str::to_string),
@@ -854,12 +1050,6 @@ impl ToolExecutor for CoreToolExecutor {
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?
             }
-            // Browser tabs are a UI-consumer concern: the headless core
-            // has no browser surface. They stay listed (catalog is the
-            // contract) and fail explicitly instead of pretending.
-            "browser_new_tab" | "browser_list_tabs" => Err(ToolCallError(format!(
-                "tool '{name}' is a UI-consumer surface; the headless core has no browser"
-            ))),
             _ => Err(ToolCallError(format!("unknown tool '{name}'"))),
         }
     }
@@ -1032,17 +1222,26 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
-                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" }
+                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
+                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
             &["provider", "cwd"],
         ),
-        "list_agents" | "list_workspaces" => object(
+        "list_agents" => object(
             json!({
                 "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" }
             }),
             &[],
         ),
-        "schedule_list" | "browser_list_tabs" | "list_hosts" => object(json!({}), &[]),
+        "list_workspaces" => object(
+            json!({
+                "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
+                "includeBackground": { "type": "boolean", "description": "Include background workspaces (excluded by default)" }
+            }),
+            &[],
+        ),
+        "schedule_list" | "list_hosts" => object(json!({}), &[]),
         "schedule_pause" | "schedule_resume" | "schedule_delete" => object(
             json!({ "scheduleId": { "type": "string" } }),
             &["scheduleId"],
@@ -1050,9 +1249,12 @@ pub fn tool_input_schema(name: &str) -> Value {
         "schedule_update" => object(
             json!({
                 "scheduleId": { "type": "string" },
+                "name": { "type": ["string", "null"], "description": "Display name; null clears" },
                 "prompt": { "type": "string" },
                 "cron": { "type": "string" },
-                "timezone": { "type": "string" }
+                "everyMs": { "type": "integer", "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                "timezone": { "type": "string" },
+                "maxRuns": { "type": ["integer", "null"], "description": "Run cap; null clears" }
             }),
             &["scheduleId"],
         ),
@@ -1061,7 +1263,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "agentId": { "type": "string" },
                 "message": { "type": "string" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
-                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" }
+                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
             &["agentId", "message"],
         ),
@@ -1081,6 +1285,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "modeId": { "type": "string" },
                 "thinkingOptionId": { "type": "string" },
                 "activeTurnBehavior": { "type": "string", "enum": ["queue", "direct", "interrupt"], "description": "Absent/direct inserts behind current-provider items; queue appends; interrupt promotes after admission" },
+                "message": { "type": "string", "description": "Alias for prompt" },
+                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "provider", "prompt"],
@@ -1107,6 +1314,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "cwd": { "type": "string" },
                 "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
+                "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
                 "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same workspace" }
             }),
             &["cwd"],
@@ -1128,7 +1336,10 @@ pub fn tool_input_schema(name: &str) -> Value {
         "schedule_create" => object(
             json!({
                 "prompt": { "type": "string" },
-                "cron": { "type": "string" },
+                "name": { "type": "string" },
+                "cron": { "type": "string", "description": "Five-field cron (xor everyMs)" },
+                "everyMs": { "type": "integer", "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                "maxRuns": { "type": "integer" },
                 "agentId": { "type": "string" },
                 "provider": { "type": "string" },
                 "cwd": { "type": "string" },
@@ -1136,18 +1347,17 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "modeId": { "type": "string" },
                 "timezone": { "type": "string" }
             }),
-            &["prompt", "cron"],
+            &["prompt"],
         ),
-        "browser_new_tab" => object(json!({ "url": { "type": "string" } }), &["url"]),
         "respond_to_permission" => object(
             json!({
                 "agentId": { "type": "string" },
                 "requestId": { "type": "string" },
-                "behavior": { "type": "string", "enum": ["allow", "deny"] },
+                "behavior": { "type": "string", "enum": ["allow", "deny"], "description": "Required; omission is never consent" },
                 "selectedActionId": { "type": "string" },
                 "message": { "type": "string" }
             }),
-            &["agentId", "requestId"],
+            &["agentId", "requestId", "behavior"],
         ),
         _ => object(json!({}), &[]),
     }
@@ -1236,6 +1446,9 @@ impl McpServer {
                         -32602,
                         &format!("unknown tool '{name}'"),
                     ));
+                }
+                if let Err(e) = validate_tool_args(&name, &args) {
+                    return Some(error_response(id, -32602, &e.0));
                 }
                 match self.executor.call(&name, args).await {
                     Ok(value) => Ok(json!({
@@ -1847,5 +2060,144 @@ mod tests {
         let schema = tool_input_schema("rewind_agent");
         assert_eq!(schema["required"], json!(["agentId", "messageId"]));
         assert_eq!(schema["properties"]["serverId"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn no_browser_tools_and_unknown_args_rejected() {
+        let server = mock_server();
+        let names: Vec<String> = server
+            .list_tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("browser_")),
+            "{names:?}"
+        );
+        // Browser call is now an unknown tool, not a listed stub.
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_new_tab","arguments":{"url":"https://example.com"}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32602);
+        // Unknown argument key: invalid params, executor never runs.
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_agents","arguments":{"backgroud":true}}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32602);
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("backgroud"));
+        // Wrong-typed known argument is rejected too.
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "background": "yes" })
+        )
+        .is_err());
+        // Enum values are the executor's domain error, not the
+        // validator's (switch_provider steer guidance depends on it).
+        assert_eq!(
+            tool_input_schema("respond_to_permission")["properties"]["behavior"]["enum"],
+            json!(["allow", "deny"])
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_behavior_required_and_schedule_fields_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core);
+        // Omitted behavior is not consent.
+        let err = executor
+            .call(
+                "respond_to_permission",
+                json!({ "agentId": "a", "requestId": "r" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("behavior"), "{}", err.0);
+        assert_eq!(
+            tool_input_schema("respond_to_permission")["required"],
+            json!(["agentId", "requestId", "behavior"])
+        );
+        // everyMs + name + maxRuns persist on create.
+        let created = executor
+            .call(
+                "schedule_create",
+                json!({
+                    "prompt": "ping",
+                    "everyMs": 60000,
+                    "name": "nightly",
+                    "maxRuns": 3,
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["schedule"]["name"], "nightly");
+        assert_eq!(created["schedule"]["maxRuns"], 3);
+        assert_eq!(created["schedule"]["cadence"]["everyMs"], 60000);
+        let id = created["scheduleId"].as_str().unwrap().to_string();
+        // cron + everyMs conflict is explicit.
+        assert!(executor
+            .call(
+                "schedule_create",
+                json!({ "prompt": "x", "cron": "0 9 * * *", "everyMs": 1000, "agentId": "a" }),
+            )
+            .await
+            .is_err());
+        // Update name/maxRuns, then clear both with null.
+        let updated = executor
+            .call(
+                "schedule_update",
+                json!({ "scheduleId": id, "name": "weekly", "maxRuns": 5 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["schedule"]["name"], "weekly");
+        assert_eq!(updated["schedule"]["maxRuns"], 5);
+        let cleared = executor
+            .call(
+                "schedule_update",
+                json!({ "scheduleId": id, "name": null, "maxRuns": null }),
+            )
+            .await
+            .unwrap();
+        assert!(cleared["schedule"]["name"].is_null());
+        assert!(cleared["schedule"]["maxRuns"].is_null());
+    }
+
+    #[test]
+    fn routed_create_agent_forwards_workspace_and_background() {
+        let (rpc, params) = routed_params(
+            "create_agent",
+            &json!({
+                "provider": "mock",
+                "cwd": "/tmp",
+                "workspaceId": "ws-remote-1",
+                "background": true,
+                "serverId": "dest",
+            }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "agent.create");
+        assert_eq!(params["workspaceId"], "ws-remote-1");
+        assert_eq!(params["background"], true);
+        let (rpc, params) = routed_params(
+            "create_workspace",
+            &json!({ "cwd": "/tmp", "background": true }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "workspace.create");
+        assert_eq!(params["background"], true);
     }
 }
