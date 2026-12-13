@@ -49,6 +49,9 @@ pub enum AgentsError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error("permission request not found: {0}")]
+    PermissionRequestNotFound(String),
+
     #[error("message queue is full (max {max} messages) for agent {agent_id}")]
     QueueFull { agent_id: String, max: usize },
 

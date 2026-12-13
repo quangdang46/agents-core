@@ -226,6 +226,12 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             false,
         ),
         ("list_hosts", "List connected hosts", "orchestration", false),
+        (
+            "respond_to_permission",
+            "Respond to a pending permission request",
+            "orchestration",
+            true,
+        ),
         ("browser_new_tab", "Open a browser tab", "browser", true),
         ("browser_list_tabs", "List browser tabs", "browser", false),
     ];

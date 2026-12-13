@@ -2664,6 +2664,57 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "skills_error", &e.to_string()),
             }
         }
+        "agent.permission.respond.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let (Some(agent_id), Some(request_id_value), Some(response)) = (
+                req_str(body, "agentId"),
+                req_str(body, "permissionRequestId"),
+                body.get("response").cloned().and_then(|v| {
+                    serde_json::from_value::<agents_core::AgentPermissionResponse>(v).ok()
+                }),
+            ) else {
+                err(out, request_id, "invalid_request", "agent.permission.respond requires 'agentId', 'permissionRequestId' and 'response' with behavior 'allow'|'deny'");
+                return;
+            };
+            match ctx
+                .core
+                .respond_to_permission(&agent_id, &request_id_value, response)
+                .await
+            {
+                Ok(follow_up) => send(
+                    out,
+                    rpc_response(
+                        "agent.permission.respond",
+                        request_id,
+                        json!({ "agentId": agent_id, "permissionRequestId": request_id_value, "responded": true, "followUp": follow_up }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::AgentNotFound(_)) => {
+                    err(out, request_id, "agent_not_found", "agent not found")
+                }
+                Err(agents_core::AgentsError::PermissionRequestNotFound(_)) => err(
+                    out,
+                    request_id,
+                    "permission_request_not_found",
+                    "permission request not found",
+                ),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "agent_permission_respond_failed",
+                    &e.to_string(),
+                ),
+            }
+        }
         "schedule.list.request" => {
             if !require_any(
                 session,

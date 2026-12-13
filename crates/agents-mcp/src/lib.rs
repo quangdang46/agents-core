@@ -562,6 +562,33 @@ impl ToolExecutor for CoreToolExecutor {
                     .map_err(|e| ToolCallError(e.to_string()))?;
                 Ok(json!({ "schedule": schedule }))
             }
+            "respond_to_permission" => {
+                let agent_id = required_arg(&args, "agentId")?.to_string();
+                let request_id = required_arg(&args, "requestId")?.to_string();
+                let behavior = arg(&args, "behavior").unwrap_or("allow");
+                let response = match behavior {
+                    "allow" => agents_core::AgentPermissionResponse::Allow {
+                        selected_action_id: arg(&args, "selectedActionId").map(str::to_string),
+                        updated_input: None,
+                    },
+                    "deny" => agents_core::AgentPermissionResponse::Deny {
+                        selected_action_id: arg(&args, "selectedActionId").map(str::to_string),
+                        message: arg(&args, "message").map(str::to_string),
+                        interrupt: None,
+                    },
+                    other => {
+                        return Err(ToolCallError(format!(
+                            "behavior must be 'allow' or 'deny', got '{other}'"
+                        )))
+                    }
+                };
+                let follow_up = self
+                    .core
+                    .respond_to_permission(&agent_id, &request_id, response)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({ "agentId": agent_id, "requestId": request_id, "followUp": follow_up }))
+            }
             "list_hosts" => {
                 let registry = agents_core::HostRegistry::new(self.core.home());
                 let hosts = registry.list().map_err(|e| ToolCallError(e.to_string()))?;
@@ -845,6 +872,16 @@ pub fn tool_input_schema(name: &str) -> Value {
             &["prompt", "cron"],
         ),
         "browser_new_tab" => object(json!({ "url": { "type": "string" } }), &["url"]),
+        "respond_to_permission" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "requestId": { "type": "string" },
+                "behavior": { "type": "string", "enum": ["allow", "deny"] },
+                "selectedActionId": { "type": "string" },
+                "message": { "type": "string" }
+            }),
+            &["agentId", "requestId"],
+        ),
         _ => object(json!({}), &[]),
     }
 }

@@ -440,7 +440,13 @@ impl AgentsCore {
             .map(|r| AgentSnapshot {
                 runtime_info: r.runtime_info.clone(),
                 record: (*r).clone(),
-                pending_permissions: 0,
+                pending_permissions: self
+                    .inner
+                    .pending_permissions
+                    .try_lock()
+                    .ok()
+                    .and_then(|m| m.get(&r.id).map(|v| v.len()))
+                    .unwrap_or(0),
                 children: registry.children_of(&r.id).len(),
             })
             .collect()
@@ -1235,9 +1241,28 @@ impl AgentsCore {
             .get(id)
             .cloned()
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let known = self
+            .inner
+            .pending_permissions
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|list| list.iter().any(|r| r.id == request_id))
+            || session
+                .get_pending_permissions()
+                .iter()
+                .any(|r| r.id == request_id);
+        if !known {
+            return Err(AgentsError::PermissionRequestNotFound(
+                request_id.to_string(),
+            ));
+        }
         let follow_up = session
             .respond_to_permission(request_id, response.clone())
             .await?;
+        if let Some(list) = self.inner.pending_permissions.lock().await.get_mut(id) {
+            list.retain(|r| r.id != request_id);
+        }
         self.inner.bus.publish(CoreEvent::AgentStream {
             agent_id: id.to_string(),
             event: AgentStreamEvent::PermissionResolved {
