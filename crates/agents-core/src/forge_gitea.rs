@@ -10,28 +10,10 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
-pub type TeaRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
+pub type TeaRunner = crate::forge::ForgeCliRunner;
 
 /// Runs one `tea` invocation in a working directory (checkout).
-pub type TeaCwdRunner = Arc<dyn Fn(&[String], &Path) -> crate::Result<String> + Send + Sync>;
-
-fn default_cwd_runner() -> TeaCwdRunner {
-    Arc::new(|args: &[String], cwd: &Path| {
-        crate::subprocess::run_cli_text(
-            "tea",
-            args,
-            Some(cwd.to_path_buf()),
-            std::time::Duration::from_secs(300),
-            &[],
-        )
-    })
-}
-
-fn default_runner() -> TeaRunner {
-    Arc::new(|args: &[String]| {
-        crate::subprocess::run_cli_text("tea", args, None, std::time::Duration::from_secs(60), &[])
-    })
-}
+pub type TeaCwdRunner = crate::forge::ForgeCliCwdRunner;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaPullRequest {
@@ -85,8 +67,8 @@ impl Default for GiteaClient {
 impl GiteaClient {
     pub fn new() -> Self {
         GiteaClient {
-            runner: default_runner(),
-            cwd_runner: default_cwd_runner(),
+            runner: crate::forge::default_cli_runner("tea", &[]),
+            cwd_runner: crate::forge::default_cli_cwd_runner("tea", &[]),
         }
     }
 
