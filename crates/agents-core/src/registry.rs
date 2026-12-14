@@ -8,7 +8,7 @@
 use crate::agent::AgentRecord;
 use crate::error::{AgentsError, Result};
 use crate::ids::project_dir_name_from_cwd;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// JSON agent store rooted at `$HOME/agents`.
@@ -152,6 +152,55 @@ impl AgentRegistry {
                 Ok(None)
             }
         }
+    }
+
+    /// Merge disk state into memory for a primary core:
+    /// disk-only records appear, changed records update, and
+    /// deleted records tombstone — except `live` ids (live
+    /// session/active turn), whose in-memory record is never
+    /// clobbered. Returns (added, updated, removed) ids.
+    pub fn merge_from_disk(
+        &mut self,
+        live: &HashSet<String>,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let mut disk = AgentRegistry {
+            root: self.root.clone(),
+            agents: HashMap::new(),
+            baseline: HashMap::new(),
+        };
+        disk.load_from_disk_without_migration()?;
+        let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, record) in &disk.agents {
+            match self.agents.get(id) {
+                None => {
+                    self.agents.insert(id.clone(), record.clone());
+                    self.baseline.insert(id.clone(), record_json(record));
+                    added.push(id.clone());
+                }
+                Some(_) if live.contains(id) => {}
+                Some(current)
+                    if record_json(current) != record_json(record)
+                        && self.baseline.get(id) != Some(&record_json(record)) =>
+                {
+                    self.agents.insert(id.clone(), record.clone());
+                    self.baseline.insert(id.clone(), record_json(record));
+                    updated.push(id.clone());
+                }
+                _ => {}
+            }
+        }
+        let gone: Vec<String> = self
+            .agents
+            .keys()
+            .filter(|id| !disk.agents.contains_key(*id) && !live.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.agents.remove(&id);
+            self.baseline.remove(&id);
+            removed.push(id);
+        }
+        Ok((added, updated, removed))
     }
 
     pub fn get(&self, id: &str) -> Option<&AgentRecord> {

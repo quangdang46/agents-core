@@ -1330,6 +1330,76 @@ impl AgentsCore {
         Ok(())
     }
 
+    /// Primary read-visibility refresh: merge agent/workspace
+    /// records another process (CLI/MCP secondary) created,
+    /// changed, or deleted since start. Live agents are never
+    /// clobbered; new workspaces get observed, archived/gone
+    /// ones unobserved. No-op for non-primary cores.
+    pub async fn refresh_external_state(&self) {
+        if !matches!(self.start_mode(), Some(StartMode::Primary)) {
+            return;
+        }
+        let live: std::collections::HashSet<String> = {
+            let mut live: std::collections::HashSet<String> =
+                self.inner.sessions.lock().await.keys().cloned().collect();
+            for (id, machine) in self.inner.machines.lock().await.iter() {
+                if machine.active_turn_id.is_some() {
+                    live.insert(id.clone());
+                }
+            }
+            live
+        };
+        let merged = self.inner.registry.write().await.merge_from_disk(&live);
+        if let Ok((added, updated, removed)) = merged {
+            if !added.is_empty() {
+                let registry = self.inner.registry.read().await;
+                let mut machines = self.inner.machines.lock().await;
+                for id in &added {
+                    if let Some(record) = registry.get(id) {
+                        machines.entry(id.clone()).or_insert(ManagedAgent {
+                            id: id.clone(),
+                            status: record.last_status,
+                            active_turn_id: None,
+                            run_generation: 0,
+                        });
+                    }
+                }
+            }
+            for id in added.into_iter().chain(updated) {
+                self.inner
+                    .bus
+                    .publish(CoreEvent::AgentState { agent_id: id });
+            }
+            for id in removed {
+                self.inner.machines.lock().await.remove(&id);
+                self.inner
+                    .bus
+                    .publish(CoreEvent::AgentRemoved { agent_id: id });
+            }
+        }
+        let new_workspaces = {
+            let mut store = self.inner.workspaces.lock().await;
+            match store.refresh_external() {
+                Ok(ids) => ids
+                    .iter()
+                    .filter_map(|id| {
+                        store
+                            .list_workspaces(true)
+                            .into_iter()
+                            .find(|w| &w.workspace_id == id)
+                            .cloned()
+                    })
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            }
+        };
+        for workspace in new_workspaces {
+            if !workspace.is_archived() {
+                self.observe_workspace(&workspace).await;
+            }
+        }
+    }
+
     /// Stop the core: close all live sessions, keep durable state.
     pub async fn stop(&self) -> Result<()> {
         if !self.is_started() {
@@ -8798,6 +8868,52 @@ mod start_mode_tests {
         #[cfg(feature = "sqlite")]
         assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
         core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_refresh_sees_secondary_created_agent_and_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let (primary, _s, _t) = counting_core(home.path()).await;
+        primary.start_with_mode(StartMode::Primary).await.unwrap();
+        let (secondary, _s2, _t2) = counting_core(home.path()).await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let created = secondary
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let project = secondary
+            .create_project(&home.path().to_string_lossy())
+            .await
+            .unwrap();
+        let ws = secondary
+            .create_workspace(
+                &project.project_id,
+                home.path().to_string_lossy().into_owned(),
+                WorkspaceKind::Directory,
+            )
+            .await
+            .unwrap();
+        assert!(primary.snapshot(&created.id).is_none());
+        primary.refresh_external_state().await;
+        assert!(primary.snapshot(&created.id).is_some());
+        assert!(primary
+            .list_workspaces(false)
+            .await
+            .iter()
+            .any(|w| w.workspace_id == ws.workspace_id));
+        // Secondary delete tombstones on next refresh.
+        secondary.delete_agent(&created.id).await.unwrap();
+        primary.refresh_external_state().await;
+        assert!(primary.snapshot(&created.id).is_none());
+        primary.stop().await.unwrap();
+        secondary.stop().await.unwrap();
     }
 
     #[tokio::test]
