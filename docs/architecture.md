@@ -47,6 +47,14 @@ Dependency direction is one way: surfaces depend on `agents-core`,
 depend only on sibling leaves. Nothing depends on the CLI, daemon, or
 MCP crates.
 
+Embedders configure the core through `CoreConfig`, of which only `home`
+and `append_system_prompt` take effect. Its `listen`, `providers`, and
+`*_enabled` fields are deprecated no-ops kept for source compatibility
+with the TS facade — nothing reads them (provider overrides come from
+`agents.providers` in `config.json`, the daemon bind from
+`daemon.listen`/CLI flags, and there are no connected-hosts/hub/tunnels/
+GitHub/terminals feature gates).
+
 ## Core start modes
 
 One process per home is primary: the daemon. Primary start creates and

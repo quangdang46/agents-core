@@ -10,34 +10,61 @@ use std::path::PathBuf;
 
 /// Runtime configuration for [`crate::AgentsCore`].
 ///
-/// This is the Rust equivalent of `PaseoCoreConfig`. `listen` is kept for
-/// source compatibility with the TS facade; embedded mode does not bind a
-/// public daemon listener.
+/// This is the Rust equivalent of `PaseoCoreConfig`. Only `home`
+/// and `append_system_prompt` have an effect. The remaining
+/// fields are deprecated no-ops kept for source compatibility
+/// with the TS facade: nothing in the core reads them, and
+/// setting them changes nothing — provider overrides come from
+/// `agents.providers` in `config.json` (registered through the
+/// provider registry), the daemon listener from
+/// `daemon.listen`/CLI flags, and there are no feature gates
+/// for connected hosts, hub, tunnels, GitHub/forge, or
+/// terminals to toggle. They are not removed so existing
+/// embedder code keeps compiling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreConfig {
     /// Home directory used for persisted state (`agents/`, `projects/`,
     /// `schedules/`, `config.json`, `paseo.db` in the TS daemon).
     pub home: PathBuf,
-    /// Deprecated: embedded mode does not bind a public listener.
+    /// Deprecated no-op: embedded mode does not bind a public
+    /// listener; the daemon bind is `daemon.listen`/CLI flags.
+    #[deprecated(
+        note = "no-op: nothing reads CoreConfig::listen; use daemon.listen / daemon CLI flags"
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
-    /// Provider launch overrides, keyed by provider id.
+    /// Deprecated no-op: provider launch overrides come from
+    /// `agents.providers` in `config.json`, registered through
+    /// the provider registry; this map is never read.
+    #[deprecated(
+        note = "no-op: nothing reads CoreConfig::providers; use agents.providers in config.json"
+    )]
     #[serde(default)]
     pub providers: HashMap<String, ProviderOverride>,
-    /// Default true. Disable to skip connected-host federation.
+    /// Deprecated no-op: there is no connected-hosts feature
+    /// gate; this flag is never read.
+    #[deprecated(note = "no-op: nothing reads CoreConfig::connected_hosts_enabled")]
     #[serde(default = "default_true")]
     pub connected_hosts_enabled: bool,
-    /// Default true. Disable to skip hub relationship wiring.
+    /// Deprecated no-op: there is no hub feature gate; this
+    /// flag is never read.
+    #[deprecated(note = "no-op: nothing reads CoreConfig::hub_enabled")]
     #[serde(default = "default_true")]
     pub hub_enabled: bool,
-    /// Default true. Disable to skip tunnel manager wiring.
+    /// Deprecated no-op: there is no tunnels feature gate; this
+    /// flag is never read.
+    #[deprecated(note = "no-op: nothing reads CoreConfig::tunnels_enabled")]
     #[serde(default = "default_true")]
     pub tunnels_enabled: bool,
-    /// Default true. Disable to skip GitHub/forge service wiring.
+    /// Deprecated no-op: there is no GitHub/forge feature
+    /// gate; this flag is never read.
+    #[deprecated(note = "no-op: nothing reads CoreConfig::github_enabled")]
     #[serde(default = "default_true")]
     pub github_enabled: bool,
-    /// Default true. Set false to disable the terminal subsystem.
+    /// Deprecated no-op: there is no terminal-subsystem
+    /// feature gate; this flag is never read.
+    #[deprecated(note = "no-op: nothing reads CoreConfig::terminals_enabled")]
     #[serde(default = "default_true")]
     pub terminals_enabled: bool,
     /// Text appended to supported provider system/developer prompts.
@@ -61,6 +88,7 @@ impl CoreConfig {
         )
     }
 
+    #[allow(deprecated)] // constructs the deprecated no-op fields at their defaults
     pub fn new(home: impl Into<PathBuf>) -> Self {
         CoreConfig {
             home: home.into(),
@@ -789,6 +817,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)] // asserts the deprecated no-op fields keep their defaults
     fn core_config_defaults() {
         let cfg = CoreConfig::new("/tmp/home");
         assert!(cfg.connected_hosts_enabled);
