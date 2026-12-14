@@ -54,6 +54,25 @@ use tokio::task::JoinSet;
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 const MAX_LOG_LINES: usize = 200;
+/// Per-line and total byte budgets for the in-memory plugin log. The
+/// line-count cap alone let a plugin retain ~200 x 100 MiB by sending
+/// huge `plugin.log` params (the stdio line cap); stderr was already
+/// byte-capped, this closes the stdout path.
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+const MAX_LOG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+fn truncate_log_line(mut line: String) -> String {
+    if line.len() <= MAX_LOG_LINE_BYTES {
+        return line;
+    }
+    let mut cut = MAX_LOG_LINE_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.truncate(cut);
+    line.push_str("... [truncated]");
+    line
+}
 /// Bounded lifecycle-hook queue. When full, new hook events are
 /// dropped and logged instead of blocking event fan-out.
 pub const HOOK_QUEUE_CAPACITY: usize = 64;
@@ -606,11 +625,14 @@ struct PluginProcess {
 
 impl PluginProcess {
     fn log(&self, line: String) {
+        let line = truncate_log_line(line);
         let mut logs = self.logs.lock().unwrap();
-        if logs.len() >= MAX_LOG_LINES {
+        logs.push_back(line);
+        while logs.len() > MAX_LOG_LINES
+            || logs.iter().map(|entry| entry.len()).sum::<usize>() > MAX_LOG_TOTAL_BYTES
+        {
             logs.pop_front();
         }
-        logs.push_back(line);
     }
     async fn info(&self) -> PluginInfo {
         let mut inner = self.inner.lock().await;
@@ -3190,6 +3212,17 @@ for line in sys.stdin:
             "pending request not drained: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn log_lines_are_byte_capped() {
+        let line = truncate_log_line("x".repeat(1024 * 1024));
+        assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
+        assert!(line.ends_with("[truncated]"));
+        // Multibyte boundary: truncation must not split a char.
+        let line = truncate_log_line("\u{1f600}".repeat(40_000));
+        assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
+        assert_eq!(truncate_log_line("short".into()), "short");
     }
 
     #[tokio::test]
