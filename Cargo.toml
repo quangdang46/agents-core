@@ -63,12 +63,30 @@ agents-host-link = { path = "crates/agents-host-link" }
 async-trait = "0.1"
 futures-util = "0.3"
 tokio-tungstenite = "0.26"
-chrono = { version = "0.4", features = ["serde"] }
+# Default features off: only Utc/std/serde are used (clock is
+# required for Utc::now and pulls the timezone db crate).
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order explicitly: leaf crates hardcode it, and the
+# workspace consumers must not depend on feature unification for
+# JSON key order.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+# Feature-trimmed from "full": no tokio::fs anywhere; signal is
+# daemon-only and io-std MCP-only but both are tiny and shared
+# through this one workspace entry.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "process",
+    "net",
+    "io-util",
+    "io-std",
+    "signal",
+] }
 uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.10"
 bcrypt = "0.17"

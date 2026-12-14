@@ -2,7 +2,9 @@
 # No UI. Daemon auth is required: the daemon refuses a non-loopback bind
 # without PASEO_PASSWORD (or a paired credential in the home volume).
 
-FROM rust:1-slim-bookworm AS build
+# Pinned to the CI/.tool-versions toolchain so image builds do
+# not drift with the latest stable.
+FROM rust:1.100.1-slim-bookworm AS build
 WORKDIR /src
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pkg-config \
@@ -21,6 +23,8 @@ RUN apt-get update \
 COPY --from=build /src/target/release/agents /usr/local/bin/agents
 COPY --from=build /src/target/release/agents-daemon /usr/local/bin/agents-daemon
 COPY --from=build /src/target/release/agents-mcp /usr/local/bin/agents-mcp
+# Apache-2.0 attribution travels with the binaries.
+COPY LICENSE NOTICE /usr/local/share/doc/agents-core/
 USER agents
 ENV AGENTS_CORE_HOME=/data
 VOLUME ["/data"]

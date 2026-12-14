@@ -6,7 +6,7 @@ scratch home, and run the tests.
 
 ## Prerequisites
 
-- A stable Rust toolchain (`cargo`, `rustfmt`, `clippy`).
+- The pinned Rust toolchain (`.tool-versions`: 1.100.1; `cargo`, `rustfmt`, `clippy`).
 - The provider CLIs you want to exercise (Claude Code, Codex, Copilot,
   OpenCode, Pi, Antigravity, Muse Code), installed and authenticated
   through their own login flows. The core never manages provider API keys.
