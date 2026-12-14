@@ -5642,6 +5642,19 @@ impl AgentsCore {
             .set_workspace_background(workspace_id, background)
     }
 
+    pub async fn set_workspace_parent(
+        &self,
+        workspace_id: &str,
+        parent_workspace_id: &str,
+    ) -> Result<Workspace> {
+        self.require_writable("set_workspace_parent")?;
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_parent(workspace_id, parent_workspace_id)
+    }
+
     pub async fn set_workspace_title(
         &self,
         workspace_id: &str,

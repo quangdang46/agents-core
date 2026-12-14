@@ -1153,6 +1153,23 @@ impl ToolExecutor for CoreToolExecutor {
                     }
                 }
                 .map_err(|e| ToolCallError(e.to_string()))?;
+                // Agent-scoped creation records the caller's
+                // workspace as parentWorkspaceId (informational
+                // ancestry only).
+                let ws = match self
+                    .caller_agent_id
+                    .as_deref()
+                    .and_then(|caller| self.core.snapshot(caller))
+                    .and_then(|snapshot| snapshot.record.workspace_id)
+                    .filter(|parent| parent != &ws.workspace_id)
+                {
+                    Some(parent) => self
+                        .core
+                        .set_workspace_parent(&ws.workspace_id, &parent)
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?,
+                    None => ws,
+                };
                 let ws = match args.get("background").and_then(|v| v.as_bool()) {
                     Some(background) => self
                         .core
@@ -1161,7 +1178,9 @@ impl ToolExecutor for CoreToolExecutor {
                         .map_err(|e| ToolCallError(e.to_string()))?,
                     None => ws,
                 };
-                Ok(json!({ "workspaceId": ws.workspace_id, "background": ws.background }))
+                Ok(
+                    json!({ "workspaceId": ws.workspace_id, "background": ws.background, "parentWorkspaceId": ws.parent_workspace_id }),
+                )
             }
             "list_workspaces" => {
                 let include_background = args
@@ -1173,7 +1192,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .list_workspaces_filtered(false, include_background)
                     .await
                     .iter()
-                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd, "background": w.background }))
+                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd, "background": w.background, "parentWorkspaceId": w.parent_workspace_id }))
                     .collect();
                 Ok(json!({ "workspaces": workspaces }))
             }
