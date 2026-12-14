@@ -210,6 +210,34 @@ mod tests {
     }
 
     #[test]
+    fn replace_recipient_is_atomic_on_conflict() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.enqueue(input("old", "a", "keep me")).unwrap();
+        let mut conflicting = input("m1", "a", "changed");
+        conflicting.fingerprint = Some("fp-other".into());
+        let result = store
+            .queue_store()
+            .replace_recipient("a", &[input("m1", "a", "one"), conflicting])
+            .unwrap();
+        assert!(matches!(result, Some(EnqueueStoreResult::Conflict)));
+        let items = store.list_by_recipient("a").unwrap();
+        assert_eq!(
+            items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["old"],
+            "failed replace must leave the old queue intact"
+        );
+        // Successful replace swaps the whole set.
+        let result = store
+            .queue_store()
+            .replace_recipient("a", &[input("n1", "a", "new")])
+            .unwrap();
+        assert!(result.is_none());
+        let items = store.list_by_recipient("a").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "n1");
+    }
+
+    #[test]
     fn enqueue_duplicate_and_insert_before() {
         let store = SqliteStore::open_in_memory().unwrap();
         store.enqueue(input("m1", "a", "one")).unwrap();

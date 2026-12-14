@@ -659,6 +659,11 @@ struct Inner {
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
+    /// Serializes queue snapshot+persist so a stale snapshot taken
+    /// before a concurrent admission cannot overwrite the newer
+    /// durable queue (the write itself was already serialized by
+    /// the sqlite lock; the snapshot was not).
+    queue_persist_lock: Mutex<()>,
     /// Batches currently dispatching to the provider, by agent.
     /// `take_dispatch_batch` removes a batch from the queue before
     /// dispatch, so this is what keeps dispatching rows visible in
@@ -741,6 +746,7 @@ impl AgentsCore {
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
+                queue_persist_lock: Mutex::new(()),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
@@ -2186,6 +2192,7 @@ impl AgentsCore {
     async fn persist_queue(&self, id: &str) -> Result<()> {
         #[cfg(feature = "sqlite")]
         {
+            let _persist_guard = self.inner.queue_persist_lock.lock().await;
             let (items, held) = {
                 let queues = self.inner.queues.lock().await;
                 match queues.get(id) {

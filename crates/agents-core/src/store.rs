@@ -507,30 +507,32 @@ impl SqliteTimeline {
         held: bool,
     ) -> Result<()> {
         let store = self.store.queue_store();
-        store
-            .clear_recipient(recipient_id)
-            .map_err(|e| store_error(e.into()))?;
         let now = chrono::Utc::now().to_rfc3339();
-        for item in items {
-            let mut input = queued_message_to_enqueue_input(item, recipient_id, &now);
-            input.held = held;
-            match store.enqueue(input).map_err(|e| store_error(e.into()))? {
-                agents_store::EnqueueStoreResult::Inserted(_)
-                | agents_store::EnqueueStoreResult::Duplicate(_) => {}
-                agents_store::EnqueueStoreResult::Conflict => {
-                    return Err(AgentsError::storage(format!(
-                        "queue sync conflict for recipient {recipient_id}"
-                    )));
-                }
-                agents_store::EnqueueStoreResult::Full { limit } => {
-                    return Err(AgentsError::QueueFull {
-                        agent_id: recipient_id.to_string(),
-                        max: usize::try_from(limit).unwrap_or(100),
-                    });
-                }
-            }
+        let inputs: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let mut input = queued_message_to_enqueue_input(item, recipient_id, &now);
+                input.held = held;
+                input
+            })
+            .collect();
+        // One transaction: clear+enqueue used to lose the whole
+        // admitted queue if the process died between the two.
+        match store
+            .replace_recipient(recipient_id, &inputs)
+            .map_err(|e| store_error(e.into()))?
+        {
+            None
+            | Some(agents_store::EnqueueStoreResult::Inserted(_))
+            | Some(agents_store::EnqueueStoreResult::Duplicate(_)) => Ok(()),
+            Some(agents_store::EnqueueStoreResult::Conflict) => Err(AgentsError::storage(format!(
+                "queue sync conflict for recipient {recipient_id}"
+            ))),
+            Some(agents_store::EnqueueStoreResult::Full { limit }) => Err(AgentsError::QueueFull {
+                agent_id: recipient_id.to_string(),
+                max: usize::try_from(limit).unwrap_or(100),
+            }),
         }
-        Ok(())
     }
 
     /// All persisted queues, grouped by recipient:
