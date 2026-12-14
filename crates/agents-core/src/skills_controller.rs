@@ -168,9 +168,15 @@ impl Transaction {
     }
 
     fn write_manifest(&self) -> crate::Result<()> {
+        // Atomic: a torn manifest reads as foreign/corrupt in
+        // recovery, which would strand the transaction dir and
+        // its stale backup for the next begin to trip over.
         let text = serde_json::to_string_pretty(&self.manifest).unwrap_or_default();
-        std::fs::write(self.dir.join("transaction.json"), text)
-            .map_err(|e| io("write transaction manifest", e))
+        agents_fs::atomic_file::write_file_atomic_private(
+            &self.dir.join("transaction.json"),
+            text.as_bytes(),
+        )
+        .map_err(|e| io("write transaction manifest", e))
     }
 
     fn commit(self) -> crate::Result<()> {
@@ -227,8 +233,13 @@ impl Transaction {
     }
 }
 
-/// Single-writer skills owner. All methods serialize on one lock and
-/// recover interrupted transactions before operating.
+/// Single-writer skills owner. All methods serialize on one
+/// in-process lock plus a cross-process flock on
+/// `$HOME/skills.lock` (daemon and CLI each construct their own
+/// controller; without the flock their transactions share one
+/// `skills-transaction/` dir and can roll back each other's
+/// convergence) and recover interrupted transactions before
+/// operating.
 pub struct SkillsController {
     home: PathBuf,
     targets: SkillTargets,
@@ -251,6 +262,18 @@ impl SkillsController {
             home,
             lock: Mutex::new(()),
         }
+    }
+
+    /// Cross-process exclusion for every operation that can
+    /// recover/apply/roll back a transaction. Bounded wait:
+    /// convergence copies skill dirs, so allow a slow holder
+    /// to finish instead of failing the contender outright.
+    fn file_lock(&self) -> crate::Result<agents_fs::file_lock::FileLock> {
+        std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
+        Ok(agents_fs::file_lock::FileLock::acquire(
+            &self.home.join("skills.lock"),
+            std::time::Duration::from_secs(60),
+        )?)
     }
 
     fn load_config(&self) -> crate::Result<DaemonConfig> {
@@ -287,6 +310,7 @@ impl SkillsController {
 
     pub fn status(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         Transaction::recover(&self.home)?;
         let selection = self.selection()?;
         let status = get_skills_status(&self.targets, &selection)?;
@@ -302,6 +326,7 @@ impl SkillsController {
         confirm: bool,
     ) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         Transaction::recover(&self.home)?;
         let plan = get_skills_status(&self.targets, &selection)?;
         if plan.ops.iter().any(|op| op.is_delete()) && !confirm {
@@ -348,6 +373,7 @@ impl SkillsController {
     /// Startup convergence: adds/updates only, never deletes.
     pub fn auto_update(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         Transaction::recover(&self.home)?;
         let selection = self.selection()?;
         let txn = Transaction::begin(&self.home, &self.targets)?;
@@ -366,6 +392,7 @@ impl SkillsController {
     /// Remove every managed skill; the stored selection is retained.
     pub fn uninstall(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         Transaction::recover(&self.home)?;
         let selection = self.selection()?;
         let txn = Transaction::begin(&self.home, &self.targets)?;
@@ -385,6 +412,7 @@ impl SkillsController {
     /// `agents.skills.selection`. Returns whether anything was imported.
     pub fn import_legacy_selection(&self) -> crate::Result<bool> {
         let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         let raw = self.config_store.read_raw()?;
         let Some(selection_value) = raw
             .get("skills")
@@ -447,6 +475,42 @@ mod tests {
         assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
         assert!(user.path().join(".claude/skills/beta/SKILL.md").exists());
         assert_eq!(controller.selection().unwrap(), SkillSelection::All);
+    }
+
+    #[test]
+    fn concurrent_controllers_serialize_on_file_lock() {
+        // Daemon + CLI controllers on one home converge
+        // concurrently: the flock serializes their transactions
+        // so neither rolls back the other or strands the shared
+        // transaction dir, and installed state matches the
+        // stored selection afterwards.
+        let (home, user, source, controller_a) = fixture();
+        let controller_b =
+            SkillsController::new(home.path().to_path_buf(), user.path(), source.path());
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| controller_a.save_selection(SkillSelection::All, true));
+            let b = scope.spawn(|| {
+                controller_b.save_selection(
+                    SkillSelection::Custom {
+                        skills: vec!["alpha".into()],
+                    },
+                    true,
+                )
+            });
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        assert!(!home.path().join(TRANSACTION_DIR).exists());
+        let selection = controller_a.selection().unwrap();
+        let status = controller_a.status().unwrap();
+        assert_eq!(status.state, "up-to-date");
+        match selection {
+            SkillSelection::All => assert_eq!(status.installed, vec!["alpha", "beta"]),
+            SkillSelection::Custom { skills } => {
+                assert_eq!(skills, vec!["alpha"]);
+                assert_eq!(status.installed, vec!["alpha"]);
+            }
+        }
     }
 
     #[test]
