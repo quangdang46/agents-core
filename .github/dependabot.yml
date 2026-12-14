@@ -16,6 +16,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # dtolnay/rust-toolchain pre-generates branches for future
+      # Rust versions (up to 1.120.0), so Dependabot proposes
+      # toolchains that do not exist yet. Toolchain bumps are
+      # manual and coordinated: workflow pins + .tool-versions +
+      # Dockerfile + docs together, once the release and the
+      # rust:<version>-slim-bookworm image both exist.
+      - dependency-name: "dtolnay/rust-toolchain"
   - package-ecosystem: docker
     directory: /
     schedule:
