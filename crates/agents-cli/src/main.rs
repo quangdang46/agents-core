@@ -573,6 +573,8 @@ enum WorkspaceCommands {
 }
 
 #[derive(Subcommand)]
+// Parsed once per process; boxing clap fields buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum ScheduleCommands {
     /// List schedules.
     Ls,
@@ -589,8 +591,15 @@ enum ScheduleCommands {
         every_ms: Option<u64>,
         #[arg(long, requires = "cron")]
         timezone: Option<String>,
-        /// Send each run to this existing agent.
+        /// Display name for the schedule.
         #[arg(long)]
+        name: Option<String>,
+        /// Max executions before completing.
+        #[arg(long)]
+        max_runs: Option<u32>,
+        /// Send each run to this existing agent (conflicts with
+        /// the new-agent flags below).
+        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "title", "provider_options", "feature_values", "system_prompt", "mcp_servers"])]
         agent_id: Option<String>,
         /// Provider for a new agent per run.
         #[arg(long)]
@@ -601,10 +610,27 @@ enum ScheduleCommands {
         model: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        /// Thinking option for each run's new agent.
+        #[arg(long)]
+        thinking: Option<String>,
+        /// Title for each run's new agent.
+        #[arg(long)]
+        title: Option<String>,
         /// Provider options as a JSON object for each run's new
         /// agent (docs/custom-providers.md).
         #[arg(long)]
         provider_options: Option<String>,
+        /// Legacy feature values as a JSON object, folded under
+        /// --provider-options.
+        #[arg(long)]
+        feature_values: Option<String>,
+        /// System prompt for each run's new agent.
+        #[arg(long)]
+        system_prompt: Option<String>,
+        /// MCP server configs as a JSON object for each run's
+        /// new agent.
+        #[arg(long)]
+        mcp_servers: Option<String>,
     },
     /// Update a schedule's prompt, cadence, name, or max runs.
     Update {
@@ -639,11 +665,35 @@ fn parse_provider_options(
     raw: Option<String>,
 ) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, agents_core::AgentsError>
 {
+    parse_json_object_flag("--provider-options", raw)
+}
+
+/// A `--flag '<json object>'` schedule-create argument.
+fn parse_json_object_flag(
+    flag: &str,
+    raw: Option<String>,
+) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, agents_core::AgentsError>
+{
+    match raw {
+        None => Ok(None),
+        Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+            agents_core::AgentsError::InvalidConfig(format!("{flag} must be a JSON object: {e}"))
+        }),
+    }
+}
+
+/// `--mcp-servers '<json object>'` for schedule create.
+fn parse_mcp_servers_flag(
+    raw: Option<String>,
+) -> Result<
+    Option<std::collections::HashMap<String, agents_core::McpServerConfig>>,
+    agents_core::AgentsError,
+> {
     match raw {
         None => Ok(None),
         Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
             agents_core::AgentsError::InvalidConfig(format!(
-                "--provider-options must be a JSON object: {e}"
+                "--mcp-servers must be a JSON object of MCP server configs: {e}"
             ))
         }),
     }
@@ -1985,12 +2035,19 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             cron,
             every_ms,
             timezone,
+            name,
+            max_runs,
             agent_id,
             provider,
             cwd,
             model,
             mode,
+            thinking,
+            title,
             provider_options,
+            feature_values,
+            system_prompt,
+            mcp_servers,
         }) => {
             let target = match agent_id {
                 Some(agent_id) => ScheduleTarget::Agent { agent_id },
@@ -2007,7 +2064,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     })?,
                     model,
                     mode_id: mode,
+                    thinking_option_id: thinking,
+                    title,
                     provider_options: parse_provider_options(provider_options)?,
+                    feature_values: parse_json_object_flag("--feature-values", feature_values)?,
+                    system_prompt,
+                    mcp_servers: parse_mcp_servers_flag(mcp_servers)?,
                 },
             };
             let core = build_core(home, StartMode::Secondary).await?;
@@ -2023,7 +2085,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     ))
                 }
             };
-            let s = core.create_schedule(prompt, cadence, target).await?;
+            let s = core
+                .create_schedule_detailed(prompt, cadence, target, name, max_runs)
+                .await?;
             if json_mode {
                 print_json(true, &s);
             } else {

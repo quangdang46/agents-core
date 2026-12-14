@@ -316,7 +316,15 @@ impl CoreToolExecutor {
                         "provider": payload["provider"].as_str().unwrap_or_default(),
                         "serverId": server_id,
                     }),
-                    "list_agent_queue" | "withdraw_queued_message" | "promote_queued_message" => {
+                    "list_agent_queue"
+                    | "withdraw_queued_message"
+                    | "promote_queued_message"
+                    | "schedule_list"
+                    | "schedule_create"
+                    | "schedule_update"
+                    | "schedule_pause"
+                    | "schedule_resume"
+                    | "schedule_delete" => {
                         let mut out = payload;
                         out["serverId"] = json!(server_id);
                         out
@@ -495,6 +503,62 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
                 params["background"] = json!(background);
             }
             ("workspace.create", params)
+        }
+        // Remote schedules forward schedule.* (automation.manage
+        // at the host-link allowlist, caller and link alike).
+        "schedule_list" => ("schedule.list", json!({})),
+        "schedule_create" => {
+            let cadence = schedule_cadence_arg(args)?
+                .ok_or_else(|| ToolCallError("'cron' or 'everyMs' is required".to_string()))?;
+            let mut params = json!({
+                "prompt": required_arg(args, "prompt")?,
+                "cadence": serde_json::to_value(&cadence).unwrap_or(Value::Null),
+                "target": serde_json::to_value(schedule_target_arg(args)?)
+                    .unwrap_or(Value::Null),
+            });
+            if let Some(name) = arg(args, "name") {
+                params["name"] = json!(name);
+            }
+            if let Some(max_runs) = opt_u32_arg(args, "maxRuns")? {
+                params["maxRuns"] = json!(max_runs);
+            }
+            ("schedule.create", params)
+        }
+        "schedule_pause" => (
+            "schedule.pause",
+            json!({ "scheduleId": required_arg(args, "scheduleId")? }),
+        ),
+        "schedule_resume" => (
+            "schedule.resume",
+            json!({ "scheduleId": required_arg(args, "scheduleId")? }),
+        ),
+        "schedule_delete" => (
+            "schedule.delete",
+            json!({ "scheduleId": required_arg(args, "scheduleId")? }),
+        ),
+        "schedule_update" => {
+            let mut params = json!({
+                "scheduleId": required_arg(args, "scheduleId")?,
+            });
+            for field in ["name", "prompt", "maxRuns"] {
+                if let Some(value) = args.get(field) {
+                    params[field] = value.clone();
+                }
+            }
+            match schedule_cadence_arg(args)? {
+                Some(cadence) => {
+                    params["cadence"] = serde_json::to_value(&cadence).unwrap_or(Value::Null);
+                }
+                None if arg(args, "timezone").is_some() => {
+                    // Retiming by timezone alone needs the existing
+                    // cadence, which lives on the destination.
+                    return Err(ToolCallError(
+                        "routed schedule_update with 'timezone' also requires 'cron'".to_string(),
+                    ));
+                }
+                None => {}
+            }
+            ("schedule.update", params)
         }
         _ => {
             return Err(ToolCallError(format!(
@@ -682,6 +746,76 @@ fn provider_options_arg(
             .map(Some)
             .map_err(|_| ToolCallError("'providerOptions' must be an object".to_string())),
     }
+}
+
+/// Object argument by name (`featureValues`); non-object errors.
+fn object_arg(
+    args: &Value,
+    field: &str,
+) -> Result<Option<std::collections::HashMap<String, Value>>, ToolCallError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|_| ToolCallError(format!("'{field}' must be an object"))),
+    }
+}
+
+/// `mcpServers` object argument; malformed server configs error.
+fn mcp_servers_arg(
+    args: &Value,
+) -> Result<Option<std::collections::HashMap<String, agents_core::McpServerConfig>>, ToolCallError>
+{
+    match args.get("mcpServers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| {
+            ToolCallError("'mcpServers' must be an object of MCP server configs".to_string())
+        }),
+    }
+}
+
+/// Schedule target from `schedule_create` args, shared by the
+/// local executor and `serverId` routing so both build (and
+/// reject) the same target. `agentId` and new-agent fields are
+/// mutually exclusive — neither side is silently dropped.
+fn schedule_target_arg(args: &Value) -> Result<ScheduleTarget, ToolCallError> {
+    const NEW_AGENT_FIELDS: &[&str] = &[
+        "provider",
+        "cwd",
+        "model",
+        "modeId",
+        "thinkingOptionId",
+        "title",
+        "providerOptions",
+        "featureValues",
+        "systemPrompt",
+        "mcpServers",
+    ];
+    if let Some(agent_id) = arg(args, "agentId") {
+        if let Some(field) = NEW_AGENT_FIELDS
+            .iter()
+            .find(|field| matches!(args.get(**field), Some(v) if !v.is_null()))
+        {
+            return Err(ToolCallError(format!(
+                "'agentId' and '{field}' are mutually exclusive"
+            )));
+        }
+        return Ok(ScheduleTarget::Agent {
+            agent_id: agent_id.to_string(),
+        });
+    }
+    Ok(ScheduleTarget::NewAgent {
+        provider: required_arg(args, "provider")?.to_string(),
+        cwd: required_arg(args, "cwd")?.to_string(),
+        model: arg(args, "model").map(str::to_string),
+        mode_id: arg(args, "modeId").map(str::to_string),
+        thinking_option_id: arg(args, "thinkingOptionId").map(str::to_string),
+        title: arg(args, "title").map(str::to_string),
+        provider_options: provider_options_arg(args)?,
+        feature_values: object_arg(args, "featureValues")?,
+        system_prompt: arg(args, "systemPrompt").map(str::to_string),
+        mcp_servers: mcp_servers_arg(args)?,
+    })
 }
 
 fn opt_u32_arg(args: &Value, field: &str) -> Result<Option<u32>, ToolCallError> {
@@ -1033,18 +1167,7 @@ impl ToolExecutor for CoreToolExecutor {
                 let prompt = required_arg(&args, "prompt")?.to_string();
                 let cadence = schedule_cadence_arg(&args)?
                     .ok_or_else(|| ToolCallError("'cron' or 'everyMs' is required".to_string()))?;
-                let target = match arg(&args, "agentId") {
-                    Some(agent_id) => ScheduleTarget::Agent {
-                        agent_id: agent_id.to_string(),
-                    },
-                    None => ScheduleTarget::NewAgent {
-                        provider: required_arg(&args, "provider")?.to_string(),
-                        cwd: required_arg(&args, "cwd")?.to_string(),
-                        model: arg(&args, "model").map(str::to_string),
-                        mode_id: arg(&args, "modeId").map(str::to_string),
-                        provider_options: provider_options_arg(&args)?,
-                    },
-                };
+                let target = schedule_target_arg(&args)?;
                 let schedule = self
                     .core
                     .create_schedule_detailed(
@@ -1329,9 +1452,18 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &[],
         ),
-        "schedule_list" | "list_hosts" => object(json!({}), &[]),
+        "list_hosts" => object(json!({}), &[]),
+        "schedule_list" => object(
+            json!({
+                "serverId": { "type": "string", "description": "Connected host owning the schedules (from list_hosts); omission selects this daemon" }
+            }),
+            &[],
+        ),
         "schedule_pause" | "schedule_resume" | "schedule_delete" => object(
-            json!({ "scheduleId": { "type": "string" } }),
+            json!({
+                "scheduleId": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
+            }),
             &["scheduleId"],
         ),
         "schedule_update" => object(
@@ -1342,7 +1474,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "cron": { "type": "string" },
                 "everyMs": { "type": "integer", "description": "Rolling interval cadence in milliseconds (xor cron)" },
                 "timezone": { "type": "string" },
-                "maxRuns": { "type": ["integer", "null"], "description": "Run cap; null clears" }
+                "maxRuns": { "type": ["integer", "null"], "description": "Run cap; null clears" },
+                "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
             }),
             &["scheduleId"],
         ),
@@ -1457,8 +1590,14 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "cwd": { "type": "string" },
                 "model": { "type": "string" },
                 "modeId": { "type": "string" },
+                "thinkingOptionId": { "type": "string", "description": "Thinking option for each run's new agent" },
+                "title": { "type": "string", "description": "Title for each run's new agent (defaults to the schedule name)" },
                 "providerOptions": { "type": "object", "description": "Opaque provider options for each run's new agent" },
-                "timezone": { "type": "string" }
+                "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
+                "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent" },
+                "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
+                "timezone": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
             }),
             &["prompt"],
         ),
@@ -2366,11 +2505,39 @@ mod tests {
                     "maxRuns": 3,
                     "provider": "mock",
                     "cwd": home.path().to_string_lossy(),
+                    "thinkingOptionId": "high",
+                    "title": "Nightly run",
+                    "featureValues": { "fast_mode": true },
+                    "systemPrompt": "be terse",
+                    "mcpServers": { "docs": { "type": "stdio", "command": "docs-mcp" } },
                 }),
             )
             .await
             .unwrap();
         assert_eq!(created["schedule"]["name"], "nightly");
+        // Full target config persists in the documented shape.
+        let config = &created["schedule"]["target"]["config"];
+        assert_eq!(config["thinkingOptionId"], "high");
+        assert_eq!(config["title"], "Nightly run");
+        assert_eq!(config["featureValues"]["fast_mode"], true);
+        assert_eq!(config["systemPrompt"], "be terse");
+        assert_eq!(config["mcpServers"]["docs"]["command"], "docs-mcp");
+        // agentId + new-agent fields conflict explicitly, and a
+        // missing target agent is refused at creation.
+        assert!(executor
+            .call(
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "agentId": "a", "provider": "mock", "cwd": "/tmp" }),
+            )
+            .await
+            .is_err());
+        assert!(executor
+            .call(
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "agentId": "missing" }),
+            )
+            .await
+            .is_err());
         assert_eq!(created["schedule"]["maxRuns"], 3);
         assert_eq!(created["schedule"]["cadence"]["everyMs"], 60000);
         let id = created["scheduleId"].as_str().unwrap().to_string();
@@ -2426,5 +2593,52 @@ mod tests {
         .unwrap();
         assert_eq!(rpc, "workspace.create");
         assert_eq!(params["background"], true);
+    }
+    #[test]
+    fn routed_schedule_tools_forward_schedule_rpcs() {
+        let (rpc, params) = routed_params(
+            "schedule_create",
+            &json!({
+                "prompt": "ping",
+                "cron": "0 9 * * *",
+                "name": "nightly",
+                "maxRuns": 3,
+                "provider": "mock",
+                "cwd": "/tmp",
+                "thinkingOptionId": "high",
+                "serverId": "dest",
+            }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "schedule.create");
+        assert_eq!(params["cadence"]["expression"], "0 9 * * *");
+        assert_eq!(params["target"]["config"]["thinkingOptionId"], "high");
+        assert_eq!(params["name"], "nightly");
+        assert_eq!(params["maxRuns"], 3);
+        for (tool, rpc) in [
+            ("schedule_list", "schedule.list"),
+            ("schedule_pause", "schedule.pause"),
+            ("schedule_resume", "schedule.resume"),
+            ("schedule_delete", "schedule.delete"),
+            ("schedule_update", "schedule.update"),
+        ] {
+            let (got, params) =
+                routed_params(tool, &json!({ "scheduleId": "s1", "serverId": "dest" })).unwrap();
+            assert_eq!(got, rpc, "{tool}");
+            if tool != "schedule_list" {
+                assert_eq!(params["scheduleId"], "s1", "{tool}");
+            }
+            assert_eq!(
+                tool_input_schema(tool)["properties"]["serverId"]["type"],
+                "string",
+                "{tool}"
+            );
+        }
+        // Timezone alone cannot retime a remote schedule.
+        assert!(routed_params(
+            "schedule_update",
+            &json!({ "scheduleId": "s1", "timezone": "UTC" }),
+        )
+        .is_err());
     }
 }

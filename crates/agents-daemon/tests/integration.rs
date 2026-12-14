@@ -2331,6 +2331,11 @@ async fn schedule_tick_fires_due_schedule_and_records_run() {
                 model: None,
                 mode_id: None,
                 provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2384,6 +2389,11 @@ async fn schedule_pause_resume_update_delete() {
                 model: None,
                 mode_id: None,
                 provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -4281,6 +4291,245 @@ async fn queue_track_rpc_permissions_and_roundtrip() {
 
     viewer.close().await;
     hub.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn schedule_rpc_permission_matrix_and_target_shapes() {
+    // docs/permissions.md: schedule.list needs
+    // workspace.read|automation.manage|hub.execute; mutations
+    // need automation.manage|hub.execute. workspace.write alone
+    // (the previous gate) neither lists nor mutates.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let cwd = daemon.home.path().to_string_lossy().into_owned();
+    let agent_id = create_mock_agent(&mut owner, &daemon.home).await;
+
+    async fn rpc(client: &mut Client, frame: Value, response: &str) -> Value {
+        client.send(frame).await;
+        client.next_of_type(response).await
+    }
+    async fn denied(client: &mut Client, frame: Value) {
+        let label = frame["type"].clone();
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "permission_denied", "{label}: {err}");
+    }
+    let create_body = |request_id: &str, target: Value| {
+        json!({
+            "type": "schedule.create.request",
+            "requestId": request_id,
+            "prompt": "scheduled ping",
+            "cadence": { "type": "every", "everyMs": 3600000 },
+            "target": target,
+        })
+    };
+
+    // Owner creates with the documented nested target + name/maxRuns.
+    let mut body = create_body(
+        "s-owner-create",
+        json!({
+            "type": "new-agent",
+            "config": {
+                "provider": "mock", "cwd": cwd, "thinkingOptionId": "high",
+                "title": "Nightly", "systemPrompt": "be terse",
+                "featureValues": { "fast_mode": true },
+                "mcpServers": { "docs": { "type": "stdio", "command": "docs-mcp" } }
+            }
+        }),
+    );
+    body["name"] = json!("nightly");
+    body["maxRuns"] = json!(3);
+    let created = rpc(&mut owner, body, "schedule.create.response").await;
+    let owner_schedule = created["payload"]["schedule"]["id"]
+        .as_str()
+        .expect("schedule id")
+        .to_string();
+    assert_eq!(created["payload"]["schedule"]["name"], "nightly");
+    assert_eq!(created["payload"]["schedule"]["maxRuns"], 3);
+    assert_eq!(
+        created["payload"]["schedule"]["target"]["config"]["thinkingOptionId"],
+        "high"
+    );
+
+    // Validation: empty prompt/provider/cwd and a missing target
+    // agent are schedule_error, never persisted.
+    for (request_id, mut frame) in [
+        (
+            "s-empty-prompt",
+            create_body(
+                "s-empty-prompt",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd } }),
+            ),
+        ),
+        (
+            "s-empty-provider",
+            create_body(
+                "s-empty-provider",
+                json!({ "type": "new-agent", "config": { "provider": " ", "cwd": cwd } }),
+            ),
+        ),
+        (
+            "s-empty-cwd",
+            create_body(
+                "s-empty-cwd",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": "" } }),
+            ),
+        ),
+        (
+            "s-missing-agent",
+            create_body(
+                "s-missing-agent",
+                json!({ "type": "agent", "agentId": "no-such-agent" }),
+            ),
+        ),
+    ] {
+        if request_id == "s-empty-prompt" {
+            frame["prompt"] = json!("  ");
+        }
+        owner.send(frame).await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(
+            err["error"]["code"], "schedule_error",
+            "{request_id}: {err}"
+        );
+    }
+
+    // workspace.read: list only.
+    let (reader_token, _, _) =
+        pair_via_rpc(&mut owner, &daemon.url, json!(["workspace.read"])).await;
+    let mut reader = Client::connect(&daemon.url).await;
+    hello_credential(&mut reader, &reader_token).await;
+    let listed = rpc(
+        &mut reader,
+        json!({ "type": "schedule.list.request", "requestId": "s-reader-list" }),
+        "schedule.list.response",
+    )
+    .await;
+    assert_eq!(listed["payload"]["schedules"].as_array().unwrap().len(), 1);
+    for frame in [
+        create_body(
+            "s-reader-create",
+            json!({ "type": "agent", "agentId": agent_id }),
+        ),
+        json!({ "type": "schedule.update.request", "requestId": "s-reader-update", "scheduleId": owner_schedule, "prompt": "x" }),
+        json!({ "type": "schedule.pause.request", "requestId": "s-reader-pause", "scheduleId": owner_schedule }),
+        json!({ "type": "schedule.resume.request", "requestId": "s-reader-resume", "scheduleId": owner_schedule }),
+        json!({ "type": "schedule.delete.request", "requestId": "s-reader-delete", "scheduleId": owner_schedule }),
+    ] {
+        denied(&mut reader, frame).await;
+    }
+
+    // workspace.write and daemon.read: neither list nor mutate.
+    for (label, permissions) in [
+        ("writer", json!(["workspace.write"])),
+        ("daemon", json!(["daemon.read"])),
+    ] {
+        let (token, _, _) = pair_via_rpc(&mut owner, &daemon.url, permissions).await;
+        let mut client = Client::connect(&daemon.url).await;
+        hello_credential(&mut client, &token).await;
+        denied(
+            &mut client,
+            json!({ "type": "schedule.list.request", "requestId": format!("s-{label}-list") }),
+        )
+        .await;
+        denied(
+            &mut client,
+            create_body(
+                &format!("s-{label}-create"),
+                json!({ "type": "agent", "agentId": agent_id }),
+            ),
+        )
+        .await;
+        denied(
+            &mut client,
+            json!({ "type": "schedule.delete.request", "requestId": format!("s-{label}-delete"), "scheduleId": owner_schedule }),
+        )
+        .await;
+        client.close().await;
+    }
+
+    // automation.manage alone and hub.execute alone: list plus
+    // the full mutation set on their own schedule. Automation
+    // creates via the legacy flat snake_case target (rewritten to
+    // the doc shape); hub targets the existing agent.
+    for (label, permission, target) in [
+        (
+            "automation",
+            "automation.manage",
+            json!({
+                "type": "new-agent", "provider": "mock", "cwd": cwd,
+                "thinking_option_id": "low", "system_prompt": "flat"
+            }),
+        ),
+        (
+            "hub",
+            "hub.execute",
+            json!({ "type": "agent", "agentId": agent_id }),
+        ),
+    ] {
+        let (token, _, _) = pair_via_rpc(&mut owner, &daemon.url, json!([permission])).await;
+        let mut client = Client::connect(&daemon.url).await;
+        hello_credential(&mut client, &token).await;
+        rpc(
+            &mut client,
+            json!({ "type": "schedule.list.request", "requestId": format!("s-{label}-list") }),
+            "schedule.list.response",
+        )
+        .await;
+        let created = rpc(
+            &mut client,
+            create_body(&format!("s-{label}-create"), target),
+            "schedule.create.response",
+        )
+        .await;
+        let id = created["payload"]["schedule"]["id"]
+            .as_str()
+            .expect("schedule id")
+            .to_string();
+        if label == "automation" {
+            assert_eq!(
+                created["payload"]["schedule"]["target"]["config"]["thinkingOptionId"], "low",
+                "flat snake_case rewrites to doc shape: {created}"
+            );
+            assert_eq!(
+                created["payload"]["schedule"]["target"]["config"]["systemPrompt"],
+                "flat"
+            );
+        }
+        let updated = rpc(
+            &mut client,
+            json!({ "type": "schedule.update.request", "requestId": format!("s-{label}-update"), "scheduleId": id, "prompt": "updated" }),
+            "schedule.update.response",
+        )
+        .await;
+        assert_eq!(updated["payload"]["schedule"]["prompt"], "updated");
+        let paused = rpc(
+            &mut client,
+            json!({ "type": "schedule.pause.request", "requestId": format!("s-{label}-pause"), "scheduleId": id }),
+            "schedule.pause.response",
+        )
+        .await;
+        assert_eq!(paused["payload"]["schedule"]["status"], "paused");
+        let resumed = rpc(
+            &mut client,
+            json!({ "type": "schedule.resume.request", "requestId": format!("s-{label}-resume"), "scheduleId": id }),
+            "schedule.resume.response",
+        )
+        .await;
+        assert_eq!(resumed["payload"]["schedule"]["status"], "active");
+        rpc(
+            &mut client,
+            json!({ "type": "schedule.delete.request", "requestId": format!("s-{label}-delete"), "scheduleId": id }),
+            "schedule.delete.response",
+        )
+        .await;
+        client.close().await;
+    }
+
+    reader.close().await;
     owner.close().await;
     let _ = daemon.shutdown.send(());
 }

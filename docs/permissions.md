@@ -31,6 +31,23 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 
 Agents and terminals use workspace authority. Both can execute code and mutate the workspace, so separate write permissions would claim an isolation boundary the daemon cannot enforce.
 
+Schedules are automation, not workspace writes: `schedule.list` needs
+`workspace.read|automation.manage|hub.execute`, and
+`schedule.create/update/pause/resume/delete` need
+`automation.manage|hub.execute`. `workspace.write` alone neither lists
+nor mutates schedules — a principal that managed schedules under the
+old write gate must be granted `automation.manage` (the operator
+preset already includes it; the viewer preset's `workspace.read`
+still lists). `hub.execute` stays an alternative for mutations
+because it already authorizes creating and running agents
+immediately; a schedule is the same execution deferred, so the
+alternative grants no execution authority the Hub session did not
+already hold, while `automation.manage` remains the dedicated grant
+for non-Hub automation managers. Host-link forwarding is narrower:
+routed `schedule.*` calls require `automation.manage` in both the
+caller session and the link principal (see
+[Connected hosts](connected-hosts.md)).
+
 Connected-host management uses `tunnel.manage`; source-owned connection and metadata replacement
 requires the producer or `access.manage`. Routed operations retain both caller and link authority,
 see [Connected hosts](connected-hosts.md#ownership-and-authority).

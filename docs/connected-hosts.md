@@ -21,7 +21,12 @@
 > acceptance at once (unknown agent errors before acceptance);
 > `switch_provider` forwards `agent.provider.switch` and answers
 > with the destination's admission receipt; `rewind_agent` forwards
-> `agent.timeline.rewind` and answers `{agentId, retired}`. Transient connect failures retry with capped
+> `agent.timeline.rewind` and answers `{agentId, retired}`. The
+> queue-track tools forward `agent.queue.*`, and the schedule tools
+> (`schedule_list/create/update/pause/resume/delete`) forward
+> `schedule.*` under `automation.manage` (caller and link alike;
+> the destination's `workspace.read`/`hub.execute` alternatives for
+> direct sessions do not widen forwarding). Transient connect failures retry with capped
 > exponential backoff (auth, self, and changed-identity failures do
 > not), and the physical link runs a keepalive ping; a link with no
 > inbound frame inside the keepalive timeout is dropped and the next

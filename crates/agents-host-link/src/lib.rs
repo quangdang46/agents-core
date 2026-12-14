@@ -115,6 +115,12 @@ impl ConnectError {
 
 /// Forwardable RPCs and the caller permission each requires. Anything
 /// not listed is refused locally before it reaches the destination.
+/// This is the canonical grant per RPC: destination-side
+/// alternatives (e.g. `hub.execute` for schedule mutations, or
+/// `workspace.read|hub.execute` for `schedule.list`) do not widen
+/// forwarding — a routed schedule call needs `automation.manage`
+/// in both the caller session and the link principal
+/// (docs/permissions.md, docs/connected-hosts.md).
 pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     match rpc {
         "agent.list"
@@ -144,6 +150,8 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "workspace.archive"
         | "workspace.unarchive"
         | "workspace.recovery.restore" => Some("workspace.write"),
+        "schedule.list" | "schedule.create" | "schedule.update" | "schedule.pause"
+        | "schedule.resume" | "schedule.delete" => Some("automation.manage"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
             Some("daemon.read")
         }
@@ -1472,6 +1480,20 @@ pump(sock, sys.stdout.buffer)
             forwarded_rpc_permission("agent.queue.promote"),
             Some("workspace.write")
         );
+        for rpc in [
+            "schedule.list",
+            "schedule.create",
+            "schedule.update",
+            "schedule.pause",
+            "schedule.resume",
+            "schedule.delete",
+        ] {
+            assert_eq!(
+                forwarded_rpc_permission(rpc),
+                Some("automation.manage"),
+                "{rpc}"
+            );
+        }
         assert_eq!(forwarded_rpc_permission("host.call"), None);
         assert_eq!(forwarded_rpc_permission("host.add"), None);
         assert_eq!(forwarded_rpc_permission("daemon.auth.password.set"), None);
