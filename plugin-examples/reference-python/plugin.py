@@ -316,8 +316,8 @@ class Plugin:
     def invoke_hook(self, name, payload):
         # Payloads: agent.state {agentId, status, title, cwd, ...},
         # agent.removed {agentId},
-        # agent.attention {agentId, reason}. Nothing else is sent;
-        # enrich through host.agent.list when you need more. For
+        # agent.attention {agentId, reason, status, title, ...}.
+        # Enrich through host.agent.list when you need more. For
         # agent.removed the agent is already gone, so enrichment
         # normally finds nothing.
         agent_id = payload.get("agentId")

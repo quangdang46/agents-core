@@ -1,10 +1,15 @@
 # Webhook notify
 
-POSTs agent lifecycle hooks to an HTTP endpoint as JSON. Hooks
-carry only `{agentId}` (plus `reason` for `agent.attention`), so
-the payload is enriched through `host.agent.list` with the
-agent's status/title/cwd/provider/model. A `send-test` tool
-posts a test payload on demand.
+POSTs agent lifecycle hooks to an HTTP endpoint as JSON. The
+hook payload itself is enriched (`agent.state`/
+`agent.attention` carry `{agentId, status, title, cwd,
+workspaceId, provider, archived}`, attention adds `reason`;
+`agent.removed` carries only `{agentId}`), but the posted
+body stays minimal — event, agent id, reason, timestamp —
+unless `includeAgent` is on, which enriches through
+`host.agent.list` and adds the agent's
+status/title/cwd/provider/model. A `send-test` tool posts a
+test payload on demand.
 
 Posted body:
 

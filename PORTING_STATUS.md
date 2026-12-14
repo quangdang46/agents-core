@@ -159,8 +159,9 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **980 passed / 0 failed / 2 ignored** expected loop 18 (978 measured full-suite + 2 targeted)
-  (971 loop 17 + 9 loop 18 tests). Kernel
+- Tests: **1017 passed / 0 failed / 2 ignored** measured loop 21
+  (`cargo test --workspace` on the stacked loop-21 units; 980 was
+  the loop-18 expected count). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -233,6 +234,27 @@ this file keeps only facts that are still load-bearing.
   transport, webhook refuses redirects + plain http and
   `includeAgent` is opt-in; password-env precedence and
   `--json`/help text corrected to match code.
+
+- Loop 21 (stacked audit units): RPC index for all 99 daemon
+  `.request` methods (`docs/rpc-index.md`, drift-tested against
+  dispatch + host-link allowlist); plugin `initialize`
+  declarations parsed strictly (present-but-invalid fails
+  startup, caps + name/permission validation); plugin lifecycle
+  serialized per plugin with spawn-generation guards and a
+  budgeted auto-restart; manifest `env` denylist (secret-bearing,
+  host-reserved, loader/interpreter/TLS/git redirection) plus
+  manifest size caps; notify-shell dispatch and field extraction
+  anchored to the host envelope (no substring matching on
+  caller-controlled title/arguments); pairing grant truth (RPC
+  `pairing.create` defaults viewer, CLI `daemon pair` defaults
+  owner with a stderr warning, preset/permissions mutually
+  exclusive, strict field types, empty `permissions: []`
+  rejected). Cleanup/status unit: example README hook-payload
+  claims corrected to the enriched payload, committed
+  `__pycache__` bytecode removed + gitignored (CLEANUP.md),
+  stale file-preview claim dropped from permissions doc (no
+  file RPC exists), SECURITY env names given in primary
+  `AGENTS_CORE_*` form with `PASEO_*` as legacy alias.
 
 ## Open issues
 

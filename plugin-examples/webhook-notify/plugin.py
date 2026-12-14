@@ -195,7 +195,9 @@ class WebhookNotify(Plugin):
             body["reason"] = payload["reason"]
         # agent.removed: the agent is already gone, enrichment
         # would find nothing. There is no finish payload and no
-        # diff in any hook; status/title/cwd come from the list.
+        # diff in any hook; the payload's own status/title/cwd
+        # are not posted -- the agent object below (opt-in)
+        # comes from host.agent.list and adds the model.
         if settings.get("includeAgent", False) and agent_id \
                 and name != "agent.removed":
             try:
