@@ -95,32 +95,71 @@ impl std::fmt::Display for BoundedError {
     }
 }
 
-fn drain<R: Read + Send + 'static>(
-    mut reader: R,
-    cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+/// One pipe drain thread plus its incrementally-updated output.
+/// The thread is detached on purpose: a grandchild that inherits
+/// the pipe (backgrounded, or `setsid`-detached out of the killed
+/// process group) can hold it open long after the child exits,
+/// and joining the thread would block past the deadline. The
+/// shared snapshot lets [`DrainHandle::collect`] return what was
+/// read by the drain deadline and leave the thread to finish
+/// (bounded by the stored cap) whenever the pipe finally closes.
+struct DrainHandle {
+    shared: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl DrainHandle {
+    /// Wait for pipe EOF until `deadline`, then snapshot whatever
+    /// arrived. A snapshot taken before EOF is marked truncated:
+    /// output may still be in flight from a detached grandchild.
+    fn collect(self, deadline: Instant) -> (Vec<u8>, bool) {
+        let finished = match deadline.checked_duration_since(Instant::now()) {
+            Some(wait) => self.done.recv_timeout(wait).is_ok(),
+            None => self.done.try_recv().is_ok(),
+        };
+        let (stored, truncated) = self
+            .shared
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        (stored, truncated || !finished)
+    }
+}
+
+fn drain<R: Read + Send + 'static>(mut reader: R, cap: usize) -> DrainHandle {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let thread_shared = shared.clone();
     std::thread::spawn(move || {
-        let mut stored = Vec::new();
-        let mut truncated = false;
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = cap.saturating_sub(stored.len());
-                    if room >= n {
-                        stored.extend_from_slice(&buf[..n]);
-                    } else {
-                        stored.extend_from_slice(&buf[..room]);
-                        truncated = true;
+                    if let Ok(mut guard) = thread_shared.lock() {
+                        let (stored, truncated) = &mut *guard;
+                        let room = cap.saturating_sub(stored.len());
+                        if room >= n {
+                            stored.extend_from_slice(&buf[..n]);
+                        } else {
+                            stored.extend_from_slice(&buf[..room]);
+                            *truncated = true;
+                        }
                     }
                 }
                 Err(_) => break,
             }
         }
-        (stored, truncated)
-    })
+        let _ = done_tx.send(());
+    });
+    DrainHandle { shared, done }
 }
+
+/// How long pipe drains may lag the child's exit before their
+/// snapshot is taken anyway (detached-grandchild pipe). Also
+/// capped by the command deadline in `run_bounded`, so total
+/// runtime stays within timeout + this grace at the outside.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Git command lane, drained high → normal → background
 /// (`docs/data-model.md` "Git process limits").
@@ -394,23 +433,27 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
                     #[cfg(not(unix))]
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(t) = stdout_thread {
-                        let _ = t.join();
-                    }
-                    if let Some(t) = stderr_thread {
-                        let _ = t.join();
-                    }
+                    // Detach the drains: a grandchild that escaped
+                    // the process group (setsid) may hold a pipe
+                    // past the deadline; never join unboundedly.
+                    drop(stdout_thread);
+                    drop(stderr_thread);
                     return Err(BoundedError::Timeout(cmd.timeout));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
     };
+    // The child exited; its pipes normally EOF immediately. A
+    // detached grandchild inheriting a pipe must not stretch the
+    // call to its own lifetime: snapshot at the drain deadline
+    // (child exit + grace, never past command deadline + grace).
+    let drain_deadline = (Instant::now() + DRAIN_GRACE).min(deadline + DRAIN_GRACE);
     let (stdout, stdout_truncated) = stdout_thread
-        .and_then(|t| t.join().ok())
+        .map(|t| t.collect(drain_deadline))
         .unwrap_or_default();
     let (stderr, stderr_truncated) = stderr_thread
-        .and_then(|t| t.join().ok())
+        .map(|t| t.collect(drain_deadline))
         .unwrap_or_default();
     Ok(BoundedOutput {
         status,
@@ -482,6 +525,44 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!marker.exists(), "grandchild survived group kill");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_grandchild_holding_pipe_returns_bounded() {
+        // Parent exits at once; the backgrounded grandchild keeps
+        // stdout open for 30s. Joining the drain would block for
+        // all of it despite a 10s timeout.
+        let started = Instant::now();
+        let mut cmd = sh("echo hi; sleep 30 &");
+        cmd.timeout = Duration::from_secs(10);
+        let out = run_bounded(cmd).unwrap();
+        assert!(out.status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grandchild pipe stretched the call: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("hi"),
+            "output read before the drain deadline is kept: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(out.stdout_truncated, "pre-EOF snapshot is truncated");
+    }
+
+    #[test]
+    fn setsid_grandchild_past_timeout_returns_bounded() {
+        // setsid escapes the process-group kill; its pipe must not
+        // stretch the timeout path either.
+        let started = Instant::now();
+        let mut cmd = sh("setsid sleep 30 & sleep 30");
+        cmd.timeout = Duration::from_millis(300);
+        assert!(matches!(run_bounded(cmd), Err(BoundedError::Timeout(_))));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout path blocked on drain join: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
