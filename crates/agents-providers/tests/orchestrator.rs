@@ -301,7 +301,7 @@ async fn run_writes_timeline_to_sqlite_not_jsonl() {
         vec![1, 2]
     );
 
-    // The durable write went to paseo.db; no JSONL file was created.
+    // The durable write went to agents-core.db; no JSONL file was created.
     let db = home.join("agents-core.db");
     assert!(db.exists(), "agents-core.db exists after start");
     let jsonl = home.join("timeline").join(format!("{}.jsonl", agent.id));
