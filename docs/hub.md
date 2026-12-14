@@ -69,9 +69,9 @@ provider configuration, exact MCP tool policy, environment, and workspace/worktr
 Private session configuration is persisted for recovery and is not exposed in agent snapshots.
 Provider controls remain provider-native; see [providers.md](providers.md).
 
-`create_agent_request.idempotencyKey` identifies one creation operation. With a key, omit
+`agent.create.request` `idempotencyKey` identifies one creation operation. With a key, omit
 `initialPrompt`, persist the returned agent/workspace identity, then deliver the prompt using
-`send_agent_message_request` with a stable `messageId`. Request IDs correlate individual attempts;
+`agent.prompt.request` with a stable `messageId`. Request IDs correlate individual attempts;
 creation keys and message IDs identify the operation across attempts. A creation key is daemon-wide;
 a message ID is scoped to its agent. Reusing either with different arguments is a conflict.
 `workspace.create.request.idempotencyKey` provides the same creation guarantee for directory and

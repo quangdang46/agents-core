@@ -2,8 +2,8 @@
 
 Agent chat delivery has two paths:
 
-1. **Live stream** — `agent_stream` WebSocket messages for immediacy. These may be delta-shaped lifecycle updates.
-2. **Authoritative history** — `fetch_agent_timeline_request` for correctness. This always returns full projected timeline items, never lifecycle deltas.
+1. **Live stream** — `agent.stream.update` WebSocket messages for immediacy. These may be delta-shaped lifecycle updates.
+2. **Authoritative history** — `agent.logs.request` for correctness. This always returns full projected timeline items, never lifecycle deltas.
 
 Pagination bounds each read, not total resident history. Streaming overhead must remain
 proportional to the retained transcript. Cumulative text snapshots must be released after their

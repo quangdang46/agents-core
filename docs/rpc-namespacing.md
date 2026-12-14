@@ -1,6 +1,8 @@
 # RPC Namespacing
 
-New WebSocket session RPCs use dotted names with the direction as the final segment:
+New WebSocket session RPCs use dotted names with the direction as the final segment. The
+`checkout.*` names in this doc are hypothetical examples of the shape — no `checkout.*` RPC
+exists; forge operations today are `forge.github.*` / `forge.gitlab.*` / `forge.gitea.*`:
 
 ```text
 checkout.forge.set_auto_merge.request;
@@ -66,25 +68,19 @@ Keep `requestId` in both request and response payloads. It is the correlation ke
 
 ## Forge Namespacing
 
-Forge RPCs currently use forge-specific names (`forge.github.*`, `forge.gitlab.*`, `forge.gitea.*`; see [forge-providers.md](forge-providers.md)). A forge-neutral name belongs here only when the behavior is genuinely forge-neutral:
-
-- `checkout.forge.*` for operations whose request/response shape is genuinely
-  forge-neutral and whose implementation dispatches through the forge resolver.
-- `checkout.github.*` for existing GitHub-specific compatibility RPCs while
-  callers migrate to the neutral `checkout.forge.*` shape
-
-Do not put GitHub-specific enums or semantics into `checkout.forge.*` RPC names. A generic forge RPC should only exist when the behavior is genuinely forge-neutral.
+Forge RPCs currently use forge-specific names (`forge.github.*`, `forge.gitlab.*`, `forge.gitea.*`; see [forge-providers.md](forge-providers.md)). A forge-neutral name belongs here only when the behavior is genuinely forge-neutral — a
+hypothetical `checkout.forge.*` operation whose request/response shape is forge-neutral and
+whose implementation dispatches through the forge resolver. No such RPC exists today; do not
+put GitHub-specific enums or semantics into a forge-neutral name if one is added.
 
 ## Compatibility
 
-The existing flat RPC names remain part of the protocol until they are intentionally migrated:
+No flat RPC names are accepted: every RPC is a dotted `.request`/`.response` pair. The only
+non-dotted messages are the handshake and envelope shapes (`hello`, `hello.rejected`, `session`,
+`ping`/`pong`, `rpc_error`) and server fan-out events (`agent.stream.update`, `agent.update`,
+`agent.removed`, `agent.queue.changed`, …).
 
-```text
-checkout_pr_merge_request;
-checkout_pr_merge_response;
-```
-
-Do not add new flat names. When migrating old RPCs, keep protocol compatibility rules in mind:
+Do not add flat names. When adding RPCs, keep protocol compatibility rules in mind:
 
 - Add the new names first.
 - Gate new feature behavior through `server_info.features.*` when an old host cannot support it.

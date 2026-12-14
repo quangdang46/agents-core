@@ -37,7 +37,7 @@ owns business logic.
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
-| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr|issue ...` |
+| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue list|withdraw|promote/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr view|facts|merge|checkout|poll / issue create|close` |
 | `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (timeline, host, fs, forge, tasks, schedule, js, tools, plugin-contract, cli-format, hub, provider-model, checkout, terminal, highlight, workspace, git, agent-model, frame, collection, text, activity, session, config, media, identity, compat) |
 | `crates/paseo-core-protocol` | Re-export shim over the domain crates (split complete, no modules of its own); hosts the contract tests |
 
@@ -90,12 +90,13 @@ in `crates/agents-daemon/src/protocol.rs`; dispatch lives in
 `crates/agents-daemon/src/rpc.rs` and delegates every operation to the core.
 
 Implemented RPCs are dotted `.request`/`.response` pairs across the
-`agent.*` lifecycle and skills sets, `workspace.*`, `host.*` connected-host
-routing, `plugin.*` runtime and contribution surfaces, `forge.*`
-GitHub/GitLab/Gitea clients, `usage.*`, `daemon.auth.*`,
+`agent.*` lifecycle, queue, timeline, and skills sets, `workspace.*`,
+`schedule.*`, `provider.list`, `host.*` connected-host routing, `plugin.*`
+runtime and contribution surfaces, `forge.*` GitHub/GitLab/Gitea clients,
+`usage.list_reports`, `daemon.auth.*`,
 `daemon.config.get`/`daemon.config.update` (redacted config read and sparse
-patch through the core config store; feature `daemonConfig`), and
-`server.info`.
+patch through the core config store, classified live / restart-required /
+stored-no-consumer; feature `daemonConfig`), and `server.info`.
 Every RPC and outbound fan-out is permission-gated; see
 [permissions.md](permissions.md). Stream events flow to subscribers while
 a turn runs.
@@ -114,9 +115,10 @@ is stored and delivered.
 
 State lives in the core home (`~/.agents-core` by default, `--home` /
 `$AGENTS_CORE_HOME` to override): `config.json`, agent records, project and
-workspace registries, `schedules/`, and `paseo.db` (SQLite timeline and
-message queues, with legacy JSONL timelines imported on migration). See
-[data-model.md](data-model.md).
+workspace registries, `schedules/`, `hosts.json`, `daemon-auth.json`, and
+`paseo.db` (SQLite timeline and message queues, with legacy JSONL timelines
+imported on migration). The daemon logs to stderr; there is no log file.
+See [data-model.md](data-model.md).
 
 ## Not in this repo
 
