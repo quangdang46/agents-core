@@ -894,7 +894,7 @@ impl PluginManager {
                     let mut inner = p.inner.lock().await;
                     inner.last_error =
                         Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
-                    (inner.child.take(), inner.pid)
+                    (inner.child.take(), inner.pid.take())
                 };
                 // Group-kill + reap outside the lock so status and
                 // shutdown are not wedged behind the wait.
@@ -904,13 +904,27 @@ impl PluginManager {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 }
             }
-            let mut inner = p.inner.lock().await;
-            if inner.status == PluginStatus::Running {
-                inner.status = PluginStatus::Crashed;
-                if inner.last_error.is_none() {
-                    inner.last_error = Some("plugin stdout closed".to_string());
+            // Crash path: group-kill now, while the pid still
+            // names our leader's group, then forget it. Keeping
+            // the pid for a later shutdown risks SIGKILLing an
+            // unrelated group after pid reuse in a long-lived
+            // daemon. A clean shutdown sets Stopped first and
+            // owns its own group-kill, so only Running (crash)
+            // kills here.
+            let crash_pid = {
+                let mut inner = p.inner.lock().await;
+                if inner.status == PluginStatus::Running {
+                    inner.status = PluginStatus::Crashed;
+                    if inner.last_error.is_none() {
+                        inner.last_error = Some("plugin stdout closed".to_string());
+                    }
+                    inner.pid.take()
+                } else {
+                    None
                 }
-            }
+            };
+            kill_process_group(crash_pid);
+            let mut inner = p.inner.lock().await;
             for (_, pending) in inner.pending.drain() {
                 let _ = pending
                     .tx
@@ -2157,6 +2171,13 @@ async fn shutdown_process_inner(process: Arc<PluginProcess>, write_timeout: Dura
         let _ = tokio::time::timeout(deadline, write).await;
         drop(stdin);
     }
+    // Only group-kill when the leader was still ours at shutdown
+    // start: it was reaped by us just now, so the pid cannot
+    // have been reused yet, and grandchildren die with it. When
+    // the child is already gone (crash path killed the group and
+    // cleared the pid), a stored pid could name an unrelated
+    // reused group — never kill it.
+    let had_child = child.is_some();
     if let Some(child) = child.as_mut() {
         if tokio::time::timeout(Duration::from_secs(2), child.wait())
             .await
@@ -2167,9 +2188,9 @@ async fn shutdown_process_inner(process: Arc<PluginProcess>, write_timeout: Dura
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
     }
-    // Leader gone (or never spawned): still kill the group so
-    // grandchildren are reaped with the plugin.
-    kill_process_group(pid);
+    if had_child {
+        kill_process_group(pid);
+    }
     process.inner.lock().await.pid = None;
 }
 
