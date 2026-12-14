@@ -288,6 +288,22 @@ pub struct WorkspaceRegistry {
     /// restart performs recovery. Reads stay available on the
     /// last acknowledged cache.
     frozen: bool,
+    /// Last on-disk state this instance loaded or wrote, per
+    /// collection. A save merges against the fresh disk state:
+    /// entries changed here since the baseline win, unchanged
+    /// entries take the disk version, disk-only entries (created
+    /// by the daemon/CLI sharing this home) are preserved, and
+    /// baseline entries missing here were deleted here. Without
+    /// this, a secondary CLI persisting its stale whole-file
+    /// copy silently erased the daemon's newer workspaces.
+    baseline_projects: Vec<Project>,
+    baseline_workspaces: Vec<Workspace>,
+    baseline_labels: Vec<WorkspaceLabel>,
+    /// Held cross-process flock (`projects/registry.lock`) plus
+    /// reentrancy depth: label methods refresh under the lock,
+    /// then their commit re-enters save/commit paths.
+    held_lock: Option<agents_fs::file_lock::FileLock>,
+    write_depth: usize,
     #[cfg(test)]
     label_faults: HashSet<LabelFault>,
 }
@@ -300,6 +316,11 @@ impl WorkspaceRegistry {
             workspaces: Vec::new(),
             labels: Vec::new(),
             frozen: false,
+            baseline_projects: Vec::new(),
+            baseline_workspaces: Vec::new(),
+            baseline_labels: Vec::new(),
+            held_lock: None,
+            write_depth: 0,
             #[cfg(test)]
             label_faults: HashSet::new(),
         }
@@ -428,6 +449,9 @@ impl WorkspaceRegistry {
         self.projects = load_json_file(&self.projects_path())?;
         self.workspaces = load_json_file(&self.workspaces_path())?;
         self.labels = load_json_file(&self.labels_path())?;
+        self.baseline_projects = self.projects.clone();
+        self.baseline_workspaces = self.workspaces.clone();
+        self.baseline_labels = self.labels.clone();
         if !Self::catalog_is_valid(&self.labels) {
             eprintln!(
                 "warning: workspace label catalog is invalid (duplicate names or bad colour);                  registry writes are frozen until restart"
@@ -437,11 +461,91 @@ impl WorkspaceRegistry {
         Ok(())
     }
 
-    pub fn save(&self) -> Result<()> {
+    /// Enter a write section: flock across processes, then
+    /// merge the fresh disk state into memory (see the
+    /// baseline fields). Reentrant for composed operations.
+    fn begin_write(&mut self) -> Result<()> {
+        if self.write_depth > 0 {
+            self.write_depth += 1;
+            return Ok(());
+        }
         self.ensure_not_frozen()?;
-        write_json_atomic(&self.projects_path(), &self.projects)?;
-        write_json_atomic(&self.workspaces_path(), &self.workspaces)?;
+        let lock_path = self.home.join("projects").join("registry.lock");
+        self.held_lock = Some(agents_fs::file_lock::FileLock::acquire(
+            &lock_path,
+            std::time::Duration::from_secs(10),
+        )?);
+        self.write_depth = 1;
+        let refreshed = self.refresh_from_disk();
+        if let Err(e) = refreshed {
+            self.end_write();
+            return Err(e);
+        }
+        if let Err(e) = self.ensure_not_frozen() {
+            self.end_write();
+            return Err(e);
+        }
         Ok(())
+    }
+
+    fn end_write(&mut self) {
+        self.write_depth = self.write_depth.saturating_sub(1);
+        if self.write_depth == 0 {
+            self.held_lock = None;
+        }
+    }
+
+    /// Merge fresh disk collections into memory. A prepared
+    /// or corrupt label transaction freezes writes: its
+    /// outcome belongs to primary recovery, and merging over
+    /// it could resurrect rolled-back assignments.
+    fn refresh_from_disk(&mut self) -> Result<()> {
+        match self.read_label_transaction()? {
+            Some(Some(txn)) if txn.phase == "committed" => {}
+            Some(_) => {
+                self.frozen = true;
+                return Ok(());
+            }
+            None => {}
+        }
+        let disk_projects: Vec<Project> = load_json_file(&self.projects_path())?;
+        let disk_workspaces: Vec<Workspace> = load_json_file(&self.workspaces_path())?;
+        let disk_labels: Vec<WorkspaceLabel> = load_json_file(&self.labels_path())?;
+        self.projects = merge_entries(
+            &self.projects,
+            &self.baseline_projects,
+            &disk_projects,
+            |p| p.project_id.clone(),
+        );
+        self.workspaces = merge_entries(
+            &self.workspaces,
+            &self.baseline_workspaces,
+            &disk_workspaces,
+            |w| w.workspace_id.clone(),
+        );
+        self.labels = merge_entries(&self.labels, &self.baseline_labels, &disk_labels, |l| {
+            workspace_label_key(&l.name)
+        });
+        self.baseline_projects = disk_projects;
+        self.baseline_workspaces = disk_workspaces;
+        self.baseline_labels = disk_labels;
+        if !Self::catalog_is_valid(&self.labels) {
+            self.frozen = true;
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        self.begin_write()?;
+        let result = (|| {
+            write_json_atomic(&self.projects_path(), &self.projects)?;
+            write_json_atomic(&self.workspaces_path(), &self.workspaces)?;
+            self.baseline_projects = self.projects.clone();
+            self.baseline_workspaces = self.workspaces.clone();
+            Ok(())
+        })();
+        self.end_write();
+        result
     }
 
     #[cfg(test)]
@@ -465,6 +569,17 @@ impl WorkspaceRegistry {
     /// the commit point is best-effort: a leftover committed
     /// marker is inert and cleaned by the next recovery.
     fn commit_label_images(
+        &mut self,
+        after_labels: Vec<WorkspaceLabel>,
+        after_workspaces: Vec<Workspace>,
+    ) -> Result<()> {
+        self.begin_write()?;
+        let result = self.commit_label_images_locked(after_labels, after_workspaces);
+        self.end_write();
+        result
+    }
+
+    fn commit_label_images_locked(
         &mut self,
         after_labels: Vec<WorkspaceLabel>,
         after_workspaces: Vec<Workspace>,
@@ -524,6 +639,8 @@ impl WorkspaceRegistry {
         }
         self.labels = txn.after.labels;
         self.workspaces = txn.after.workspaces;
+        self.baseline_labels = self.labels.clone();
+        self.baseline_workspaces = self.workspaces.clone();
         let _ = std::fs::remove_file(self.label_transaction_path());
         Ok(())
     }
@@ -531,12 +648,17 @@ impl WorkspaceRegistry {
     /// Catalog-only write (create/recolour): one atomic file, no
     /// transaction. In-memory swaps only after the write lands.
     fn commit_catalog(&mut self, after_labels: Vec<WorkspaceLabel>) -> Result<()> {
-        self.ensure_not_frozen()?;
-        #[cfg(test)]
-        self.fail_at(LabelFault::Catalog)?;
-        write_json_atomic(&self.labels_path(), &after_labels)?;
-        self.labels = after_labels;
-        Ok(())
+        self.begin_write()?;
+        let result = (|| {
+            #[cfg(test)]
+            self.fail_at(LabelFault::Catalog)?;
+            write_json_atomic(&self.labels_path(), &after_labels)?;
+            self.labels = after_labels;
+            self.baseline_labels = self.labels.clone();
+            Ok(())
+        })();
+        self.end_write();
+        result
     }
 
     fn label_index(&self, name: &str) -> Option<usize> {
@@ -554,6 +676,13 @@ impl WorkspaceRegistry {
     /// unique case-insensitively; definitions remain after their
     /// last assignment, so creation never touches workspaces.
     pub fn create_label(&mut self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+        self.begin_write()?;
+        let result = self.create_label_locked(name, color);
+        self.end_write();
+        result
+    }
+
+    fn create_label_locked(&mut self, name: &str, color: &str) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
         let name = normalized_label_name(name)?;
         let color = normalized_label_color(color)?;
@@ -578,6 +707,18 @@ impl WorkspaceRegistry {
     /// an existing name is refused rather than merged; a
     /// recolour-only edit is catalog-only.
     pub fn update_label(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        new_color: Option<&str>,
+    ) -> Result<WorkspaceLabel> {
+        self.begin_write()?;
+        let result = self.update_label_locked(name, new_name, new_color);
+        self.end_write();
+        result
+    }
+
+    fn update_label_locked(
         &mut self,
         name: &str,
         new_name: Option<&str>,
@@ -640,6 +781,13 @@ impl WorkspaceRegistry {
     /// Delete a catalog label and strip it from every assignment,
     /// through the compound commit.
     pub fn delete_label(&mut self, name: &str) -> Result<WorkspaceLabel> {
+        self.begin_write()?;
+        let result = self.delete_label_locked(name);
+        self.end_write();
+        result
+    }
+
+    fn delete_label_locked(&mut self, name: &str) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
         let index = self
             .label_index(name)
@@ -675,6 +823,17 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         names: &[String],
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_labels_locked(workspace_id, names);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_labels_locked(
+        &mut self,
+        workspace_id: &str,
+        names: &[String],
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let mut assigned: Vec<String> = Vec::new();
         for raw in names {
@@ -702,6 +861,7 @@ impl WorkspaceRegistry {
         // Single-file write: swap in-memory only after it lands.
         write_json_atomic(&self.workspaces_path(), &after_workspaces)?;
         self.workspaces = after_workspaces;
+        self.baseline_workspaces = self.workspaces.clone();
         Ok(out)
     }
 
@@ -710,6 +870,17 @@ impl WorkspaceRegistry {
     /// pinned workspace keeps the original timestamp so a retry
     /// cannot reorder the sidebar; a no-change set writes nothing.
     pub fn set_workspace_pinned(&mut self, workspace_id: &str, pinned: bool) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_pinned_locked(workspace_id, pinned);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_pinned_locked(
+        &mut self,
+        workspace_id: &str,
+        pinned: bool,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let workspace = self
             .workspaces
@@ -730,6 +901,13 @@ impl WorkspaceRegistry {
 
     /// Find an active project by exact root (idempotent open), or create one.
     pub fn find_or_create_project(&mut self, root_path: &str) -> Result<Project> {
+        self.begin_write()?;
+        let result = self.find_or_create_project_locked(root_path);
+        self.end_write();
+        result
+    }
+
+    fn find_or_create_project_locked(&mut self, root_path: &str) -> Result<Project> {
         if let Some(p) = self
             .projects
             .iter()
@@ -790,6 +968,28 @@ impl WorkspaceRegistry {
         worktree_root: Option<String>,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.create_workspace_detailed_with_id_locked(
+            workspace_id,
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+        );
+        self.end_write();
+        result
+    }
+
+    fn create_workspace_detailed_with_id_locked(
+        &mut self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: HashMap<String, Value>,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
@@ -815,6 +1015,28 @@ impl WorkspaceRegistry {
         base_branch: Option<String>,
         main_repo_root: String,
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.create_workspace_worktree_locked(
+            project_id,
+            cwd,
+            worktree_root,
+            branch,
+            base_branch,
+            main_repo_root,
+        );
+        self.end_write();
+        result
+    }
+
+    fn create_workspace_worktree_locked(
+        &mut self,
+        project_id: &str,
+        cwd: String,
+        worktree_root: String,
+        branch: String,
+        base_branch: Option<String>,
+        main_repo_root: String,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
@@ -832,6 +1054,13 @@ impl WorkspaceRegistry {
 
     /// Clear `archivedAt` (workspace unarchive/recovery).
     pub fn unarchive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.unarchive_workspace_locked(workspace_id);
+        self.end_write();
+        result
+    }
+
+    fn unarchive_workspace_locked(&mut self, workspace_id: &str) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         self.ensure_not_frozen()?;
         let ws = self
@@ -876,6 +1105,17 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         background: bool,
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_background_locked(workspace_id, background);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_background_locked(
+        &mut self,
+        workspace_id: &str,
+        background: bool,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let ws = self
             .workspaces
@@ -893,6 +1133,17 @@ impl WorkspaceRegistry {
     /// in the data model means "use `displayName`"). A blank title
     /// clears the override instead of persisting an empty name.
     pub fn set_workspace_parent(
+        &mut self,
+        workspace_id: &str,
+        parent_workspace_id: &str,
+    ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_parent_locked(workspace_id, parent_workspace_id);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_parent_locked(
         &mut self,
         workspace_id: &str,
         parent_workspace_id: &str,
@@ -923,6 +1174,17 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         title: Option<&str>,
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_title_locked(workspace_id, title);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_title_locked(
+        &mut self,
+        workspace_id: &str,
+        title: Option<&str>,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let ws = self
             .workspaces
@@ -947,6 +1209,17 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.set_workspace_metadata_locked(workspace_id, metadata);
+        self.end_write();
+        result
+    }
+
+    fn set_workspace_metadata_locked(
+        &mut self,
+        workspace_id: &str,
+        metadata: HashMap<String, Value>,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let ws = self
             .workspaces
@@ -963,6 +1236,13 @@ impl WorkspaceRegistry {
     /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
     /// history must not infer workspace lifecycle from agent state.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.archive_workspace_locked(workspace_id);
+        self.end_write();
+        result
+    }
+
+    fn archive_workspace_locked(&mut self, workspace_id: &str) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let ws = self
             .workspaces
@@ -975,6 +1255,51 @@ impl WorkspaceRegistry {
         self.save()?;
         Ok(out)
     }
+}
+
+/// Three-way merge of one registry collection (see the
+/// baseline fields on [`WorkspaceRegistry`]). Identity is
+/// `key`; change detection compares serialized form, so no
+/// `PartialEq` is needed on the record types.
+fn merge_entries<T: Clone + Serialize>(
+    memory: &[T],
+    baseline: &[T],
+    disk: &[T],
+    key: impl Fn(&T) -> String,
+) -> Vec<T> {
+    let json = |entry: &T| serde_json::to_value(entry).unwrap_or(serde_json::Value::Null);
+    let baseline_by_key: std::collections::HashMap<String, serde_json::Value> =
+        baseline.iter().map(|e| (key(e), json(e))).collect();
+    let memory_by_key: std::collections::HashMap<String, &T> =
+        memory.iter().map(|e| (key(e), e)).collect();
+    let mut out = Vec::new();
+    for disk_entry in disk {
+        let k = key(disk_entry);
+        match memory_by_key.get(&k) {
+            // Deleted here since baseline: stays deleted.
+            None if baseline_by_key.contains_key(&k) => {}
+            // Changed here since baseline: local edit wins.
+            Some(local) if baseline_by_key.get(&k) != Some(&json(local)) => {
+                out.push((*local).clone());
+            }
+            // Unchanged here (or unknown locally): disk wins.
+            _ => out.push(disk_entry.clone()),
+        }
+    }
+    for local in memory {
+        let k = key(local);
+        if disk.iter().any(|e| key(e) == k) {
+            continue;
+        }
+        // New here, or changed here while deleted on disk:
+        // keep. Unchanged here and deleted on disk: deletion
+        // by the other process wins.
+        let changed = baseline_by_key.get(&k) != Some(&json(local));
+        if changed {
+            out.push(local.clone());
+        }
+    }
+    out
 }
 
 fn load_json_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -1123,6 +1448,58 @@ mod tests {
         assert_eq!(reg2.list_workspaces(false).len(), 0);
         assert_eq!(reg2.list_workspaces(true).len(), 1);
     }
+    #[test]
+    fn stale_registry_save_preserves_other_process_entries() {
+        // Daemon + secondary CLI registries on one home: the
+        // stale instance's whole-file save must merge, not
+        // erase, entries the other created or edited meanwhile.
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = WorkspaceRegistry::new(dir.path());
+        let project = daemon.find_or_create_project("/tmp/work").unwrap();
+        let ws_a = daemon
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work".into(),
+                WorkspaceKind::LocalCheckout,
+            )
+            .unwrap();
+
+        let mut cli = WorkspaceRegistry::new(dir.path());
+        cli.load_read_only().unwrap();
+
+        // Daemon creates another workspace and retitles A.
+        let ws_b = daemon
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work2".into(),
+                WorkspaceKind::LocalCheckout,
+            )
+            .unwrap();
+        daemon
+            .set_workspace_title(&ws_a.workspace_id, Some("daemon title"))
+            .unwrap();
+
+        // Stale CLI pins A: B and the daemon title survive.
+        cli.set_workspace_pinned(&ws_a.workspace_id, true).unwrap();
+        let mut check = WorkspaceRegistry::new(dir.path());
+        check.load_read_only().unwrap();
+        assert_eq!(check.workspaces.len(), 2);
+        let a = check.get_workspace(&ws_a.workspace_id).unwrap();
+        assert_eq!(a.title.as_deref(), Some("daemon title"));
+        assert!(a.pinned_at.is_some());
+        assert!(check.get_workspace(&ws_b.workspace_id).is_some());
+
+        // Labels likewise: a label created by the daemon after
+        // the CLI loaded survives the CLI creating its own.
+        daemon.create_label("urgent", "red").unwrap();
+        cli.create_label("later", "blue").unwrap();
+        let mut check = WorkspaceRegistry::new(dir.path());
+        check.load_read_only().unwrap();
+        let names: Vec<&str> = check.labels.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"urgent"), "{names:?}");
+        assert!(names.contains(&"later"), "{names:?}");
+    }
+
     #[test]
     fn parent_workspace_recorded_once_and_persisted() {
         let dir = tempfile::tempdir().unwrap();
