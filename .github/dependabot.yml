@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Patch only: for 0.x crates a "minor" bump is breaking
+      # (rusqlite 0.31 -> 0.43), so minors stay individual PRs
+      # for review instead of landing as one grouped diff.
+      patch:
+        patterns: ["*"]
+        update-types: ["patch"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
