@@ -51,9 +51,11 @@ Expected output of the call (the CLI pretty-prints JSON):
 ```
 
 Under the daemon, every agent state change logs one
-`hook agent.state: {'agentId': '…'}` line to the plugin log
-(`agents plugin logs echo-python`). The payload is only
-`{agentId}` — no status, title, or diff.
+`hook agent.state: {'agentId': '…', 'status': '…', …}` line
+to the plugin log (`agents plugin logs echo-python`). The
+payload is enriched — `{agentId, status, title, cwd,
+workspaceId, provider, archived}`, fields present when a
+snapshot exists — but there is no from/to diff.
 
 ## Troubleshooting
 

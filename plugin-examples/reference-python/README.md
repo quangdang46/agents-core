@@ -10,9 +10,12 @@ parts every non-trivial plugin needs:
 - settings from `initialize`, refreshed with
   `host.settings.get`, merged and persisted with
   `host.settings.set` (which replaces the whole object);
-- hook enrichment: payloads carry only `{agentId}` (plus
-  `reason` for attention), so status/title/cwd come from
-  `host.agent.list`;
+- hook enrichment: `agent.state`/`agent.attention` payloads
+  already carry `{agentId, status, title, cwd, workspaceId,
+  provider, archived}` (attention adds `reason`;
+  `agent.removed` carries only `{agentId}`), and
+  `host.agent.list` supplies the fuller agent shape when a
+  hook needs more than the payload;
 - JSON-RPC errors with codes (`-32601` unknown, `-32602` bad
   params, host errors passed through, e.g. `-32003` permission
   denied).

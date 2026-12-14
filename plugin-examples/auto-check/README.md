@@ -6,10 +6,13 @@ sends a `host.notification.send` frame on failure. Tools:
 `run-check` (run now in a directory) and `last-result`.
 
 There is no "agent finished" hook and no diff payload. The
-signal is `agent.state {agentId}`, enriched through
-`host.agent.list`; the check runs when the enriched status is
-in `triggerStatuses` (default `["idle"]`). Idle means the agent
-is not running — it is not proof a turn finished cleanly, and
+signal is `agent.state`, whose payload already carries
+`{agentId, status, title, cwd, workspaceId, provider,
+archived}` (fields present when a snapshot exists); this
+plugin still enriches through `host.agent.list` for the
+activity stamp it deduplicates on, and the check runs when
+the listed status is in `triggerStatuses` (default
+`["idle"]`). Idle means the agent is not running — it is not proof a turn finished cleanly, and
 it can also mean the agent is waiting on you. `agent.state`
 fires on every state write, so runs are deduplicated per agent
 on its activity stamp: one idle period, one check.

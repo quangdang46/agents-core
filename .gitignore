@@ -44,4 +44,6 @@ PLAN.md
 **/.claude/settings.local.json
 
 
-
+# Python bytecode (plugin examples are run in place)
+__pycache__/
+*.py[cod]
