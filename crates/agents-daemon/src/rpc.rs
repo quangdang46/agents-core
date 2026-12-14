@@ -48,8 +48,9 @@ use crate::auth::{
     PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
-    agent_json, queue_snapshot_json, queued_message_json, rpc_error, rpc_response,
-    server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage, ServerInfoAuth,
+    agent_json, queue_snapshot_json, queue_unchanged_json, queued_message_json, rpc_error,
+    rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage,
+    ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
 use agents_core::timeline::DEFAULT_FETCH_PAGE;
@@ -2742,9 +2743,10 @@ async fn dispatch_admitted(
             // Queue track read (docs/agent-lifecycle.md): held
             // state plus every row in dispatch order, dispatching
             // rows included. Gate on
-            // `server_info.features.agentQueueTrack`. There is no
-            // cursor: subscribers refetch this snapshot on
-            // `agent.queue.changed`.
+            // `server_info.features.agentQueueTrack`. Cursor sync
+            // (`features.agentQueueCursorSync`): snapshots carry
+            // an opaque `cursor`; a current `sinceCursor` answers
+            // `unchanged: true` with no rows.
             if !require_any(
                 session,
                 out,
@@ -2764,13 +2766,18 @@ async fn dispatch_admitted(
                 );
                 return;
             };
+            let since_cursor = req_str(body, "sinceCursor");
             match ctx.core.queue_snapshot(&agent_id).await {
                 Ok(snapshot) => send(
                     out,
                     rpc_response(
                         "agent.queue.list",
                         request_id,
-                        queue_snapshot_json(&snapshot),
+                        if since_cursor.as_deref() == Some(snapshot.cursor.as_str()) {
+                            queue_unchanged_json(&snapshot)
+                        } else {
+                            queue_snapshot_json(&snapshot)
+                        },
                     ),
                 ),
                 Err(e) => queue_rpc_error(out, request_id, "agent_queue_list_failed", &e),

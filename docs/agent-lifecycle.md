@@ -510,7 +510,7 @@ the message is queued, so any client can open a row's attachments.
 
 **Queue track wire:** gate on `server_info.features.agentQueueTrack`.
 `agent.queue.list.request` (`workspace.read|hub.execute`) answers
-`agent.queue.list.response` with `payload: {agentId, held, messages}`, the
+`agent.queue.list.response` with `payload: {agentId, held, messages, cursor, unchanged}`, the
 rows in dispatch order and dispatching rows included (`dispatching: true`).
 A row is `{messageId, text, sender, behavior, seq, dispatching}` plus
 `providerSwitch` on a staged switch. `agent.queue.withdraw.request` and
@@ -530,7 +530,7 @@ it would enter the current provider's turn instead of the switch target's.
 An unknown row answers `queue_message_not_found`, a dispatching row
 `queue_message_dispatching`, and an unknown agent `agent_not_found`. The
 same operations are `agents queue list|withdraw|promote <agent-id>
-[message-id] [--behavior steer|interrupt]` on the CLI (against the running
+[message-id] [--behavior steer|interrupt] [--since-cursor <cursor>]` on the CLI (against the running
 daemon, which owns the live queue) and the `list_agent_queue` /
 `withdraw_queued_message` / `promote_queued_message` MCP tools; all three
 RPCs are host-link forwardable (`agent.queue.list` under `workspace.read`,
@@ -540,11 +540,21 @@ withdraw/promote under `workspace.write`), and the MCP tools accept
 Every queue mutation (admission, hold/reopen, dispatch start and settle,
 withdraw, promote, clear) fans out to subscribed
 `workspace.read|hub.execute` sessions as `agent.queue.changed` carrying the
-whole snapshot payload. There is no cursor sync yet: no `agent.queue`
-synced collection, no reconnect delta — a client refetches
-`agent.queue.list` on the event (and on reconnect) and replaces its rows.
-The snapshot is bounded by the 100-message queue cap, so the refetch stays
-small; cursor deltas are deferred until a client needs them.
+whole snapshot payload. Cursor sync is versioned-snapshot, not delta:
+gate on `server_info.features.agentQueueCursorSync`. Every snapshot
+(list response and `agent.queue.changed`) carries an opaque `cursor`
+(`{epoch}:{version}`; the version bumps on every mutation, the epoch
+changes per daemon process, so cursors never survive a restart) and
+`unchanged: false`. `agent.queue.list` accepts `sinceCursor`: when it
+equals the current cursor the response is `{agentId, held, messages: [],
+cursor, unchanged: true}` — keep the rows already held, do not replace
+them with the empty list. Any other cursor (stale, foreign epoch,
+absent) answers the full snapshot. A client that missed events
+(broadcast lag, reconnect) refetches with its last cursor and either
+learns nothing changed or replaces its rows; snapshots with an older
+version than one already applied are stale and dropped. Row `seq` is
+dispatch order, never a cursor. True row deltas remain deferred until
+a client needs them; the snapshot is bounded by the 100-message cap.
 
 Rows take these commands:
 

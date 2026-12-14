@@ -302,14 +302,20 @@ pub struct ProviderSwitchReceipt {
 /// track, docs/agent-lifecycle.md): whether dispatch is held and
 /// every row in dispatch order, including rows currently
 /// dispatching to the provider (`dispatching: true` — those rows
-/// take no withdraw/promote command). No cursor: a subscriber
-/// refetches the whole snapshot on `QueueChanged`.
+/// take no withdraw/promote command). `cursor` is an opaque
+/// version token (`{epoch}:{version}`): every queue mutation
+/// bumps the per-agent version, the epoch changes per core
+/// process, so a client can pass its last cursor back and learn
+/// the snapshot is unchanged instead of refetching rows, and can
+/// drop stale/coalesced snapshots by version. Row `seq` is
+/// dispatch order, not a mutation version, and is never a cursor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSnapshot {
     pub agent_id: String,
     pub held: bool,
     pub messages: Vec<QueuedMessage>,
+    pub cursor: String,
 }
 
 /// Receipt for [`AgentsCore::promote_queued`]: the promoted row,
@@ -642,6 +648,11 @@ struct Inner {
     /// [`AgentsCore::queue_snapshot`] and refused by
     /// withdraw/promote until the batch settles or returns.
     dispatching: Mutex<HashMap<String, Vec<QueuedMessage>>>,
+    /// Per-agent queue mutation version for cursor sync; bumped
+    /// by every `publish_queue_changed`. Process-scoped: the
+    /// epoch in the cursor invalidates cursors across restarts.
+    queue_versions: std::sync::Mutex<HashMap<String, u64>>,
+    queue_epoch: String,
     /// Prompt receipts claimed by this process
     /// `(namespace, scope_id, key)`. A `dispatching` receipt in
     /// this set is a live in-process dispatch (a duplicate is
@@ -698,6 +709,8 @@ impl AgentsCore {
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 dispatching: Mutex::new(HashMap::new()),
+                queue_versions: std::sync::Mutex::new(HashMap::new()),
+                queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
                 receipt_claims: Mutex::new(HashSet::new()),
                 creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
@@ -2127,13 +2140,31 @@ impl AgentsCore {
             .unwrap_or_default()
     }
 
-    /// Announce a queue mutation to subscribers. The event is a
-    /// refetch signal only; rows travel in the snapshot a
-    /// subscriber then reads (no cursor sync).
+    /// Announce a queue mutation to subscribers and bump the
+    /// agent's queue version, so snapshots carry a cursor that
+    /// changes on every mutation (every mutation path publishes
+    /// through here).
     fn publish_queue_changed(&self, id: &str) {
+        {
+            let mut versions = self.inner.queue_versions.lock().unwrap();
+            let version = versions.entry(id.to_string()).or_insert(0);
+            *version = version.saturating_add(1);
+        }
         self.inner.bus.publish(CoreEvent::QueueChanged {
             agent_id: id.to_string(),
         });
+    }
+
+    fn queue_cursor(&self, id: &str) -> String {
+        let version = self
+            .inner
+            .queue_versions
+            .lock()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or(0);
+        format!("{}:{version}", self.inner.queue_epoch)
     }
 
     /// The agent's queue track: held state plus every row in
@@ -2144,6 +2175,11 @@ impl AgentsCore {
         if self.inner.registry.read().await.get(id).is_none() {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
+        // Cursor first: a mutation landing while rows are read
+        // bumps the version, so this cursor is older than the
+        // rows and a since-cursor refetch answers full instead
+        // of wrongly claiming unchanged.
+        let cursor = self.queue_cursor(id);
         let (held, mut messages) = {
             let queues = self.inner.queues.lock().await;
             match queues.get(id) {
@@ -2175,6 +2211,7 @@ impl AgentsCore {
             agent_id: id.to_string(),
             held,
             messages,
+            cursor,
         })
     }
 
@@ -8685,6 +8722,12 @@ mod queue_track_tests {
             vec!["q1", "q2"]
         );
         assert!(snapshot.messages.iter().all(|m| !m.dispatching));
+        // Cursor is stable without a mutation and changes on one.
+        let cursor = snapshot.cursor.clone();
+        assert_eq!(
+            f.core.queue_snapshot(&f.agent_id).await.unwrap().cursor,
+            cursor
+        );
 
         // Withdraw returns the row, announces the change, and the
         // receipt stays spent: the same messageId answers duplicate
@@ -8716,15 +8759,9 @@ mod queue_track_tests {
             .await
             .unwrap();
         assert_eq!(retry.receipt.status, SendMessageStatus::Duplicate);
-        assert_eq!(
-            f.core
-                .queue_snapshot(&f.agent_id)
-                .await
-                .unwrap()
-                .messages
-                .len(),
-            1
-        );
+        let after_withdraw = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert_eq!(after_withdraw.messages.len(), 1);
+        assert_ne!(after_withdraw.cursor, cursor, "mutation bumps cursor");
 
         // Cannot-steer keeps the row queued; steer then delivers it.
         f.steer_ok.store(false, Ordering::SeqCst);

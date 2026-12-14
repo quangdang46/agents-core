@@ -240,10 +240,14 @@ pub struct ServerFeatures {
     pub agent_message_queue: bool,
     /// Queue track surface: `agent.queue.list/withdraw/promote`
     /// RPCs plus `agent.queue.changed` snapshot fan-out
-    /// (docs/agent-lifecycle.md). No cursor sync: clients refetch
-    /// the whole snapshot.
+    /// (docs/agent-lifecycle.md).
     #[serde(default)]
     pub agent_queue_track: bool,
+    /// Queue snapshots carry an opaque `cursor`; `agent.queue.list`
+    /// accepts `sinceCursor` and answers `unchanged: true` with no
+    /// rows when the cursor is current.
+    #[serde(default)]
+    pub agent_queue_cursor_sync: bool,
     /// Non-agent senders may queue (`activeTurnBehavior:"queue"`
     /// from app/CLI/Hub/MCP waits for the running turn).
     #[serde(default)]
@@ -320,6 +324,7 @@ impl Default for ServerFeatures {
             agent_fork: true,
             agent_message_queue: true,
             agent_queue_track: true,
+            agent_queue_cursor_sync: true,
             non_agent_message_queue: true,
             agent_active_turn_behaviors: true,
             background_agents: true,
@@ -477,6 +482,20 @@ pub fn queue_snapshot_json(snapshot: &agents_core::QueueSnapshot) -> Value {
         "agentId": snapshot.agent_id,
         "held": snapshot.held,
         "messages": snapshot.messages.iter().map(queued_message_json).collect::<Vec<_>>(),
+        "cursor": snapshot.cursor,
+        "unchanged": false,
+    })
+}
+
+/// `sinceCursor` answer when the client's cursor is current:
+/// keep the rows it already has (`messages` empty by design).
+pub fn queue_unchanged_json(snapshot: &agents_core::QueueSnapshot) -> Value {
+    json!({
+        "agentId": snapshot.agent_id,
+        "held": snapshot.held,
+        "messages": [],
+        "cursor": snapshot.cursor,
+        "unchanged": true,
     })
 }
 
@@ -496,6 +515,7 @@ mod tests {
         for flag in [
             "agentMessageQueue",
             "agentQueueTrack",
+            "agentQueueCursorSync",
             "nonAgentMessageQueue",
             "agentActiveTurnBehaviors",
             "backgroundAgents",
