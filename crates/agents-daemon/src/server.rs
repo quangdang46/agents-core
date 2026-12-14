@@ -1154,8 +1154,9 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
             }
         };
         match plugins
-            .start_plugin_with_settings(
+            .start_plugin_expected(
                 &directory,
+                Some(id),
                 entry.permissions.as_deref(),
                 entry.settings.clone(),
             )

@@ -2018,8 +2018,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 };
                 if let Err(e) = manager
-                    .start_plugin_with_settings(
+                    .start_plugin_expected(
                         &directory,
+                        Some(id),
                         entry.permissions.as_deref(),
                         entry.settings.clone(),
                     )
