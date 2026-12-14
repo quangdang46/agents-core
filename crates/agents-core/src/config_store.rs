@@ -28,13 +28,18 @@
 //!   go through `daemon.auth.password.set` (`daemon.manage` +
 //!   `access.manage`), never through a config patch.
 //!
-//! Live vs restart: fields a consumer re-reads per session or
-//! per operation apply live; startup-only fields are compared
-//! against the launch snapshot taken when the store was created
-//! (daemon launch), so a mixed patch applies its live subset
-//! and still names every path that requires a restart —
-//! including paths an earlier patch changed, until a patch
-//! reverts them to the launch value.
+//! Live vs restart vs stored-no-consumer: fields a consumer
+//! re-reads per session or per operation apply live;
+//! startup-only fields are compared against the launch snapshot
+//! taken when the store was created (daemon launch), so a mixed
+//! patch applies its live subset and still names every path
+//! that requires a restart — including paths an earlier patch
+//! changed, until a patch reverts them to the launch value.
+//! Known fields with no consumer at all (target-contract
+//! sections such as `log.*` or `daemon.relay.*`) are neither:
+//! they persist for forward compatibility and are reported as
+//! stored-no-consumer, never as applied or restart-required —
+//! a restart would not make them take effect either.
 //!
 //! Reads redact secrets: `daemon.auth.password` and every
 //! `agents.providers.<id>.env` value come back as `[redacted]`
@@ -69,6 +74,9 @@ pub struct ConfigView {
     /// launch snapshot: a restart is required for them to take
     /// effect.
     pub restart_required: Vec<String>,
+    /// Stored leaf paths under known sections no consumer reads
+    /// (see module docs): persisted, but inert.
+    pub stored_no_consumer: Vec<String>,
 }
 
 /// Result of one applied patch.
@@ -82,6 +90,9 @@ pub struct ConfigPatchResult {
     /// Startup-only paths differing from the launch snapshot
     /// after the patch (see [`ConfigView::restart_required`]).
     pub restart_required: Vec<String>,
+    /// Changed paths with no consumer: stored, not applied, and
+    /// no restart makes them take effect.
+    pub stored_no_consumer: Vec<String>,
 }
 
 /// Single-writer owner for `config.json` in one core home.
@@ -125,6 +136,7 @@ impl DaemonConfigStore {
         let raw = self.read_raw()?;
         Ok(ConfigView {
             restart_required: restart_required_paths(&self.launch, &raw),
+            stored_no_consumer: stored_no_consumer_paths(&raw),
             config: read_view(&raw),
         })
     }
@@ -184,10 +196,18 @@ impl DaemonConfigStore {
                     .collect();
                 applied.sort();
                 applied.dedup();
+                let mut stored_no_consumer: Vec<String> = changed
+                    .iter()
+                    .filter(|path| is_stored_no_consumer_path(path))
+                    .map(|path| path.join("."))
+                    .collect();
+                stored_no_consumer.sort();
+                stored_no_consumer.dedup();
                 let result = ConfigPatchResult {
                     config: read_view(&next_value),
                     applied,
                     restart_required: restart_required_paths(&launch, &next_value),
+                    stored_no_consumer,
                 };
                 *current = next_value;
                 Ok((result, dirty))
@@ -445,7 +465,6 @@ fn is_live_path(path: &[String]) -> bool {
             | ["daemon", "tools", ..]
             | ["daemon", "mcp", ..]
             | ["daemon", "browserTools", ..]
-            | ["daemon", "relay", "requireProtectedSecurity"]
             | ["agents", "skills", ..]
             | ["agents", "idleRuntimeCleanup"]
             | ["agents", "catalogRefreshTimeoutMs"]
@@ -453,6 +472,54 @@ fn is_live_path(path: &[String]) -> bool {
             | ["agents", "providers", _, "paseoTools", ..]
             | ["worktrees", "root"]
     )
+}
+
+/// Known fields no consumer reads today (verified per field:
+/// validation/persistence only — no daemon, CLI, MCP, or core
+/// runtime path reads them). They persist so a future consumer
+/// or an older/newer binary keeps the value, but classifying
+/// them live or restart-required would claim an effect a
+/// restart cannot deliver. Unknown fields are not listed here:
+/// a newer binary may consume them at startup, so they stay
+/// startup-only.
+fn is_stored_no_consumer_path(path: &[String]) -> bool {
+    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        segments.as_slice(),
+        // No file/console logging consumer: the daemon logs to
+        // stderr unconditionally (docs/data-model.md).
+        ["log", ..]
+            | ["daemon", "log", ..]
+            | ["daemon", "trustedProxies", ..]
+            | ["daemon", "agentProfiles", ..]
+            | ["daemon", "terminalProfiles", ..]
+            // No relay transport consumes any relay field yet,
+            // requireProtectedSecurity included.
+            | ["daemon", "relay", ..]
+            | ["app", "baseUrl", ..]
+            | ["worktrees", "servicePorts", ..]
+            | ["providers", "local", "modelsDir", ..]
+            | ["agents", "metadataGeneration", ..]
+            // Speech runtime excised; persisted compat only.
+            | ["features", "dictation", ..]
+            | ["features", "voiceMode", ..]
+    )
+}
+
+/// Stored leaf paths under no-consumer sections, from the raw
+/// document (the read view's mirrored relay default is not
+/// stored and is not listed).
+fn stored_no_consumer_paths(raw: &Value) -> Vec<String> {
+    let mut leaves = Vec::new();
+    collect_leaves(raw, &mut Vec::new(), &mut leaves);
+    let mut paths: Vec<String> = leaves
+        .iter()
+        .filter(|path| is_stored_no_consumer_path(path))
+        .map(|path| path.join("."))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// Startup-only leaf paths where `current` differs from the
@@ -470,7 +537,7 @@ fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
     );
     let mut paths: Vec<String> = leaves
         .iter()
-        .filter(|path| !is_live_path(path))
+        .filter(|path| !is_live_path(path) && !is_stored_no_consumer_path(path))
         .map(|path| path.join("."))
         .collect();
     paths.sort();
@@ -1102,10 +1169,8 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(result.applied, ["daemon.appendSystemPrompt"]);
-        assert_eq!(
-            result.restart_required,
-            ["daemon.cors.allowedOrigins", "daemon.terminalProfiles"]
-        );
+        assert_eq!(result.restart_required, ["daemon.cors.allowedOrigins"]);
+        assert_eq!(result.stored_no_consumer, ["daemon.terminalProfiles"]);
         let file = stored(home.path());
         assert!(file["daemon"].get("appendSystemPrompt").is_none());
         assert_eq!(
@@ -1119,6 +1184,59 @@ mod tests {
             .apply_patch(&json!({"daemon": {"terminalProfiles": []}}))
             .unwrap();
         assert_eq!(stored(home.path())["daemon"]["terminalProfiles"], json!([]));
+    }
+
+    #[test]
+    fn dead_config_is_stored_no_consumer_not_live_or_restart() {
+        // Every known section with no consumer (verified: only
+        // validation/persistence reads them) persists inert:
+        // reported stored-no-consumer, never applied, never
+        // restart-required — a restart cannot activate them.
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), None);
+        let result = store
+            .apply_patch(&json!({
+                "log": {"level": "debug", "file": {"path": "/tmp/x.log"}},
+                "daemon": {
+                    "trustedProxies": ["loopback"],
+                    "agentProfiles": [{"id": "a"}],
+                    "terminalProfiles": [{"id": "t"}],
+                    "relay": {"enabled": true, "endpoint": "relay.example"},
+                },
+                "app": {"baseUrl": "https://app.example"},
+                "worktrees": {"servicePorts": {"range": "3000-4000"}},
+                "providers": {"local": {"modelsDir": "/models"}},
+                "agents": {"metadataGeneration": {"instructions": "be brief"}},
+            }))
+            .unwrap();
+        assert!(result.applied.is_empty(), "{:?}", result.applied);
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+        assert_eq!(
+            result.stored_no_consumer,
+            [
+                "agents.metadataGeneration.instructions",
+                "app.baseUrl",
+                "daemon.agentProfiles",
+                "daemon.relay.enabled",
+                "daemon.relay.endpoint",
+                "daemon.terminalProfiles",
+                "daemon.trustedProxies",
+                "log.file.path",
+                "log.level",
+                "providers.local.modelsDir",
+                "worktrees.servicePorts.range",
+            ]
+        );
+        // The values really are stored, and `get` names the same
+        // inert paths from the stored document.
+        assert_eq!(stored(home.path())["log"]["level"], json!("debug"));
+        let view = store.get().unwrap();
+        assert_eq!(view.stored_no_consumer, result.stored_no_consumer);
+        assert!(view.restart_required.is_empty());
     }
 
     #[test]
@@ -1263,7 +1381,14 @@ mod tests {
         let result = store
             .apply_patch(&json!({"relay": {"requireProtectedSecurity": false}}))
             .unwrap();
-        assert_eq!(result.applied, ["daemon.relay.requireProtectedSecurity"]);
+        // No relay transport consumes the flag yet: stored, not
+        // applied, and no restart changes that.
+        assert!(result.applied.is_empty(), "{:?}", result.applied);
+        assert_eq!(
+            result.stored_no_consumer,
+            ["daemon.relay.requireProtectedSecurity"]
+        );
+        assert!(result.restart_required.is_empty());
         assert!(result.restart_required.is_empty());
         assert_eq!(
             stored(home.path()),

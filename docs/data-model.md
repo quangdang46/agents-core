@@ -50,11 +50,13 @@ Store APIs own persistence atomicity and should not make services coordinate raw
 $AGENTS_CORE_HOME/
 ├── config.json                          # Daemon configuration
 ├── server-id                            # Stable daemon identifier (plain text, "srv_<base64url>")
-├── daemon-keypair.json                  # E2EE keypair for relay (mode 0600)
 ├── paseo.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
+├── daemon-auth.json                     # Principals/credentials (mode 0600)
+├── hosts.json                           # Connected-host registrations (mode 0600)
+├── finish-subscriptions.json            # Routed finish-notification intent (mode 0600)
 ├── paseo.db                             # Daemon database (SQLite, with -wal and -shm files)
-├── daemon.log                           # Default log file (path configurable)
+├── worktrees/                           # Default root for core-owned worktrees (worktrees.root)
 ├── agents/
 │   └── {sanitized-cwd}/
 │       └── {agentId}.json               # One file per agent
@@ -263,11 +265,11 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
 The config RPCs are `daemon.config.get.request` (`daemon.read`) and
 `daemon.config.update.request` (`daemon.manage`), gated on
 `server_info.features.daemonConfig`; they are local-daemon only and are not forwarded over
-connected-host links. `get` returns `{config, restartRequired}`: the stored document with
+connected-host links. `get` returns `{config, restartRequired, storedNoConsumer}`: the stored document with
 `daemon.auth.password` and every `agents.providers.<id>.env` value redacted to `[redacted]`
 (env keys stay visible), plus the startup-only paths whose stored value differs from the
 launch snapshot. `update` takes `{patch}` — a sparse object merged recursively into the raw
-document — and returns `{config, applied, restartRequired}` with the same redacted view.
+document — and returns `{config, applied, restartRequired, storedNoConsumer}` with the same redacted view.
 `null` removes a key and restores its default semantics; arrays replace whole, never merge
 (see [Profile lists](#profile-lists)); unknown fields pass through raw in both directions.
 Known fields are validated before writing, and a malformed patch (or one whose result no
@@ -278,23 +280,30 @@ round trip cannot overwrite a secret; omit unchanged env entries instead.
 
 Live fields are the ones a consumer re-reads per session or per operation:
 `daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`, `daemon.browserTools`,
-`daemon.relay.requireProtectedSecurity`, `agents.skills`, `agents.idleRuntimeCleanup`,
-`agents.catalogRefreshTimeoutMs`,
+`agents.skills`, `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
 `agents.providers.<id>.options`, `agents.providers.<id>.paseoTools`, and `worktrees.root`.
-Everything else — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
+Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
 provider registry fields (`command`, `env`, `enabled`, `models`, …),
 `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`/`plugins`, and any unknown field —
-is startup-only: it is written immediately but reported in `restartRequired` until a patch
-reverts it to its launch value (spelling an explicit default does not count as a change).
+are written immediately but reported in `restartRequired` until a patch
+reverts them to their launch value (spelling an explicit default does not count as a change).
 `applied` names only the requested live paths that actually changed.
+
+Known fields with no consumer are a third class, reported in `storedNoConsumer` (changed paths
+on `update`, stored paths on `get`): `log.*`, `daemon.trustedProxies`, `daemon.agentProfiles`,
+`daemon.terminalProfiles`, `daemon.relay.*` (including `requireProtectedSecurity`),
+`app.baseUrl`, `worktrees.servicePorts`, `providers.local.modelsDir`,
+`agents.metadataGeneration`, and `features.dictation`/`features.voiceMode`. They persist for
+forward compatibility, but nothing reads them — they are never `applied`, and a restart does
+not make them take effect, so they never appear in `restartRequired` either. In particular
+there is no file logging: the daemon logs to stderr, and `log.file` configures nothing.
 
 `relay.requireProtectedSecurity` in a patch maps to the stored
 `daemon.relay.requireProtectedSecurity`; the read view mirrors the effective value at both
 paths. The flag defaults to `true`, only an explicit stored `false` opts out, and a malformed
 stored value parses as `true` (fail-closed) while a non-boolean patch value is rejected.
-No relay transport consumes the flag yet — it is stored and classified live per
-[relay-endpoint-security.md](./relay-endpoint-security.md), and enforcement arrives with the
-relay port. The skills writer persists `agents.skills.selection` through the same store
+No relay transport consumes the flag yet — it is stored-no-consumer (see above) until
+enforcement arrives with the relay port ([relay-endpoint-security.md](./relay-endpoint-security.md)). The skills writer persists `agents.skills.selection` through the same store
 patch, so a selection save writes only that field.
 
 ```
@@ -354,7 +363,7 @@ patch, so a selection save writes only that field.
 }
 ```
 
-All fields are optional with sensible defaults. **Not implemented in the Rust daemon:** `daemon.trustedProxies`, `daemon.agentProfiles`, `worktrees.servicePorts`, and `agents.metadataGeneration` are target-contract fields with no parser or consumer yet; the daemon neither advertises `features.agentProfiles` nor acts on them.
+All fields are optional with sensible defaults. **Stored-no-consumer in the Rust daemon:** `log.*`, `daemon.trustedProxies`, `daemon.agentProfiles`, `daemon.terminalProfiles`, `daemon.relay.*`, `app.baseUrl`, `worktrees.servicePorts`, `providers.local.modelsDir`, and `agents.metadataGeneration` are validated and persisted target-contract fields with no consumer yet; the daemon neither advertises `features.agentProfiles` nor acts on them, and config reads/writes name them in `storedNoConsumer`.
 
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition
@@ -369,9 +378,10 @@ there is no startup migration or persistent update policy.
 array, never merges entries, so a client sends the complete next list on every add, edit, reorder
 and remove. List order is the display order.
 
-Absent and empty mean different things for terminal profiles — omitting the key falls back to
-`DEFAULT_TERMINAL_PROFILES`, while `[]` means the user removed them all. Agent profiles have no
-defaults, so both mean none.
+Absent and empty mean different things for terminal profiles in the target contract — omitting
+the key falls back to the default profile list, while `[]` means the user removed them all.
+Agent profiles have no defaults, so both mean none. Neither list has a daemon consumer today
+(stored-no-consumer, above); the distinction is preserved in storage for the future consumer.
 
 `PersistedConfigSchema` parses strictly, so a daemon that predates a field drops it on write
 rather than storing something it cannot describe. That is why the client gates the agent profiles
@@ -418,7 +428,7 @@ group; the headless core ships no browser tools, so the group is empty today. Pr
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
 
-`agents.metadataGeneration.providers` selects the models for daemon-side metadata tasks: commit messages, PR text, branch names, and generated titles. An empty list is Automatic; a non-empty list is Manual and only those models are tried. `agents.metadataGeneration.instructions` adds host-wide guidance to every metadata generation prompt alongside the built-in or per-project style.
+Target contract (stored-no-consumer today): `agents.metadataGeneration.providers` selects the models for daemon-side metadata tasks: commit messages, PR text, branch names, and generated titles. An empty list is Automatic; a non-empty list is Manual and only those models are tried. `agents.metadataGeneration.instructions` adds host-wide guidance to every metadata generation prompt alongside the built-in or per-project style.
 
 ### Git process limits
 
@@ -666,9 +676,12 @@ These small files are not validated as full schemas but are persisted under `$AG
 | Path                  | Format                                                         | Notes                                                                             |
 | --------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$AGENTS_CORE_HOME` daemon ID. Overridable via `PASEO_SERVER_ID` env.        |
-| `daemon-keypair.json` | `{ v: 2, publicKeyB64, secretKeyB64 }` (libsodium box keypair) | E2EE relay identity. Written with mode `0600`. Regenerated if file is unreadable. |
+| `daemon-auth.json`    | Principals + credential hashes | Mode `0600`; see [permissions.md](./permissions.md). |
+| `hosts.json`          | Connected-host registrations | Mode `0600`, holds destination credentials; see [connected-hosts.md](./connected-hosts.md). |
+| `finish-subscriptions.json` | Routed finish-notification intent | Mode `0600`; see [connected-hosts.md](./connected-hosts.md). |
 | `paseo.pid`           | JSON `{ pid, startedAt }`                                      | Daemon home lock: the daemon holds an exclusive non-blocking `flock` on it from before primary start for its whole lifetime, so a second daemon on the same `$AGENTS_CORE_HOME` exits naming the holder, before recovery or `local-credential` rotation. The record is diagnostic only — a stale file left by a crashed daemon never blocks a restart, and it is not deleted on shutdown. Non-Unix has no flock; the record is still written and the socket bind is the only guard. |
 | `local-credential`    | 32 random bytes encoded as base64url text                      | Rotated before each listen and deleted on shutdown; mode `0600`.                  |
-| `daemon.log`          | Daemon log output                                              | Default location; path/rotation configurable via `log.file` in `config.json`.     |
+There is no `daemon.log` file and no relay keypair file: the daemon logs to stderr, `log.*`
+config is stored-no-consumer, and no relay transport is implemented.
 
 ---

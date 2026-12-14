@@ -2217,6 +2217,7 @@ async fn dispatch_admitted(
                         json!({
                             "config": view.config,
                             "restartRequired": view.restart_required,
+                            "storedNoConsumer": view.stored_no_consumer,
                         }),
                     ),
                 ),
@@ -2251,6 +2252,7 @@ async fn dispatch_admitted(
                             "config": result.config,
                             "applied": result.applied,
                             "restartRequired": result.restart_required,
+                            "storedNoConsumer": result.stored_no_consumer,
                         }),
                     ),
                 ),

@@ -75,7 +75,7 @@ The client learns its own `4002` and `4003` from the relay E2EE transport, which
 The flag is parsed, stored, and patchable today: the config store
 (`daemon.config.get`/`daemon.config.update`, feature `daemonConfig`) maps the RPC spelling
 onto the stored path, defaults it to `true`, treats a malformed stored value as `true`
-(fail-closed), and classifies it live. Nothing consumes it yet — there is no relay transport
+(fail-closed), and classifies it stored-no-consumer. Nothing consumes it yet — there is no relay transport
 in the Rust core, so no admission is refused until the relay port lands; the stored value is
 already in place for that port. See [data-model.md](./data-model.md) §2.
 
