@@ -199,6 +199,23 @@ this file keeps only facts that are still load-bearing.
   (`AGENTS_SKILLS_SOURCE`); the old Paseo skill texts were not
   re-shipped.
 
+
+- Loop 19: skills storing-selection redo recovery; CLI
+  live-agent/workspace mutations route through the daemon
+  holding the home flock (`features.cliAgentRouting`,
+  fail-closed); primary merge-refresh sees secondary-created
+  agents/workspaces on list RPCs; plugin examples suite
+  (`plugin-examples/`, 9 examples, manager dogfood tests);
+  de-Paseo rename (crate `agents-protocol`, `AGENTS_CORE_*`
+  env, `agents-core.db`/`.pid`/`agents-plugin.json`,
+  `agents.*` wire names — all with compat alias/migration).
+  Remaining `paseo` grep: 96 files / 645 hits,
+  dominated by contract-test wire fixtures, compat-alias
+  code, and origin attribution (LICENSE/NOTICE kept).
+  Dependabot: rusqlite 0.44 + checkout 7 merge if CI
+  exact-head green; rust-toolchain 1.120 standalone close
+  (pin invariant), coordinated bump instead.
+
 ## Open issues
 
 - **#1 providers authenticated proof** — interactive clients do
