@@ -19,7 +19,7 @@ use agents_core::{
 use agents_providers::registry_with_overrides;
 
 mod daemon_client;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,8 @@ use std::time::Duration;
 #[command(
     name = "agents",
     version,
-    about = "Headless agent orchestration core CLI"
+    about = "Headless agent orchestration core CLI",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Core home directory (state: agents/, timeline/, projects/, schedules/).
@@ -53,7 +54,7 @@ struct Cli {
     daemon_url: String,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -77,7 +78,7 @@ enum Commands {
         #[arg(long)]
         detach: bool,
         /// Run an existing agent instead of creating one.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "provider_options"])]
         agent_id: Option<String>,
         /// Internal: worker mode for --detach.
         #[arg(long, hide = true)]
@@ -141,7 +142,7 @@ enum Commands {
     /// Queue-track commands against the running daemon (the
     /// daemon owns the live queue; a secondary in-process core
     /// would read its own empty one). Needs `agents daemon start`.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Queue(QueueCommands),
     /// Rewind an agent's conversation to before a user message
     /// (its timeline message id; see `agents logs`). Providers
@@ -170,34 +171,35 @@ enum Commands {
     /// Show core status: home, counts, providers.
     Status,
     /// Daemon commands (WebSocket daemon; see crates/agents-daemon).
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Daemon(DaemonCommands),
     /// Provider commands.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Provider(ProviderCommands),
     /// Workspace commands.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Workspace(WorkspaceCommands),
     /// Schedule commands.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Schedule(ScheduleCommands),
     /// Plugin commands (any-language process plugins, docs/plugins.md).
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Plugin(PluginCommands),
     /// Connected-host registry commands (docs/connected-hosts.md).
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Host(HostCommands),
     /// Skills selection commands (same controller as the daemon
     /// `agent.skills.*` RPCs; source `$AGENTS_SKILLS_SOURCE` or
     /// `<home>/skills-source`). Runs in this process: do not run
     /// concurrently with a daemon reconcile on the same home.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Skills(SkillsCommands),
     /// Forge commands (parity with daemon `forge.*` RPCs; the
     /// same repo/host/number trust gate runs before any forge
     /// CLI is spawned).
     Forge {
         /// github | gitlab | gitea
+        #[arg(value_parser = ["github", "gitlab", "gitea"])]
         forge: String,
         #[command(subcommand)]
         command: ForgeCommands,
@@ -235,10 +237,10 @@ enum QueueCommands {
 #[derive(Subcommand)]
 enum ForgeCommands {
     /// Pull/merge request operations.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Pr(ForgePrCommands),
     /// Issue operations.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Issue(ForgeIssueCommands),
 }
 
@@ -269,7 +271,7 @@ enum ForgePrCommands {
         #[arg(long)]
         host: Option<String>,
         /// merge | squash | rebase (GitLab: squash via --method squash)
-        #[arg(long, default_value = "merge")]
+        #[arg(long, default_value = "merge", value_parser = ["merge", "squash", "rebase"])]
         method: String,
         #[arg(long)]
         delete_branch: bool,
@@ -325,6 +327,7 @@ enum SkillsCommands {
     Status,
     /// Save a selection and converge. Removals need --confirm;
     /// without it the plan prints and nothing changes.
+    #[command(group(clap::ArgGroup::new("selection").args(["all", "custom"]).required(true)))]
     Select {
         /// Select every available skill.
         #[arg(long, conflicts_with = "custom")]
@@ -381,23 +384,23 @@ enum PluginCommands {
     },
     /// Plugin settings (persisted; a running daemon plugin sees
     /// them on its next host.settings.get).
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Settings(PluginSettingsCommands),
     /// Contributed usage sources.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Usage(PluginUsageCommands),
     /// Contributed provider surface.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Provider(PluginProviderCommands),
     /// Contributed worktree manager.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Worktree(PluginWorktreeCommands),
     /// Logs from the running daemon's plugin (daemon-backed).
     Logs { plugin_id: String },
     /// Restart a plugin in the running daemon (daemon-backed).
     Restart { plugin_id: String },
     /// Tunnel providers in the running daemon (daemon-backed).
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     Tunnel(PluginTunnelCommands),
 }
 
@@ -511,7 +514,7 @@ enum DaemonCommands {
         #[arg(long)]
         permissions: Option<String>,
         /// Invitation lifetime in seconds (default 600, max 3600).
-        #[arg(long, default_value_t = 600)]
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(i64).range(1..=3600))]
         ttl_secs: i64,
         /// Label for the principal created on redeem.
         #[arg(long)]
@@ -519,7 +522,7 @@ enum DaemonCommands {
         /// Principal kind: device (default) or service. A service
         /// principal acts for external subjects and cannot manage
         /// its own access (docs/hub.md).
-        #[arg(long, default_value = "device")]
+        #[arg(long, default_value = "device", value_parser = ["device", "service"])]
         kind: String,
         /// Opaque external subject id (e.g. a Hub user/role id).
         /// Stored and shown in principal views, never interpreted.
@@ -530,6 +533,7 @@ enum DaemonCommands {
     Principals,
     /// Revoke a principal (and its credentials) or a single credential.
     /// Live sessions on it are evicted by the running daemon.
+    #[command(group(clap::ArgGroup::new("revoke_target").args(["principal_id", "credential_id"]).required(true)))]
     Revoke {
         #[arg(long, conflicts_with = "credential_id")]
         principal_id: Option<String>,
@@ -573,7 +577,7 @@ enum WorkspaceCommands {
     /// Create a workspace (and its project, if needed).
     Create {
         path: String,
-        #[arg(long, default_value = "directory")]
+        #[arg(long, default_value = "directory", value_parser = ["directory", "worktree", "local_checkout"])]
         kind: String,
         /// Native worktree: new branch slug (kind=worktree cuts a
         /// core-owned git worktree under <home>/worktrees).
@@ -588,6 +592,7 @@ enum WorkspaceCommands {
 }
 
 #[derive(Subcommand)]
+#[command(arg_required_else_help = true)]
 enum LabelCommands {
     /// List the shared label catalog.
     Ls,
@@ -595,7 +600,7 @@ enum LabelCommands {
     Create {
         name: String,
         /// One of: violet sky emerald orange pink indigo teal red amber blue.
-        #[arg(long)]
+        #[arg(long, value_parser = ["violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"])]
         color: String,
     },
     /// Rename and/or recolour a label in one commit; a rename
@@ -604,7 +609,7 @@ enum LabelCommands {
         name: String,
         #[arg(long)]
         new_name: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"])]
         color: Option<String>,
     },
     /// Delete a label and strip it from every assignment.
@@ -624,6 +629,7 @@ enum ScheduleCommands {
     Ls,
     /// Create a schedule (cron cadence; target an existing agent
     /// with --agent-id, or spawn a new agent per run).
+    #[command(group(clap::ArgGroup::new("cadence").args(["cron", "every_ms"]).required(true)))]
     Create {
         #[arg(long)]
         prompt: String,
@@ -753,10 +759,10 @@ async fn build_core(
     mode: StartMode,
 ) -> Result<AgentsCore, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
-    let overrides = core
-        .load_daemon_config()
-        .map(|c| c.agents.providers)
-        .unwrap_or_default();
+    // A corrupt config is an error, not a silent fall-back to
+    // defaults that drops every provider override (missing file
+    // already yields defaults inside load_daemon_config).
+    let overrides = core.load_daemon_config()?.agents.providers;
     let registry = registry_with_overrides(&overrides);
     core.register_provider_registry(registry).await;
     core.start_with_mode(mode).await?;
@@ -779,7 +785,27 @@ async fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // Bare/group commands print help as a successful
+            // outcome (clap reports it as an error kind with
+            // exit 2 on stderr by default).
+            if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                print!("{error}");
+                return;
+            }
+            let _ = error.print();
+            std::process::exit(error.exit_code());
+        }
+    };
+    if cli.command.is_none() {
+        // `agents` / `agents --home <dir>` with no subcommand:
+        // help is the successful outcome, not a usage error.
+        let _ = Cli::command().print_help();
+        println!();
+        return;
+    }
     let home = cli.home.clone().unwrap_or_else(CoreConfig::default_home);
     let json_mode = cli.json;
     if let Err(e) = run(cli, home).await {
@@ -795,7 +821,7 @@ async fn main() {
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
     let daemon_url = cli.daemon_url.clone();
-    match cli.command {
+    match cli.command.expect("checked in main") {
         Commands::Run {
             prompt,
             provider,
@@ -1910,10 +1936,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Provider(ProviderCommands::Ls) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let overrides = core
-                .load_daemon_config()
-                .map(|c| c.agents.providers)
-                .unwrap_or_default();
+            let overrides = core.load_daemon_config()?.agents.providers;
             let registry = registry_with_overrides(&overrides);
             let mut rows = Vec::new();
             // Listing ids include config entries that failed to
@@ -2047,6 +2070,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             ref_name,
             action,
         }) => {
+            if kind != "worktree" && (slug.is_some() || ref_name.is_some()) {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "--slug/--ref-name require --kind worktree".into(),
+                ));
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let kind = match kind.as_str() {
                 "worktree" => WorkspaceKind::Worktree,
@@ -2530,6 +2558,11 @@ async fn run_forge(
                 if forge != "github" {
                     return Err(agents_core::AgentsError::InvalidConfig(
                         "forge pr poll is GitHub-only".into(),
+                    ));
+                }
+                if targets.trim().is_empty() {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "forge pr poll requires at least one --targets entry".into(),
                     ));
                 }
                 let mut parsed = Vec::new();

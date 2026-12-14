@@ -1,0 +1,115 @@
+//! CLI contract: bare commands print help (exit 0), typos in
+//! enumerated flags are usage errors (exit 2) with no side
+//! effects, and a corrupt config fails instead of silently
+//! falling back to defaults.
+
+use std::process::{Command, Output};
+
+struct TempHome(std::path::PathBuf);
+impl TempHome {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agents-cli-contract-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn agents(home: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn bare_and_group_commands_print_help() {
+    let home = TempHome::new();
+    for args in Vec::<Vec<&str>>::from([
+        vec![],
+        vec!["daemon"],
+        vec!["plugin", "settings"],
+        vec!["workspace", "labels"],
+    ]) {
+        let out = agents(home.path(), &args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Usage:"),
+            "{args:?} should print help"
+        );
+    }
+}
+
+#[test]
+fn enumerated_flag_typos_are_usage_errors_without_side_effects() {
+    let home = TempHome::new();
+    let scratch = home.path().join("ws");
+    std::fs::create_dir_all(&scratch).unwrap();
+    for args in Vec::<Vec<&str>>::from([
+        vec![
+            "workspace",
+            "create",
+            scratch.to_str().unwrap(),
+            "--kind",
+            "worktre",
+        ],
+        vec![
+            "forge", "github", "pr", "merge", "--repo", "o/r", "--number", "1", "--method", "sqash",
+        ],
+        vec![
+            "forge", "githb", "pr", "view", "--repo", "o/r", "--number", "1",
+        ],
+        vec!["run", "hi", "--agent-id", "x", "--provider", "claude"],
+        vec!["daemon", "pair", "--kind", "devce"],
+        vec!["daemon", "pair", "--ttl-secs", "99999"],
+        vec!["daemon", "revoke"],
+        vec!["skills", "select"],
+        vec!["schedule", "create", "--prompt", "hi"],
+        vec!["workspace", "labels", "create", "bug", "--color", "gren"],
+    ]) {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // The workspace typo must not have created a workspace.
+    let out = agents(home.path(), &["--json", "workspace", "ls"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+}
+
+#[test]
+fn corrupt_config_fails_instead_of_defaulting() {
+    let home = TempHome::new();
+    std::fs::write(home.path().join("config.json"), "{not json").unwrap();
+    let out = agents(home.path(), &["ls"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("serialization"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
