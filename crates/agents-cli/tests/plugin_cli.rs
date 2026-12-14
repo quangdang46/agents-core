@@ -107,3 +107,27 @@ fn plugin_init_then_validate_round_trip() {
     assert!(!ok);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plugin_validate_catches_missing_script_and_warns_unknown_keys() {
+    let base = std::env::temp_dir().join(format!("agents-cli-plugin-val-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let dir = base.join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agents-plugin.json"), r#"{"id":"p","command":["python3","missing.py"],"permisions":[],"media":["https://example.com/x.png"]}"#).unwrap();
+    let (ok, _) = run(&home, &["plugin", "validate", dir.to_str().unwrap()]);
+    assert!(!ok, "missing script must fail validate");
+    std::fs::write(dir.join("missing.py"), "# ok\n").unwrap();
+    let (ok, out) = run(
+        &home,
+        &["--json", "plugin", "validate", dir.to_str().unwrap()],
+    );
+    assert!(ok, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let w = v["warnings"].to_string();
+    assert!(w.contains("unknown manifest key"), "{w}");
+    assert!(!w.contains("https://"), "https media must not warn: {w}");
+    let _ = std::fs::remove_dir_all(&base);
+}

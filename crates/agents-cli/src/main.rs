@@ -878,13 +878,82 @@ fn validate_plugin_dir(
             "plugin manifest: 'command' argv is required to run this plugin".into(),
         ));
     }
-    if command[0].contains('/') && !directory.join(&command[0]).is_file() {
-        return Err(err(format!(
-            "plugin command not found in directory: {}",
-            command[0]
-        )));
+    if command[0].contains('/') {
+        let program = directory.join(&command[0]);
+        if !program.is_file() {
+            return Err(err(format!(
+                "plugin command not found in directory: {}",
+                command[0]
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&program)
+                .map(|m| m.permissions().mode() & 0o111 == 0)
+                .unwrap_or(false)
+            {
+                return Err(err(format!(
+                    "plugin command is not executable: {}",
+                    command[0]
+                )));
+            }
+        }
+    }
+    // Relative path arguments (the usual ["python3", "plugin.py"]) must
+    // exist, or validate passes a plugin that cannot start.
+    for arg in &command[1..] {
+        if !arg.starts_with('-')
+            && (arg.contains('/')
+                || ["py", "js", "mjs", "sh", "rb", "pl"]
+                    .iter()
+                    .any(|e| arg.ends_with(&format!(".{e}"))))
+            && !std::path::Path::new(arg).is_absolute()
+            && !directory.join(arg).exists()
+        {
+            return Err(err(format!(
+                "plugin command argument not found in directory: {arg}"
+            )));
+        }
+    }
+    if directory
+        .join(agents_core::plugins::MANIFEST_FILENAME)
+        .is_file()
+        && directory
+            .join(agents_core::plugins::LEGACY_MANIFEST_FILENAME)
+            .is_file()
+    {
+        warnings.push(format!(
+            "both {} and {} exist; the legacy manifest is ignored",
+            agents_core::plugins::MANIFEST_FILENAME,
+            agents_core::plugins::LEGACY_MANIFEST_FILENAME
+        ));
+    }
+    if let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(obj) = raw_value.as_object() {
+            const KNOWN: &[&str] = &[
+                "id",
+                "name",
+                "description",
+                "icon",
+                "media",
+                "requirements",
+                "build",
+                "command",
+                "permissions",
+                "env",
+            ];
+            for key in obj.keys() {
+                if !KNOWN.contains(&key.as_str()) {
+                    warnings.push(format!("unknown manifest key ignored: {key}"));
+                }
+            }
+        }
     }
     for asset in manifest.icon.iter().chain(manifest.media.iter().flatten()) {
+        if asset.starts_with("https://") {
+            continue;
+        }
         if !directory.join(asset).is_file() {
             warnings.push(format!("manifest asset missing on disk: {asset}"));
         }
