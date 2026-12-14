@@ -129,7 +129,7 @@ a `.request` method and so is not in the table.
 | `plugin.provider.session.run.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |
 | `plugin.provider.status.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
 | `plugin.restart.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
-| `plugin.settings.get.request` | `daemon.read` | no | [plugins.md](plugins.md) |
+| `plugin.settings.get.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
 | `plugin.settings.set.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
 | `plugin.tool.call.request` | `daemon.manage` + tool permissions | no | [plugins.md](plugins.md) |
 | `plugin.tunnel.close.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |

@@ -359,7 +359,7 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.logs.request` | `daemon.read` |
 | `plugin.tool.call.request` | `daemon.manage` + tool permissions |
 | `plugin.restart.request` | `daemon.manage` |
-| `plugin.settings.get.request` | `daemon.read` |
+| `plugin.settings.get.request` | `daemon.manage` |
 | `plugin.settings.set.request` | `daemon.manage` |
 | `plugin.usage.check.request` | `daemon.read` + source permissions |
 | `usage.list_reports.request` | `daemon.read` + source permissions |
