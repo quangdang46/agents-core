@@ -27,7 +27,9 @@
 //! No napi binding: stateful IO owned by the Rust core, exercised by
 //! Rust contract tests and the production store path.
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::Value;
 use std::path::Path;
 
@@ -36,12 +38,12 @@ pub const MAX_AGENT_QUEUE_DEPTH: i64 = 100;
 
 /// TS `agentMessageQueueSchema` v1 migration, verbatim.
 const SCHEMA_V1: &str = "
-CREATE TABLE agent_message_queue_recipients (
+CREATE TABLE IF NOT EXISTS agent_message_queue_recipients (
   recipient_id TEXT PRIMARY KEY,
   next_seq INTEGER NOT NULL CHECK (next_seq >= 1)
 );
 
-CREATE TABLE agent_message_queue_items (
+CREATE TABLE IF NOT EXISTS agent_message_queue_items (
   recipient_id TEXT NOT NULL REFERENCES agent_message_queue_recipients (recipient_id) ON DELETE CASCADE,
   id_json TEXT NOT NULL,
   seq INTEGER NOT NULL CHECK (seq >= 1),
@@ -369,30 +371,37 @@ impl SqliteAgentMessageQueueStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-
-        conn.execute_batch(
+        // Check -> DDL -> stamp in one IMMEDIATE transaction (see
+        // timeline setup): crash-safe and first-open race-safe.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_versions (
                module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL
              )",
         )?;
-
-        let stored: Option<(i64, i64)> = conn
+        let stored: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT version, min_reader_version FROM schema_versions WHERE module = ?1",
                 params!["agent_message_queues"],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
-        let (version, _min_reader) = stored.unwrap_or((0, 0));
+            .optional()?;
+        let (version, min_reader) = stored.unwrap_or((0, 0));
+        if min_reader > 1 {
+            return Err(QueueStoreError::Message(format!(
+                "agent_message_queues schema min_reader_version {min_reader} is newer than supported (1)"
+            )));
+        }
         if version < 1 {
-            conn.execute_batch(SCHEMA_V1)?;
-            conn.execute(
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.execute(
                 "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 1, 1) \
                  ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
                  min_reader_version = excluded.min_reader_version",
                 params!["agent_message_queues"],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
