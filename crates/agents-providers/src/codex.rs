@@ -709,39 +709,80 @@ impl AgentSession for CodexSession {
         })?;
         let thread_id = self.thread_id.lock().unwrap().clone();
         let model = self.model.lock().unwrap().clone();
-        // Turn acceptance: the turn then runs async; completion arrives as
-        // a `turn/completed` notification.
-        let started = self
-            .transport
-            .request(
-                "turn/start",
-                turn_start_params_with_tier(
-                    &thread_id,
-                    prompt,
-                    model.as_deref(),
-                    None,
-                    &self.cwd,
-                    codex_service_tier(self.provider_options.as_ref()).as_deref(),
-                ),
-            )
-            .await?;
-        if let Some(native) = native_turn_id(&started) {
-            *self.native_turn_id.lock().unwrap() = Some(native);
-        }
+        // Turn acceptance runs concurrently with incoming
+        // processing below: an idle flood fills the bounded
+        // channel and the reader stops before dispatching the
+        // acceptance response behind it, so awaiting acceptance
+        // without consuming incoming hangs the turn before it
+        // starts (loop 15 residual). Discarding pre-acceptance
+        // traffic is not safe either — deltas, approvals and
+        // even turn/completed may precede the response — so the
+        // loop handles incoming while acceptance is pending and
+        // stashes an early completion. Acceptance failure
+        // restores the receiver and clears the active turn so
+        // the session stays usable instead of bricking on
+        // "already has a running turn" (and the reader killing
+        // the child when the dropped receiver is noticed).
+        let mut acceptance = Some(Box::pin(self.transport.request(
+            "turn/start",
+            turn_start_params_with_tier(
+                &thread_id,
+                prompt,
+                model.as_deref(),
+                None,
+                &self.cwd,
+                codex_service_tier(self.provider_options.as_ref()).as_deref(),
+            ),
+        )));
+        let mut accepted = false;
+        let mut completed_before_acceptance = false;
         let mut final_text = String::new();
         let mut usage: Option<AgentUsage> = None;
         let mut outcome: Result<()> = Ok(());
         loop {
-            if self.cancelled.load(Ordering::SeqCst) {
+            if accepted && self.cancelled.load(Ordering::SeqCst) {
                 let native = self.native_turn_id.lock().unwrap().clone();
+                // Consume incoming while awaiting the ack:
+                // this loop is the only consumer, so awaiting
+                // without draining strands the ack behind a
+                // notification flood. A turn/completed seen
+                // here satisfies the drain below instead of
+                // being discarded and waited for again.
+                let mut saw_completed = false;
                 if let Some(native) = native {
-                    let _ = self
-                        .transport
-                        .request(
-                            "turn/interrupt",
-                            json!({ "threadId": thread_id, "turnId": native }),
-                        )
-                        .await;
+                    let mut ack = Box::pin(self.transport.request_timeout(
+                        "turn/interrupt",
+                        json!({ "threadId": thread_id, "turnId": native }),
+                        Duration::from_secs(5),
+                    ));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut ack => break,
+                            msg = incoming.recv() => match msg {
+                                Some(JsonRpcIncoming::Notification { method, params })
+                                    if method == "turn/completed"
+                                        && params.get("threadId").and_then(|v| v.as_str())
+                                            == Some(thread_id.as_str()) =>
+                                {
+                                    saw_completed = true;
+                                    break;
+                                }
+                                Some(JsonRpcIncoming::Request { id, .. }) => {
+                                    let _ = self
+                                        .transport
+                                        .respond(&id, json!({ "decision": "decline" }))
+                                        .await;
+                                }
+                                Some(_) => {}
+                                None => break,
+                            },
+                        }
+                    }
+                }
+                if saw_completed {
+                    outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
+                    break;
                 }
                 // Drain until the interrupted turn's turn/completed
                 // so it cannot terminate the *next* turn early.
@@ -767,7 +808,35 @@ impl AgentSession for CodexSession {
                 outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
                 break;
             }
-            match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
+            let recv = tokio::select! {
+                biased;
+                started = async {
+                    match acceptance.as_mut() {
+                        Some(fut) => fut.await,
+                        None => std::future::pending().await,
+                    }
+                }, if acceptance.is_some() => {
+                    acceptance = None;
+                    match started {
+                        Ok(started) => {
+                            accepted = true;
+                            if let Some(native) = native_turn_id(&started) {
+                                *self.native_turn_id.lock().unwrap() = Some(native);
+                            }
+                            if completed_before_acceptance {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                msg = timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()) => msg,
+            };
+            match recv {
                 Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
                     // Child (collab subagent) threads share this
                     // transport: their deltas must not flatten into
@@ -865,7 +934,10 @@ impl AgentSession for CodexSession {
                             if let Some(message) = turn_failure(&params) {
                                 outcome = Err(AgentsError::provider(&self.provider_id, message));
                             }
-                            break;
+                            if accepted {
+                                break;
+                            }
+                            completed_before_acceptance = true;
                         }
                         "thread/tokenUsage/updated" => {
                             if let Some(u) = usage_from_token_notification(&params) {
@@ -999,16 +1071,29 @@ impl AgentSession for CodexSession {
         match (active, native) {
             (Some(_active), Some(native)) => {
                 let thread_id = self.thread_id.lock().unwrap().clone();
-                self.transport
-                    .request(
+                // The run loop drains incoming, so the response
+                // cannot strand behind a flood; bound the wait
+                // anyway so a wedged server cannot hang steer
+                // (and the queue promote behind it) forever. A
+                // failed/timed-out steer reports false like the
+                // other providers, so promote answers queued
+                // instead of erroring with the row still queued.
+                match self
+                    .transport
+                    .request_timeout(
                         "turn/steer",
                         json!({
                             "threadId": thread_id,
                             "expectedTurnId": native,
                             "input": [{ "type": "text", "text": prompt }],
                         }),
+                        Duration::from_secs(30),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(_) => return Ok(false),
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -1857,6 +1942,137 @@ done
             .unwrap());
         let handle = session.describe_persistence().unwrap();
         assert_eq!(handle.session_id, "thread-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_flood_does_not_strand_turn_acceptance() {
+        // After thread/start the server floods idle notifications
+        // past the bounded incoming capacity, then blocks on its
+        // stdout pipe. The turn/start acceptance response sits
+        // behind the flood: run() must drain while awaiting it
+        // instead of hanging, and the turn's own delta/completed
+        // (after the response in stream order) must survive.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}"
+      i=0
+      while [ $i -lt 3000 ]; do
+        printf '%s\n' '{"jsonrpc":"2.0","method":"mcpServer/startupStatus/updated","params":{"threadId":"thread-1"}}'
+        i=$((i+1))
+      done
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turn\":{\"id\":\"native-turn-1\"}}}"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m1","delta":"done"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-1"}}}'
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-codex-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-codex.sh", MOCK_SCRIPT);
+        let client = CodexClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        // Idle: let the flood fill the bounded queue and block.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = timeout(Duration::from_secs(15), session.run("hi", &tx))
+            .await
+            .expect("turn acceptance behind idle flood must not hang")
+            .unwrap();
+        assert_eq!(result.final_text, "done");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pre_response_flood_and_acceptance_error_recover() {
+        // Turn 1: acceptance fails with a JSON-RPC error — the
+        // session must stay usable (receiver restored, active
+        // cleared), not brick on "already has a running turn".
+        // Turn 2: 3000 deltas + turn/completed arrive BEFORE the
+        // acceptance response; they must be processed, not
+        // discarded, and the early completion stashed.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      count=$((count+1))
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      if [ $count -eq 1 ]; then
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"busy\"}}"
+        printf '%s\n' '{"jsonrpc":"2.0","method":"mcpServer/startupStatus/updated","params":{"threadId":"thread-1"}}'
+      else
+        i=0
+        while [ $i -lt 3000 ]; do
+          printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m1","delta":"x"}}'
+          i=$((i+1))
+        done
+        printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-2"}}}'
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turn\":{\"id\":\"native-turn-2\"}}}"
+      fi
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-codex-preresp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-codex.sh", MOCK_SCRIPT);
+        let client = CodexClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let drain = tokio::spawn(async move {
+            let mut failed = 0;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, AgentStreamEvent::TurnFailed { .. }) {
+                    failed += 1;
+                }
+            }
+            failed
+        });
+        let first = timeout(Duration::from_secs(15), session.run("hi", &tx))
+            .await
+            .expect("acceptance error must not hang");
+        assert!(first.is_err(), "{first:?}");
+        let second = timeout(Duration::from_secs(15), session.run("again", &tx))
+            .await
+            .expect("pre-response flood must not hang")
+            .unwrap();
+        assert_eq!(second.final_text.len(), 3000);
+        drop(tx);
+        assert_eq!(drain.await.unwrap(), 1);
+        session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
