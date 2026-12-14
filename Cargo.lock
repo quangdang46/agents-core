@@ -275,6 +275,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-fs",
+ "agents-host",
  "async-trait",
  "libc",
  "serde",

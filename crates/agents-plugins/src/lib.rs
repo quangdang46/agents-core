@@ -33,12 +33,18 @@
 //! that declared hooks without that grant is never invoked.
 //! Hook fan-out is decoupled from event delivery through a
 //! bounded worker queue (see `PluginManager::dispatch_hook`).
+//! `initialize` declarations are parsed strictly
+//! (`parse_initialize_declarations`): a present-but-invalid
+//! collection, entry, or field fails startup, and every
+//! `requiredPermissions` entry must be a known daemon
+//! permission the manifest requested.
 //!
 //! The old TypeScript plugin API is deliberately incompatible.
 
 use agents_core::plugins::{
     is_valid_plugin_id, manifest_path, validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -105,7 +111,7 @@ pub enum PluginError {
 pub type Result<T> = std::result::Result<T, PluginError>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginToolDefinition {
     pub name: String,
     #[serde(default)]
@@ -120,7 +126,7 @@ pub struct PluginToolDefinition {
 /// result. Checking it (`plugin.usage.check`) returns one settled
 /// report object; the host stamps `pluginId`/`sourceId` on it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginUsageSource {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,7 +141,7 @@ pub struct PluginUsageSource {
 /// `initialize` result. Create is always available; remove and
 /// restore only when the matching capability is advertised.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginWorktreeManager {
     #[serde(default)]
     pub has_remove: bool,
@@ -150,7 +156,7 @@ pub struct PluginWorktreeManager {
 /// validated `{id, host, port}` target; the host mints the
 /// `exposureId` and stamps `pluginId`/`providerId` on results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginTunnelProvider {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,7 +174,7 @@ pub struct PluginTunnelProvider {
 /// stamps `pluginId`/`providerId` on results. `has_status` /
 /// `has_catalog` gate the matching calls explicitly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginProviderContribution {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,88 +1024,29 @@ impl PluginManager {
                         process.id
                     )));
                 }
-                let tools: Vec<PluginToolDefinition> = value
-                    .get("tools")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut seen = HashSet::new();
-                for tool in &tools {
-                    if tool.name.trim().is_empty() || !seen.insert(tool.name.clone()) {
-                        let _ = self.shutdown_process(process).await;
-                        return Err(PluginError::Manifest(format!(
-                            "plugin '{}' declared duplicate/empty tool name '{}'",
-                            process.id, tool.name
-                        )));
-                    }
-                }
-                let hooks = match parse_hook_declarations(&process.id, &value) {
-                    Ok(hooks) => hooks,
-                    Err(e) => {
-                        let _ = self.shutdown_process(process).await;
-                        return Err(e);
-                    }
-                };
-                let usage_sources: Vec<PluginUsageSource> = value
-                    .get("usageSources")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut seen_sources = HashSet::new();
-                for source in &usage_sources {
-                    if source.id.trim().is_empty() || !seen_sources.insert(source.id.clone()) {
-                        let _ = self.shutdown_process(process).await;
-                        return Err(PluginError::Manifest(format!(
-                            "plugin '{}' declared duplicate/empty usage source id '{}'",
-                            process.id, source.id
-                        )));
-                    }
-                }
-                let tunnel_providers: Vec<PluginTunnelProvider> = value
-                    .get("tunnelProviders")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut seen_tunnels = HashSet::new();
-                for provider in &tunnel_providers {
-                    if provider.id.trim().is_empty() || !seen_tunnels.insert(provider.id.clone()) {
-                        let _ = self.shutdown_process(process).await;
-                        return Err(PluginError::Manifest(format!(
-                            "plugin '{}' declared duplicate/empty tunnel provider id '{}'",
-                            process.id, provider.id
-                        )));
-                    }
-                }
-                let providers: Vec<PluginProviderContribution> = value
-                    .get("providers")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut seen_providers = HashSet::new();
-                for provider in &providers {
-                    if provider.id.trim().is_empty() || !seen_providers.insert(provider.id.clone())
-                    {
-                        let _ = self.shutdown_process(process).await;
-                        return Err(PluginError::Manifest(format!(
-                            "plugin '{}' declared duplicate/empty provider id '{}'",
-                            process.id, provider.id
-                        )));
-                    }
-                }
-                let worktree_manager: Option<PluginWorktreeManager> =
-                    match value.get("worktreeManager") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => match serde_json::from_value(v.clone()) {
-                            Ok(manager) => Some(manager),
-                            Err(e) => {
-                                let _ = self.shutdown_process(process).await;
-                                return Err(PluginError::Manifest(format!(
-                                    "plugin '{}' declared invalid worktreeManager: {e}",
-                                    process.id
-                                )));
-                            }
-                        },
+                let requested: HashSet<String> = process
+                    .manifest
+                    .permissions
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let declarations =
+                    match parse_initialize_declarations(&process.id, &value, &requested) {
+                        Ok(declarations) => declarations,
+                        Err(e) => {
+                            let _ = self.shutdown_process(process).await;
+                            return Err(e);
+                        }
                     };
+                let InitializeDeclarations {
+                    tools,
+                    hooks,
+                    usage_sources,
+                    tunnel_providers,
+                    worktree_manager,
+                    providers,
+                } = declarations;
                 let mut inner = process.inner.lock().await;
                 inner.worktree_manager = worktree_manager;
                 inner.providers = providers;
@@ -2077,40 +2024,504 @@ fn kill_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-/// Validate the `initialize` result `hooks` declaration. Absent
-/// means no hooks; present must be an array of unique, non-empty
-/// strings. Anything else fails startup — a silently dropped or
+/// Caps on one plugin's `initialize` declarations. A declaration
+/// set is retained for the plugin's lifetime and echoed in
+/// `plugin.list`, so every collection and text field is bounded;
+/// anything past a cap fails startup instead of being truncated
+/// or dropped.
+const MAX_DECLARED_TOOLS: usize = 128;
+const MAX_DECLARED_HOOKS: usize = 64;
+const MAX_DECLARED_CAPABILITIES: usize = 64;
+const MAX_DECLARED_USAGE_SOURCES: usize = 32;
+const MAX_DECLARED_TUNNEL_PROVIDERS: usize = 32;
+const MAX_DECLARED_PROVIDERS: usize = 32;
+const MAX_DECLARED_NAME_CHARS: usize = 128;
+const MAX_DECLARED_TEXT_CHARS: usize = 1024;
+const MAX_DECLARED_DOCS_URL_CHARS: usize = 2048;
+const MAX_TOOL_INPUT_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_DECLARATIONS_BYTES: usize = 1024 * 1024;
+
+/// The validated declaration set from one `initialize` result.
+/// `capabilities` is validated but not retained: nothing in the
+/// runtime gates on the plugin's self-reported list, the
+/// collections themselves are the declaration.
+struct InitializeDeclarations {
+    tools: Vec<PluginToolDefinition>,
+    hooks: Vec<String>,
+    usage_sources: Vec<PluginUsageSource>,
+    tunnel_providers: Vec<PluginTunnelProvider>,
+    worktree_manager: Option<PluginWorktreeManager>,
+    providers: Vec<PluginProviderContribution>,
+}
+
+fn invalid_declaration(plugin_id: &str, message: String) -> PluginError {
+    PluginError::Manifest(format!(
+        "plugin '{plugin_id}' declared invalid initialize: {message}"
+    ))
+}
+
+/// Serialized JSON length without materializing the bytes; the
+/// declaration caps are byte budgets, and a hostile value can be
+/// far larger than the cap it is checked against.
+fn json_serialized_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => {
+            2 + s
+                .chars()
+                .map(|c| match c {
+                    '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+                    c if (c as u32) < 0x20 => 6,
+                    c => c.len_utf8(),
+                })
+                .sum::<usize>()
+        }
+        Value::Array(items) => {
+            2 + items.iter().map(json_serialized_len).sum::<usize>() + items.len().saturating_sub(1)
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| {
+                    json_serialized_len(&Value::String(k.clone())) + 1 + json_serialized_len(v)
+                })
+                .sum::<usize>()
+                + map.len().saturating_sub(1)
+        }
+    }
+}
+
+/// A declared name/id: 1..=128 chars, ASCII alphanumeric first,
+/// then alphanumerics, `.`, `_`, or `-`. Tool names, hook names,
+/// capabilities, and contribution ids all share this shape, so a
+/// name can never carry whitespace, a slash, or a control char
+/// into logs, RPC params, or operator surfaces.
+fn validate_declared_name(plugin_id: &str, field: &str, name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.chars().count() <= MAX_DECLARED_NAME_CHARS
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!(
+                "{field} '{name}' must be 1..={MAX_DECLARED_NAME_CHARS} chars of [A-Za-z0-9._-], starting alphanumeric"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_declared_text(
+    plugin_id: &str,
+    field: &str,
+    text: Option<&str>,
+    require_non_empty: bool,
+) -> Result<()> {
+    let Some(text) = text else { return Ok(()) };
+    if text.chars().count() > MAX_DECLARED_TEXT_CHARS {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} exceeds {MAX_DECLARED_TEXT_CHARS} chars"),
+        ));
+    }
+    if require_non_empty && text.trim().is_empty() {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} must not be empty"),
+        ));
+    }
+    Ok(())
+}
+
+/// `docsUrl` is echoed to operators as a link to follow, so it
+/// must be an absolute `https` URL with a host and no embedded
+/// credentials.
+fn validate_docs_url(plugin_id: &str, field: &str, url: Option<&str>) -> Result<()> {
+    let Some(url) = url else { return Ok(()) };
+    let authority = url
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let valid = url.chars().count() <= MAX_DECLARED_DOCS_URL_CHARS
+        && url.is_ascii()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && authority.is_some_and(|host| {
+            !host.is_empty()
+                && !host.contains('@')
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        });
+    if !valid {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!(
+                "{field} must be an https URL with a host, no credentials, at most {MAX_DECLARED_DOCS_URL_CHARS} chars"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Every `requiredPermissions` entry must be a known daemon
+/// permission, listed once, and a subset of what the manifest
+/// requested. The manifest is the operator-reviewed request; a
+/// declaration asking for more than it is a plugin bug, not a
+/// grant to negotiate at call time. (The operator grant may still
+/// attenuate below the manifest; calls then fail as before.)
+fn validate_required_permissions(
+    plugin_id: &str,
+    field: &str,
+    permissions: &[String],
+    requested: &HashSet<String>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for permission in permissions {
+        if !agents_host::session_authorization::is_daemon_permission(permission) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.requiredPermissions names unknown permission '{permission}'"),
+            ));
+        }
+        if !seen.insert(permission) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.requiredPermissions lists '{permission}' twice"),
+            ));
+        }
+        if !requested.contains(permission) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!(
+                    "{field}.requiredPermissions '{permission}' is not requested in the manifest"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One string-list declaration (`capabilities`, `hooks`): absent
+/// means empty; present must be an array of unique names within
+/// the cap. Anything else fails startup — a silently dropped or
 /// deduplicated declaration would hide a plugin bug.
-fn parse_hook_declarations(plugin_id: &str, value: &Value) -> Result<Vec<String>> {
-    let Some(declared) = value.get("hooks") else {
+fn parse_name_list(plugin_id: &str, value: &Value, field: &str, cap: usize) -> Result<Vec<String>> {
+    let Some(declared) = value.get(field) else {
         return Ok(Vec::new());
     };
     let Some(items) = declared.as_array() else {
-        return Err(PluginError::Manifest(format!(
-            "plugin '{plugin_id}' declared invalid hooks: expected an array of hook names"
-        )));
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} must be an array of names"),
+        ));
     };
+    if items.len() > cap {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} declares {} entries, cap is {cap}", items.len()),
+        ));
+    }
     let mut seen = HashSet::new();
-    let mut hooks = Vec::with_capacity(items.len());
+    let mut names = Vec::with_capacity(items.len());
     for item in items {
         let Some(name) = item.as_str() else {
-            return Err(PluginError::Manifest(format!(
-                "plugin '{plugin_id}' declared non-string hook {item}"
-            )));
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field} entry {item} is not a string"),
+            ));
         };
-        if name.trim().is_empty() {
-            return Err(PluginError::Manifest(format!(
-                "plugin '{plugin_id}' declared empty hook name"
-            )));
-        }
+        validate_declared_name(plugin_id, field, name)?;
         if !seen.insert(name.to_string()) {
-            return Err(PluginError::Manifest(format!(
-                "plugin '{plugin_id}' declared duplicate hook '{name}'"
-            )));
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field} lists '{name}' twice"),
+            ));
         }
-        hooks.push(name.to_string());
+        names.push(name.to_string());
     }
-    Ok(hooks)
+    Ok(names)
+}
+
+/// Reject a declaration object carrying an explicit `null` field:
+/// absent and null are different statements, and the optional
+/// fields would otherwise deserialize null as absent, hiding the
+/// plugin bug strict parsing exists to surface.
+fn reject_null_fields(plugin_id: &str, field: &str, entry: &Value) -> Result<()> {
+    let Some(object) = entry.as_object() else {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} must be an object"),
+        ));
+    };
+    for (key, value) in object {
+        if value.is_null() {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.{key} must not be null; omit the field instead"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One object-collection declaration (`tools`, `usageSources`,
+/// `tunnelProviders`, `providers`): absent means empty; present
+/// must be an array within the cap whose entries deserialize
+/// strictly (`deny_unknown_fields` on the declaration structs).
+fn parse_declaration_collection<T: DeserializeOwned>(
+    plugin_id: &str,
+    value: &Value,
+    field: &str,
+    cap: usize,
+) -> Result<Vec<T>> {
+    let Some(declared) = value.get(field) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = declared.as_array() else {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} must be an array"),
+        ));
+    };
+    if items.len() > cap {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field} declares {} entries, cap is {cap}", items.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        reject_null_fields(plugin_id, &format!("{field}[{index}]"), item)?;
+        let parsed: T = serde_json::from_value(item.clone()).map_err(|e| {
+            invalid_declaration(plugin_id, format!("{field}[{index}] is invalid: {e}"))
+        })?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+fn check_unique_ids<'a>(
+    plugin_id: &str,
+    field: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field} declares duplicate id '{id}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parse and validate every declaration in an
+/// `initialize` result. Absent collections mean none; a present
+/// but invalid collection, entry, or field fails startup rather
+/// than being dropped, defaulted, or truncated. The total
+/// serialized size of all declaration fields is capped before
+/// any entry is parsed.
+fn parse_initialize_declarations(
+    plugin_id: &str,
+    value: &Value,
+    requested: &HashSet<String>,
+) -> Result<InitializeDeclarations> {
+    if !value.is_object() {
+        return Err(invalid_declaration(
+            plugin_id,
+            "result must be an object".to_string(),
+        ));
+    }
+    let total: usize = [
+        "capabilities",
+        "tools",
+        "hooks",
+        "usageSources",
+        "tunnelProviders",
+        "providers",
+        "worktreeManager",
+    ]
+    .iter()
+    .filter_map(|field| value.get(field))
+    .map(json_serialized_len)
+    .sum();
+    if total > MAX_DECLARATIONS_BYTES {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!(
+                "declarations total {total} bytes, cap is {MAX_DECLARATIONS_BYTES} bytes (1 MiB)"
+            ),
+        ));
+    }
+
+    // Validated for shape only; see InitializeDeclarations.
+    let _capabilities =
+        parse_name_list(plugin_id, value, "capabilities", MAX_DECLARED_CAPABILITIES)?;
+    let hooks = parse_name_list(plugin_id, value, "hooks", MAX_DECLARED_HOOKS)?;
+
+    let tools: Vec<PluginToolDefinition> =
+        parse_declaration_collection(plugin_id, value, "tools", MAX_DECLARED_TOOLS)?;
+    check_unique_ids(plugin_id, "tools", tools.iter().map(|t| t.name.as_str()))?;
+    for (index, tool) in tools.iter().enumerate() {
+        let field = format!("tools[{index}]");
+        validate_declared_name(plugin_id, &format!("{field}.name"), &tool.name)?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.description"),
+            Some(&tool.description),
+            false,
+        )?;
+        if let Some(schema) = &tool.input_schema {
+            let bytes = json_serialized_len(schema);
+            if bytes > MAX_TOOL_INPUT_SCHEMA_BYTES {
+                return Err(invalid_declaration(
+                    plugin_id,
+                    format!(
+                        "{field}.inputSchema is {bytes} bytes, cap is {MAX_TOOL_INPUT_SCHEMA_BYTES} bytes (64 KiB)"
+                    ),
+                ));
+            }
+        }
+        validate_required_permissions(plugin_id, &field, &tool.required_permissions, requested)?;
+    }
+
+    let usage_sources: Vec<PluginUsageSource> =
+        parse_declaration_collection(plugin_id, value, "usageSources", MAX_DECLARED_USAGE_SOURCES)?;
+    check_unique_ids(
+        plugin_id,
+        "usageSources",
+        usage_sources.iter().map(|s| s.id.as_str()),
+    )?;
+    for (index, source) in usage_sources.iter().enumerate() {
+        let field = format!("usageSources[{index}]");
+        validate_declared_name(plugin_id, &format!("{field}.id"), &source.id)?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.name"),
+            source.name.as_deref(),
+            true,
+        )?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.description"),
+            source.description.as_deref(),
+            false,
+        )?;
+        validate_required_permissions(plugin_id, &field, &source.required_permissions, requested)?;
+    }
+
+    let tunnel_providers: Vec<PluginTunnelProvider> = parse_declaration_collection(
+        plugin_id,
+        value,
+        "tunnelProviders",
+        MAX_DECLARED_TUNNEL_PROVIDERS,
+    )?;
+    check_unique_ids(
+        plugin_id,
+        "tunnelProviders",
+        tunnel_providers.iter().map(|p| p.id.as_str()),
+    )?;
+    for (index, provider) in tunnel_providers.iter().enumerate() {
+        let field = format!("tunnelProviders[{index}]");
+        validate_declared_name(plugin_id, &format!("{field}.id"), &provider.id)?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.label"),
+            provider.label.as_deref(),
+            true,
+        )?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.description"),
+            provider.description.as_deref(),
+            false,
+        )?;
+        validate_docs_url(
+            plugin_id,
+            &format!("{field}.docsUrl"),
+            provider.docs_url.as_deref(),
+        )?;
+        validate_required_permissions(
+            plugin_id,
+            &field,
+            &provider.required_permissions,
+            requested,
+        )?;
+    }
+
+    let providers: Vec<PluginProviderContribution> =
+        parse_declaration_collection(plugin_id, value, "providers", MAX_DECLARED_PROVIDERS)?;
+    check_unique_ids(
+        plugin_id,
+        "providers",
+        providers.iter().map(|p| p.id.as_str()),
+    )?;
+    for (index, provider) in providers.iter().enumerate() {
+        let field = format!("providers[{index}]");
+        validate_declared_name(plugin_id, &format!("{field}.id"), &provider.id)?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.label"),
+            provider.label.as_deref(),
+            true,
+        )?;
+        validate_declared_text(
+            plugin_id,
+            &format!("{field}.description"),
+            provider.description.as_deref(),
+            false,
+        )?;
+        validate_docs_url(
+            plugin_id,
+            &format!("{field}.docsUrl"),
+            provider.docs_url.as_deref(),
+        )?;
+        validate_required_permissions(
+            plugin_id,
+            &field,
+            &provider.required_permissions,
+            requested,
+        )?;
+    }
+
+    // `worktreeManager: null` stays the explicit "none" the
+    // runtime has always accepted; any other non-object fails.
+    let worktree_manager: Option<PluginWorktreeManager> = match value.get("worktreeManager") {
+        None | Some(Value::Null) => None,
+        Some(entry) => {
+            reject_null_fields(plugin_id, "worktreeManager", entry)?;
+            let manager: PluginWorktreeManager =
+                serde_json::from_value(entry.clone()).map_err(|e| {
+                    invalid_declaration(plugin_id, format!("worktreeManager is invalid: {e}"))
+                })?;
+            validate_required_permissions(
+                plugin_id,
+                "worktreeManager",
+                &manager.required_permissions,
+                requested,
+            )?;
+            Some(manager)
+        }
+    };
+
+    Ok(InitializeDeclarations {
+        tools,
+        hooks,
+        usage_sources,
+        tunnel_providers,
+        worktree_manager,
+        providers,
+    })
 }
 
 struct HookJob {
@@ -2427,6 +2838,18 @@ for line in sys.stdin:
             result["hooks"] = [42]
         if mode == "bad-hooks-nonarray":
             result["hooks"] = "agent.state"
+        if mode == "bad-capabilities":
+            result["capabilities"] = "tools"
+        if mode == "bad-tools-nonarray":
+            result["tools"] = "echo"
+        if mode == "bad-tool-unknown-field":
+            result["tools"][0]["bogus"] = 1
+        if mode == "bad-required-permission":
+            result["tools"][0]["requiredPermissions"] = ["daemon.manage"]
+        if mode == "bad-usage-nonarray":
+            result["usageSources"] = {"id":"quota"}
+        if mode == "bad-provider-docs-url":
+            result["providers"] = [{"id":"acme","label":"Acme","docsUrl":"http://example.test/docs","requiredPermissions":[]}]
         if mode == "grandchild":
             subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
         if mode == "worktree":
@@ -2498,13 +2921,22 @@ for line in sys.stdin:
     fn write_plugin_with_id(mode: &str, permissions: &[&str], id: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("plugin.py"), PLUGIN_PY).unwrap();
+        // The base fixture always declares the `echo` tool
+        // requiring workspace.read, and a declaration's
+        // requiredPermissions must be a subset of the manifest
+        // request, so the manifest always requests it too. Tests
+        // that need it ungranted pass an operator grant instead.
+        let mut manifest_permissions: Vec<&str> = permissions.to_vec();
+        if !manifest_permissions.contains(&"workspace.read") {
+            manifest_permissions.push("workspace.read");
+        }
         std::fs::write(
             dir.path().join(MANIFEST_FILENAME),
             json!({
                 "id": id,
                 "name": "Test Plugin",
                 "command": ["python3", "plugin.py"],
-                "permissions": permissions,
+                "permissions": manifest_permissions,
                 "env": {"PLUGIN_MODE": mode}
             })
             .to_string(),
@@ -2585,10 +3017,11 @@ for line in sys.stdin:
         assert_eq!(result["hostReply"]["result"]["method"], "host.agent.list");
         manager.shutdown_all().await;
 
-        // Not granted: host reply is a permission error, plugin still alive.
+        // Requested but not granted by the operator: host reply is
+        // a permission error, plugin still alive.
         let dir = write_plugin("echo", &[]);
         let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
-        manager.start_plugin(dir.path(), None).await.unwrap();
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
         let result = manager
             .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
             .await
@@ -3176,6 +3609,391 @@ for line in sys.stdin:
             assert!(matches!(err, PluginError::Manifest(_)), "{mode}: {err}");
             assert!(manager.list().await.is_empty(), "{mode} stayed registered");
             manager.shutdown_all().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_initialize_declarations_fail_startup() {
+        for mode in [
+            "bad-capabilities",
+            "bad-tools-nonarray",
+            "bad-tool-unknown-field",
+            "bad-required-permission",
+            "bad-usage-nonarray",
+            "bad-provider-docs-url",
+        ] {
+            let dir = write_plugin(mode, &["workspace.read"]);
+            let manager = PluginManager::new(None, None);
+            let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+            assert!(matches!(err, PluginError::Manifest(_)), "{mode}: {err}");
+            assert!(manager.list().await.is_empty(), "{mode} stayed registered");
+            manager.shutdown_all().await;
+        }
+    }
+
+    fn parse_declared(value: &Value) -> Result<InitializeDeclarations> {
+        // daemon.manage is deliberately not requested, so a
+        // declaration requiring it exercises the subset rule.
+        parse_initialize_declarations(
+            "test-plugin",
+            value,
+            &perms(&["workspace.read", "workspace.write", "daemon.read"]),
+        )
+    }
+
+    fn valid_declarations() -> Value {
+        json!({
+            "protocolVersion": 1,
+            "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "provider"],
+            "tools": [{
+                "name": "echo",
+                "description": "echo",
+                "inputSchema": {"type": "object"},
+                "requiredPermissions": ["workspace.read"]
+            }],
+            "hooks": ["agent.state"],
+            "usageSources": [{
+                "id": "quota", "name": "Quota", "description": "quota",
+                "requiredPermissions": ["daemon.read"]
+            }],
+            "tunnelProviders": [{
+                "id": "edge", "label": "Edge", "description": "edge",
+                "docsUrl": "https://example.test/edge",
+                "requiredPermissions": ["daemon.read"]
+            }],
+            "providers": [{
+                "id": "acme", "label": "Acme", "description": "acme",
+                "docsUrl": "https://example.test/acme",
+                "hasStatus": true, "hasCatalog": true, "hasSession": false,
+                "requiredPermissions": ["daemon.read"]
+            }],
+            "worktreeManager": {
+                "hasRemove": true, "hasRestore": false,
+                "requiredPermissions": ["workspace.write"]
+            }
+        })
+    }
+
+    #[test]
+    fn initialize_declarations_valid_absent_and_at_caps() {
+        let parsed = parse_declared(&valid_declarations()).unwrap();
+        assert_eq!(parsed.tools.len(), 1);
+        assert_eq!(parsed.hooks, vec!["agent.state".to_string()]);
+        assert_eq!(parsed.usage_sources.len(), 1);
+        assert_eq!(parsed.tunnel_providers.len(), 1);
+        assert_eq!(parsed.providers.len(), 1);
+        assert!(parsed.worktree_manager.is_some());
+
+        // Absent collections mean none; worktreeManager null is
+        // the explicit none.
+        let parsed =
+            parse_declared(&json!({"protocolVersion": 1, "worktreeManager": null})).unwrap();
+        assert!(parsed.tools.is_empty() && parsed.hooks.is_empty());
+        assert!(parsed.usage_sources.is_empty() && parsed.tunnel_providers.is_empty());
+        assert!(parsed.providers.is_empty() && parsed.worktree_manager.is_none());
+
+        // Every collection exactly at its cap, name/text/docsUrl
+        // exactly at theirs, inputSchema exactly 64 KiB.
+        let docs_url = format!(
+            "https://example.test/{}",
+            "a".repeat(MAX_DECLARED_DOCS_URL_CHARS - "https://example.test/".len())
+        );
+        let mut schema = json!({"pad": ""});
+        let overhead = serde_json::to_string(&schema).unwrap().len();
+        schema["pad"] = json!("a".repeat(MAX_TOOL_INPUT_SCHEMA_BYTES - overhead));
+        assert_eq!(
+            serde_json::to_string(&schema).unwrap().len(),
+            MAX_TOOL_INPUT_SCHEMA_BYTES
+        );
+        let mut tools: Vec<Value> = (0..MAX_DECLARED_TOOLS)
+            .map(|i| json!({"name": format!("tool-{i}"), "requiredPermissions": []}))
+            .collect();
+        tools[0] = json!({
+            "name": "a".repeat(MAX_DECLARED_NAME_CHARS),
+            "description": "d".repeat(MAX_DECLARED_TEXT_CHARS),
+            "inputSchema": schema,
+            "requiredPermissions": ["workspace.read"]
+        });
+        let at_caps = json!({
+            "protocolVersion": 1,
+            "capabilities": (0..MAX_DECLARED_CAPABILITIES)
+                .map(|i| format!("cap-{i}")).collect::<Vec<_>>(),
+            "tools": tools,
+            "hooks": (0..MAX_DECLARED_HOOKS)
+                .map(|i| format!("hook-{i}")).collect::<Vec<_>>(),
+            "usageSources": (0..MAX_DECLARED_USAGE_SOURCES)
+                .map(|i| json!({"id": format!("usage-{i}"), "requiredPermissions": []}))
+                .collect::<Vec<_>>(),
+            "tunnelProviders": (0..MAX_DECLARED_TUNNEL_PROVIDERS)
+                .map(|i| json!({"id": format!("tunnel-{i}"), "requiredPermissions": []}))
+                .collect::<Vec<_>>(),
+            "providers": [{
+                "id": "acme",
+                "label": "l".repeat(MAX_DECLARED_TEXT_CHARS),
+                "docsUrl": docs_url,
+                "requiredPermissions": []
+            }],
+        });
+        let parsed = parse_declared(&at_caps).unwrap();
+        assert_eq!(parsed.tools.len(), MAX_DECLARED_TOOLS);
+        assert_eq!(parsed.hooks.len(), MAX_DECLARED_HOOKS);
+        assert_eq!(parsed.usage_sources.len(), MAX_DECLARED_USAGE_SOURCES);
+        assert_eq!(parsed.tunnel_providers.len(), MAX_DECLARED_TUNNEL_PROVIDERS);
+    }
+
+    #[test]
+    fn initialize_declarations_invalid_matrix() {
+        let long_name = "a".repeat(MAX_DECLARED_NAME_CHARS + 1);
+        let long_text = "d".repeat(MAX_DECLARED_TEXT_CHARS + 1);
+        let long_docs = format!(
+            "https://example.test/{}",
+            "a".repeat(MAX_DECLARED_DOCS_URL_CHARS)
+        );
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut case = |label: &'static str, mutate: &dyn Fn(&mut Value)| {
+            let mut value = valid_declarations();
+            mutate(&mut value);
+            cases.push((label, value));
+        };
+
+        // capabilities / hooks string lists
+        case("capabilities non-array", &|v| {
+            v["capabilities"] = json!("tools")
+        });
+        case("capabilities null", &|v| v["capabilities"] = Value::Null);
+        case("capabilities non-string", &|v| {
+            v["capabilities"] = json!([42])
+        });
+        case("capabilities empty", &|v| v["capabilities"] = json!([""]));
+        case("capabilities duplicate", &|v| {
+            v["capabilities"] = json!(["tools", "tools"])
+        });
+        case("capabilities bad charset", &|v| {
+            v["capabilities"] = json!(["bad cap"])
+        });
+        case("capabilities too long", &|v| {
+            v["capabilities"] = json!([long_name.clone()])
+        });
+        case("capabilities over cap", &|v| {
+            v["capabilities"] = json!((0..=MAX_DECLARED_CAPABILITIES)
+                .map(|i| format!("cap-{i}"))
+                .collect::<Vec<_>>())
+        });
+        case("hooks null", &|v| v["hooks"] = Value::Null);
+        case("hooks bad charset", &|v| {
+            v["hooks"] = json!(["agent/state"])
+        });
+        case("hooks over cap", &|v| {
+            v["hooks"] = json!((0..=MAX_DECLARED_HOOKS)
+                .map(|i| format!("hook-{i}"))
+                .collect::<Vec<_>>())
+        });
+
+        // tools
+        case("tools non-array", &|v| v["tools"] = json!("echo"));
+        case("tools null", &|v| v["tools"] = Value::Null);
+        case("tools entry non-object", &|v| v["tools"] = json!(["echo"]));
+        case("tool unknown field", &|v| v["tools"][0]["bogus"] = json!(1));
+        case("tool missing name", &|v| v["tools"] = json!([{}]));
+        case("tool name non-string", &|v| {
+            v["tools"][0]["name"] = json!(42)
+        });
+        case("tool name empty", &|v| v["tools"][0]["name"] = json!(""));
+        case("tool name bad charset", &|v| {
+            v["tools"][0]["name"] = json!("bad name")
+        });
+        case("tool name leading dash", &|v| {
+            v["tools"][0]["name"] = json!("-echo")
+        });
+        case("tool name too long", &|v| {
+            v["tools"][0]["name"] = json!(long_name.clone())
+        });
+        case("tool duplicate name", &|v| {
+            let tool = v["tools"][0].clone();
+            v["tools"] = json!([tool.clone(), tool]);
+        });
+        case("tool description non-string", &|v| {
+            v["tools"][0]["description"] = json!(42)
+        });
+        case("tool description null", &|v| {
+            v["tools"][0]["description"] = Value::Null
+        });
+        case("tool description too long", &|v| {
+            v["tools"][0]["description"] = json!(long_text.clone())
+        });
+        case("tool inputSchema null", &|v| {
+            v["tools"][0]["inputSchema"] = Value::Null
+        });
+        case("tool inputSchema over 64KiB", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"pad": "a".repeat(MAX_TOOL_INPUT_SCHEMA_BYTES)})
+        });
+        case("tools over cap", &|v| {
+            v["tools"] = json!((0..=MAX_DECLARED_TOOLS)
+                .map(|i| json!({"name": format!("tool-{i}")}))
+                .collect::<Vec<_>>())
+        });
+
+        // requiredPermissions, exercised on tools and repeated
+        // per collection below
+        case("requiredPermissions non-array", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!("workspace.read")
+        });
+        case("requiredPermissions non-string", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!([42])
+        });
+        case("requiredPermissions unknown", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!(["bogus.read"])
+        });
+        case("requiredPermissions duplicate", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!(["workspace.read", "workspace.read"])
+        });
+        case("requiredPermissions not in manifest", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!(["daemon.manage"])
+        });
+
+        // usageSources
+        case("usage non-array", &|v| v["usageSources"] = json!({}));
+        case("usage null", &|v| v["usageSources"] = Value::Null);
+        case("usage unknown field", &|v| {
+            v["usageSources"][0]["bogus"] = json!(1)
+        });
+        case("usage duplicate id", &|v| {
+            let source = v["usageSources"][0].clone();
+            v["usageSources"] = json!([source.clone(), source]);
+        });
+        case("usage bad id", &|v| {
+            v["usageSources"][0]["id"] = json!("bad id")
+        });
+        case("usage name empty", &|v| {
+            v["usageSources"][0]["name"] = json!("")
+        });
+        case("usage name null", &|v| {
+            v["usageSources"][0]["name"] = Value::Null
+        });
+        case("usage name too long", &|v| {
+            v["usageSources"][0]["name"] = json!(long_text.clone())
+        });
+        case("usage description too long", &|v| {
+            v["usageSources"][0]["description"] = json!(long_text.clone())
+        });
+        case("usage requiredPermissions not in manifest", &|v| {
+            v["usageSources"][0]["requiredPermissions"] = json!(["daemon.manage"])
+        });
+        case("usage over cap", &|v| {
+            v["usageSources"] = json!((0..=MAX_DECLARED_USAGE_SOURCES)
+                .map(|i| json!({"id": format!("usage-{i}")}))
+                .collect::<Vec<_>>())
+        });
+
+        // tunnelProviders
+        case("tunnel non-array", &|v| {
+            v["tunnelProviders"] = json!("edge")
+        });
+        case("tunnel unknown field", &|v| {
+            v["tunnelProviders"][0]["bogus"] = json!(1)
+        });
+        case("tunnel duplicate id", &|v| {
+            let provider = v["tunnelProviders"][0].clone();
+            v["tunnelProviders"] = json!([provider.clone(), provider]);
+        });
+        case("tunnel label empty", &|v| {
+            v["tunnelProviders"][0]["label"] = json!("")
+        });
+        case("tunnel label too long", &|v| {
+            v["tunnelProviders"][0]["label"] = json!(long_text.clone())
+        });
+        case("tunnel docsUrl http", &|v| {
+            v["tunnelProviders"][0]["docsUrl"] = json!("http://example.test/edge")
+        });
+        case("tunnel docsUrl no host", &|v| {
+            v["tunnelProviders"][0]["docsUrl"] = json!("https:///edge")
+        });
+        case("tunnel docsUrl credentials", &|v| {
+            v["tunnelProviders"][0]["docsUrl"] = json!("https://user@example.test/edge")
+        });
+        case("tunnel docsUrl too long", &|v| {
+            v["tunnelProviders"][0]["docsUrl"] = json!(long_docs.clone())
+        });
+        case("tunnel requiredPermissions duplicate", &|v| {
+            v["tunnelProviders"][0]["requiredPermissions"] = json!(["daemon.read", "daemon.read"])
+        });
+        case("tunnel over cap", &|v| {
+            v["tunnelProviders"] = json!((0..=MAX_DECLARED_TUNNEL_PROVIDERS)
+                .map(|i| json!({"id": format!("tunnel-{i}")}))
+                .collect::<Vec<_>>())
+        });
+
+        // providers
+        case("providers non-array", &|v| v["providers"] = json!("acme"));
+        case("providers unknown field", &|v| {
+            v["providers"][0]["bogus"] = json!(1)
+        });
+        case("providers duplicate id", &|v| {
+            let provider = v["providers"][0].clone();
+            v["providers"] = json!([provider.clone(), provider]);
+        });
+        case("provider hasStatus non-bool", &|v| {
+            v["providers"][0]["hasStatus"] = json!("yes")
+        });
+        case("provider label null", &|v| {
+            v["providers"][0]["label"] = Value::Null
+        });
+        case("provider docsUrl http", &|v| {
+            v["providers"][0]["docsUrl"] = json!("http://example.test/acme")
+        });
+        case("provider requiredPermissions unknown", &|v| {
+            v["providers"][0]["requiredPermissions"] = json!(["bogus.read"])
+        });
+        case("providers over cap", &|v| {
+            v["providers"] = json!((0..=MAX_DECLARED_PROVIDERS)
+                .map(|i| json!({"id": format!("provider-{i}")}))
+                .collect::<Vec<_>>())
+        });
+
+        // worktreeManager
+        case("worktree non-object", &|v| {
+            v["worktreeManager"] = json!("yes")
+        });
+        case("worktree array", &|v| v["worktreeManager"] = json!([]));
+        case("worktree unknown field", &|v| {
+            v["worktreeManager"]["bogus"] = json!(1)
+        });
+        case("worktree hasRemove non-bool", &|v| {
+            v["worktreeManager"]["hasRemove"] = json!("yes")
+        });
+        case("worktree requiredPermissions null", &|v| {
+            v["worktreeManager"]["requiredPermissions"] = Value::Null
+        });
+        case("worktree requiredPermissions not in manifest", &|v| {
+            v["worktreeManager"]["requiredPermissions"] = json!(["daemon.manage"])
+        });
+
+        // Total declarations over 1 MiB, each inputSchema under
+        // its own 64 KiB cap and the tool count under its cap.
+        case("declarations total over 1MiB", &|v| {
+            v["tools"] = json!((0..17)
+                .map(|i| json!({
+                    "name": format!("tool-{i}"),
+                    "inputSchema": {"pad": "a".repeat(65_000)},
+                    "requiredPermissions": []
+                }))
+                .collect::<Vec<_>>())
+        });
+
+        for (label, value) in &cases {
+            let err = parse_declared(value)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: invalid declarations parsed successfully"));
+            assert!(matches!(err, PluginError::Manifest(_)), "{label}: {err}");
+            assert!(
+                err.to_string().contains("invalid initialize"),
+                "{label}: {err}"
+            );
+        }
+
+        // A non-object result is invalid, not an empty declaration set.
+        for value in [json!([]), json!("x"), Value::Null] {
+            assert!(parse_declared(&value).is_err(), "{value}");
         }
     }
 
