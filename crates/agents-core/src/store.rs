@@ -91,16 +91,62 @@ pub struct EnsuredStore {
     pub migrated: Vec<MigrationReport>,
 }
 
+/// Marker written before a first-open JSONL migration starts
+/// and removed only after it completes. Its presence on a
+/// later start means the previous migration was interrupted
+/// (crash/kill/failure after `paseo.db` was created), so the
+/// migration resumes instead of being skipped forever because
+/// the database file now exists. Re-running is safe: migration
+/// replaces each agent scope from its JSONL file, and the
+/// store is never handed out until migration succeeds, so no
+/// SQLite-only rows can exist for it to clobber (rows appended
+/// on the JSONL fallback meanwhile are in the files it reads).
+fn jsonl_migration_marker(home: &Path) -> PathBuf {
+    home.join("timeline").join(".migration-pending")
+}
+
+fn has_jsonl_timelines(home: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(home.join("timeline")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl"))
+}
+
 /// Open the home's `paseo.db`; when the file is newly created, import any
 /// existing `$HOME/timeline/*.jsonl` files into it, preserving sequence.
-/// Re-running against an existing database migrates nothing (re-migration
-/// is available via [`migrate_home_to_sqlite`]).
+/// An interrupted first migration resumes via the pending
+/// marker (see [`jsonl_migration_marker`]). Re-running against
+/// a migrated database migrates nothing (re-migration is
+/// available via [`migrate_home_to_sqlite`]). Concurrent
+/// first-starts serialize on a home flock so two processes
+/// cannot both decide the database is new and race the import.
 pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
+    let _lock = agents_fs::file_lock::FileLock::acquire(
+        &home.join(".jsonl-migration.lock"),
+        std::time::Duration::from_secs(10),
+    )?;
     let db_path = paseo_db_path(home);
     let created = !db_path.exists();
+    let marker = jsonl_migration_marker(home);
+    let resume = marker.exists();
+    if created && !resume && has_jsonl_timelines(home) {
+        agents_fs::atomic_file::write_file_atomic_private(&marker, b"pending\n")?;
+    }
     let store = SqliteStore::open(&db_path).map_err(store_error)?;
-    let migrated = if created {
-        agents_store::migrate::migrate_jsonl_timeline_dir(home, &store).map_err(store_error)?
+    let migrated = if created || resume {
+        let reports =
+            agents_store::migrate::migrate_jsonl_timeline_dir(home, &store).map_err(store_error)?;
+        // Only now is the migration complete. A removal failure
+        // fails the ensure (store not handed out) so the next
+        // start resumes rather than trusting a half state.
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        reports
     } else {
         Vec::new()
     };
@@ -758,6 +804,53 @@ mod tests {
         assert!(ensured.migrated.is_empty());
         let timeline = SqliteTimeline::from_store(ensured.store);
         assert_eq!(timeline.load_items("agent-7").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn ensure_resumes_interrupted_jsonl_migration() {
+        // Crash window: paseo.db was created and the pending
+        // marker written, but migration never completed. The
+        // next ensure must import despite the database existing,
+        // then clear the marker so it never re-imports over
+        // SQLite-only rows.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::UserMessage {
+                message_id: "m1".into(),
+                text: "do it".into(),
+            },
+        );
+        item.seq = 1;
+        std::fs::write(
+            timeline_dir.join("agent-9.jsonl"),
+            format!("{}\n", serde_json::to_string(&item).unwrap()),
+        )
+        .unwrap();
+        // Partial first start: database exists, marker pending,
+        // nothing imported.
+        drop(open_sqlite_store(home).unwrap());
+        std::fs::write(jsonl_migration_marker(home), "pending\n").unwrap();
+
+        let ensured = ensure_sqlite_store(home).unwrap();
+        assert!(!ensured.created);
+        assert_eq!(ensured.migrated.len(), 1);
+        assert_eq!(ensured.migrated[0].agent_id, "agent-9");
+        assert!(!jsonl_migration_marker(home).exists());
+        let timeline = SqliteTimeline::from_store(ensured.store);
+        assert_eq!(timeline.load_items("agent-9").unwrap().len(), 1);
+        timeline
+            .append_item("agent-9", &assistant("a2", "more", "t2"))
+            .unwrap();
+
+        // Marker cleared: later ensures never re-import.
+        let ensured = ensure_sqlite_store(home).unwrap();
+        assert!(ensured.migrated.is_empty());
+        let timeline = SqliteTimeline::from_store(ensured.store);
+        assert_eq!(timeline.load_items("agent-9").unwrap().len(), 2);
     }
 
     #[test]
