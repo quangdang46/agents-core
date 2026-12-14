@@ -1,0 +1,139 @@
+# Remaining work
+
+Paused 2026-12-14 at maintainer request. Resume from here; do not
+re-audit from scratch without checking this file and
+`PORTING_STATUS.md` first.
+
+## Current state
+
+- `main` at `cc28d40` (PR #376), remote only `main`.
+- 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
+  committed or left on disk.
+- Tests: 1020 passed / 0 failed / 2 ignored (measured, loop 23).
+  Contract tests: 410 passed / 2 ignored (measured loop 10).
+  Clippy workspace 0 at last full run; clippy is advisory in CI,
+  not a required gate (owner decision below).
+- Providers proven live end-to-end: Codex AppServer, Claude Code
+  interactive, OpenCode serve, Pi RPC, ACP generic, custom
+  `extends` providers, mock. Dogfooded: daemon auth/pairing,
+  MCP, plugins, skills, forge, hosts, schedule execution,
+  workspace/worktree, fork/rewind, provider-switch, idempotency,
+  CLI-through-daemon routing.
+- Plugin examples suite in `plugin-examples/` (reference-python
+  full-feature, webhook-notify, auto-check, git-tools,
+  usage-quota, provider-template, worktree-git, notify-shell,
+  echo-python minimal) plus `agents plugin validate|init`.
+- De-Paseo done for internal names: crate `agents-protocol`,
+  `AGENTS_CORE_*` env primary, `agents-core.db`/`.pid`,
+  `agents-plugin.json`, `agents.*` labels/wire — all with legacy
+  `paseo` aliases read/migrated. Remaining `paseo` grep is
+  mostly contract-test wire fixtures, compat-alias code, and
+  LICENSE/NOTICE origin attribution (kept deliberately,
+  Apache-2.0; maintainer quangdang46, origin source Paseo).
+- Open issues: #1 provider proof, #3 connected hosts/relay,
+  #4 kernel split/converge remainder.
+- Loop 24 was cancelled before producing any branch; its
+  residual list is the first section below. Nothing from loop 24
+  is half-applied: tree was clean on `main` when paused.
+
+## Next implementable units (no owner decision needed)
+
+From loop 23 residual audit, in roughly this order:
+
+1. Service-principal guard audit.
+2. CLI revoke evicting live daemon sessions.
+3. Host-link plain-frame handling audit.
+4. Forge read scoping audit.
+5. Plugin stop/reload surface.
+6. Long-RPC serialization audit.
+7. `workspace.create` gate vs permissions table — needs owner
+   confirmation of intent before changing (see below).
+8. Continue new-angle audits (docs-vs-code, security, dogfood)
+   and ship any real non-owner unit found; one unit per PR.
+
+## Owner / design decisions (do not invent)
+
+Summarized to maintainer 2026-12-13, still open:
+
+- Relay/registry hosting and enrollment wire (#3); current
+  direct/SSH/`wss://` paths work, relay flag stored fail-closed.
+  Default `*.paseo.sh` URLs stay until own hosting exists.
+- Plugin registry protocol/hosting/trust; directory/git install
+  works. Contributed-provider lifecycle/registry integration
+  (operator surface only today).
+- GitLab/Gitea polling shape and account budget (GitHub batched
+  GraphQL polling with budget guard exists).
+- Forge `glab`/`tea` explicit-host pinning and GHES/self-hosted
+  probe/pin — need authenticated CLIs; explicit hosts fail
+  closed except github.com pin (mock-proven). Gitea facts
+  actionRuns wire/dedup shape.
+- Private-CA/self-signed `wss://` and SPKI/challenge-response
+  credential-before-pin. Current: rustls WebPKI, no accept-any.
+  Relay E2EE prologue `paseo-relay-e2ee/1` stays unless version
+  bump with dual-accept.
+- Git wildcard filter/textconv/merge-driver override scope,
+  LFS/git-crypt impact acceptance.
+- Timeline retention, agent/workspace caps, plugin clone disk
+  cap, mirror RAM policy, schedule count cap / everyMs floor,
+  queue cap value, grandfathered queue pagination.
+- File observation macOS/Windows native, canary design,
+  setup-timeout ladder, 250k cap. Linux inotify/health landed.
+- Stall/total-turn deadline values.
+- Clippy as required CI gate (recommended yes; currently 0).
+- Release channel (prebuilt binaries / crates.io / image /
+  source-only), Discord link.
+- `agents-protocol` fmt exclusion permanence, dead public
+  wrappers / CoreConfig gates wire-vs-remove, deeper trim of
+  the four large contract docs.
+- File logging `log.file` rotation/retention.
+- Error/exit-code taxonomy compatibility (CLI/daemon/MCP).
+- Fork handoff-seed/checkpoint, attachment storage/capability,
+  workspace icon upload format/caps.
+- `workspace.create` permission gate intent (above).
+
+## External blockers
+
+- Muse MSP live proof (#1): installer returned 403 from the
+  build VM and it requires a Meta account login. Catalog/library
+  only until then.
+- Authenticated `glab`/`tea`/GHES proof needs real accounts.
+
+## Deliberately not ported
+
+- Terminal/PTY execution and browser-tab tools (UI concerns;
+  pure helpers live in leaf crates).
+- Bundled skills content is operator-supplied
+  (`AGENTS_SKILLS_SOURCE`); old Paseo skill texts not re-shipped.
+- Plugin limits are honest, not bugs: tools are operator-only
+  (agents/MCP do not see them), hooks are
+  `agent.state`/`agent.removed`/`agent.attention` only (no
+  prompt/finish hook), notifications fan out to daemon sessions
+  (not OS notifications), contributed providers are operator
+  surface (no agent lifecycle/streaming), no timer API,
+  settings object capped at 64KiB.
+
+## Working rules when resuming
+
+- Read `MIGRATION_POLICY.md`, `CLAUDE.md`, `PORTING_STATUS.md`
+  and this file first. One unit at a time; parallel agents only
+  for read-only audit/docs/dogfood.
+- Tests are immutable evidence: never weaken/skip/mock to get
+  green; contract divergence is a bug in the port. Justify any
+  test change in the PR.
+- Ship each unit as its own PR into `main`; read CI checks for
+  the exact new head before merging (config/example-only PRs may
+  not trigger rust CI — read the checks that did run, e.g.
+  GitGuardian, then merge). Delete PR branches; remote ends
+  with only `main`.
+- Never write close/fix/resolve near an issue number in a
+  PR/commit body (GitHub auto-closes even when negated); plain
+  `Refs #N` only. Keep #1/#3/#4 open while slices remain.
+- `cargo fmt` scoped to touched crates; verify fmt `--check` on
+  all touched crates. Clean `target/` regularly; never commit it.
+- Secrets only via environment, never in files, logs, commits,
+  or PRs. Provider dogfood endpoint/model are in maintainer
+  notes, not in the repo.
+- If a ship run is interrupted, verify which PRs actually merged
+  before resuming the remainder; never re-ship blindly.
+- Report in Vietnamese, brief milestones with test counts and CI
+  state; name unproven paths as unproven.
