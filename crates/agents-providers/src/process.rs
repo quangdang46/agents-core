@@ -11,41 +11,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// Find a binary on `PATH` (no shell involved).
+/// Find a binary: absolute-PATH-only for bare names, slash paths
+/// canonicalized against the daemon cwd, exec bit required.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    if Path::new(name).exists() {
-        return Some(PathBuf::from(name));
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() && is_executable(&candidate) {
-            return Some(candidate);
-        }
-        // Windows PATHEXT handling is out of scope for v1; the binary is
-        // usually found via the extensionless name on Unix.
-        #[cfg(windows)]
-        for ext in ["exe", "cmd", "bat"] {
-            let candidate = dir.join(format!("{name}.{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+    agents_core::subprocess::resolve_trusted_program(name)
 }
 
 /// Build the launch environment for a provider process: the host env plus

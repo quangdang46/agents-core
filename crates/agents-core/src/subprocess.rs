@@ -36,6 +36,62 @@ pub async fn spawn_retrying_etxtbsy(
     }
 }
 
+/// Resolve a trusted program without letting a workspace cwd or a
+/// relative/empty `PATH` entry choose the binary. Bare names scan
+/// only absolute `PATH` entries; slash paths are canonicalized
+/// against the *daemon* cwd at resolve time (never re-resolved
+/// against a later child cwd). Requires regular file + exec bit.
+pub fn resolve_trusted_program(name: &str) -> Option<PathBuf> {
+    fn executable(path: &std::path::Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+    let path = std::path::Path::new(name);
+    if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+        let canon = std::fs::canonicalize(path).ok()?;
+        return executable(&canon).then_some(canon);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if executable(&candidate) {
+            // Not canonicalized: multicall binaries (git wrappers)
+            // dispatch on argv[0] basename.
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `PATH` with empty/relative entries dropped, for trusted
+/// children whose grandchildren resolve helpers by name.
+pub fn sanitized_path() -> String {
+    std::env::var_os("PATH")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .unwrap_or_default()
+}
+
 pub struct BoundedCommand {
     pub program: String,
     pub args: Vec<String>,
@@ -368,7 +424,12 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     } else {
         None
     };
-    let mut command = Command::new(&cmd.program);
+    let program =
+        resolve_trusted_program(&cmd.program).unwrap_or_else(|| PathBuf::from(&cmd.program));
+    let mut command = Command::new(&program);
+    if !cmd.env_set.iter().any(|(k, _)| k == "PATH") {
+        command.env("PATH", sanitized_path());
+    }
     if cmd.program == "git" {
         command.args(GIT_NEUTRALIZE_ARGS);
     }
@@ -648,6 +709,19 @@ mod tests {
             "inherited git config leaked: {:?}",
             String::from_utf8_lossy(&out.stdout)
         );
+    }
+
+    #[test]
+    fn trusted_resolution_rejects_dir_and_nonexec() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        assert!(resolve_trusted_program(&plain.to_string_lossy()).is_none());
+        assert!(resolve_trusted_program(&dir.path().to_string_lossy()).is_none());
+        assert!(resolve_trusted_program("definitely-not-a-real-binary-xyz").is_none());
+        if let Some(sh) = resolve_trusted_program("sh") {
+            assert!(sh.is_absolute());
+        }
     }
 
     #[test]
