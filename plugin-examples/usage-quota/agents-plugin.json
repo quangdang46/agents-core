@@ -1,0 +1,13 @@
+{
+  "id": "usage-quota",
+  "name": "Usage Quota",
+  "description": "Manual usage-vs-limit quota as a contributed usage source.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "daemon.read",
+    "daemon.manage"
+  ]
+}

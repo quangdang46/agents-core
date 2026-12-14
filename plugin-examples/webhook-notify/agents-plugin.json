@@ -1,0 +1,13 @@
+{
+  "id": "webhook-notify",
+  "name": "Webhook Notify",
+  "description": "POST agent lifecycle hooks to a configured HTTP webhook.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.read",
+    "daemon.read"
+  ]
+}

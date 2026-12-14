@@ -1,0 +1,14 @@
+{
+  "id": "reference-python",
+  "name": "Reference (Python)",
+  "description": "Annotated reference plugin: reader thread, host calls from tools and hooks, settings.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.read",
+    "daemon.read",
+    "daemon.manage"
+  ]
+}

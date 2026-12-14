@@ -1,0 +1,12 @@
+{
+  "id": "echo-python",
+  "name": "Echo (Python)",
+  "description": "Any-language plugin example: Python stdlib, stdio JSON-RPC, no Node.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.read"
+  ]
+}

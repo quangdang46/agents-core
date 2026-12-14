@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Webhook notify: POST agent lifecycle hooks to an HTTP endpoint.
+
+Protocol: docs/plugins.md. Python standard library only.
+Hooks carry only {agentId} (plus reason for agent.attention), so
+the payload is enriched through host.agent.list before posting.
+"""
+import json
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class PluginError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Plugin:
+    """Reader thread + pending host-call correlation.
+
+    See ../reference-python/plugin.py for the annotated version.
+    """
+
+    def __init__(self):
+        self._write_lock = threading.Lock()
+        self._pending = {}
+        self._pending_lock = threading.Lock()
+        self._next_id = 100000
+        self._id_lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self.settings = {}
+        self.permissions = []
+        self.plugin_id = None
+
+    def send(self, obj):
+        with self._write_lock:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+    def log(self, message):
+        print(f"[{self.plugin_id or 'plugin'}] {message}",
+              file=sys.stderr, flush=True)
+
+    def host_call(self, method, params=None, timeout=10.0):
+        with self._id_lock:
+            self._next_id += 1
+            request_id = self._next_id
+        event = threading.Event()
+        holder = {}
+        with self._pending_lock:
+            self._pending[request_id] = (event, holder)
+        self.send({"jsonrpc": "2.0", "id": request_id,
+                   "method": method, "params": params or {}})
+        if not event.wait(timeout):
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
+            raise PluginError(-32000, f"host call {method} timed out")
+        if "error" in holder:
+            error = holder["error"] or {}
+            raise PluginError(error.get("code", -32000),
+                              error.get("message", "host error"))
+        return holder.get("result")
+
+    def run(self):
+        threading.Thread(target=self._read_loop, daemon=True).start()
+        self._shutdown.wait()
+
+    def _read_loop(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "method" in msg:
+                if msg["method"] == "shutdown":
+                    self._shutdown.set()
+                    return
+                threading.Thread(target=self._dispatch, args=(msg,),
+                                 daemon=True).start()
+            elif "id" in msg:
+                with self._pending_lock:
+                    pending = self._pending.pop(msg["id"], None)
+                if pending is not None:
+                    event, holder = pending
+                    if "error" in msg:
+                        holder["error"] = msg["error"]
+                    else:
+                        holder["result"] = msg.get("result")
+                    event.set()
+        self._shutdown.set()
+
+    def _dispatch(self, msg):
+        try:
+            result = self.handle(msg.get("method"),
+                                 msg.get("params") or {})
+        except PluginError as e:
+            if "id" in msg:
+                self.send({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                    "code": e.code, "message": e.message}})
+            return
+        except Exception:
+            self.log(traceback.format_exc())
+            if "id" in msg:
+                self.send({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                    "code": -32000, "message": "plugin error"}})
+            return
+        if "id" in msg:
+            self.send({"jsonrpc": "2.0", "id": msg["id"],
+                       "result": result})
+
+    def refresh_settings(self):
+        try:
+            result = self.host_call("host.settings.get", {})
+        except PluginError as e:
+            self.log(f"settings refresh failed: {e.message}")
+            return self.settings
+        if isinstance(result, dict) and isinstance(
+                result.get("settings"), dict):
+            self.settings = result["settings"]
+        return self.settings
+
+    def find_agent(self, agent_id):
+        result = self.host_call("host.agent.list", {})
+        for agent in (result or {}).get("agents", []):
+            if agent.get("id") == agent_id:
+                return agent
+        return None
+
+
+class WebhookNotify(Plugin):
+    def handle(self, method, params):
+        if method == "initialize":
+            self.plugin_id = params.get("pluginId")
+            self.permissions = params.get("permissions") or []
+            self.settings = params.get("settings") or {}
+            return {
+                "protocolVersion": 1,
+                "capabilities": ["tools", "hooks"],
+                "tools": [{
+                    "name": "send-test",
+                    "description": "POST a test payload to the "
+                                   "configured webhook.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"message": {"type": "string"}},
+                    },
+                    "requiredPermissions": ["daemon.read"],
+                }],
+                "hooks": ["agent.state", "agent.removed",
+                          "agent.attention"],
+            }
+        if method == "plugin.ping":
+            return {"pong": True}
+        if method == "plugin.tool.call":
+            if params.get("name") != "send-test":
+                raise PluginError(-32601,
+                                  f"unknown tool {params.get('name')}")
+            arguments = params.get("arguments") or {}
+            return self.deliver({
+                "event": "test",
+                "message": str(arguments.get("message") or "hello"),
+            })
+        if method == "plugin.hook.invoke":
+            return self.invoke_hook(params.get("name"),
+                                    params.get("payload") or {})
+        raise PluginError(-32601, f"unknown method {method}")
+
+    def invoke_hook(self, name, payload):
+        settings = self.refresh_settings()
+        events = settings.get("events")
+        if isinstance(events, list) and name not in events:
+            return {"ok": True, "skipped": True, "event": name}
+        agent_id = payload.get("agentId")
+        body = {
+            "event": name,
+            "agentId": agent_id,
+            "sentAt": int(time.time()),
+        }
+        if payload.get("reason"):
+            body["reason"] = payload["reason"]
+        # agent.removed: the agent is already gone, enrichment
+        # would find nothing. There is no finish payload and no
+        # diff in any hook; status/title/cwd come from the list.
+        if settings.get("includeAgent", True) and agent_id \
+                and name != "agent.removed":
+            try:
+                agent = self.find_agent(agent_id)
+            except PluginError as e:
+                self.log(f"enrich failed: {e.message}")
+                agent = None
+            if agent is not None:
+                body["agent"] = {
+                    key: agent.get(key)
+                    for key in ("id", "status", "title", "cwd",
+                                "provider", "model", "workspaceId",
+                                "requiresAttention", "attentionReason")
+                }
+        return self.deliver(body)
+
+    def deliver(self, body):
+        settings = self.refresh_settings()
+        url = settings.get("webhookUrl")
+        if not isinstance(url, str) or not url.strip():
+            raise PluginError(
+                -32602, "settings.webhookUrl is not configured")
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise PluginError(-32602,
+                              "settings.webhookUrl must be http(s)")
+        timeout = settings.get("timeoutSeconds", 5)
+        if not isinstance(timeout, (int, float)) \
+                or isinstance(timeout, bool):
+            timeout = 5
+        # Hook requests time out host-side after 30s; stay well
+        # under that so a hung endpoint fails this delivery only.
+        timeout = max(0.5, min(float(timeout), 10.0))
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "agents-core-webhook-notify"}
+        extra = settings.get("headers")
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    headers[key] = value
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        # Never log the URL: webhook URLs commonly carry a secret
+        # path or query token. Log the host only.
+        try:
+            with urllib.request.urlopen(request,
+                                        timeout=timeout) as response:
+                status = response.status
+                response.read(4096)
+        except urllib.error.HTTPError as e:
+            self.log(f"webhook {parsed.netloc} returned {e.code} "
+                     f"for {body.get('event')}")
+            return {"ok": False, "delivered": False,
+                    "status": e.code, "event": body.get("event")}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            self.log(f"webhook {parsed.netloc} failed for "
+                     f"{body.get('event')}: {e}")
+            return {"ok": False, "delivered": False,
+                    "error": str(e), "event": body.get("event")}
+        self.log(f"webhook {parsed.netloc} {status} "
+                 f"for {body.get('event')}")
+        return {"ok": True, "delivered": True, "status": status,
+                "event": body.get("event")}
+
+
+if __name__ == "__main__":
+    WebhookNotify().run()

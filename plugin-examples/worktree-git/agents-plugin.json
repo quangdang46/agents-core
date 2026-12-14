@@ -1,0 +1,13 @@
+{
+  "id": "worktree-git",
+  "name": "Worktree Git",
+  "description": "Worktree manager backed by git worktree add/remove.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.write",
+    "daemon.read"
+  ]
+}

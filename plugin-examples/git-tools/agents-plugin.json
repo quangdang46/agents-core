@@ -1,0 +1,13 @@
+{
+  "id": "git-tools",
+  "name": "Git Tools",
+  "description": "Read-only git status/log/diff-stat/branch as operator tools.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.read",
+    "daemon.read"
+  ]
+}

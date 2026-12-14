@@ -1,0 +1,12 @@
+{
+  "id": "provider-template",
+  "name": "Provider Template",
+  "description": "Contributed provider template: settled status, catalog, and session run.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "daemon.read"
+  ]
+}
