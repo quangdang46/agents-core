@@ -1,21 +1,31 @@
 # Custom Provider Configuration
 
-> **Status:** `extends`/`label`/`command`/`args`/`env`/`models`
-> overrides are wired into the provider registry (daemon, CLI, and
-> MCP all load them from `agents.providers`); `paseoTools` is
-> enforced on the MCP catalog surface: launch
-> `agents-mcp --provider <id>` and the resolved policy
-> (`daemon.tools` ∩ that provider's `paseoTools`) filters both
-> `tools/list` and `tools/call`. Daemon-launched sessions receive
-> an injected paseo MCP server (`--provider <id>
-> --caller-agent <id>`) unless policy or
+> **Status:** `extends`/`label`/`description`/`order`/`command`/
+> `args`/`env`/`models` overrides are wired into the provider
+> registry (daemon, CLI, and MCP all load them from
+> `agents.providers`); `paseoTools` is enforced on the MCP
+> catalog surface: launch `agents-mcp --provider <id>` and the
+> resolved policy (`daemon.tools` ∩ that provider's
+> `paseoTools`) filters both `tools/list` and `tools/call`.
+> Daemon-launched sessions receive an injected paseo MCP server
+> (`--provider <id> --caller-agent <id>`) unless policy or
 > `options.supportsMcpServers: false` opts out. Check
 > `agents provider ls` for what the current build offers.
 > `enabled: false` hides a provider; `models` accepts bare ids
-> or `{id, label, isDefault}` objects. The rest of this file is
-> partly the upstream target contract: `omp`, `options.*`
-> beyond `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities`
-> and the provider option keys below, catalog-refresh timeouts,
+> or `{id, label, description, isDefault, thinkingOptions}`
+> objects, and configured models replace runtime discovery
+> (including for ACP providers). An entry that cannot register
+> as written — invalid id, unknown `extends`, `extends: "acp"`
+> without a `command`, an empty `command`, or `omp` (below) —
+> is logged by the daemon at startup and listed by
+> `agents provider ls` / `provider.list` as an unavailable
+> provider carrying the reason in its `error` field; it is
+> never silently dropped. Providers with an explicit `order`
+> list first, ascending; unordered providers follow
+> alphabetically. The rest of this file is partly the upstream
+> target contract: `omp`, `options.*` beyond
+> `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities` and
+> the provider option keys below, catalog-refresh timeouts,
 > OpenCode v2 server reuse, `additionalModels`/
 > `disallowedTools`, and Claude settings model discovery are
 > NOT wired in the Rust build yet — unknown fields are
@@ -118,7 +128,7 @@ See [providers.md](providers.md) for the adapter contract.
 
 ## Extending a built-in provider
 
-Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, opencode, pi, omp). The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
+Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
 
 ```json
 {
@@ -344,7 +354,9 @@ requires_openai_auth = false
 - `base_url` — taken from `OPENAI_BASE_URL`. If it does not already end in `/v1`, the core appends `/v1`. Trailing slashes are stripped.
 - `wire_api` — always `"responses"` (OpenAI Responses API protocol).
 - `env_key` — set to `"OPENAI_API_KEY"` when that env var is present and non-empty, so Codex reads the key from the same env var the core passes through.
-- `requires_openai_auth` — forced to `false` when `OPENAI_API_KEY` is provided, so Codex skips its built-in OpenAI login flow.
+- `requires_openai_auth` — forced to `false` when `OPENAI_API_KEY` is provided, so Codex skips its built-in OpenAI login flow. Without a key, `env_key` and `requires_openai_auth` are omitted.
+
+This mapping is implemented in the AppServer driver (thread `config` on `thread/start`, `thread/resume`, and `thread/fork`, merged with `providerOptions` and MCP servers) and in the one-shot `codex exec` fallback (`-c` overrides), and is covered by mock-wire tests capturing the exact params.
 
 ### Notes
 
@@ -465,7 +477,7 @@ The `command` array completely replaces the default command for that provider. T
 
 ### OMP profiles and Pi-compatible forks
 
-OMP ships as a first-class built-in provider option. It is disabled by default; enable it with:
+Upstream, OMP ships as a first-class built-in provider option, disabled by default. The OMP adapter is **not wired in this Rust build yet**: enabling it (or extending it) does not register a provider — the entry lists in `agents provider ls` / `provider.list` with an `error` stating that, and the daemon logs the same warning at startup. The upstream shape is:
 
 ```json
 {
@@ -477,7 +489,7 @@ OMP ships as a first-class built-in provider option. It is disabled by default; 
 }
 ```
 
-Custom OMP profiles should extend `omp`. They inherit the OMP adapter's `rpc-ui` approvals, native host tools, provider-managed subagents, and import behavior:
+Custom OMP profiles upstream extend `omp` and inherit the OMP adapter's `rpc-ui` approvals, native host tools, provider-managed subagents, and import behavior. That profile shape is not wired here either:
 
 ```json
 {
@@ -720,7 +732,7 @@ single default model/mode. If you want to override the model list (e.g., to cura
 }
 ```
 
-Profile models (defined in config.json) completely replace runtime-discovered models when present.
+Profile models (defined in config.json) completely replace runtime-discovered models when present, including each model's `description` and `thinkingOptions` (the `isDefault` thinking option becomes the catalog `defaultThinkingOptionId`). Modes still come from the agent's advertised options once a session has run.
 
 If you want to keep runtime-discovered models and add or relabel a few entries, use `additionalModels` instead.
 
@@ -836,9 +848,11 @@ Use `disallowedTools` to disable unsupported tools:
 
 ### Valid `extends` values
 
-Built-in providers: `claude`, `codex`, `copilot`, `opencode`, `pi`, `omp`
+Built-in providers: `claude`, `codex`, `copilot`, `antigravity`, `opencode`, `pi`, `muse`, `cursor`, `kimi`, `kiro`, `trae`, `opencode-acp`, `mock`. Extending a built-in ACP provider (`copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae`, `opencode-acp`) keeps the ACP driver; a `command` with arguments replaces the built-in ACP argv, a binary-only `command` keeps the built-in ACP arguments.
 
 Special value: `acp` — creates a generic ACP provider (requires `command`)
+
+`omp` is not a valid `extends` value in this build yet (see above): it produces a listing `error`, as do an invalid provider id, an unknown `extends`, `extends: "acp"` without a `command`, and an empty `command` (`""`, `[]`, `[""]`). An empty-`command` override on a built-in keeps the built-in registered and carries the error on its listing entry.
 
 ### Full example
 

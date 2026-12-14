@@ -48,11 +48,13 @@ async fn main() -> std::io::Result<()> {
     );
     let overrides = config.agents.providers;
     let registry = registry_with_overrides(&overrides);
-    for id in registry.providers() {
-        if let Some(client) = registry.get(&id) {
-            core.register_provider(client).await;
-        }
+    for diagnostic in registry.diagnostics() {
+        eprintln!(
+            "agents-mcp: warning: agents.providers.{}: {}",
+            diagnostic.provider, diagnostic.error
+        );
     }
+    core.register_provider_registry(registry).await;
     // Secondary: the injected MCP server shares the daemon's
     // home. Explicit tool calls may mutate, but startup must not
     // repair/resume/dispatch/tick against the running daemon.

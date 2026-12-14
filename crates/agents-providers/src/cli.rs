@@ -421,6 +421,38 @@ pub fn one_shot_extra_args_with_options(
     args
 }
 
+/// `-c` argv for the custom Codex endpoint (OPENAI_BASE_URL in
+/// the provider env, docs/custom-providers.md) on the one-shot
+/// `codex exec` path: the same `model_provider` /
+/// `model_providers."paseo:<id>"` mapping the AppServer driver
+/// puts in thread config. Empty when no endpoint is configured.
+pub fn codex_endpoint_args(spec: &ProviderSpec) -> Vec<String> {
+    let Some(config) = crate::codex::codex_endpoint_config(spec.id, spec.label, &spec.env) else {
+        return Vec::new();
+    };
+    let key = format!("paseo:{}", spec.id);
+    let provider = &config["model_providers"][&key];
+    let mut overrides: Vec<(String, serde_json::Value)> = vec![(
+        "model_provider".to_string(),
+        config["model_provider"].clone(),
+    )];
+    if let Some(provider) = provider.as_object() {
+        for (field, value) in provider {
+            overrides.push((format!("model_providers.{key:?}.{field}"), value.clone()));
+        }
+    }
+    overrides.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut args = Vec::new();
+    for (key, value) in overrides {
+        let rendered = match &value {
+            serde_json::Value::String(text) => format!("{text:?}"),
+            other => other.to_string(),
+        };
+        args.extend(["-c".to_string(), format!("{key}={rendered}")]);
+    }
+    args
+}
+
 /// One `codex exec --json` output line.
 enum CodexLine {
     Thread(String),
@@ -729,6 +761,9 @@ impl AgentSession for CliSession {
             &self.config.cwd,
             self.config.provider_options.as_ref(),
         ));
+        if self.spec.base_id == "codex" {
+            argv.extend(codex_endpoint_args(&self.spec));
+        }
         let stdin_prompt = if self.spec.base_id == "codex" {
             argv.push("-".to_string());
             prompt
@@ -1049,6 +1084,47 @@ mod tests {
             vec!["--dir", "/work", "--model", "ultra/xxx", "--agent", "plan"]
         );
         assert!(one_shot_extra_args("claude", Some("xxx"), "default", "/tmp").is_empty());
+    }
+
+    #[test]
+    fn codex_endpoint_args_map_openai_base_url() {
+        let mut spec = builtin_specs()
+            .into_iter()
+            .find(|s| s.base_id == "codex")
+            .unwrap();
+        assert!(codex_endpoint_args(&spec).is_empty());
+        spec.id = "my-codex";
+        spec.label = "My Codex";
+        spec.env = std::collections::HashMap::from([
+            (
+                "OPENAI_BASE_URL".to_string(),
+                "https://custom-relay.example.com".to_string(),
+            ),
+            ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
+        ]);
+        let joined = codex_endpoint_args(&spec).join(" ");
+        assert!(
+            joined.contains(r#"-c model_provider="paseo:my-codex""#),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(
+                r#"-c model_providers."paseo:my-codex".base_url="https://custom-relay.example.com/v1""#
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(r#"-c model_providers."paseo:my-codex".wire_api="responses""#),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(r#"-c model_providers."paseo:my-codex".env_key="OPENAI_API_KEY""#),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("-c model_providers.\"paseo:my-codex\".requires_openai_auth=false"),
+            "{joined}"
+        );
     }
 
     #[test]

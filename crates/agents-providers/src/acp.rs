@@ -37,6 +37,10 @@ pub struct AcpSpec {
     pub env: HashMap<String, String>,
     /// Extra argv from a custom-provider override.
     pub extra_args: Vec<String>,
+    /// Configured model list (`agents.providers.<id>.models`):
+    /// when non-empty it replaces runtime-discovered models in
+    /// the catalog (docs/custom-providers.md).
+    pub models: Vec<AgentModelDefinition>,
 }
 
 pub fn builtin_acp_specs() -> Vec<AcpSpec> {
@@ -48,6 +52,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         AcpSpec {
             id: "kimi",
@@ -56,6 +61,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         AcpSpec {
             id: "kiro",
@@ -64,6 +70,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         AcpSpec {
             id: "trae",
@@ -72,6 +79,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         // GitHub Copilot CLI over its official ACP mode (`copilot --acp`).
         // TS: `providers/copilot-acp-agent.ts`
@@ -84,6 +92,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["--acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         // Antigravity over the official `agy acp` CLI (docs/providers.md,
         // public-docs/supported-providers/antigravity.md; the TS adapter
@@ -99,6 +108,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
         // OpenCode over `opencode acp` (proven real 1.19.6: initialize,
         // session/new with model/mode configOptions, prompt + codeword
@@ -114,6 +124,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         },
     ]
 }
@@ -462,6 +473,10 @@ pub struct AcpClient {
 }
 
 impl AcpClient {
+    pub fn spec(&self) -> &AcpSpec {
+        &self.spec
+    }
+
     pub fn new(spec: AcpSpec) -> Self {
         let binary_path = crate::process::find_binary(spec.binary);
         AcpClient {
@@ -668,6 +683,34 @@ impl AgentClient for AcpClient {
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
+        // Configured models replace runtime-discovered ones
+        // (docs/custom-providers.md); modes still come from the
+        // last session's advertised options when known.
+        if !self.spec.models.is_empty() {
+            let cached = self.catalog_cache.lock().unwrap().clone();
+            let (modes, default_mode_id) = match cached {
+                Some(catalog) if !catalog.modes.is_empty() => {
+                    (catalog.modes, catalog.default_mode_id)
+                }
+                _ => (
+                    vec![AgentMode {
+                        id: "default".into(),
+                        label: "Default".into(),
+                        description: None,
+                        icon: None,
+                        color_tier: None,
+                        is_unattended: Some(false),
+                    }],
+                    Some("default".into()),
+                ),
+            };
+            return Ok(ProviderCatalog {
+                models: self.spec.models.clone(),
+                modes,
+                default_mode_id,
+                incomplete: Some(false),
+            });
+        }
         // Real model/mode options once a session has advertised them;
         // the synthetic single-model catalog before that (fetch has no
         // cwd/config to spawn a probe session with).
@@ -1373,6 +1416,7 @@ done
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         };
         let client = AcpClient::new(spec);
         assert!(client.is_available().await);
@@ -1485,6 +1529,7 @@ done
             args: vec!["acp"],
             env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
             extra_args: Vec::new(),
+            models: Vec::new(),
         };
         let client = AcpClient::with_binary(spec, script);
         // Synthetic catalog before any session advertises options.
@@ -1668,6 +1713,7 @@ done
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
+            models: Vec::new(),
         };
         let client = AcpClient::with_binary(spec, script);
         let config = AgentSessionConfig {

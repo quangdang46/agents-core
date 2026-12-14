@@ -187,6 +187,75 @@ pub fn apply_codex_options(
     }
 }
 
+/// Custom OpenAI-compatible endpoint from the provider `env`
+/// (docs/custom-providers.md "Codex with a custom
+/// OpenAI-compatible endpoint"): `OPENAI_BASE_URL` maps into
+/// thread `config.model_provider` / `config.model_providers`
+/// under the generated key `paseo:<provider-id>`, because Codex
+/// reads provider routing from config rather than from
+/// `OPENAI_BASE_URL` alone. `base_url` gains a trailing `/v1`
+/// when missing; `env_key`/`requires_openai_auth: false` are set
+/// only when `OPENAI_API_KEY` is present and non-empty. `None`
+/// when no (or an empty) `OPENAI_BASE_URL` is configured.
+pub fn codex_endpoint_config(
+    provider_id: &str,
+    label: &str,
+    env: &HashMap<String, String>,
+) -> Option<Value> {
+    let base_url = env.get("OPENAI_BASE_URL")?.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return None;
+    }
+    let base_url = if base_url.ends_with("/v1") {
+        base_url.to_string()
+    } else {
+        format!("{base_url}/v1")
+    };
+    let key = format!("paseo:{provider_id}");
+    let mut provider = serde_json::Map::new();
+    provider.insert("name".to_string(), json!(label));
+    provider.insert("base_url".to_string(), json!(base_url));
+    provider.insert("wire_api".to_string(), json!("responses"));
+    if env
+        .get("OPENAI_API_KEY")
+        .is_some_and(|key| !key.trim().is_empty())
+    {
+        provider.insert("env_key".to_string(), json!("OPENAI_API_KEY"));
+        provider.insert("requires_openai_auth".to_string(), json!(false));
+    }
+    let mut config = serde_json::Map::new();
+    config.insert("model_provider".to_string(), json!(key.clone()));
+    config.insert(
+        "model_providers".to_string(),
+        json!({ key: Value::Object(provider) }),
+    );
+    Some(Value::Object(config))
+}
+
+/// Merge the endpoint config (above) into thread/start|resume|
+/// fork params, preserving the `providerOptions`/MCP `config`
+/// [`apply_codex_options`] already placed there.
+pub fn apply_codex_endpoint(
+    params: &mut Value,
+    provider_id: &str,
+    label: &str,
+    env: &HashMap<String, String>,
+) {
+    let Some(endpoint) = codex_endpoint_config(provider_id, label, env) else {
+        return;
+    };
+    let config = params
+        .as_object_mut()
+        .expect("thread params are an object")
+        .entry("config".to_string())
+        .or_insert_with(|| json!({}));
+    if let (Some(config), Some(endpoint)) = (config.as_object_mut(), endpoint.as_object()) {
+        for (key, value) in endpoint {
+            config.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// Approval-style server requests the client can surface as a
 /// pending permission instead of declining outright.
 pub fn is_approval_request(method: &str) -> bool {
@@ -301,6 +370,7 @@ pub fn turn_failure(params: &Value) -> Option<String> {
 /// env (e.g. CODEX_HOME) and model catalog.
 pub struct CodexClient {
     id: String,
+    label: String,
     binary: Option<PathBuf>,
     binary_name: String,
     args: Vec<String>,
@@ -325,6 +395,7 @@ impl CodexClient {
         args.push("app-server".to_string());
         CodexClient {
             id: spec.id.to_string(),
+            label: spec.label.to_string(),
             binary: find_binary(spec.binary),
             binary_name: spec.binary.to_string(),
             args,
@@ -338,6 +409,7 @@ impl CodexClient {
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         CodexClient {
             id: "codex".to_string(),
+            label: "Codex".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
             args,
@@ -383,6 +455,8 @@ impl CodexClient {
     ) -> Arc<CodexSession> {
         Arc::new(CodexSession {
             provider_id: self.id.clone(),
+            label: self.label.clone(),
+            env: self.env.clone(),
             modes: self.modes.clone(),
             thread_id: Mutex::new(thread_id),
             transport,
@@ -423,6 +497,7 @@ impl CodexClient {
             config.provider_options.as_ref(),
             config.mcp_servers.as_ref(),
         );
+        apply_codex_endpoint(&mut params, &self.id, &self.label, &self.env);
         let started = transport.request("thread/start", params).await?;
         let thread_id = started
             .get("thread")
@@ -485,6 +560,7 @@ impl AgentClient for CodexClient {
             overrides.provider_options.as_ref(),
             overrides.mcp_servers.as_ref(),
         );
+        apply_codex_endpoint(&mut resume_params, &self.id, &self.label, &self.env);
         let resumed = transport
             .request("thread/resume", resume_params.clone())
             .await;
@@ -514,6 +590,10 @@ impl AgentClient for CodexClient {
 /// One Codex AppServer session (one thread).
 pub struct CodexSession {
     provider_id: String,
+    /// Provider label + env, for the custom-endpoint thread
+    /// config re-applied on fork (see `codex_endpoint_config`).
+    label: String,
+    env: HashMap<String, String>,
     modes: Vec<AgentMode>,
     thread_id: Mutex<String>,
     transport: Arc<JsonRpcTransport>,
@@ -1002,6 +1082,7 @@ impl AgentSession for CodexSession {
             self.provider_options.as_ref(),
             self.mcp_servers.as_ref(),
         );
+        apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = timeout(
             Duration::from_secs(30),
             self.transport.request("thread/fork", params),
@@ -1089,6 +1170,7 @@ impl AgentSession for CodexSession {
             self.provider_options.as_ref(),
             self.mcp_servers.as_ref(),
         );
+        apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = timeout(
             Duration::from_secs(30),
             self.transport.request("thread/fork", params),
@@ -1283,6 +1365,147 @@ mod tests {
         assert_eq!(codex_service_tier(Some(&explicit)).as_deref(), Some("flex"));
         let turn = turn_start_params_with_tier("t", "hi", None, None, "/work", Some("fast"));
         assert_eq!(turn["serviceTier"], "fast");
+    }
+
+    #[test]
+    fn openai_base_url_maps_to_model_providers_config() {
+        // docs/custom-providers.md: OPENAI_BASE_URL (+ /v1 when
+        // missing) under model_providers."paseo:<id>".
+        let env = HashMap::from([
+            (
+                "OPENAI_BASE_URL".to_string(),
+                "https://custom-relay.example.com/".to_string(),
+            ),
+            ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
+        ]);
+        let config = codex_endpoint_config("my-codex", "My Codex", &env).unwrap();
+        assert_eq!(config["model_provider"], "paseo:my-codex");
+        let provider = &config["model_providers"]["paseo:my-codex"];
+        assert_eq!(provider["name"], "My Codex");
+        assert_eq!(provider["base_url"], "https://custom-relay.example.com/v1");
+        assert_eq!(provider["wire_api"], "responses");
+        assert_eq!(provider["env_key"], "OPENAI_API_KEY");
+        assert_eq!(provider["requires_openai_auth"], false);
+        // Already-/v1 stays; no key means no env_key/auth override.
+        let env = HashMap::from([(
+            "OPENAI_BASE_URL".to_string(),
+            "http://127.0.0.1:11434/v1".to_string(),
+        )]);
+        let config = codex_endpoint_config("ollama", "Ollama", &env).unwrap();
+        let provider = &config["model_providers"]["paseo:ollama"];
+        assert_eq!(provider["base_url"], "http://127.0.0.1:11434/v1");
+        assert!(provider.get("env_key").is_none());
+        assert!(provider.get("requires_openai_auth").is_none());
+        // Absent/empty base URL: no endpoint config at all.
+        assert!(codex_endpoint_config("codex", "Codex", &HashMap::new()).is_none());
+        let env = HashMap::from([("OPENAI_BASE_URL".to_string(), "  ".to_string())]);
+        assert!(codex_endpoint_config("codex", "Codex", &env).is_none());
+        // Merging preserves providerOptions/MCP config keys.
+        let mut params = json!({ "config": { "sandbox_mode": "read-only" } });
+        let env = HashMap::from([
+            (
+                "OPENAI_BASE_URL".to_string(),
+                "https://relay.example.com".to_string(),
+            ),
+            ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
+        ]);
+        apply_codex_endpoint(&mut params, "my-codex", "My Codex", &env);
+        assert_eq!(params["config"]["sandbox_mode"], "read-only");
+        assert_eq!(params["config"]["model_provider"], "paseo:my-codex");
+    }
+
+    /// Mock AppServer wire: a custom Codex provider's
+    /// OPENAI_BASE_URL/OPENAI_API_KEY env reaches thread/start
+    /// and thread/resume as model_provider/model_providers
+    /// config (the documented mapping), alongside options/MCP.
+    #[tokio::test]
+    async fn openai_base_url_on_mock_wire_start_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.log");
+        let script_text = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*|*'"method":"thread/resume"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"thread-9\"}}}}}}"
+      ;;
+  esac
+done
+"#,
+            log.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "mock-codex.sh", &script_text);
+        let mut spec = crate::cli::builtin_specs()
+            .into_iter()
+            .find(|s| s.base_id == "codex")
+            .unwrap();
+        spec.id = "my-codex";
+        spec.label = "My Codex";
+        spec.binary = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        spec.env = HashMap::from([
+            (
+                "OPENAI_BASE_URL".to_string(),
+                "https://custom-relay.example.com".to_string(),
+            ),
+            ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
+        ]);
+        let config = AgentSessionConfig {
+            provider: "my-codex".into(),
+            cwd: "/tmp".into(),
+            model: Some("custom-model".into()),
+            mcp_servers: Some(HashMap::from([(
+                "paseo".to_string(),
+                McpServerConfig::Stdio {
+                    command: "/bin/agents-mcp".into(),
+                    args: None,
+                    env: None,
+                    always_load: None,
+                },
+            )])),
+            ..Default::default()
+        };
+        let client = CodexClient::from_spec(spec.clone());
+        let session = client.create_session(&config).await.unwrap();
+        let handle = session.describe_persistence().unwrap();
+        session.close().await.unwrap();
+        let client2 = CodexClient::from_spec(spec);
+        let resumed = client2.resume_session(&handle, &config).await.unwrap();
+        resumed.close().await.unwrap();
+
+        let wire: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        for method in ["thread/start", "thread/resume"] {
+            let params = wire
+                .iter()
+                .find(|msg| msg["method"] == method)
+                .map(|msg| msg["params"].clone())
+                .unwrap_or_else(|| panic!("no {method} on wire: {wire:?}"));
+            let config = &params["config"];
+            assert_eq!(config["model_provider"], "paseo:my-codex", "{method}");
+            let provider = &config["model_providers"]["paseo:my-codex"];
+            assert_eq!(provider["name"], "My Codex", "{method}");
+            assert_eq!(
+                provider["base_url"], "https://custom-relay.example.com/v1",
+                "{method}"
+            );
+            assert_eq!(provider["wire_api"], "responses", "{method}");
+            assert_eq!(provider["env_key"], "OPENAI_API_KEY", "{method}");
+            assert_eq!(provider["requires_openai_auth"], false, "{method}");
+            // MCP config rides alongside, not replaced.
+            assert_eq!(
+                config["mcp_servers"]["paseo"]["command"], "/bin/agents-mcp",
+                "{method}"
+            );
+        }
     }
 
     #[test]

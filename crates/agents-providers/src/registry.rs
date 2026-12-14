@@ -3,13 +3,13 @@
 
 use crate::acp::{builtin_acp_specs, AcpClient, AcpSpec};
 use crate::claude::ClaudeClient;
-use crate::cli::{builtin_specs, CliProviderClient};
+use crate::cli::{builtin_specs, CliProviderClient, ProviderSpec};
 use crate::codex::CodexClient;
 use crate::mock::MockClient;
 use crate::opencode::OpenCodeClient;
 use crate::pi::PiClient;
 use agents_core::provider::AgentModelDefinition;
-use agents_core::{ProviderOverride, ProviderRegistry};
+use agents_core::{ProviderDiagnostic, ProviderMetadata, ProviderOverride, ProviderRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,6 +27,70 @@ fn valid_custom_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+fn metadata(over: &ProviderOverride, label: &str) -> ProviderMetadata {
+    ProviderMetadata {
+        label: Some(over.label.clone().unwrap_or_else(|| label.to_string())),
+        description: over.description.clone(),
+        order: over.order,
+    }
+}
+
+/// Record why an `agents.providers` entry was not registered as
+/// written. Diagnostics surface in the daemon log and as the
+/// provider's `error` in `provider ls` / `provider.list`; the
+/// entry is never silently dropped. A diagnostic for an id that
+/// still has a built-in client (e.g. an empty `command` override
+/// on `claude`) rides on that built-in's listing entry.
+fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride, error: String) {
+    registry.add_diagnostic(ProviderDiagnostic {
+        provider: id.to_string(),
+        error,
+        label: over.label.clone(),
+        description: over.description.clone(),
+        order: over.order,
+    });
+}
+
+/// Configured `models` as catalog definitions, in config order:
+/// label/description/thinkingOptions map through, an explicit
+/// `isDefault` wins, otherwise the first configured model is the
+/// session default (without one the CLI's own default model
+/// leaks to a custom endpoint that may not serve it, dogfood
+/// loop 8).
+fn configured_models(id: &str, over: &ProviderOverride) -> Vec<AgentModelDefinition> {
+    over.models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| AgentModelDefinition {
+            provider: id.to_string(),
+            id: m.id().to_string(),
+            aliases: None,
+            is_selectable: Some(true),
+            label: m.label().to_string(),
+            description: m.description().map(str::to_string),
+            is_default: Some(m.is_default().unwrap_or(i == 0)),
+            context_window_max_tokens: None,
+            thinking_options: m.thinking_options(),
+            default_thinking_option_id: m.default_thinking_option_id(),
+            legacy: None,
+        })
+        .collect()
+}
+
+fn register_cli(registry: &mut ProviderRegistry, spec: ProviderSpec, metadata: ProviderMetadata) {
+    // The interactive drivers are the registered clients for
+    // their base providers (proven real in the dogfood loops);
+    // the one-shot paths stay in cli.rs unregistered.
+    let client: Arc<dyn agents_core::AgentClient> = match spec.base_id {
+        "codex" => Arc::new(CodexClient::from_spec(spec)),
+        "opencode" => Arc::new(OpenCodeClient::from_spec(spec)),
+        "claude" => Arc::new(ClaudeClient::from_spec(spec)),
+        "pi" => Arc::new(PiClient::from_spec(spec)),
+        _ => Arc::new(CliProviderClient::new(spec)),
+    };
+    registry.register_with_metadata(client, metadata);
+}
+
 /// Build the registry with every built-in provider client.
 ///
 /// Registration order is load-bearing: ACP specs register last and take
@@ -40,46 +104,58 @@ pub fn builtin_registry() -> ProviderRegistry {
 }
 
 /// Built-ins plus custom providers (`agents.providers` overrides):
-/// `extends` a built-in CLI provider (claude/codex/opencode/…) or
-/// `"acp"`, with optional label/command/args/env/models. Overrides
-/// with an invalid id or unknown `extends` are skipped (the config
-/// is operator-authored; a typo must not take the daemon down).
-/// An override whose id matches a built-in reconfigures that
-/// built-in in place.
+/// `extends` a built-in CLI provider (claude/codex/opencode/…), a
+/// built-in ACP provider (copilot/antigravity/cursor/…), or
+/// `"acp"`, with optional label/description/order/command/args/
+/// env/models. An override whose id matches a built-in
+/// reconfigures that built-in in place — for ACP built-ins that
+/// means an `AcpClient` with the override applied, never a
+/// downgrade to the CLI one-shot client.
+///
+/// An entry that cannot register as written (invalid id, unknown
+/// `extends`, `extends: "acp"` without a command, an empty
+/// `command`, the unwired `omp`) is skipped — a typo must not
+/// take the daemon down — but recorded as a
+/// [`ProviderDiagnostic`] on the registry instead of silently
+/// dropped. `enabled: false` hides a provider without a
+/// diagnostic.
 pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(MockClient::new()));
+    registry.register_with_metadata(
+        Arc::new(MockClient::new()),
+        ProviderMetadata {
+            label: Some("Mock".to_string()),
+            ..Default::default()
+        },
+    );
     for spec in builtin_specs() {
-        if spec.base_id == "codex" {
-            // AppServer is the registered Codex driver (turn/steer/
-            // interrupt/resume proven real, dogfood loop 3); the
-            // one-shot exec path stays in cli.rs unregistered.
-            registry.register(Arc::new(CodexClient::from_spec(spec)));
-        } else if spec.base_id == "opencode" {
-            // Serve is the registered OpenCode driver (per-spawn
-            // password, HTTP prompt body; proven real loop 3).
-            registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
-        } else if spec.base_id == "claude" {
-            // Interactive stream-json is the registered Claude
-            // driver (turn/steer-queue/interrupt/resume proven
-            // real, dogfood loop 7); one-shot stays in cli.rs.
-            registry.register(Arc::new(ClaudeClient::from_spec(spec)));
-        } else if spec.base_id == "pi" {
-            // Pi RPC is the registered Pi driver (turn/steer/
-            // abort/resume/fork proven real, dogfood loop 4).
-            registry.register(Arc::new(PiClient::from_spec(spec)));
-        } else {
-            registry.register(Arc::new(CliProviderClient::new(spec)));
-        }
+        let metadata = ProviderMetadata {
+            label: Some(spec.label.to_string()),
+            ..Default::default()
+        };
+        register_cli(&mut registry, spec, metadata);
     }
     for spec in builtin_acp_specs() {
-        registry.register(Arc::new(AcpClient::new(spec)));
+        let metadata = ProviderMetadata {
+            label: Some(spec.label.to_string()),
+            ..Default::default()
+        };
+        registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
     }
     let mut ids: Vec<&String> = overrides.keys().collect();
     ids.sort();
     for id in ids {
         let over = &overrides[id];
         if !valid_custom_id(id) {
+            diagnostic(
+                &mut registry,
+                id,
+                over,
+                format!(
+                    "invalid provider id '{id}': ids must match /^[a-z][a-z0-9-]*$/ \
+                     (docs/custom-providers.md)"
+                ),
+            );
             continue;
         }
         if over.enabled == Some(false) {
@@ -87,23 +163,115 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             continue;
         }
         let extends = over.extends.as_deref().unwrap_or(id.as_str());
+        if over.command.as_ref().is_some_and(|c| c.is_empty()) {
+            diagnostic(
+                &mut registry,
+                id,
+                over,
+                format!(
+                    "provider '{id}': 'command' is empty; give the launch argv \
+                     (e.g. [\"my-agent\", \"acp\"]) or remove the field"
+                ),
+            );
+            continue;
+        }
+        if extends == "omp" {
+            // Documented upstream as a built-in, but the OMP
+            // adapter is not wired in this build; say so instead
+            // of dropping the entry (docs/custom-providers.md).
+            diagnostic(
+                &mut registry,
+                id,
+                over,
+                format!(
+                    "provider '{id}': 'omp' is not wired in this build \
+                     (the OMP adapter is not ported yet); remove the entry \
+                     or set \"enabled\": false"
+                ),
+            );
+            continue;
+        }
+        if extends == "mock" {
+            let metadata = metadata(over, "Mock");
+            registry
+                .register_with_metadata(Arc::new(MockClient::with_provider(id.clone())), metadata);
+            continue;
+        }
         if extends == "acp" {
             let Some(command) = over.command.as_ref().and_then(|c| c.binary()) else {
+                diagnostic(
+                    &mut registry,
+                    id,
+                    over,
+                    format!(
+                        "provider '{id}': extends \"acp\" requires a 'command' \
+                         (the ACP agent argv, e.g. [\"my-agent\", \"acp\"])"
+                    ),
+                );
                 continue;
             };
             let mut extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
             extra_args.extend(over.args.clone());
-            registry.register(Arc::new(AcpClient::new(AcpSpec {
-                id: leak(id),
-                label: leak(over.label.as_deref().unwrap_or(id)),
-                binary: leak(command),
-                args: Vec::new(),
-                env: over.env.clone(),
-                extra_args,
-            })));
+            let metadata = metadata(over, id);
+            registry.register_with_metadata(
+                Arc::new(AcpClient::new(AcpSpec {
+                    id: leak(id),
+                    label: leak(metadata.label.as_deref().unwrap_or(id)),
+                    binary: leak(command),
+                    args: Vec::new(),
+                    env: over.env.clone(),
+                    extra_args,
+                    models: configured_models(id, over),
+                })),
+                metadata,
+            );
+            continue;
+        }
+        // Built-in ACP providers (copilot, antigravity, cursor,
+        // kimi, kiro, trae, opencode-acp): an override or a
+        // profile extending one stays on the ACP driver with the
+        // override applied — routing it through the CLI spec
+        // would downgrade copilot/antigravity to the one-shot
+        // client, and the other ACP ids have no CLI spec at all.
+        if let Some(mut spec) = builtin_acp_specs().into_iter().find(|s| s.id == extends) {
+            spec.id = leak(id);
+            if let Some(label) = &over.label {
+                spec.label = leak(label);
+            }
+            if let Some(command) = over.command.as_ref() {
+                if let Some(binary) = command.binary() {
+                    spec.binary = leak(binary);
+                }
+                let command_args = command.args();
+                if !command_args.is_empty() {
+                    // A command with args is the complete argv
+                    // and replaces the built-in ACP args; a
+                    // binary-only command keeps them (`copilot`
+                    // still needs `--acp`).
+                    spec.args = command_args.iter().map(|arg| leak(arg)).collect();
+                }
+            }
+            spec.extra_args = over.args.clone();
+            spec.env.extend(over.env.clone());
+            if !over.models.is_empty() {
+                spec.models = configured_models(id, over);
+            }
+            let metadata = metadata(over, spec.label);
+            registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
             continue;
         }
         let Some(mut spec) = builtin_specs().into_iter().find(|s| s.id == extends) else {
+            diagnostic(
+                &mut registry,
+                id,
+                over,
+                format!(
+                    "provider '{id}': unknown extends '{extends}'; valid values are \
+                     claude, codex, copilot, antigravity, opencode, pi, muse, \
+                     cursor, kimi, kiro, trae, opencode-acp, mock, and \"acp\" \
+                     (docs/custom-providers.md)"
+                ),
+            );
             continue;
         };
         spec.id = leak(id);
@@ -126,41 +294,10 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             .and_then(|v| v.as_u64())
             .filter(|ms| *ms > 0);
         if !over.models.is_empty() {
-            spec.models = over
-                .models
-                .iter()
-                .enumerate()
-                .map(|(i, m)| AgentModelDefinition {
-                    provider: id.clone(),
-                    id: m.id().to_string(),
-                    aliases: None,
-                    is_selectable: Some(true),
-                    label: m.label().to_string(),
-                    description: None,
-                    // Explicit isDefault wins; otherwise first
-                    // configured model is the session default.
-                    is_default: Some(m.is_default().unwrap_or(i == 0)),
-                    context_window_max_tokens: None,
-                    thinking_options: None,
-                    default_thinking_option_id: None,
-                    legacy: None,
-                })
-                .collect();
+            spec.models = configured_models(id, over);
         }
-        if spec.base_id == "codex" {
-            registry.register(Arc::new(CodexClient::from_spec(spec)));
-        } else if spec.base_id == "opencode" {
-            registry.register(Arc::new(OpenCodeClient::from_spec(spec)));
-        } else if spec.base_id == "claude" {
-            // Interactive stream-json is the registered Claude
-            // driver (turn/steer-queue/interrupt/resume proven
-            // real, dogfood loop 7); one-shot stays in cli.rs.
-            registry.register(Arc::new(ClaudeClient::from_spec(spec)));
-        } else if spec.base_id == "pi" {
-            registry.register(Arc::new(PiClient::from_spec(spec)));
-        } else {
-            registry.register(Arc::new(CliProviderClient::new(spec)));
-        }
+        let metadata = metadata(over, spec.label);
+        register_cli(&mut registry, spec, metadata);
     }
     registry
 }
@@ -278,5 +415,228 @@ mod tests {
         // Disabled providers never appear in a catalog listing.
         assert!(!registry.providers().iter().any(|id| id == "claude"));
         assert!(!registry.providers().iter().any(|id| id == "hidden-ultra"));
+    }
+
+    fn overrides_from_json(json: serde_json::Value) -> HashMap<String, ProviderOverride> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn invalid_entries_collect_diagnostics_not_silent_drops() {
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "Bad Id": { "extends": "codex" },
+            "mystery": { "extends": "nope", "label": "Mystery", "order": 5 },
+            "no-command": { "extends": "acp", "label": "No Command" },
+            "empty-command": { "extends": "claude", "command": [] },
+            "blank-command": { "extends": "acp", "command": [""] },
+            "omp": { "enabled": true },
+            "omp-work": { "extends": "omp", "command": ["omp"] },
+            "claude": { "command": "" },
+            "hidden": { "extends": "nope", "enabled": false },
+            "omp-off": { "extends": "omp", "enabled": false }
+        })));
+        let diagnostics: HashMap<&str, &str> = registry
+            .diagnostics()
+            .iter()
+            .map(|d| (d.provider.as_str(), d.error.as_str()))
+            .collect();
+        assert!(
+            diagnostics["Bad Id"].contains("invalid provider id"),
+            "{diagnostics:?}"
+        );
+        assert!(diagnostics["mystery"].contains("unknown extends 'nope'"));
+        assert!(diagnostics["no-command"].contains("requires a 'command'"));
+        assert!(diagnostics["empty-command"].contains("'command' is empty"));
+        assert!(diagnostics["blank-command"].contains("'command' is empty"));
+        assert!(diagnostics["omp"].contains("'omp' is not wired"));
+        assert!(diagnostics["omp-work"].contains("'omp' is not wired"));
+        // Empty command on a built-in: diagnostic rides on the
+        // built-in, which stays registered with its default binary.
+        assert!(diagnostics["claude"].contains("'command' is empty"));
+        assert!(registry.get("claude").is_some());
+        // Disabled entries are intentional: no diagnostic, hidden.
+        assert!(!diagnostics.contains_key("hidden"));
+        assert!(!diagnostics.contains_key("omp-off"));
+        assert!(registry.get("hidden").is_none());
+        // Broken customs do not register, but list with their error.
+        for id in ["mystery", "no-command", "empty-command", "omp"] {
+            assert!(registry.get(id).is_none(), "{id}");
+            assert!(registry.listing_ids().iter().any(|listed| listed == id));
+            assert!(!registry.providers().iter().any(|listed| listed == id));
+        }
+        // Diagnostic metadata (label/order) is preserved for listings.
+        let mystery = registry.diagnostic("mystery").unwrap();
+        assert_eq!(mystery.label.as_deref(), Some("Mystery"));
+        assert_eq!(mystery.order, Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_and_order_surface_in_provider_catalogs() {
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "zeta": { "extends": "claude", "label": "Zeta", "description": "Last custom", "order": 2 },
+            "alpha": { "extends": "codex", "label": "Alpha", "description": "First custom", "order": 1 },
+            "mystery": { "extends": "nope", "order": 0 }
+        })));
+        let home = tempfile::tempdir().unwrap();
+        let core =
+            agents_core::AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider_registry(registry).await;
+        assert_eq!(core.provider_diagnostics().await.len(), 1);
+        let entries = core.provider_catalogs(None).await.unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.provider.as_str()).collect();
+        // Explicit orders first (mystery 0, alpha 1, zeta 2),
+        // then unordered built-ins alphabetically.
+        assert_eq!(&ids[..3], ["mystery", "alpha", "zeta"], "{ids:?}");
+        assert_eq!(ids[3], "antigravity");
+        let mystery = &entries[0];
+        assert!(!mystery.available);
+        assert!(mystery
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown extends"));
+        let alpha = &entries[1];
+        assert_eq!(alpha.label.as_deref(), Some("Alpha"));
+        assert_eq!(alpha.description.as_deref(), Some("First custom"));
+        assert_eq!(alpha.order, Some(1.0));
+        assert!(alpha.error.is_none());
+        // A single diagnostic id lists its error entry instead of
+        // provider_unavailable; a truly unknown id still errors.
+        let one = core.provider_catalogs(Some("mystery")).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(one[0].error.is_some());
+        assert!(core.provider_catalogs(Some("nope")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_models_override_and_builtin_acp_routing() {
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "my-agent": {
+                "extends": "acp",
+                "label": "My Agent",
+                "command": ["/bin/true", "acp"],
+                "models": [
+                    { "id": "fast", "label": "Fast", "description": "Quick", "isDefault": true,
+                      "thinkingOptions": [{ "id": "low", "label": "Low", "isDefault": true }] },
+                    "smart"
+                ]
+            },
+            "copilot": {
+                "label": "Copilot Custom",
+                "description": "Reconfigured built-in",
+                "command": ["/bin/true"],
+                "models": [{ "id": "gpt-x", "label": "GPT X" }]
+            },
+            "copilot-work": { "extends": "copilot", "label": "Copilot Work" },
+            "antigravity": { "env": { "AGY_HOME": "/tmp/agy" } },
+            "agy-work": { "extends": "antigravity", "command": ["/bin/true", "acp", "--flag"] },
+            "cursor": { "label": "Cursor Custom", "models": ["cursor-model"] }
+        })));
+        assert!(
+            registry.diagnostics().is_empty(),
+            "{:?}",
+            registry.diagnostics()
+        );
+        // Generic ACP: configured models replace the synthetic catalog.
+        let catalog = registry
+            .get("my-agent")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].id, "fast");
+        assert_eq!(catalog.models[0].description.as_deref(), Some("Quick"));
+        assert_eq!(catalog.models[0].is_default, Some(true));
+        assert_eq!(
+            catalog.models[0].thinking_options.as_ref().unwrap()[0].id,
+            "low"
+        );
+        assert_eq!(
+            catalog.models[0].default_thinking_option_id.as_deref(),
+            Some("low")
+        );
+        assert_eq!(catalog.models[1].is_default, Some(false));
+        // Built-in ACP override stays ACP (synthetic/configured
+        // catalog, ACP capabilities), never the CLI one-shot client
+        // whose copilot catalog has no models and plan mode.
+        let copilot = registry.get("copilot").unwrap();
+        assert!(copilot.capabilities().supports_dynamic_modes);
+        let catalog = copilot.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].id, "gpt-x");
+        assert_eq!(catalog.models[0].provider, "copilot");
+        assert_eq!(
+            registry.metadata("copilot").unwrap().description.as_deref(),
+            Some("Reconfigured built-in")
+        );
+        // Extending copilot/antigravity routes to ACP too: the
+        // synthetic ACP catalog names the profile, and a
+        // binary-only command keeps the built-in ACP args while a
+        // full argv replaces them.
+        let catalog = registry
+            .get("copilot-work")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].id, "copilot-work-default");
+        assert_eq!(catalog.models[0].label, "Copilot Work");
+        let catalog = registry
+            .get("antigravity")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].id, "antigravity-default");
+        let catalog = registry
+            .get("agy-work")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].id, "agy-work-default");
+        // Built-in ACP ids without a CLI spec (cursor) accept
+        // overrides instead of dropping them.
+        let catalog = registry
+            .get("cursor")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].id, "cursor-model");
+        assert_eq!(
+            registry.metadata("cursor").unwrap().label.as_deref(),
+            Some("Cursor Custom")
+        );
+    }
+
+    #[tokio::test]
+    async fn detailed_model_description_and_thinking_reach_catalog() {
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "claude-ultra": {
+                "extends": "claude",
+                "models": [{
+                    "id": "xxx",
+                    "label": "XXX",
+                    "description": "Ultra model",
+                    "thinkingOptions": [
+                        { "id": "low", "label": "Low" },
+                        { "id": "high", "label": "High", "description": "Think hard", "isDefault": true }
+                    ]
+                }]
+            }
+        })));
+        let catalog = registry
+            .get("claude-ultra")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        let model = &catalog.models[0];
+        assert_eq!(model.description.as_deref(), Some("Ultra model"));
+        let thinking = model.thinking_options.as_ref().unwrap();
+        assert_eq!(thinking[1].description.as_deref(), Some("Think hard"));
+        assert!(thinking[1].is_default);
+        assert_eq!(model.default_thinking_option_id.as_deref(), Some("high"));
     }
 }

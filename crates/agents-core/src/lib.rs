@@ -70,16 +70,17 @@ pub use agent::{
 };
 pub use config::{
     parse_listen, resolve_listen, CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups,
-    DaemonToolsConfig, PluginSourceConfig, ProviderCommand, ProviderModel, ProviderOverride,
-    SkillsSettings, ToolPolicyConfig,
+    DaemonToolsConfig, PluginSourceConfig, ProviderCommand, ProviderModel, ProviderModelDetailed,
+    ProviderOverride, ProviderThinkingOption, SkillsSettings, ToolPolicyConfig,
 };
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use orchestrator::{
     prompt_request_hash, AgentSnapshot, AgentsCore, AgentsHandle, MessageAdmission,
-    ProviderCatalogEntry, ProviderRegistry, ProviderSwitchReceipt, SendMessageReceipt,
-    SendMessageStatus, StartMode, TimelineHeadInfo, PROMPT_RECEIPT_NAMESPACE,
+    ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata, ProviderRegistry,
+    ProviderSwitchReceipt, SendMessageReceipt, SendMessageStatus, StartMode, TimelineHeadInfo,
+    PROMPT_RECEIPT_NAMESPACE,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,

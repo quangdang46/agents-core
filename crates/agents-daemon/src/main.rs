@@ -71,11 +71,16 @@ async fn main() -> std::io::Result<()> {
     };
     let overrides = daemon_config.agents.providers;
     let registry = registry_with_overrides(&overrides);
-    for id in registry.providers() {
-        if let Some(client) = registry.get(&id) {
-            core.register_provider(client).await;
-        }
+    // Config entries that could not register as written are
+    // logged here and carried as `error` in provider listings;
+    // they never silently vanish (docs/custom-providers.md).
+    for diagnostic in registry.diagnostics() {
+        eprintln!(
+            "agents-daemon: warning: agents.providers.{}: {}",
+            diagnostic.provider, diagnostic.error
+        );
     }
+    core.register_provider_registry(registry).await;
     // The daemon is the home's primary owner: recovery, queue
     // dispatch, schedule ticker, observers, idle collection.
     core.start_with_mode(StartMode::Primary)
