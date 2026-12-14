@@ -488,7 +488,7 @@ One file per schedule. ID is 8 hex characters.
 | `pausedAt`  | `string?` (ISO 8601)                  | When paused                      |
 | `expiresAt` | `string?` (ISO 8601)                  | Auto-expire time                 |
 | `maxRuns`   | `number?`                             | Max executions before completing |
-| `runs`      | `ScheduleRun[]`                       | Execution history                |
+| `runs`      | `ScheduleRun[]`                       | Execution history (newest 50 kept; a due tick skips while a run of the same schedule is executing)                |
 
 ### Nested: ScheduleCadence (discriminated union on `type`)
 
