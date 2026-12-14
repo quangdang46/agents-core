@@ -200,10 +200,45 @@ pub fn read_to_string_capped(path: &std::path::Path, cap: u64) -> std::io::Resul
 
 /// Remove inherited secret keys from an environment map about to
 /// be handed to a child process.
-pub fn strip_secret_env(env: &mut std::collections::HashMap<String, String>) {
-    for key in SECRET_ENV_KEYS {
-        env.remove(*key);
+pub fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if SECRET_ENV_KEYS.contains(&upper.as_str()) {
+        return true;
     }
+    if matches!(
+        upper.as_str(),
+        "SSH_AUTH_SOCK"
+            | "GPG_AGENT_INFO"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "MONGODB_URI"
+            | "AMQP_URL"
+    ) || upper.starts_with("AWS_")
+        || upper.starts_with("AZURE_")
+    {
+        return true;
+    }
+    [
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_API_KEY",
+        "_PRIVATE_KEY",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+    ]
+    .iter()
+    .any(|suffix| upper.ends_with(suffix))
+}
+
+pub fn strip_secret_env(env: &mut std::collections::HashMap<String, String>) {
+    // Provider API keys stay: this map feeds provider spawns;
+    // non-provider runners strip PROVIDER_API_KEY_ENV_KEYS too.
+    env.retain(|key, _| {
+        !is_secret_env_key(key) || PROVIDER_API_KEY_ENV_KEYS.contains(&key.as_str())
+    });
 }
 
 #[cfg(test)]
@@ -228,6 +263,11 @@ mod secret_env_tests {
             ("GH_TOKEN", "y"),
             ("ANTHROPIC_API_KEY", "keep"),
             ("PATH", "/bin"),
+            ("AWS_SECRET_ACCESS_KEY", "a"),
+            ("NPM_TOKEN", "b"),
+            ("DATABASE_URL", "c"),
+            ("SSH_AUTH_SOCK", "d"),
+            ("custom_api_key", "e"),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

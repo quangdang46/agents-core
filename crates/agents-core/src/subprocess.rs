@@ -380,9 +380,10 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     if let Some(cwd) = &cmd.cwd {
         command.current_dir(cwd);
     }
-    for key in crate::SECRET_ENV_KEYS {
-        if !cmd.keep_secret_keys.contains(key) {
-            command.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if crate::is_secret_env_key(&key) && !cmd.keep_secret_keys.contains(&key.as_ref()) {
+            command.env_remove(key.as_ref());
         }
     }
     // The bounded runner only spawns non-provider children

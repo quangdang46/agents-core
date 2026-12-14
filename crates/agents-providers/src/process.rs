@@ -134,8 +134,14 @@ fn trim_stderr_tail(tail: &mut String) {
 
 /// Strip inherited secret keys from a provider child command.
 pub fn strip_child_secret_env(cmd: &mut Command) {
-    for key in agents_core::SECRET_ENV_KEYS {
-        cmd.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        // Provider API keys are the provider child's own auth.
+        if agents_core::is_secret_env_key(&key)
+            && !agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&key.as_ref())
+        {
+            cmd.env_remove(key.as_ref());
+        }
     }
 }
 
