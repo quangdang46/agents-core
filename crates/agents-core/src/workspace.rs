@@ -499,6 +499,23 @@ impl WorkspaceRegistry {
     /// or corrupt label transaction freezes writes: its
     /// outcome belongs to primary recovery, and merging over
     /// it could resurrect rolled-back assignments.
+    /// Public merge-refresh for primary read visibility;
+    /// returns workspace ids that appeared from disk.
+    pub fn refresh_external(&mut self) -> Result<Vec<String>> {
+        let before: std::collections::HashSet<String> = self
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.clone())
+            .collect();
+        self.refresh_from_disk()?;
+        Ok(self
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.clone())
+            .filter(|id| !before.contains(id))
+            .collect())
+    }
+
     fn refresh_from_disk(&mut self) -> Result<()> {
         match self.read_label_transaction()? {
             Some(Some(txn)) if txn.phase == "committed" => {}

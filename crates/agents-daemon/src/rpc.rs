@@ -2323,6 +2323,7 @@ async fn dispatch_admitted(
             // (agents in background workspaces stay visible).
             let include_background = req_bool(body, "includeBackground", false)
                 && session.lock().await.has_capability("background_agents");
+            ctx.core.refresh_external_state().await;
             let agents: Vec<Value> = ctx
                 .core
                 .list_snapshots(include_archived, include_background)
@@ -3758,6 +3759,7 @@ async fn dispatch_admitted(
             let include_background = req_bool(body, "includeBackground", false);
             // Descriptors carry the derived forgeWeb; the
             // persisted workspace record never does.
+            ctx.core.refresh_external_state().await;
             let workspaces = ctx
                 .core
                 .list_workspace_descriptors_filtered(include_archived, include_background)
