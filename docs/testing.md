@@ -106,7 +106,7 @@ block normal CI.
   same file).
 - Integration tests live in the crate's `tests/` directory and use only
   the crate's public API.
-- Kernel contract tests live in `crates/paseo-core-protocol/tests/`;
+- Kernel contract tests live in `crates/agents-protocol/tests/`;
   they pin byte-level compatibility of the store formats. Do not weaken
   them to make a change pass — a failing contract test means the format
   changed.

@@ -45,8 +45,13 @@ pub struct AgentCapabilityFlags {
     pub supports_mcp_servers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_native_paseo_tools: Option<bool>,
+    // Wire key stays `supportsNativePaseoTools` until the alias unit.
+    #[serde(
+        default,
+        rename = "supportsNativePaseoTools",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_native_agents_tools: Option<bool>,
     pub supports_reasoning_stream: bool,
     pub supports_tool_invocations: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,7 +75,7 @@ impl Default for AgentCapabilityFlags {
             supports_dynamic_modes: false,
             supports_mcp_servers: true,
             supports_http_mcp_servers: None,
-            supports_native_paseo_tools: None,
+            supports_native_agents_tools: None,
             supports_reasoning_stream: false,
             supports_tool_invocations: true,
             supports_rewind_conversation: None,

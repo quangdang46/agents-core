@@ -1,8 +1,8 @@
 //! CLI kernel helpers.
 //!
-//! Split out of `paseo-core-protocol` (issue #4): pure move, no
+//! Split out of `agents-protocol` (issue #4): pure move, no
 //! behavior change; only the JS-text import paths point at the JS
-//! kernel leaf. `paseo-core-protocol` re-exports these modules so
+//! kernel leaf. `agents-protocol` re-exports these modules so
 //! contract tests keep compiling.
 
 pub mod cli_dispatch;

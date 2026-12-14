@@ -1,10 +1,10 @@
 //! Provider kernel helpers.
 //!
-//! Split out of `paseo-core-protocol` (issue #4): pure move, no
+//! Split out of `agents-protocol` (issue #4): pure move, no
 //! behavior change; only the JS import paths point at the JS
 //! kernel leaf. `provider_switch_handoff_context` stays in the
 //! protocol kernel because it depends on `activity_curator`.
-//! `paseo-core-protocol` re-exports these modules so contract
+//! `agents-protocol` re-exports these modules so contract
 //! tests keep compiling.
 
 pub mod provider_history_plan;

@@ -42,11 +42,11 @@ pub use store::SqliteStore;
 pub use timeline::TimelineStore;
 
 /// The daemon database file name inside a Paseo home (`docs/data-model.md`).
-pub const PASEO_DB_FILE: &str = "paseo.db";
+pub const AGENTS_DB_FILE: &str = "paseo.db";
 
 /// `$HOME/paseo.db`.
-pub fn paseo_db_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(PASEO_DB_FILE)
+pub fn agents_db_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(AGENTS_DB_FILE)
 }
 
 // Re-exported backend types, so `agents-core` depends on this crate only.

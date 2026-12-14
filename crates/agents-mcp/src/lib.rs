@@ -1,7 +1,7 @@
 //! MCP server adapter over the `agents-core` tool catalog.
 //!
 //! Port of `packages/server/src/server/agent/mcp-server.ts`: the TS server
-//! registers the Paseo tool catalog (`tools/paseo-tools.ts`) with the MCP
+//! registers the agents tool catalog (`tools/paseo-tools.ts`) with the MCP
 //! SDK. This crate does the same for the Rust catalog
 //! (`agents_core::tools::builtin_tool_catalog`) over stdio JSON-RPC
 //! (newline-delimited), implementing the MCP methods a host needs:

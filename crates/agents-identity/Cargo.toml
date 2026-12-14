@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Project/workspace identity kernel helpers: project key, repository directory, resolve workspace id (split from paseo-core-protocol, issue #4)"
+description = "Project/workspace identity kernel helpers: project key, repository directory, resolve workspace id (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_identity"

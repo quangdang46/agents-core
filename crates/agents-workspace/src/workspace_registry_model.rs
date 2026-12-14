@@ -187,12 +187,12 @@ pub fn checkout_from_persisted_workspace_placement(
         .filter(|v| !v.is_null())
         .or_else(|| fallback_worktree_root.cloned().filter(|v| !v.is_null()))
         .unwrap_or_else(|| cwd_value.clone());
-    let paseo_owned = bool_field(workspace, "isPaseoOwnedWorktree");
+    let agents_owned = bool_field(workspace, "isPaseoOwnedWorktree");
     let main_repo_root = workspace
         .get("mainRepoRoot")
         .cloned()
         .unwrap_or(Value::Null);
-    if paseo_owned && !main_repo_root.is_null() {
+    if agents_owned && !main_repo_root.is_null() {
         return json!({
             "cwd": cwd_value,
             "currentBranch": current_branch,
@@ -227,7 +227,7 @@ pub fn checkout_lite_from_git_snapshot(cwd: &str, git: &Value) -> Value {
             "mainRepoRoot": Value::Null,
         });
     }
-    let paseo_owned = bool_field(git, "isPaseoOwnedWorktree");
+    let agents_owned = bool_field(git, "isPaseoOwnedWorktree");
     let main_repo_root = git.get("mainRepoRoot").cloned().unwrap_or(Value::Null);
     let has_main = !main_repo_root.is_null();
     json!({
@@ -237,7 +237,7 @@ pub fn checkout_lite_from_git_snapshot(cwd: &str, git: &Value) -> Value {
         "remoteUrl": git.get("remoteUrl").cloned().unwrap_or(Value::Null),
         "worktreeRoot": git.get("repoRoot").cloned().filter(|v| !v.is_null())
             .unwrap_or_else(|| Value::String(cwd.to_string())),
-        "isPaseoOwnedWorktree": paseo_owned && has_main,
+        "isPaseoOwnedWorktree": agents_owned && has_main,
         "mainRepoRoot": main_repo_root,
     })
 }

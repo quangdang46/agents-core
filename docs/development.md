@@ -73,7 +73,7 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
 
 CI checks formatting for exactly those 35 of the 36 workspace crates.
 Never `cargo fmt --all`: it also
-reformats `crates/paseo-core-protocol`, the one crate outside the gate,
+reformats `crates/agents-protocol`, the one crate outside the gate,
 whose layout is kept stable for contract diffs.
 
 ## Debugging

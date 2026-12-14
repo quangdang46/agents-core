@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Activity/timeline kernel helpers: ACP tool-call detail, activity curator, stream coalescer, timeline content, Claude hook activity, provider-switch handoff, tool-call parsers (split from paseo-core-protocol, issue #4)"
+description = "Activity/timeline kernel helpers: ACP tool-call detail, activity curator, stream coalescer, timeline content, Claude hook activity, provider-switch handoff, tool-call parsers (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_activity"

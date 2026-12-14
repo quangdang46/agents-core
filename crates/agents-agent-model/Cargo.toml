@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Agent kernel helpers: archive, attention, configuration, deep link, hook state, message, metrics, state bucket, title, create-agent, lifecycle (split from paseo-core-protocol, issue #4)"
+description = "Agent kernel helpers: archive, attention, configuration, deep link, hook state, message, metrics, state bucket, title, create-agent, lifecycle (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_agent_model"

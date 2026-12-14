@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Config/environment kernel helpers: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection (split from paseo-core-protocol, issue #4)"
+description = "Config/environment kernel helpers: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_config"

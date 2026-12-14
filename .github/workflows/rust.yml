@@ -2,7 +2,7 @@ name: Rust
 
 # Headless Rust core CI (adoption gate in MIGRATION_POLICY.md).
 # Single Cargo workspace at repo root; every crate lives under crates/
-# (agents-* plus paseo-core-protocol kernels). No separate rust/ folder,
+# (all agents-* crates). No separate rust/ folder,
 # no TypeScript test suite.
 
 on:

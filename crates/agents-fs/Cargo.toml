@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Filesystem kernel helpers: atomic writes and path derivation (split from paseo-core-protocol, issue #4)"
+description = "Filesystem kernel helpers: atomic writes and path derivation (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_fs"

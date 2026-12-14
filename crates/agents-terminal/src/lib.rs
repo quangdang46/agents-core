@@ -1,7 +1,7 @@
 //! Terminal kernel helpers.
 //!
-//! Split out of `paseo-core-protocol` (issue #4): pure move, no
-//! behavior change. `paseo-core-protocol` re-exports these modules
+//! Split out of `agents-protocol` (issue #4): pure move, no
+//! behavior change. `agents-protocol` re-exports these modules
 //! so contract tests keep compiling. These are pure decision
 //! helpers only; terminal/PTY execution stays a UI-consumer concern
 //! and is not ported into the headless core.
