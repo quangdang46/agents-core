@@ -1877,6 +1877,186 @@ async fn workspace_list_and_create_rpc() {
         .await;
     let bad = client.next_of_type("rpc_error").await;
     assert_eq!(bad["error"]["code"], "invalid_request");
+    // workspace.pin.set: workspace.manage only — the hub.execute
+    // principal that could title is denied, as is read-only.
+    // Feature flags advertise pin + labels.
+    let (manage_token, _, _) =
+        pair_via_rpc(&mut client, &daemon.url, json!(["workspace.manage"])).await;
+    let mut manager = Client::connect(&daemon.url).await;
+    let info = hello_credential(&mut manager, &manage_token).await;
+    assert_eq!(info["features"]["workspacePinSet"], true);
+    assert_eq!(info["features"]["workspaceLabels"], true);
+    manager
+        .send(json!({
+            "type": "workspace.pin.set.request",
+            "requestId": "wp1",
+            "workspaceId": wid,
+            "pinned": true,
+        }))
+        .await;
+    let pinned = manager.next_of_type("workspace.pin.set.response").await;
+    assert!(pinned["payload"]["workspace"]["pinnedAt"].is_string());
+    let mut hub2 = Client::connect(&daemon.url).await;
+    hello_credential(&mut hub2, &hub_token).await;
+    hub2.send(json!({
+        "type": "workspace.pin.set.request",
+        "requestId": "wp2",
+        "workspaceId": wid,
+        "pinned": false,
+    }))
+    .await;
+    let denied = hub2.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    hub2.close().await;
+    let mut ro2 = Client::connect(&daemon.url).await;
+    hello_credential(&mut ro2, &ro_token).await;
+    ro2.send(json!({
+        "type": "workspace.pin.set.request",
+        "requestId": "wp3",
+        "workspaceId": wid,
+        "pinned": false,
+    }))
+    .await;
+    let denied = ro2.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    // Unpin restores the explicit null; a non-boolean is malformed.
+    manager
+        .send(json!({
+            "type": "workspace.pin.set.request",
+            "requestId": "wp4",
+            "workspaceId": wid,
+            "pinned": false,
+        }))
+        .await;
+    let unpinned = manager.next_of_type("workspace.pin.set.response").await;
+    assert!(unpinned["payload"]["workspace"]["pinnedAt"].is_null());
+    manager
+        .send(json!({
+            "type": "workspace.pin.set.request",
+            "requestId": "wp5",
+            "workspaceId": wid,
+            "pinned": "yes",
+        }))
+        .await;
+    let bad = manager.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "invalid_request");
+    // Label catalog: create normalizes, duplicate names are
+    // case-insensitively refused, list is readable read-only,
+    // mutations need workspace.manage.
+    manager
+        .send(json!({
+            "type": "workspace.labels.create.request",
+            "requestId": "wl1",
+            "name": "  Needs   Review ",
+            "color": "VIOLET",
+        }))
+        .await;
+    let created_label = manager
+        .next_of_type("workspace.labels.create.response")
+        .await;
+    assert_eq!(created_label["payload"]["label"]["name"], "Needs Review");
+    assert_eq!(created_label["payload"]["label"]["color"], "violet");
+    manager
+        .send(json!({
+            "type": "workspace.labels.create.request",
+            "requestId": "wl2",
+            "name": "needs review",
+            "color": "sky",
+        }))
+        .await;
+    let dup = manager.next_of_type("rpc_error").await;
+    assert_eq!(dup["error"]["code"], "workspace_label_already_exists");
+    ro2.send(json!({
+        "type": "workspace.labels.list.request",
+        "requestId": "wl3",
+    }))
+    .await;
+    let listed = ro2.next_of_type("workspace.labels.list.response").await;
+    assert_eq!(listed["payload"]["labels"][0]["name"], "Needs Review");
+    assert_eq!(listed["payload"]["colors"].as_array().unwrap().len(), 10);
+    ro2.send(json!({
+        "type": "workspace.labels.create.request",
+        "requestId": "wl4",
+        "name": "Nope",
+        "color": "red",
+    }))
+    .await;
+    let denied = ro2.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    ro2.close().await;
+    // Assignment stores catalog display names; unknown refused.
+    manager
+        .send(json!({
+            "type": "workspace.labels.set.request",
+            "requestId": "wl5",
+            "workspaceId": wid,
+            "labels": ["needs review"],
+        }))
+        .await;
+    let assigned = manager.next_of_type("workspace.labels.set.response").await;
+    assert_eq!(
+        assigned["payload"]["workspace"]["labels"],
+        json!(["Needs Review"])
+    );
+    manager
+        .send(json!({
+            "type": "workspace.labels.set.request",
+            "requestId": "wl6",
+            "workspaceId": wid,
+            "labels": ["ghost"],
+        }))
+        .await;
+    let bad = manager.next_of_type("rpc_error").await;
+    assert_eq!(bad["error"]["code"], "workspace_label_not_found");
+    // Rename rewrites the assignment in the same commit.
+    manager
+        .send(json!({
+            "type": "workspace.labels.update.request",
+            "requestId": "wl7",
+            "name": "Needs Review",
+            "newName": "Ready",
+            "color": "emerald",
+        }))
+        .await;
+    let renamed = manager
+        .next_of_type("workspace.labels.update.response")
+        .await;
+    assert_eq!(renamed["payload"]["label"]["name"], "Ready");
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "wl8" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    let row = list["payload"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspaceId"] == wid)
+        .unwrap();
+    assert_eq!(row["labels"], json!(["Ready"]));
+    // Delete strips the assignment.
+    manager
+        .send(json!({
+            "type": "workspace.labels.delete.request",
+            "requestId": "wl9",
+            "name": "ready",
+        }))
+        .await;
+    let deleted = manager
+        .next_of_type("workspace.labels.delete.response")
+        .await;
+    assert_eq!(deleted["payload"]["labels"], json!([]));
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "wl10" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    let row = list["payload"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspaceId"] == wid)
+        .unwrap();
+    assert!(row.get("labels").is_none());
+    manager.close().await;
     // WorkspaceGit status by workspaceId and by cwd (routed shape);
     // the daemon home is not a git repository.
     let workspace_id = created["payload"]["workspace"]["workspaceId"]

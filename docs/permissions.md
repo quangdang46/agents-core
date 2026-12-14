@@ -25,7 +25,7 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 | `access.manage`     | Pairing invitations, principals, credentials, grants, and revocation       |
 | `workspace.read`    | Projects, workspaces, agents, timelines, files, diffs, and terminal output |
 | `workspace.write`   | Prompts, agent control, files, terminals, git operations, and scripts      |
-| `workspace.manage`  | Create, rename, archive, and remove projects and workspaces                |
+| `workspace.manage`  | Create, rename, archive, and remove projects and workspaces; pin workspaces and manage the shared label catalog/assignments |
 | `automation.manage` | Schedules, heartbeats, and loops                                           |
 | `hub.execute`       | Agent lifecycle, workspace titling, observation, and recovery              |
 

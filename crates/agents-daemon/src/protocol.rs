@@ -156,6 +156,15 @@ pub struct ServerFeatures {
     /// `workspace.title.set.request` (`workspace.manage|hub.execute`).
     #[serde(default)]
     pub workspace_title_set: bool,
+    /// `workspace.pin.set.request` (`workspace.manage`).
+    #[serde(default)]
+    pub workspace_pin_set: bool,
+    /// Shared label catalog + assignment:
+    /// `workspace.labels.list/create/update/delete/set.request`
+    /// (list `workspace.read|hub.execute`, mutations
+    /// `workspace.manage`; docs/data-model.md).
+    #[serde(default)]
+    pub workspace_labels: bool,
     /// Typed principals: pairing accepts `principalKind`
     /// (`device`|`service`) + opaque `externalSubject`; service
     /// sessions cannot manage their own access (docs/hub.md).
@@ -286,6 +295,8 @@ impl Default for ServerFeatures {
             workspace_git_status: true,
             workspace_file_observation: true,
             workspace_title_set: true,
+            workspace_pin_set: true,
+            workspace_labels: true,
             daemon_service_principals: true,
             auto_archive: true,
             metadata_update: true,

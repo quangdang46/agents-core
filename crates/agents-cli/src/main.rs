@@ -555,6 +555,15 @@ enum WorkspaceCommands {
     Restore { workspace_id: String },
     /// Recovery state for a workspace.
     Inspect { workspace_id: String },
+    /// Pin a workspace to the top of the sidebar (`pinnedAt`).
+    Pin { workspace_id: String },
+    /// Clear a workspace's pin (`pinnedAt: null`).
+    Unpin { workspace_id: String },
+    /// Shared host-local label catalog and assignments.
+    Labels {
+        #[command(subcommand)]
+        command: LabelCommands,
+    },
     /// Create a workspace (and its project, if needed).
     Create {
         path: String,
@@ -569,6 +578,35 @@ enum WorkspaceCommands {
         ref_name: Option<String>,
         #[arg(long, default_value = "branch-off", value_parser = ["branch-off", "checkout"])]
         action: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LabelCommands {
+    /// List the shared label catalog.
+    Ls,
+    /// Create a label (name is normalized; unique case-insensitively).
+    Create {
+        name: String,
+        /// One of: violet sky emerald orange pink indigo teal red amber blue.
+        #[arg(long)]
+        color: String,
+    },
+    /// Rename and/or recolour a label in one commit; a rename
+    /// rewrites every assignment.
+    Update {
+        name: String,
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Delete a label and strip it from every assignment.
+    Delete { name: String },
+    /// Replace a workspace's assignment (no names clears it).
+    Set {
+        workspace_id: String,
+        names: Vec<String>,
     },
 }
 
@@ -2027,6 +2065,93 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &ws);
             } else {
                 println!("{}  {}", ws.workspace_id, ws.cwd);
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Pin { workspace_id }) => {
+            let core = build_core(home, StartMode::Secondary).await?;
+            let ws = core.set_workspace_pinned(&workspace_id, true).await?;
+            if json_mode {
+                print_json(true, &ws);
+            } else {
+                println!("{}  pinned", ws.workspace_id);
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Unpin { workspace_id }) => {
+            let core = build_core(home, StartMode::Secondary).await?;
+            let ws = core.set_workspace_pinned(&workspace_id, false).await?;
+            if json_mode {
+                print_json(true, &ws);
+            } else {
+                println!("{}  unpinned", ws.workspace_id);
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Labels { command }) => {
+            match command {
+                LabelCommands::Ls => {
+                    let core = build_core(home, StartMode::ReadOnly).await?;
+                    let labels = core.list_workspace_labels().await;
+                    if json_mode {
+                        print_json(true, &labels);
+                    } else if labels.is_empty() {
+                        println!("No labels.");
+                    } else {
+                        for label in labels {
+                            println!("{:<24}  {}", label.name, label.color);
+                        }
+                    }
+                }
+                LabelCommands::Create { name, color } => {
+                    let core = build_core(home, StartMode::Secondary).await?;
+                    let label = core.create_workspace_label(&name, &color).await?;
+                    if json_mode {
+                        print_json(true, &label);
+                    } else {
+                        println!("{}  {}", label.name, label.color);
+                    }
+                }
+                LabelCommands::Update {
+                    name,
+                    new_name,
+                    color,
+                } => {
+                    let core = build_core(home, StartMode::Secondary).await?;
+                    let label = core
+                        .update_workspace_label(&name, new_name.as_deref(), color.as_deref())
+                        .await?;
+                    if json_mode {
+                        print_json(true, &label);
+                    } else {
+                        println!("{}  {}", label.name, label.color);
+                    }
+                }
+                LabelCommands::Delete { name } => {
+                    let core = build_core(home, StartMode::Secondary).await?;
+                    let label = core.delete_workspace_label(&name).await?;
+                    if json_mode {
+                        print_json(true, &label);
+                    } else {
+                        println!("{}  deleted", label.name);
+                    }
+                }
+                LabelCommands::Set {
+                    workspace_id,
+                    names,
+                } => {
+                    let core = build_core(home, StartMode::Secondary).await?;
+                    let ws = core.set_workspace_labels(&workspace_id, &names).await?;
+                    if json_mode {
+                        print_json(true, &ws);
+                    } else {
+                        println!(
+                            "{}  {}",
+                            ws.workspace_id,
+                            ws.labels.as_deref().unwrap_or(&[]).join(", ")
+                        );
+                    }
+                }
             }
             Ok(())
         }
