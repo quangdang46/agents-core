@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **971 passed / 0 failed / 2 ignored** measured loop 17
-  (954 loop 16 + 17 loop 17 tests). Kernel
+- Tests: **980 passed / 0 failed / 2 ignored** expected loop 18 (978 measured full-suite + 2 targeted)
+  (971 loop 17 + 9 loop 18 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -426,13 +426,24 @@ this file keeps only facts that are still load-bearing.
   provider options (docs examples were a no-op), unwired
   OpenCode-v2/sessionDir marked at their sections; tokio/chrono
   features trimmed, Docker toolchain pinned + LICENSE/NOTICE in
-  image. Remaining from that audit (not invented): secondary
-  CLI mutations vs running daemon lost-update, schedule
-  mutate/tick serialization, skills cross-process lock, JSONL
-  migration resume marker, exit-code/error-code taxonomy across
-  CLI/daemon/MCP, dependency version bumps (rusqlite/bcrypt/
-  tungstenite/sha2) and audit CI. Remaining: Muse live streaming
-  (installer 403 + Meta login blocker, above).
+  image. Loop 18 (loop-17 remainder): schedule mutate/tick
+  serialization (per-file flock + reload-under-lock, tick
+  rechecks fresh record, completion never resurrects a
+  deleted schedule); secondary-vs-daemon lost-update closed
+  for workspace registry (flock + three-way merge against the
+  loaded baseline) and agent registry (save/remove conflict
+  with memory refresh instead of clobbering); skills
+  cross-process flock + atomic transaction manifest, committed-phase marker, foreign-dir refusal; secondary cores never mirror the durable queue; JSONL
+  migration pending marker resumes an interrupted first
+  import; CLI daemon client uses the settled 100MiB
+  WebSocket limits; rusqlite 0.43 (bundled SQLite past
+  RUSTSEC-2026-0459), tokio-tungstenite 0.30, bcrypt 0.19,
+  sha2 0.11; dependabot weekly + cargo audit CI (local audit:
+  no vulnerabilities, chrono unmaintained warning only).
+  Remaining from that audit (not invented): exit-code/
+  error-code taxonomy across CLI/daemon/MCP (owner compat
+  decision). Remaining: Muse live streaming (installer 403
+  + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions
