@@ -330,6 +330,7 @@ const GIT_NEUTRALIZE_CONFIG: &[(&str, &str)] = &[
     ("core.pager", "cat"),
     ("protocol.ext.allow", "never"),
     ("diff.external", ""),
+    ("core.askPass", ""),
 ];
 
 /// Config overrides prepended to every `git` invocation through
@@ -351,6 +352,8 @@ const GIT_NEUTRALIZE_ARGS: &[&str] = &[
     "core.pager=cat",
     "-c",
     "protocol.ext.allow=never",
+    "-c",
+    "core.askPass=",
 ];
 
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {

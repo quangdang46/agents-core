@@ -272,6 +272,25 @@ impl HostRegistry {
                         "direct host target url must start with ws:// or wss://".to_string(),
                     ));
                 }
+                // Userinfo would persist and be echoed in host.list;
+                // credentials belong in the credential field.
+                let authority = target
+                    .url
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default();
+                if authority.contains('@')
+                    || target.url.contains('#')
+                    || target.url.chars().any(|c| c.is_control() || c == ' ')
+                {
+                    return Err(crate::AgentsError::Other(
+                        "direct host target url must not contain userinfo, fragment, or whitespace"
+                            .to_string(),
+                    ));
+                }
             }
             "ssh" => {
                 // Validate with the contract-tested kernel parser so a
@@ -476,6 +495,21 @@ mod tests {
         );
         assert!(server_id_override(Some("has space")).is_err());
         assert!(server_id_override(Some(&"x".repeat(257))).is_err());
+    }
+
+    #[test]
+    fn host_url_userinfo_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        assert!(registry
+            .add(
+                "producer",
+                "k",
+                None,
+                target("ws://user:pass@127.0.0.1:6767"),
+                false
+            )
+            .is_err());
     }
 
     #[test]

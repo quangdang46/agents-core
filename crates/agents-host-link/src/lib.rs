@@ -356,7 +356,11 @@ impl HostLinkManager {
                 // so accept-any would leak it to a MITM). Loopback
                 // ws:// and ssh targets stay available
                 // (docs/connected-hosts.md).
-                if registration.target.url.starts_with("ws://")
+                if registration
+                    .target
+                    .url
+                    .to_ascii_lowercase()
+                    .starts_with("ws://")
                     && registration.target.credential.is_some()
                     && !agents_host::loopback::url_host_is_loopback(&registration.target.url)
                 {
