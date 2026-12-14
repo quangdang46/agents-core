@@ -347,7 +347,7 @@ patch, so a selection save writes only that field.
     }
   },
   pluginsEnabled: boolean,
-  plugins: Record<pluginId, { source: "directory", path: string, enabled?: boolean }>,
+  plugins: Record<pluginId, { source: "directory" | "git", path?, url?, ref?, subdir?, enabled?, permissions?, settings? }>,
   features: {
     dictation: { enabled, stt: SpeechSttConfig },
     voiceMode: { enabled, llm, stt: SpeechSttConfig, turnDetection, tts: SpeechTtsConfig }
@@ -388,7 +388,10 @@ older daemon.
 ### Agent provider core tools
 
 `agents.providers` is keyed by the exact provider ID used to launch the agent. The built-in IDs are
-`claude`, `codex`, `copilot`, `opencode`, `pi`, and `omp`. Custom provider IDs are their literal
+`mock`, `claude`, `codex`, `copilot`, `antigravity`, `opencode`,
+`opencode-acp`, `pi`, `muse`, `cursor`, `kimi`, `kiro`, and
+`trae` (`omp` is not wired; configuring it lists an unavailable
+provider with the reason). Custom provider IDs are their literal
 configuration keys, such as `my-claude` or `zai`, not the provider named by `extends`.
 
 Each entry may include a core-tool policy:

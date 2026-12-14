@@ -26,7 +26,7 @@
 > target contract: `omp`, `options.*` beyond
 > `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities` and
 > the provider option keys below, OpenCode v2 server reuse,
-> and top-level `disallowedTools` are NOT wired in the Rust
+> are NOT wired in the Rust
 > build yet — unknown fields are preserved on load/save but
 > have no effect. Claude settings.json model discovery
 > (below) is wired for the built-in `claude` provider.
@@ -158,6 +158,12 @@ See [Codex with a custom OpenAI-compatible endpoint](#codex-with-a-custom-openai
 ---
 
 ## OpenCode with an existing v2 server
+
+> **Not wired in the Rust build yet.** The
+> `PASEO_OPENCODE_SERVER_URL` / `_PASSWORD` / `_BRIDGE_*`
+> variables below are not read; the core always starts its own
+> `opencode serve` helper. This section is the upstream target
+> contract.
 
 the core first uses an explicitly configured server, then a healthy locally registered OpenCode v2 service, then starts its own helper. It never stops a reused service. To select a server explicitly, set its URL in the provider environment:
 
@@ -538,7 +544,9 @@ For other providers that keep Pi's `--mode rpc` API but write sessions somewhere
 }
 ```
 
-This session directory is also import-only. Launching and resuming still go through the configured command, so this example resumes with `my-pi-fork --mode rpc --session <session-file>`. `options.rpcTimeoutMs` overrides the 60-second Pi control-plane RPC deadline.
+`options.sessionDir` is **not wired in the Rust build yet**
+(session import is not ported); the field is preserved but has
+no effect. This session directory is also import-only upstream. Launching and resuming still go through the configured command, so this example resumes with `my-pi-fork --mode rpc --session <session-file>`. `options.rpcTimeoutMs` overrides the 60-second Pi control-plane RPC deadline.
 
 ---
 
@@ -783,9 +791,11 @@ Every entry under `agents.providers` accepts these fields:
 | Field              | Type                      | Required          | Description                                                        |
 | ------------------ | ------------------------- | ----------------- | ------------------------------------------------------------------ |
 | `extends`          | `string`                  | Yes (custom only) | Built-in provider ID to inherit from, or `"acp"`                   |
-| `label`            | `string`                  | Yes (custom only) | Display name in the UI                                             |
+| `label`            | `string`                  | No                | Display name (falls back to the provider id)                       |
 | `description`      | `string`                  | No                | Short description shown in the UI                                  |
-| `command`          | `string[]`                | Yes (ACP only)    | Command to spawn the agent process                                 |
+| `command`          | `string[]` or `string`    | Yes (ACP only)    | Command to spawn the agent process                                 |
+| `args`             | `string[]`                | No                | Extra args appended to the provider command                        |
+| `paseoTools`       | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`)    |
 | `env`              | `Record<string, string>`  | No                | Environment variables to set for the agent process                 |
 | `options`          | `Record<string, unknown>` | No                | Provider-specific options such as `supportsMcpServers: false`      |
 | `models`           | `ProviderProfileModel[]`  | No                | Static model list (overrides runtime discovery)                    |
