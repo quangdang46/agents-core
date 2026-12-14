@@ -362,11 +362,27 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 - `initialize` times out after 10s; tool/hook requests after 30s. A
   timeout fails that request; the process keeps running.
 - If the process exits, pending requests fail and status becomes
-  `crashed`. The next tool call respawns it once (auto-restart), or
-  call `plugin.restart.request`. `restartCount` is reported in
-  `plugin.list`.
-- Daemon shutdown stops plugins in parallel: pending requests fail
-  at once, the `shutdown` write is deadline-bounded, the leader gets
+  `crashed`. The next authorized tool/usage/tunnel/provider/
+  worktree call respawns it (auto-restart), or call
+  `plugin.restart.request`. Lifecycle transitions are serialized
+  per plugin, so concurrent callers share one respawn and a
+  duplicate start is refused; each spawn is a new generation, and
+  output from a previous generation (for example a grandchild
+  still holding the old stdout pipe) is dropped instead of
+  resolving requests or calling host methods for its successor.
+  Authorization is checked against the last-known declarations
+  before a respawn, so an unauthorized or unknown-target call
+  does not trigger one; the new generation's declarations are
+  re-checked after initialize. Auto-restart is budgeted: at most
+  5 respawns per minute, with backoff (200ms doubling to 5s)
+  between later attempts, after which calls fail fast until the
+  window passes or an explicit restart resets the budget.
+  `restartCount` is reported in `plugin.list`.
+- Daemon shutdown stops plugins in parallel and wins races with
+  respawn/restart: nothing auto-restarts afterwards, and a restart
+  issued during shutdown is refused (one issued after shutdown
+  completes still works). Pending requests fail at
+  once, the `shutdown` write is deadline-bounded, the leader gets
   a 2s grace, then its whole process group is killed — including
   grandchildren, and including when the leader exits on `shutdown`
   but left children behind. An oversize stdout line (over the
