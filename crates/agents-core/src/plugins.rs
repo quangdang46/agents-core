@@ -36,9 +36,30 @@ pub fn manifest_path(directory: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// A plugin id: lowercase, starts with a letter, letters/digits/dashes.
-/// TS `PluginIdSchema` (`packages/protocol/src/plugin-config.ts`).
+/// Cap on a plugin id, in chars. The id names the settings file
+/// and the git install directory, so it stays short.
+pub const MAX_PLUGIN_ID_CHARS: usize = 64;
+/// Cap on manifest `command` argv entries.
+pub const MAX_MANIFEST_COMMAND_ARGS: usize = 64;
+/// Cap on one manifest `command` argv entry, in bytes.
+pub const MAX_MANIFEST_COMMAND_ARG_BYTES: usize = 4096;
+/// Cap on manifest `env` entries.
+pub const MAX_MANIFEST_ENV_ENTRIES: usize = 64;
+/// Cap on one manifest `env` key, in chars.
+pub const MAX_MANIFEST_ENV_KEY_CHARS: usize = 128;
+/// Cap on one manifest `env` value, in bytes.
+pub const MAX_MANIFEST_ENV_VALUE_BYTES: usize = 8 * 1024;
+/// Cap on manifest `env` keys plus values together, in bytes.
+pub const MAX_MANIFEST_ENV_TOTAL_BYTES: usize = 64 * 1024;
+
+/// A plugin id: lowercase, starts with a letter, letters/digits/dashes,
+/// at most [`MAX_PLUGIN_ID_CHARS`] chars.
+/// TS `PluginIdSchema` (`packages/protocol/src/plugin-config.ts`),
+/// plus the length cap.
 pub fn is_valid_plugin_id(id: &str) -> bool {
+    if id.chars().count() > MAX_PLUGIN_ID_CHARS {
+        return false;
+    }
     let mut chars = id.chars();
     match chars.next() {
         Some(c) if c.is_ascii_lowercase() => {}
@@ -126,8 +147,11 @@ pub struct PluginManifest {
     /// the intersection with the operator's config entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
-    /// Extra environment for the plugin process. Secret-bearing keys are
-    /// rejected by validation.
+    /// Extra environment for the plugin process. Validation
+    /// rejects secret-bearing keys, host-reserved prefixes,
+    /// host-environment overrides, and loader/interpreter/git
+    /// redirection keys, and caps the entry count and sizes
+    /// (see `manifest_env_denial`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -136,6 +160,206 @@ pub struct PluginManifest {
 /// Single source of truth is the contract-tested kernel list.
 pub fn known_plugin_permissions() -> Vec<String> {
     agents_host::session_authorization::daemon_permissions()
+}
+
+/// Manifest `env` keys that override the environment the host
+/// deliberately gives the plugin process (the spawn allowlist in
+/// `crates/agents-plugins`), or the identity it runs under. A
+/// plugin that needs its own directories uses
+/// `AGENTS_PLUGIN_DIRECTORY` and its settings, not a redirected
+/// `HOME`/`TMPDIR`/`XDG_*` that every subprocess then inherits.
+const MANIFEST_ENV_OVERRIDE_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "HOSTNAME",
+    // Windows loader/identity equivalents.
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+/// Manifest `env` keys that redirect code loading, an interpreter,
+/// a shell, or TLS trust for the plugin process or anything it
+/// spawns. Loader prefixes (`LD_`, `DYLD_`) and the `GIT_` prefix
+/// are matched separately; interpreter keys are exact so benign
+/// runtime flags (`PYTHONUNBUFFERED`, `NODE_ENV`, `RUST_LOG`)
+/// stay allowed.
+const MANIFEST_ENV_INJECTION_KEYS: &[&str] = &[
+    // Shell startup / word-splitting / xtrace.
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "CDPATH",
+    "GLOBIGNORE",
+    // Python.
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONBREAKPOINT",
+    "PYTHONEXECUTABLE",
+    "PYTHONUSERBASE",
+    // Node.
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    // Ruby / Perl / PHP / Lua.
+    "RUBYOPT",
+    "RUBYLIB",
+    "RUBYPATH",
+    "GEM_HOME",
+    "GEM_PATH",
+    "BUNDLE_GEMFILE",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "LUA_INIT",
+    // Java / Go / Rust toolchains.
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JAVA_HOME",
+    "CLASSPATH",
+    "GOFLAGS",
+    "GOROOT",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "RUSTC_WRAPPER",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    // TLS trust-store redirection and key logging.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OPENSSL_CONF",
+    "SSLKEYLOGFILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "OPENSSL_MODULES",
+    "CURL_HOME",
+    // Forge CLIs a plugin may spawn (their tokens are secret
+    // keys below; these redirect the CLI itself).
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+    "GH_ENTERPRISE_HOST",
+    "GLAB_CONFIG_DIR",
+    "GITLAB_HOST",
+];
+
+/// Secret-bearing `env` key tokens. Matching is per `_`-separated
+/// token (trailing digits ignored, so `TOKEN2` counts), never a
+/// substring: `MONKEY`, `TOKENIZER`, `SECRETARY`, `PASSPORT`, and
+/// `AUTHOR_NAME` pass, while `API_KEY`, `DB_PASS`, and
+/// `OAUTH2_CALLBACK` do not. Compound tokens cover the camelCase
+/// spellings once uppercased (`apiKey` -> `APIKEY`); a token
+/// ending in a secret word (`mySecret` -> `MYSECRET`) also counts.
+const MANIFEST_ENV_SECRET_TOKENS: &[&str] = &[
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "PASS",
+    "TOKEN",
+    "SECRET",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "KEY",
+    "APIKEY",
+    "SECRETKEY",
+    "ACCESSKEY",
+    "PRIVATEKEY",
+    "AUTH",
+    "AUTHORIZATION",
+    "OAUTH",
+    "BEARER",
+    "COOKIE",
+    "JWT",
+    "OTP",
+    "TOTP",
+    "PRIVATE",
+];
+
+fn manifest_env_key_is_secret(upper: &str) -> bool {
+    // The daemon's own secret/provider keys stay denied even if a
+    // future entry there matches no token below.
+    if crate::SECRET_ENV_KEYS.contains(&upper) || crate::PROVIDER_API_KEY_ENV_KEYS.contains(&upper)
+    {
+        return true;
+    }
+    upper.split('_').any(|raw| {
+        let token = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+        MANIFEST_ENV_SECRET_TOKENS.contains(&token)
+            || [
+                "SECRET",
+                "TOKEN",
+                "PASSWORD",
+                "PASSPHRASE",
+                "CREDENTIAL",
+                "CREDENTIALS",
+                "APIKEY",
+                "AUTH",
+            ]
+            .iter()
+            .any(|suffix| token.len() > suffix.len() && token.ends_with(suffix))
+    })
+}
+
+/// Why a manifest `env` key is denied, or `None` if it is allowed.
+/// `upper` is the key uppercased: the denylist is case-insensitive
+/// even though env names are not, so `path` cannot slip past on a
+/// case-insensitive platform or confuse a reader on Unix.
+fn manifest_env_denial(upper: &str) -> Option<&'static str> {
+    if upper.starts_with("AGENTS_") || upper.starts_with("PASEO_") {
+        return Some("is reserved for the host (AGENTS_/PASEO_ prefix)");
+    }
+    if MANIFEST_ENV_OVERRIDE_KEYS.contains(&upper) || upper.starts_with("XDG_") {
+        return Some("overrides the host-provided environment");
+    }
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return Some("can redirect code loading");
+    }
+    if upper.starts_with("GIT_") {
+        return Some("can redirect git");
+    }
+    if MANIFEST_ENV_INJECTION_KEYS.contains(&upper) {
+        return Some("can redirect an interpreter, a shell, or TLS trust");
+    }
+    if manifest_env_key_is_secret(upper) {
+        return Some("looks secret-bearing");
+    }
+    None
+}
+
+/// A manifest `env` key: a POSIX env name,
+/// `[A-Za-z_][A-Za-z0-9_]*`, at most
+/// [`MAX_MANIFEST_ENV_KEY_CHARS`] chars.
+fn is_valid_manifest_env_key(key: &str) -> bool {
+    if key.chars().count() > MAX_MANIFEST_ENV_KEY_CHARS {
+        return false;
+    }
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn trimmed_non_empty(value: &Value) -> Option<String> {
@@ -161,6 +385,11 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "plugin manifest: missing string field 'id'".to_string())?;
+    if id.chars().count() > MAX_PLUGIN_ID_CHARS {
+        return Err(format!(
+            "plugin manifest: plugin id exceeds {MAX_PLUGIN_ID_CHARS} chars"
+        ));
+    }
     if !is_valid_plugin_id(id) {
         return Err(format!("plugin manifest: invalid plugin id '{id}'"));
     }
@@ -266,6 +495,12 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         if argv.is_empty() {
             return Err("plugin manifest: 'command' must not be empty".to_string());
         }
+        if argv.len() > MAX_MANIFEST_COMMAND_ARGS {
+            return Err(format!(
+                "plugin manifest: 'command' has {} entries, cap is {MAX_MANIFEST_COMMAND_ARGS}",
+                argv.len()
+            ));
+        }
         let mut parsed = Vec::new();
         for part in argv {
             let text = part
@@ -274,6 +509,16 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
                 .ok_or_else(|| {
                     "plugin manifest: 'command' entries must be non-blank strings".to_string()
                 })?;
+            if text.len() > MAX_MANIFEST_COMMAND_ARG_BYTES {
+                return Err(format!(
+                    "plugin manifest: 'command' entry is {} bytes, cap is \
+                     {MAX_MANIFEST_COMMAND_ARG_BYTES} bytes",
+                    text.len()
+                ));
+            }
+            if text.contains('\0') {
+                return Err("plugin manifest: 'command' entries must not contain NUL".to_string());
+            }
             parsed.push(text.to_string());
         }
         manifest.command = Some(parsed);
@@ -300,20 +545,56 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         let map = env
             .as_object()
             .ok_or_else(|| "plugin manifest: 'env' must be an object of strings".to_string())?;
+        if map.len() > MAX_MANIFEST_ENV_ENTRIES {
+            return Err(format!(
+                "plugin manifest: 'env' has {} entries, cap is {MAX_MANIFEST_ENV_ENTRIES}",
+                map.len()
+            ));
+        }
         let mut parsed = std::collections::BTreeMap::new();
+        let mut seen_upper = std::collections::HashSet::new();
+        let mut total_bytes = 0usize;
         for (key, value) in map {
-            let upper = key.to_ascii_uppercase();
-            if ["PASSWORD", "TOKEN", "SECRET", "CREDENTIAL"]
-                .iter()
-                .any(|needle| upper.contains(needle))
-            {
+            if !is_valid_manifest_env_key(key) {
                 return Err(format!(
-                    "plugin manifest: env key '{key}' looks secret-bearing and is not allowed"
+                    "plugin manifest: env key '{key}' must match [A-Za-z_][A-Za-z0-9_]* \
+                     and be at most {MAX_MANIFEST_ENV_KEY_CHARS} chars"
+                ));
+            }
+            let upper = key.to_ascii_uppercase();
+            if !seen_upper.insert(upper.clone()) {
+                return Err(format!(
+                    "plugin manifest: env key '{key}' duplicates another key \
+                     case-insensitively"
+                ));
+            }
+            if let Some(reason) = manifest_env_denial(&upper) {
+                return Err(format!(
+                    "plugin manifest: env key '{key}' {reason} and is not allowed"
                 ));
             }
             let text = value
                 .as_str()
                 .ok_or_else(|| "plugin manifest: 'env' values must be strings".to_string())?;
+            if text.len() > MAX_MANIFEST_ENV_VALUE_BYTES {
+                return Err(format!(
+                    "plugin manifest: env value for '{key}' is {} bytes, cap is \
+                     {MAX_MANIFEST_ENV_VALUE_BYTES} bytes",
+                    text.len()
+                ));
+            }
+            if text.contains('\0') {
+                return Err(format!(
+                    "plugin manifest: env value for '{key}' must not contain NUL"
+                ));
+            }
+            total_bytes += key.len() + text.len();
+            if total_bytes > MAX_MANIFEST_ENV_TOTAL_BYTES {
+                return Err(format!(
+                    "plugin manifest: 'env' keys and values total over \
+                     {MAX_MANIFEST_ENV_TOTAL_BYTES} bytes"
+                ));
+            }
             parsed.insert(key.clone(), text.to_string());
         }
         manifest.env = Some(parsed);
@@ -1012,6 +1293,252 @@ mod tests {
         ] {
             assert!(parse_plugin_manifest(raw).is_err(), "{raw}");
         }
+    }
+
+    fn manifest_with_env(entries: &[(&str, &str)]) -> Result<PluginManifest, String> {
+        let env: serde_json::Map<String, Value> = entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        validate_plugin_manifest(&json!({"id": "echo", "env": env}))
+    }
+
+    #[test]
+    fn manifest_env_denylist_matrix() {
+        // Allowed: secret words as substrings of a longer token
+        // are not secret-bearing (token-based matching), benign
+        // runtime flags stay, lowercase names are valid env names.
+        for key in [
+            "MONKEY",
+            "MONKEY2",
+            "TURKEY",
+            "KEYBOARD_LAYOUT",
+            "TOKENIZER",
+            "SECRETARY",
+            "PASSPORT",
+            "AUTHOR_NAME",
+            "PASSWORDLESS_MODE",
+            "MY_PLUGIN_MODE",
+            "PLUGIN_MODE",
+            "PYTHONUNBUFFERED",
+            "PYTHONDONTWRITEBYTECODE",
+            "NODE_ENV",
+            "RUST_LOG",
+            "RUST_BACKTRACE",
+            "LANG",
+            "LC_ALL",
+            "lower_case_mode",
+            "_LEADING_UNDERSCORE",
+        ] {
+            assert!(
+                manifest_with_env(&[(key, "x")]).is_ok(),
+                "should allow env key {key}"
+            );
+        }
+        // Empty values are allowed (flag off / unset semantics).
+        assert!(manifest_with_env(&[("MODE", "")]).is_ok());
+
+        // Denied: secret-bearing tokens, compounds, and suffixes.
+        for key in [
+            "API_KEY",
+            "APIKEY",
+            "apiKey",
+            "MY_SECRET",
+            "mySecret",
+            "CLIENT_SECRET",
+            "DB_PASS",
+            "DB_PASSWORD",
+            "PASSPHRASE",
+            "ACCESS_TOKEN",
+            "TOKEN",
+            "TOKEN2",
+            "AUTH_TOKEN",
+            "OAUTH2_CALLBACK",
+            "AUTHORIZATION",
+            "CREDENTIALS_FILE",
+            "PRIVATE_KEY",
+            "ENCRYPTION_KEY",
+            "KEY",
+            "SESSION_COOKIE",
+            "COOKIE",
+            "BEARER",
+            "JWT",
+            "OTP_CODE",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+        ] {
+            let err = manifest_with_env(&[(key, "x")]).unwrap_err();
+            assert!(err.contains("not allowed"), "{key}: {err}");
+        }
+
+        // Denied: host-reserved prefixes, case-insensitively.
+        for key in [
+            "AGENTS_PLUGIN_ID",
+            "AGENTS_PLUGIN_DIRECTORY",
+            "AGENTS_CORE_HOME",
+            "AGENTS_CORE_PASSWORD",
+            "AGENTS_ANYTHING",
+            "PASEO_HOME",
+            "paseo_foo",
+        ] {
+            let err = manifest_with_env(&[(key, "x")]).unwrap_err();
+            assert!(err.contains("reserved for the host"), "{key}: {err}");
+        }
+
+        // Denied: host-environment overrides.
+        for key in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "PWD",
+            "XDG_CONFIG_HOME",
+            "xdg_data_home",
+            "path",
+        ] {
+            let err = manifest_with_env(&[(key, "x")]).unwrap_err();
+            assert!(err.contains("overrides the host-provided"), "{key}: {err}");
+        }
+
+        // Denied: loader prefixes.
+        for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"] {
+            let err = manifest_with_env(&[(key, "x")]).unwrap_err();
+            assert!(err.contains("code loading"), "{key}: {err}");
+        }
+
+        // Denied: git prefix and forge-CLI redirection.
+        for key in [
+            "GIT_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_AUTHOR_NAME",
+            "GH_HOST",
+            "GH_CONFIG_DIR",
+        ] {
+            assert!(
+                manifest_with_env(&[(key, "x")]).is_err(),
+                "should deny env key {key}"
+            );
+        }
+
+        // Denied: interpreter / shell / TLS-trust redirection.
+        for key in [
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "RUBYOPT",
+            "PERL5LIB",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "CLASSPATH",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "PS4",
+            "SSL_CERT_FILE",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "GOFLAGS",
+            "RUSTFLAGS",
+            "LUA_INIT",
+            "PHPRC",
+        ] {
+            assert!(
+                manifest_with_env(&[(key, "x")]).is_err(),
+                "should deny env key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_env_key_syntax_and_caps() {
+        for key in ["", "1ABC", "A-B", "A B", "A=B", "A.B", "éclair", "A\0B"] {
+            assert!(
+                manifest_with_env(&[(key, "x")]).is_err(),
+                "should reject env key {key:?}"
+            );
+        }
+        // Case-insensitive duplicates are ambiguous; refuse them.
+        assert!(manifest_with_env(&[("Mode", "a"), ("MODE", "b")]).is_err());
+        // Non-string values.
+        assert!(validate_plugin_manifest(&json!({"id": "echo", "env": {"MODE": 1}})).is_err());
+        // NUL in a value can never reach execve.
+        assert!(manifest_with_env(&[("MODE", "a\0b")]).is_err());
+
+        // Entry-count cap, at and over.
+        let at_cap: Vec<(String, String)> = (0..MAX_MANIFEST_ENV_ENTRIES)
+            .map(|i| (format!("PLUGIN_VAR_{i}"), "x".to_string()))
+            .collect();
+        let refs: Vec<(&str, &str)> = at_cap
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(manifest_with_env(&refs).is_ok());
+        let mut over = refs.clone();
+        over.push(("PLUGIN_VAR_EXTRA", "x"));
+        assert!(manifest_with_env(&over).is_err());
+
+        // Key-length cap, at and over.
+        assert!(manifest_with_env(&[(&"A".repeat(MAX_MANIFEST_ENV_KEY_CHARS), "x")]).is_ok());
+        assert!(manifest_with_env(&[(&"A".repeat(MAX_MANIFEST_ENV_KEY_CHARS + 1), "x")]).is_err());
+
+        // Value-size cap, at and over.
+        assert!(manifest_with_env(&[("MODE", &"x".repeat(MAX_MANIFEST_ENV_VALUE_BYTES))]).is_ok());
+        assert!(
+            manifest_with_env(&[("MODE", &"x".repeat(MAX_MANIFEST_ENV_VALUE_BYTES + 1))]).is_err()
+        );
+
+        // Total cap: entries that each pass the value cap but
+        // together exceed the total are refused.
+        let big = "x".repeat(MAX_MANIFEST_ENV_VALUE_BYTES);
+        let entries: Vec<(&str, &str)> = [
+            "PLUGIN_A", "PLUGIN_B", "PLUGIN_C", "PLUGIN_D", "PLUGIN_E", "PLUGIN_F", "PLUGIN_G",
+            "PLUGIN_H", "PLUGIN_I",
+        ]
+        .iter()
+        .map(|k| (*k, big.as_str()))
+        .collect();
+        assert!(manifest_with_env(&entries).is_err());
+    }
+
+    #[test]
+    fn manifest_id_and_command_caps() {
+        let id_at_cap = "a".repeat(MAX_PLUGIN_ID_CHARS);
+        assert!(is_valid_plugin_id(&id_at_cap));
+        assert!(validate_plugin_manifest(&json!({"id": id_at_cap})).is_ok());
+        let id_over = "a".repeat(MAX_PLUGIN_ID_CHARS + 1);
+        assert!(!is_valid_plugin_id(&id_over));
+        assert!(validate_plugin_manifest(&json!({"id": id_over})).is_err());
+
+        let argv_at_cap: Vec<String> = (0..MAX_MANIFEST_COMMAND_ARGS)
+            .map(|i| format!("arg{i}"))
+            .collect();
+        assert!(validate_plugin_manifest(&json!({"id": "echo", "command": argv_at_cap})).is_ok());
+        let mut argv_over = argv_at_cap.clone();
+        argv_over.push("extra".to_string());
+        assert!(validate_plugin_manifest(&json!({"id": "echo", "command": argv_over})).is_err());
+
+        let arg_at_cap = "x".repeat(MAX_MANIFEST_COMMAND_ARG_BYTES);
+        assert!(validate_plugin_manifest(
+            &json!({"id": "echo", "command": ["python3", arg_at_cap]})
+        )
+        .is_ok());
+        let arg_over = "x".repeat(MAX_MANIFEST_COMMAND_ARG_BYTES + 1);
+        assert!(
+            validate_plugin_manifest(&json!({"id": "echo", "command": ["python3", arg_over]}))
+                .is_err()
+        );
+        assert!(
+            validate_plugin_manifest(&json!({"id": "echo", "command": ["python3", "a\0b"]}))
+                .is_err()
+        );
     }
 
     #[test]
