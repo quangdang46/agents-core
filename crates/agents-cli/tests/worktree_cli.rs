@@ -55,7 +55,7 @@ fn native_worktree_branch_off_and_checkout_conflict() {
     );
     let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(ws["branch"], "feat-x");
-    assert_eq!(ws["isPaseoOwnedWorktree"], true);
+    assert_eq!(ws["isAgentsOwnedWorktree"], true);
     let cwd = ws["cwd"].as_str().unwrap();
     assert!(std::path::Path::new(cwd).join("f.txt").exists());
     assert_eq!(ws["worktreeRoot"], cwd);

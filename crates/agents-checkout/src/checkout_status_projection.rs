@@ -36,6 +36,7 @@ pub fn build_checkout_status_payload_from_snapshot(
             set(&mut m, k, Value::Null);
         }
         set(&mut m, "hasRemote", Value::Bool(false));
+        set(&mut m, "isAgentsOwnedWorktree", Value::Bool(false));
         set(&mut m, "isPaseoOwnedWorktree", Value::Bool(false));
         set(&mut m, "error", Value::Null);
         set(&mut m, "requestId", Value::String(request_id.to_string()));
@@ -47,7 +48,8 @@ pub fn build_checkout_status_payload_from_snapshot(
         );
     }
     let owned = git
-        .get("isPaseoOwnedWorktree")
+        .get("isAgentsOwnedWorktree")
+        .or_else(|| git.get("isPaseoOwnedWorktree"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if owned && (val(git, "mainRepoRoot").is_null() || val(git, "baseRef").is_null()) {
@@ -78,6 +80,7 @@ pub fn build_checkout_status_payload_from_snapshot(
     if let Some(fw) = snapshot.get("forgeWeb").filter(|v| !v.is_null()) {
         set(&mut m, "forgeWeb", fw.clone());
     }
+    set(&mut m, "isAgentsOwnedWorktree", Value::Bool(owned));
     set(&mut m, "isPaseoOwnedWorktree", Value::Bool(owned));
     set(&mut m, "error", Value::Null);
     set(&mut m, "requestId", Value::String(request_id.to_string()));

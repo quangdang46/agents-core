@@ -15,12 +15,15 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// `PARENT_SERVER_ID_LABEL`.
-pub const PARENT_SERVER_ID_LABEL: &str = "paseo.parent-server-id";
+pub const PARENT_SERVER_ID_LABEL: &str = "agents.parent-server-id";
+pub const LEGACY_PARENT_SERVER_ID_LABEL: &str = "paseo.parent-server-id";
 
 /// `PARENT_AGENT_ID_LABEL`.
-pub const PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
+pub const PARENT_AGENT_ID_LABEL: &str = "agents.parent-agent-id";
+pub const LEGACY_PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
 
-const OPEN_AGENT_TAB_LABEL_PREFIX: &str = "paseo.open-agent-tab.";
+const OPEN_AGENT_TAB_LABEL_PREFIX: &str = "agents.open-agent-tab.";
+const LEGACY_OPEN_AGENT_TAB_LABEL_PREFIX: &str = "paseo.open-agent-tab.";
 
 /// `AgentAddress` from `packages/protocol/src/addresses.ts`: an agent
 /// qualified by its daemon.
@@ -51,12 +54,14 @@ pub fn get_open_agent_tab_label(client_id: &str) -> String {
 /// `isOpenAgentTabLabel`: label starts with the open-tab prefix.
 pub fn is_open_agent_tab_label(label: &str) -> bool {
     label.starts_with(OPEN_AGENT_TAB_LABEL_PREFIX)
+        || label.starts_with(LEGACY_OPEN_AGENT_TAB_LABEL_PREFIX)
 }
 
 /// `getParentAgentIdFromLabels`: the trimmed parent agent id, or `None`
 /// when the label is absent, non-string, or blank after trimming.
 pub fn get_parent_agent_id_from_labels(labels: Option<&Value>) -> Option<String> {
     label_str(labels, PARENT_AGENT_ID_LABEL)
+        .or_else(|| label_str(labels, LEGACY_PARENT_AGENT_ID_LABEL))
         .and_then(trimmed_non_empty)
         .map(str::to_string)
 }
@@ -85,6 +90,7 @@ pub fn get_parent_address_from_labels(
 ) -> Option<AgentAddress> {
     let agent_id = get_parent_agent_id_from_labels(labels)?;
     let parent_server_id = label_str(labels, PARENT_SERVER_ID_LABEL)
+        .or_else(|| label_str(labels, LEGACY_PARENT_SERVER_ID_LABEL))
         .and_then(trimmed_non_empty)
         .unwrap_or(server_id);
     Some(AgentAddress {
@@ -102,7 +108,15 @@ pub fn parent_address_labels(parent: &AgentAddress) -> Value {
         Value::String(parent.agent_id.clone()),
     );
     labels.insert(
+        LEGACY_PARENT_AGENT_ID_LABEL.to_string(),
+        Value::String(parent.agent_id.clone()),
+    );
+    labels.insert(
         PARENT_SERVER_ID_LABEL.to_string(),
+        Value::String(parent.server_id.clone()),
+    );
+    labels.insert(
+        LEGACY_PARENT_SERVER_ID_LABEL.to_string(),
         Value::String(parent.server_id.clone()),
     );
     Value::Object(labels)
@@ -114,6 +128,7 @@ pub fn parent_address_labels(parent: &AgentAddress) -> Value {
 pub fn get_parent_agent_id_from_label_map(labels: &HashMap<String, String>) -> Option<&str> {
     labels
         .get(PARENT_AGENT_ID_LABEL)
+        .or_else(|| labels.get(LEGACY_PARENT_AGENT_ID_LABEL))
         .and_then(|value| trimmed_non_empty(value))
 }
 

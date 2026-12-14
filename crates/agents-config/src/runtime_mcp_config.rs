@@ -10,7 +10,8 @@
 use agents_js::js_url::resolve_dot_segments;
 use serde_json::{json, Map, Value};
 
-pub const AGENTS_MCP_SERVER_NAME: &str = "paseo";
+pub const AGENTS_MCP_SERVER_NAME: &str = "agents-core";
+pub const LEGACY_MCP_SERVER_NAME: &str = "paseo";
 const AGENTS_MCP_PATHNAME: &str = "/mcp/agents";
 
 fn is_special(scheme: &str) -> bool {
@@ -154,14 +155,19 @@ pub fn strip_internal_agents_mcp_server(config: &Value) -> Value {
     let Some(mcp_servers) = obj.get("mcpServers").and_then(Value::as_object) else {
         return config.clone();
     };
-    let Some(agents_server) = mcp_servers.get(AGENTS_MCP_SERVER_NAME) else {
-        return config.clone();
-    };
-    if !is_internal_agents_mcp_server(agents_server) {
+    let mut next_mcp: Map<String, Value> = mcp_servers.clone();
+    let mut stripped = false;
+    for name in [AGENTS_MCP_SERVER_NAME, LEGACY_MCP_SERVER_NAME] {
+        if let Some(server) = mcp_servers.get(name) {
+            if is_internal_agents_mcp_server(server) {
+                next_mcp.shift_remove(name);
+                stripped = true;
+            }
+        }
+    }
+    if !stripped {
         return config.clone();
     }
-    let mut next_mcp: Map<String, Value> = mcp_servers.clone();
-    next_mcp.shift_remove(AGENTS_MCP_SERVER_NAME);
     let mut next = obj.clone();
     if next_mcp.is_empty() {
         next.shift_remove("mcpServers");
@@ -188,7 +194,9 @@ pub fn with_runtime_agents_mcp_server(
         .and_then(Value::as_object)
         .cloned();
     if let Some(servers) = &existing {
-        if servers.contains_key(AGENTS_MCP_SERVER_NAME) {
+        if servers.contains_key(AGENTS_MCP_SERVER_NAME)
+            || servers.contains_key(LEGACY_MCP_SERVER_NAME)
+        {
             return stored;
         }
     }

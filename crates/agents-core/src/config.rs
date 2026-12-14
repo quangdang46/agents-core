@@ -253,7 +253,8 @@ pub struct ProviderOverride {
     /// Wire key stays `paseoTools` until the alias unit.
     #[serde(
         default,
-        rename = "paseoTools",
+        rename = "agentsTools",
+        alias = "paseoTools",
         skip_serializing_if = "Option::is_none"
     )]
     pub agents_tools: Option<ToolPolicyConfig>,

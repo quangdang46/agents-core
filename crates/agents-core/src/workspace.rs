@@ -108,7 +108,11 @@ pub struct Workspace {
     #[serde(default)]
     pub base_branch: Option<String>,
     // Persisted/wire key stays `isPaseoOwnedWorktree` until the alias unit.
-    #[serde(default, rename = "isPaseoOwnedWorktree")]
+    #[serde(
+        default,
+        rename = "isAgentsOwnedWorktree",
+        alias = "isPaseoOwnedWorktree"
+    )]
     pub is_agents_owned_worktree: bool,
     #[serde(default)]
     pub main_repo_root: Option<String>,
