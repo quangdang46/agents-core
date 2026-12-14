@@ -599,10 +599,14 @@ async fn fanout_loop(
                 let conns = registry.lock().await;
                 conns.values().cloned().collect()
             };
+            let agent_background = agent_id
+                .as_deref()
+                .and_then(|id| core.snapshot(id))
+                .is_some_and(|s| s.record.background == Some(true));
             for handle in handles {
                 let session = handle.session.lock().await;
                 let allowed = match &agent_id {
-                    Some(agent_id) => session.may_receive_events(agent_id),
+                    Some(agent_id) => session.may_receive_events(agent_id, agent_background),
                     None => session.may_receive_workspace_events(),
                 };
                 if allowed {
