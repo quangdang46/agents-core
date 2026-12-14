@@ -124,6 +124,16 @@ impl Transaction {
         if dir.exists() {
             // A previous transaction never finished: recover it first.
             Self::recover(home)?;
+            if dir.exists() {
+                // Foreign or corrupt transaction dir: merging
+                // into its stale backup (or deleting it on
+                // commit) could destroy data this controller
+                // does not own. Refuse and name the path.
+                return Err(crate::AgentsError::Other(format!(
+                    "skills transaction directory {} is foreign or corrupt;                      refusing to overwrite it",
+                    dir.display()
+                )));
+            }
         }
         let roots = Self::roots(targets);
         let managed = list_managed_skill_names(&targets.source_dir);
@@ -179,7 +189,12 @@ impl Transaction {
         .map_err(|e| io("write transaction manifest", e))
     }
 
-    fn commit(self) -> crate::Result<()> {
+    fn commit(mut self) -> crate::Result<()> {
+        // Mark committed before deleting: a crash mid-delete
+        // must not make recovery roll back a converged install
+        // from the partial backup.
+        self.manifest.phase = "committed".to_string();
+        self.write_manifest()?;
         std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
     }
 
@@ -225,6 +240,9 @@ impl Transaction {
         if manifest.owner != TRANSACTION_OWNER {
             return Ok(false);
         }
+        // `capturing` changed nothing and `committed` already
+        // converged: both just discard. Only `converging`
+        // rolls back.
         if manifest.phase == "converging" {
             Self::restore(&dir, &manifest)?;
         }
@@ -327,6 +345,14 @@ impl SkillsController {
     ) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
+        self.save_selection_locked(selection, confirm)
+    }
+
+    fn save_selection_locked(
+        &self,
+        selection: SkillSelection,
+        confirm: bool,
+    ) -> crate::Result<SkillsSnapshot> {
         Transaction::recover(&self.home)?;
         let plan = get_skills_status(&self.targets, &selection)?;
         if plan.ops.iter().any(|op| op.is_delete()) && !confirm {
@@ -366,8 +392,13 @@ impl SkillsController {
 
     /// Apply the stored selection (adds/updates/deletes).
     pub fn reconcile(&self, confirm: bool) -> crate::Result<SkillsSnapshot> {
+        // Read the stored selection under the same locks that
+        // apply it: reading first could converge to a selection
+        // another process just replaced.
+        let _guard = self.lock.lock().unwrap();
+        let _file_lock = self.file_lock()?;
         let selection = self.selection()?;
-        self.save_selection(selection, confirm)
+        self.save_selection_locked(selection, confirm)
     }
 
     /// Startup convergence: adds/updates only, never deletes.
@@ -598,6 +629,41 @@ mod tests {
         .unwrap();
         controller.status().unwrap();
         assert!(dir.exists());
+        // A converging operation refuses instead of merging
+        // into (or deleting) the foreign transaction.
+        let err = controller
+            .save_selection(SkillSelection::All, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("foreign or corrupt"), "{err}");
+        assert!(dir.join("transaction.json").exists());
+    }
+
+    #[test]
+    fn committed_transaction_recovery_discards_without_rollback() {
+        // Crash mid-commit-delete: manifest says committed, so
+        // recovery discards the partial backup instead of
+        // rolling back the converged install.
+        let (home, user, _s, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let dir = home.path().join(TRANSACTION_DIR);
+        std::fs::create_dir_all(dir.join("backup")).unwrap();
+        std::fs::write(
+            dir.join("transaction.json"),
+            serde_json::json!({
+                "owner": TRANSACTION_OWNER,
+                "phase": "committed",
+                "roots": [user.path().join(".agents/skills").to_string_lossy()],
+                "entries": [],
+                "managed": ["alpha", "beta"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let status = controller.status().unwrap();
+        assert_eq!(status.installed, vec!["alpha", "beta"]);
+        assert!(!dir.exists());
     }
 
     #[test]
