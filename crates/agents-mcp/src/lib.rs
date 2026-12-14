@@ -2285,7 +2285,10 @@ mod tests {
         let quiet_id = out["agentId"].as_str().unwrap().to_string();
         let quiet = core.snapshot(&quiet_id).unwrap().record;
         assert_eq!(
-            quiet.labels.get("paseo.notify-on-finish").map(String::as_str),
+            quiet
+                .labels
+                .get("paseo.notify-on-finish")
+                .map(String::as_str),
             Some("false")
         );
         core.run_agent(&quiet_id, "work").await.unwrap();
@@ -2302,14 +2305,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            !core
-                .snapshot(&quiet_id)
-                .unwrap()
-                .record
-                .labels
-                .contains_key("paseo.notify-on-finish")
-        );
+        assert!(!core
+            .snapshot(&quiet_id)
+            .unwrap()
+            .record
+            .labels
+            .contains_key("paseo.notify-on-finish"));
     }
 
     #[tokio::test]
