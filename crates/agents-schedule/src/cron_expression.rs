@@ -66,7 +66,13 @@ impl CronFieldMatcher {
     /// TS `matches(value)`: JS `Set.has(value)` — SameValueZero, so `-0`
     /// hits a stored `0`, and non-integers/`NaN` never match.
     pub fn matches(&self, value: f64) -> bool {
-        self.allowed.iter().any(|&allowed| allowed as f64 == value)
+        // `allowed` is sorted and deduplicated at parse time (see
+        // `parse_field`), so membership is a binary search. Non-integers
+        // and NaN never match, matching JS `Set.has` on integer values.
+        if !is_integer(value) || value < i64::MIN as f64 || value > i64::MAX as f64 {
+            return false;
+        }
+        self.allowed.binary_search(&(value as i64)).is_ok()
     }
 }
 
@@ -172,7 +178,19 @@ fn parse_field(source: &str, bounds: &CronFieldBounds) -> Result<CronFieldMatche
         return Err(format!("Invalid cron {} field", bounds.name));
     }
 
-    let mut allowed: Vec<i64> = Vec::new();
+    // Values are bounded (widest field is minute 0..=59), so collect into
+    // a fixed bitset instead of a Vec: a hostile expression repeating one
+    // value hundreds of thousands of times must not grow memory or make
+    // `matches` scan duplicates on every next-run probe.
+    let mut seen = [false; 64];
+    let mark = |values: Vec<i64>, seen: &mut [bool; 64]| {
+        for value in values {
+            let index = (value as f64 - bounds.min) as usize;
+            if index < seen.len() {
+                seen[index] = true;
+            }
+        }
+    };
     for raw_part in trimmed.split(',') {
         let part = js_trim(raw_part);
         if part.is_empty() {
@@ -182,7 +200,7 @@ fn parse_field(source: &str, bounds: &CronFieldBounds) -> Result<CronFieldMatche
         let (base, step) = parse_step_part(part, bounds)?;
 
         if base == "*" {
-            allowed.extend(create_range(bounds.min, bounds.max, step));
+            mark(create_range(bounds.min, bounds.max, step), &mut seen);
             continue;
         }
 
@@ -192,7 +210,7 @@ fn parse_field(source: &str, bounds: &CronFieldBounds) -> Result<CronFieldMatche
             if start > end || start < bounds.min || end > bounds.max {
                 return Err(format!("Invalid cron {} range", bounds.name));
             }
-            allowed.extend(create_range(start, end, step));
+            mark(create_range(start, end, step), &mut seen);
             continue;
         }
 
@@ -207,9 +225,15 @@ fn parse_field(source: &str, bounds: &CronFieldBounds) -> Result<CronFieldMatche
         if !is_integer(value) || value < bounds.min || value > bounds.max {
             return Err(format!("Invalid cron {} value", bounds.name));
         }
-        allowed.push(value as i64);
+        mark(vec![value as i64], &mut seen);
     }
 
+    let allowed = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, present)| **present)
+        .map(|(index, _)| bounds.min as i64 + index as i64)
+        .collect();
     Ok(CronFieldMatcher {
         is_wildcard: trimmed.as_bytes().first() == Some(&b'*'),
         allowed,
@@ -258,7 +282,18 @@ pub fn parse_cron_expression(expression: &str) -> Result<ParsedCronExpression, S
 
 /// TS `validateCronExpression`: the parse error message, or the numeric-step
 /// rejection, or `None` (TS `null`) when valid.
+/// Longest expression accepted for a new schedule. Listing every value
+/// of every field takes well under 1 KiB; the cap only stops persisted
+/// multi-hundred-KiB duplicate lists. Parsing stays uncapped (and now
+/// deduplicates) so already-persisted schedules keep firing.
+pub const MAX_CRON_EXPRESSION_BYTES: usize = 8192;
+
 pub fn validate_cron_expression(expression: &str) -> Option<String> {
+    if expression.len() > MAX_CRON_EXPRESSION_BYTES {
+        return Some(format!(
+            "Cron expression exceeds {MAX_CRON_EXPRESSION_BYTES} bytes"
+        ));
+    }
     if let Err(error) = parse_cron_expression(expression) {
         return Some(error);
     }
@@ -281,4 +316,29 @@ pub fn validate_cron_expression(expression: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_values_collapse_and_match() {
+        let expression = format!("{}59 0 31 2 *", "59,".repeat(200_000));
+        let cron = parse_cron_expression(&expression).unwrap();
+        assert!(cron.minute.matches(59.0));
+        assert!(!cron.minute.matches(58.0));
+        assert!(!cron.minute.matches(59.5));
+        assert!(!cron.minute.matches(f64::NAN));
+        assert_eq!(cron.minute.allowed, vec![59]);
+    }
+
+    #[test]
+    fn validate_rejects_oversize_expression() {
+        let expression = format!("{}59 * * * *", "59,".repeat(4_000));
+        assert!(validate_cron_expression(&expression)
+            .unwrap()
+            .contains("exceeds"));
+        assert_eq!(validate_cron_expression("59 * * * *"), None);
+    }
 }
