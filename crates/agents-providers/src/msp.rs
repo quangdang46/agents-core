@@ -56,6 +56,7 @@ use agents_core::provider::{
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,12 +251,41 @@ impl MspTransport {
     /// A standard idempotent command: params gain a UUIDv7 `commandId`;
     /// `overloaded` / `backpressured` errors retry up to 3 attempts.
     pub async fn command(&self, method: &str, params: Value) -> Result<Value> {
+        self.command_inner(method, params, None).await
+    }
+
+    /// `command` with a per-attempt deadline (pending waiter
+    /// removed on expiry); for interrupt, where a wedged server
+    /// must not hang the turn loop.
+    pub async fn command_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        self.command_inner(method, params, Some(limit)).await
+    }
+
+    async fn command_inner(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+    ) -> Result<Value> {
         let mut params = params;
         if let Some(obj) = params.as_object_mut() {
             obj.insert("commandId".to_string(), json!(new_uuid_v7()));
         }
         for attempt in 0..COMMAND_MAX_ATTEMPTS {
-            match self.inner.request_raw(method, params.clone()).await {
+            let attempt_result = match limit {
+                Some(limit) => {
+                    self.inner
+                        .request_raw_timeout(method, params.clone(), limit)
+                        .await
+                }
+                None => self.inner.request_raw(method, params.clone()).await,
+            };
+            match attempt_result {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     if is_retryable_error(&error) && attempt + 1 < COMMAND_MAX_ATTEMPTS {
@@ -520,24 +550,66 @@ impl MspSession {
 
     /// Backfill missed view events after a `view/gap` (TS `recovery.ts`).
     /// Returns the collected page events for the caller to apply.
-    async fn backfill(&self, after: Option<String>) -> Result<Vec<Value>> {
+    /// Incoming is consumed while each page is awaited — a flood
+    /// filling the bounded channel would otherwise strand the
+    /// page response behind it — and buffered into `pending`
+    /// (bounded; overflow is a provider error, not unbounded
+    /// memory) for the turn loop to process after the page
+    /// events, so a `turn/completed` arriving mid-backfill is
+    /// not lost. Total pages/events are capped: a server that
+    /// always returns a next cursor must not loop forever.
+    async fn backfill(
+        &self,
+        after: Option<String>,
+        incoming: &mut mpsc::Receiver<JsonRpcIncoming>,
+        pending: &mut VecDeque<JsonRpcIncoming>,
+    ) -> Result<Vec<Value>> {
+        const MAX_BACKFILL_PAGES: usize = 1000;
+        const MAX_BACKFILL_EVENTS: usize = 100_000;
+        const MAX_PENDING_INCOMING: usize = 4096;
         let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
         let mut collected = Vec::new();
-        loop {
-            let page = self
-                .transport
-                .request(
-                    "view/page",
-                    json!({
-                        "sessionId": self.native_id,
-                        "cursor": cursor,
-                        "direction": "forward",
-                        "limit": 1000,
-                    }),
-                )
-                .await?;
+        for _ in 0..MAX_BACKFILL_PAGES {
+            let mut page_fut = Box::pin(self.transport.request(
+                "view/page",
+                json!({
+                    "sessionId": self.native_id,
+                    "cursor": cursor,
+                    "direction": "forward",
+                    "limit": 1000,
+                }),
+            ));
+            let page = loop {
+                tokio::select! {
+                    biased;
+                    page = &mut page_fut => break page?,
+                    msg = incoming.recv() => match msg {
+                        Some(msg) => {
+                            if pending.len() >= MAX_PENDING_INCOMING {
+                                return Err(AgentsError::provider(
+                                    "muse",
+                                    "incoming flood during view backfill",
+                                ));
+                            }
+                            pending.push_back(msg);
+                        }
+                        None => {
+                            return Err(AgentsError::provider(
+                                "muse",
+                                "MSP process ended during view backfill",
+                            ));
+                        }
+                    },
+                }
+            };
             if let Some(events) = page.get("events").and_then(|v| v.as_array()) {
                 collected.extend(events.iter().cloned());
+                if collected.len() > MAX_BACKFILL_EVENTS {
+                    return Err(AgentsError::provider(
+                        "muse",
+                        "view backfill event cap exceeded",
+                    ));
+                }
             }
             let next = page
                 .get("nextCursor")
@@ -545,16 +617,18 @@ impl MspSession {
                 .map(str::to_string);
             match next {
                 Some(next) => cursor = Some(next),
-                None => break,
-            }
-            if cursor.is_none() {
-                break;
+                None => {
+                    if let Some(cursor) = cursor {
+                        *self.view_cursor.lock().unwrap() = Some(cursor);
+                    }
+                    return Ok(collected);
+                }
             }
         }
-        if let Some(cursor) = cursor {
-            *self.view_cursor.lock().unwrap() = Some(cursor);
-        }
-        Ok(collected)
+        Err(AgentsError::provider(
+            "muse",
+            "view backfill page cap exceeded",
+        ))
     }
 
     /// Apply one view-log event to the timeline (best-effort shape: the
@@ -660,42 +734,84 @@ impl AgentSession for MspSession {
         let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
             AgentsError::provider("muse", "MSP session already has a running turn")
         })?;
-        let started = self
-            .transport
-            .command(
-                "turn/start",
-                json!({
-                    "sessionId": self.native_id,
-                    "input": [{ "type": "text", "text": prompt }],
-                    "displayText": prompt,
-                    "ifBusy": "queue",
-                }),
-            )
-            .await?;
-        let native_turn_id = started
-            .get("turnId")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        // Acceptance is awaited concurrently with incoming
+        // processing in the loop below (same flood residual as
+        // Codex): awaiting it without consuming incoming strands
+        // the response behind a filled bounded channel, and
+        // discarding pre-acceptance traffic could lose view
+        // events or the completion itself. Failure restores the
+        // receiver via the shared outcome path.
         *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
-        *self.native_turn_id.lock().unwrap() = native_turn_id.clone();
+        let mut acceptance = Some(Box::pin(self.transport.command(
+            "turn/start",
+            json!({
+                "sessionId": self.native_id,
+                "input": [{ "type": "text", "text": prompt }],
+                "displayText": prompt,
+                "ifBusy": "queue",
+            }),
+        )));
+        let mut accepted = false;
+        let mut completed_before_acceptance = false;
+        let mut native_turn_id: Option<String> = None;
+        let mut pending: VecDeque<JsonRpcIncoming> = VecDeque::new();
         let mut final_text = String::new();
         let mut outcome: Result<()> = Ok(());
         loop {
-            if self.cancelled.load(Ordering::SeqCst) {
+            if accepted && self.cancelled.load(Ordering::SeqCst) {
                 let native = self.native_turn_id.lock().unwrap().clone();
                 if let Some(native) = native {
-                    let _ = self
-                        .transport
-                        .command(
+                    // Drain while awaiting the ack (this loop is
+                    // the only incoming consumer) and bound it.
+                    let _ = crate::jsonrpc::drain_while(
+                        &mut incoming,
+                        self.transport.command_timeout(
                             "turn/interrupt",
                             json!({ "sessionId": self.native_id, "turnId": native }),
-                        )
-                        .await;
+                            Duration::from_secs(5),
+                        ),
+                    )
+                    .await;
                 }
                 outcome = Err(AgentsError::provider("muse", "turn interrupted"));
                 break;
             }
-            match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
+            let recv = if let Some(msg) = pending.pop_front() {
+                Ok(Some(msg))
+            } else {
+                tokio::select! {
+                    biased;
+                    started = async {
+                        match acceptance.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if acceptance.is_some() => {
+                        acceptance = None;
+                        match started {
+                            Ok(started) => {
+                                accepted = true;
+                                native_turn_id = started
+                                    .get("turnId")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                *self.native_turn_id.lock().unwrap() =
+                                    native_turn_id.clone();
+                                if completed_before_acceptance {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    msg = timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()) => msg,
+                }
+            };
+            match recv {
                 Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
                     if let Some(cursor) = params.get("viewCursor").and_then(|v| v.as_str()) {
                         *self.view_cursor.lock().unwrap() = Some(cursor.to_string());
@@ -708,7 +824,10 @@ impl AgentSession for MspSession {
                                 .map(|t| Some(t) == native_turn_id.as_deref())
                                 .unwrap_or(true);
                             if done_for_us {
-                                break;
+                                if accepted {
+                                    break;
+                                }
+                                completed_before_acceptance = true;
                             }
                         }
                         "view/gap" => {
@@ -716,7 +835,7 @@ impl AgentSession for MspSession {
                                 .get("after")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string);
-                            match self.backfill(after).await {
+                            match self.backfill(after, &mut incoming, &mut pending).await {
                                 Ok(page_events) => {
                                     for event in &page_events {
                                         self.apply_view_event(
@@ -1029,6 +1148,84 @@ done
         assert!(saw_completed);
         let handle = session.describe_persistence().unwrap();
         assert_eq!(handle.session_id, "muse-sess-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn msp_flood_acceptance_error_and_backfill_recover() {
+        // Idle flood after session/start, acceptance error on
+        // turn 1 (session must stay usable), then turn 2 with a
+        // view/gap whose page response sits behind another flood.
+        let fingerprint = MSP_FINGERPRINT;
+        let mock_script = format!(
+            r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"schema\":{{\"fingerprint\":\"{fingerprint}\"}}}}}}"
+      ;;
+    *'"method":"session/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"session\":{{\"sessionId\":\"muse-sess-1\"}},\"viewCursor\":\"cur-1\"}}}}"
+      i=0
+      while [ $i -lt 3000 ]; do
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"session/tokenUsage","params":{{"sessionId":"muse-sess-1"}}}}'
+        i=$((i+1))
+      done
+      ;;
+    *'"method":"view/subscribe"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      count=$((count+1))
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      if [ $count -eq 1 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32000,\"message\":\"busy\"}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"disposition\":\"started\",\"turnId\":\"turn-2\"}}}}"
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"view/gap","params":{{"sessionId":"muse-sess-1","after":"cur-1"}}}}'
+      fi
+      ;;
+    *'"method":"view/page"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      i=0
+      while [ $i -lt 3000 ]; do
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"session/tokenUsage","params":{{"sessionId":"muse-sess-1"}}}}'
+        i=$((i+1))
+      done
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"events\":[{{\"item\":{{\"kind\":\"message\",\"itemId\":\"m1\",\"text\":\"done\"}}}}],\"nextCursor\":null}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"muse-sess-1","turnId":"turn-2"}}}}'
+      ;;
+  esac
+done
+"#
+        );
+        let dir = std::env::temp_dir().join(format!("agents-msp-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-muse.sh", &mock_script);
+        let client = MspClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "muse".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let first = timeout(Duration::from_secs(15), session.run("hi", &tx))
+            .await
+            .expect("acceptance behind idle flood must not hang");
+        assert!(first.is_err(), "{first:?}");
+        let second = timeout(Duration::from_secs(15), session.run("again", &tx))
+            .await
+            .expect("backfill behind flood must not hang")
+            .unwrap();
+        assert_eq!(second.final_text, "done");
+        session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

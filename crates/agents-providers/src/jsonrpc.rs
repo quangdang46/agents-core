@@ -248,6 +248,38 @@ impl JsonRpcTransport {
         }
     }
 
+    /// `request_with_id_raw` with a deadline and pending-entry
+    /// cleanup on expiry (see `request_timeout`).
+    pub async fn request_with_id_raw_timeout(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Value, Value> {
+        match tokio::time::timeout(limit, self.request_with_id_raw(id.clone(), method, params))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(Value::String(format!("{method} timed out")))
+            }
+        }
+    }
+
+    /// `request_raw` with a deadline and pending cleanup.
+    pub async fn request_raw_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Value, Value> {
+        let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
+        self.request_with_id_raw_timeout(id, method, params, limit)
+            .await
+    }
+
     /// Send a request with a fresh numeric id and await its result.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
