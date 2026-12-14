@@ -4729,7 +4729,25 @@ async fn dispatch_admitted(
             };
             let label = body.get("label").map(|v| v.as_str().map(str::to_string));
             let enabled = body.get("enabled").and_then(|v| v.as_bool());
-            match ctx.hosts.update(&registration_id, label, enabled) {
+            let replace_identity = match body.get("replaceIdentity") {
+                None => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "host.update 'replaceIdentity' must be a boolean",
+                        );
+                        return;
+                    }
+                },
+            };
+            match ctx
+                .hosts
+                .update(&registration_id, label, enabled, replace_identity)
+            {
                 Ok(host) => {
                     // Update/disable invalidates the cached link;
                     // the next call reconnects (or refuses when

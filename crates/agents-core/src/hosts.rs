@@ -320,6 +320,7 @@ impl HostRegistry {
         registration_id: &str,
         label: Option<Option<String>>,
         enabled: Option<bool>,
+        replace_identity: bool,
     ) -> crate::Result<HostView> {
         check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
         if let Some(label) = &label {
@@ -338,6 +339,13 @@ impl HostRegistry {
             }
             if let Some(enabled) = enabled {
                 existing.enabled = enabled;
+            }
+            if replace_identity {
+                // Explicit identity replacement: clear the pin
+                // so the next connection learns (and pins) the
+                // destination's current identity instead of
+                // failing changed-identity forever.
+                existing.server_id = None;
             }
             Ok((HostView::from(&*existing), true))
         })
@@ -481,7 +489,7 @@ mod tests {
             )
             .unwrap();
         assert!(registry
-            .update(&view.registration_id, Some(Some(long)), None)
+            .update(&view.registration_id, Some(Some(long)), None, false)
             .is_err());
         assert!(registry
             .pin_server_id(&view.registration_id, &"x".repeat(257), false)
@@ -511,7 +519,7 @@ mod tests {
         );
         // Unchanged repeat returns saved entry, disabled state retained.
         registry
-            .update(&view.registration_id, None, Some(false))
+            .update(&view.registration_id, None, Some(false), false)
             .unwrap();
         let repeat = registry
             .add(
@@ -638,6 +646,16 @@ mod tests {
             .pin_server_id(&view.registration_id, "server-2", true)
             .unwrap();
         assert_eq!(replaced.server_id.as_deref(), Some("server-2"));
+        // host.update replaceIdentity clears the pin so the next
+        // connection re-learns it.
+        let cleared = registry
+            .update(&view.registration_id, None, None, true)
+            .unwrap();
+        assert_eq!(cleared.server_id, None);
+        let relearned = registry
+            .pin_server_id(&view.registration_id, "server-3", false)
+            .unwrap();
+        assert_eq!(relearned.server_id.as_deref(), Some("server-3"));
     }
 
     #[test]

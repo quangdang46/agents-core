@@ -1171,14 +1171,16 @@ mod tests {
         // not be reused even without an explicit invalidate.
         let registry = HostRegistry::new(home.path());
         registry
-            .update(&registration_id, None, Some(false))
+            .update(&registration_id, None, Some(false), false)
             .unwrap();
         let err = links.probe(&registration_id).await.unwrap_err();
         assert!(err.contains("disabled"), "unexpected error: {err}");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         // Re-enable, reconnect, then remove: probe fails as
         // unknown instead of riding the cached link.
-        registry.update(&registration_id, None, Some(true)).unwrap();
+        registry
+            .update(&registration_id, None, Some(true), false)
+            .unwrap();
         links.probe(&registration_id).await.unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 3);
         assert!(registry.remove(&registration_id).unwrap());
