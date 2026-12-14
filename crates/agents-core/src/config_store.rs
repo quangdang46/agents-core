@@ -274,6 +274,13 @@ fn read_view(raw: &Value) -> Value {
                 }
             }
         }
+        if let Some(plugins) = map.get_mut("plugins").and_then(Value::as_object_mut) {
+            for plugin in plugins.values_mut() {
+                if let Some(settings) = plugin.get_mut("settings") {
+                    *settings = Value::String(REDACTED.to_string());
+                }
+            }
+        }
         // Mirror into daemon.relay when the stored shape allows;
         // a malformed stored relay value stays visible as-is and
         // the top-level mirror still reports the effective flag.

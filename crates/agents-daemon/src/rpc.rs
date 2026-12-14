@@ -5575,7 +5575,9 @@ async fn dispatch_admitted(
             }
         }
         "plugin.settings.get.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+            // Settings may hold operator secrets (docs/plugins.md);
+            // viewer/daemon.read must not read them.
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
             }
             let Some(plugin_id) = req_str(body, "pluginId") else {
