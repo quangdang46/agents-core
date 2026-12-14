@@ -201,12 +201,36 @@ pub fn intersect_grants(
     effective
 }
 
+/// One queued outbound frame. Data frames carry a transport-budget
+/// reservation (escaped/serialized byte length) that the writer
+/// releases after the write attempt; control frames (ping/pong/
+/// close) are exempt so keepalive and close are never starved by a
+/// full data budget.
+struct QueuedFrame {
+    message: Message,
+    reservation: Option<i64>,
+}
+
+impl QueuedFrame {
+    fn control(message: Message) -> Self {
+        QueuedFrame {
+            message,
+            reservation: None,
+        }
+    }
+}
+
 struct Link {
     /// Registration target this link was established for. A
     /// cached link is only reused while the saved registration
     /// still matches it (remove/update/disable invalidate).
     target: agents_core::HostTarget,
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::Sender<QueuedFrame>,
+    /// Outbound byte budget for queued+writing data frames
+    /// (256 MiB by default, the kernel `HostTransportBudget`
+    /// limit). Overflow refuses the call with `resource_limit`;
+    /// it does not kill the link.
+    budget: Arc<Mutex<agents_host::host_transport_budget::HostTransportBudget>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     server_id: String,
     permissions: Vec<String>,
@@ -235,6 +259,8 @@ pub struct HostLinkManager {
     /// OpenSSH program for `ssh` targets. A field (not a shell
     /// string) so tests can substitute a fake transport process.
     ssh_program: String,
+    /// Per-link outbound budget limit; injectable for tests.
+    transport_budget_limit: i64,
 }
 
 impl HostLinkManager {
@@ -254,11 +280,20 @@ impl HostLinkManager {
             connect_gates: Mutex::new(HashMap::new()),
             policy,
             ssh_program: "ssh".to_string(),
+            transport_budget_limit:
+                agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
         }
     }
 
     pub fn with_ssh_program(mut self, program: impl Into<String>) -> Self {
         self.ssh_program = program.into();
+        self
+    }
+
+    /// Override the per-link outbound byte budget (default
+    /// 256 MiB). Exists so tests can inject a small budget.
+    pub fn with_transport_budget_limit(mut self, limit: i64) -> Self {
+        self.transport_budget_limit = limit;
         self
     }
 
@@ -492,10 +527,16 @@ impl HostLinkManager {
             })
             .unwrap_or_default();
         let multiplexing = info["features"]["hostMultiplexing"] == true;
-        let (tx, mut rx) = mpsc::channel::<Message>(MAX_QUEUED_FRAMES);
+        let (tx, mut rx) = mpsc::channel::<QueuedFrame>(MAX_QUEUED_FRAMES);
+        let budget = Arc::new(Mutex::new(
+            agents_host::host_transport_budget::HostTransportBudget::new(
+                self.transport_budget_limit,
+            ),
+        ));
         let link = Arc::new(Link {
             target: registration.target.clone(),
             tx,
+            budget,
             pending: Mutex::new(HashMap::new()),
             server_id,
             permissions,
@@ -505,8 +546,14 @@ impl HostLinkManager {
         });
         let writer_link = link.clone();
         tokio::spawn(async move {
-            while let Some(message) = rx.recv().await {
-                match tokio::time::timeout(WRITE_TIMEOUT, write.send(message)).await {
+            while let Some(frame) = rx.recv().await {
+                let result = tokio::time::timeout(WRITE_TIMEOUT, write.send(frame.message)).await;
+                // Release after the write attempt, success or not:
+                // the bytes are no longer buffered by this link.
+                if let Some(reservation) = frame.reservation {
+                    writer_link.budget.lock().await.release(reservation);
+                }
+                match result {
                     Ok(Ok(())) => {}
                     _ => break,
                 }
@@ -529,7 +576,7 @@ impl HostLinkManager {
                 }
                 if keepalive_link
                     .tx
-                    .try_send(Message::Ping(Vec::new().into()))
+                    .try_send(QueuedFrame::control(Message::Ping(Vec::new().into())))
                     .is_err()
                 {
                     *keepalive_link.alive.lock().await = false;
@@ -580,7 +627,11 @@ impl HostLinkManager {
                     // tungstenite's auto-pong only flushes on the next
                     // outbound write, which an idle link may not have.
                     Message::Ping(payload) => {
-                        if reader_link.tx.try_send(Message::Pong(payload)).is_err() {
+                        if reader_link
+                            .tx
+                            .try_send(QueuedFrame::control(Message::Pong(payload)))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -617,7 +668,7 @@ impl HostLinkManager {
 
     async fn close_link(link: &Arc<Link>, reason: &str) {
         *link.alive.lock().await = false;
-        let _ = link.tx.try_send(Message::Close(None));
+        let _ = link.tx.try_send(QueuedFrame::control(Message::Close(None)));
         kill_transport(&link.transport_child).await;
         for (_, tx) in link.pending.lock().await.drain() {
             let _ = tx.send(Err(reason.to_string()));
@@ -804,14 +855,46 @@ impl HostLinkManager {
         } else {
             message
         };
-        if link
-            .tx
-            .try_send(Message::Text(frame.to_string().into()))
-            .is_err()
-        {
-            link.pending.lock().await.remove(&request_id);
-            *link.alive.lock().await = false;
-            return Err("host link lost before send (outcome unknown)".to_string());
+        // Reserve the escaped (serialized) frame bytes against the
+        // 256 MiB transport budget before queueing; the writer
+        // releases the reservation after the write. Overflow is a
+        // `resource_limit` refusal for this call only — the link
+        // stays alive for calls that fit once the queue drains.
+        let frame_text = frame.to_string();
+        let reservation = {
+            let mut budget = link.budget.lock().await;
+            match budget.reserve(frame_text.len() as i64) {
+                Ok(id) => id,
+                Err(message) => {
+                    link.pending.lock().await.remove(&request_id);
+                    return Err(format!(
+                        "{}: {message}",
+                        agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                    ));
+                }
+            }
+        };
+        match link.tx.try_send(QueuedFrame {
+            message: Message::Text(frame_text.into()),
+            reservation: Some(reservation),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Queue-count bound hit, same contract as the byte
+                // budget: refuse this call, keep the link.
+                link.budget.lock().await.release(reservation);
+                link.pending.lock().await.remove(&request_id);
+                return Err(format!(
+                    "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
+                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                link.budget.lock().await.release(reservation);
+                link.pending.lock().await.remove(&request_id);
+                *link.alive.lock().await = false;
+                return Err("host link lost before send (outcome unknown)".to_string());
+            }
         }
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
@@ -1499,5 +1582,57 @@ pump(sock, sys.stdout.buffer)
         assert_eq!(forwarded_rpc_permission("host.call"), None);
         assert_eq!(forwarded_rpc_permission("host.add"), None);
         assert_eq!(forwarded_rpc_permission("daemon.auth.password.set"), None);
+    }
+
+    #[tokio::test]
+    async fn transport_budget_overflow_is_resource_limit_not_link_death() {
+        // Tiny injected budget: every data frame overflows. The
+        // call is refused with resource_limit and the link stays
+        // usable (cached probe, repeated refusal, no reconnect).
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, _events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let links = links.with_transport_budget_limit(8);
+        links.probe(&registration_id).await.unwrap();
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        for _ in 0..2 {
+            let err = links
+                .call(&registration_id, "agent.list", json!({}), &caller)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
+        }
+        // Link not marked dead: probe reuses the same connection.
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn transport_budget_released_after_write() {
+        // Budget fits exactly one serialized frame (uuid requestId
+        // is fixed-width, so the length is stable). Two sequential
+        // calls both succeed only if the writer released the first
+        // reservation after writing; a param with characters JSON
+        // must escape proves escaped bytes are what is counted.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, _events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let params = json!({"note": "a\"b\\c\nd"});
+        let frame_len =
+            build_forwarded_message("agent.list", &uuid::Uuid::new_v4().to_string(), &params)
+                .to_string()
+                .len() as i64;
+        let links = links.with_transport_budget_limit(frame_len);
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        for _ in 0..2 {
+            let result = links
+                .call(&registration_id, "agent.list", params.clone(), &caller)
+                .await
+                .unwrap();
+            assert_eq!(result["agents"], json!([]));
+        }
+        links.disconnect_all().await;
     }
 }
