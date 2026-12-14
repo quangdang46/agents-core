@@ -720,6 +720,22 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
+        self.start_plugin_expected(directory, None, operator_grant, initial_settings)
+            .await
+    }
+
+    /// Like `start_plugin_with_settings`, but the manifest id must
+    /// equal `expected_id` (the operator's config key). A mismatch
+    /// would otherwise let one config entry run under another
+    /// plugin's id, sharing its settings file and evading
+    /// shutdown/restart bookkeeping.
+    pub async fn start_plugin_expected(
+        &self,
+        directory: &Path,
+        expected_id: Option<&str>,
+        operator_grant: Option<&[String]>,
+        initial_settings: Option<Value>,
+    ) -> Result<PluginInfo> {
         let manifest_path = manifest_path(directory);
         let text =
             agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
@@ -730,6 +746,20 @@ impl PluginManager {
         let value: Value =
             serde_json::from_str(&text).map_err(|e| PluginError::Manifest(e.to_string()))?;
         let manifest = validate_plugin_manifest(&value).map_err(PluginError::Manifest)?;
+        if let Some(expected) = expected_id {
+            if manifest.id != expected {
+                return Err(PluginError::Manifest(format!(
+                    "plugin id mismatch: config entry '{expected}' points at manifest id '{}'",
+                    manifest.id
+                )));
+            }
+        }
+        if self.plugins.lock().await.contains_key(&manifest.id) {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{}' is already started; duplicate ids are refused",
+                manifest.id
+            )));
+        }
         if manifest
             .command
             .as_ref()
@@ -787,13 +817,18 @@ impl PluginManager {
                 store.set(&process.id, seed)?;
             }
         }
-        self.spawn_and_initialize(&process).await?;
-        let info = process.info().await;
+        // Register before spawning so shutdown/hooks always see
+        // the process; a failed start unregisters it again.
         self.plugins
             .lock()
             .await
-            .insert(process.id.clone(), process);
-        Ok(info)
+            .insert(process.id.clone(), process.clone());
+        if let Err(e) = self.spawn_and_initialize(&process).await {
+            self.plugins.lock().await.remove(&process.id);
+            let _ = self.shutdown_process(&process).await;
+            return Err(e);
+        }
+        Ok(process.info().await)
     }
 
     async fn spawn_and_initialize(&self, process: &Arc<PluginProcess>) -> Result<()> {
@@ -3232,5 +3267,26 @@ for line in sys.stdin:
         let manager = PluginManager::new(None, None);
         let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
         assert!(matches!(err, PluginError::Manifest(_)), "{err}");
+    }
+    #[tokio::test]
+    async fn id_mismatch_and_duplicate_start_are_refused() {
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
+        // Config key != manifest id: refused before spawn.
+        let err = manager
+            .start_plugin_expected(dir.path(), Some("other-plugin"), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("id mismatch"), "{err}");
+        assert!(manager.list().await.is_empty());
+        manager
+            .start_plugin_expected(dir.path(), Some("test-plugin"), None, None)
+            .await
+            .unwrap();
+        // Second start of the same id: refused, first keeps running.
+        let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+        assert!(err.to_string().contains("already started"), "{err}");
+        assert_eq!(manager.list().await.len(), 1);
+        manager.shutdown_all().await;
     }
 }
