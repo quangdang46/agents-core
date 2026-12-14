@@ -5301,10 +5301,13 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
     let updated = owner.next_of_type("daemon.config.update.response").await;
     assert_eq!(
         updated["payload"]["applied"],
-        json!([
-            "daemon.appendSystemPrompt",
-            "daemon.relay.requireProtectedSecurity"
-        ])
+        json!(["daemon.appendSystemPrompt"])
+    );
+    // No relay transport consumes the flag: stored-no-consumer,
+    // not applied and not restart-required.
+    assert_eq!(
+        updated["payload"]["storedNoConsumer"],
+        json!(["daemon.relay.requireProtectedSecurity"])
     );
     assert_eq!(
         updated["payload"]["restartRequired"],
