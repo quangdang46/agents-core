@@ -3,7 +3,7 @@
 //! Docker-style commands over the in-process core (mirrors the TS CLI in
 //! `packages/cli`: `paseo run/ls/logs/wait`). State lives in the core home
 //! (`--home`, `$AGENTS_CORE_HOME`, or `~/.agents-core`): agent records are
-//! JSON files, timelines are SQLite (`paseo.db`), so `ls`/`logs` work
+//! JSON files, timelines are SQLite (`agents-core.db`), so `ls`/`logs` work
 //! across processes. No command starts the core primary — a daemon may
 //! own the home — so reads load read-only and mutations load secondary
 //! (see `StartMode`); startup never repairs, resumes, or dispatches
@@ -43,8 +43,9 @@ struct Cli {
     json: bool,
 
     /// Running daemon WebSocket URL for daemon-backed commands
-    /// (plugin logs/restart/tunnel). Loopback only: the local
-    /// credential is owner-equivalent.
+    /// (plugin logs/restart/tunnel, queue, and live-agent/workspace
+    /// mutations routed to a daemon holding the home). Loopback
+    /// only: the local credential is owner-equivalent.
     #[arg(long, global = true, env = "AGENTS_DAEMON_URL")]
     daemon_url: Option<String>,
 
@@ -241,6 +242,7 @@ enum ForgeCommands {
 
 #[derive(Subcommand)]
 enum ForgePrCommands {
+    /// View one pull/merge request.
     View {
         #[arg(long)]
         repo: String,
@@ -250,6 +252,7 @@ enum ForgePrCommands {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Checks/review facts for one pull/merge request.
     Facts {
         #[arg(long)]
         repo: String,
@@ -258,6 +261,7 @@ enum ForgePrCommands {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Merge one pull/merge request (trust-gated).
     Merge {
         #[arg(long)]
         repo: String,
@@ -271,6 +275,7 @@ enum ForgePrCommands {
         #[arg(long)]
         delete_branch: bool,
     },
+    /// Check out a pull/merge request head into --cwd.
     Checkout {
         #[arg(long)]
         repo: String,
@@ -293,6 +298,7 @@ enum ForgePrCommands {
 
 #[derive(Subcommand)]
 enum ForgeIssueCommands {
+    /// Create an issue.
     Create {
         #[arg(long)]
         repo: String,
@@ -414,10 +420,12 @@ enum PluginCommands {
 
 #[derive(Subcommand)]
 enum PluginTunnelCommands {
+    /// Tunnel provider status in the running daemon.
     Status {
         plugin_id: String,
         provider_id: String,
     },
+    /// Open a tunnel exposure in the running daemon.
     Open {
         plugin_id: String,
         provider_id: String,
@@ -428,6 +436,7 @@ enum PluginTunnelCommands {
         #[arg(long)]
         port: u16,
     },
+    /// Close a tunnel exposure in the running daemon.
     Close {
         plugin_id: String,
         provider_id: String,
@@ -437,9 +446,9 @@ enum PluginTunnelCommands {
 
 #[derive(Subcommand)]
 enum PluginSettingsCommands {
-    Get {
-        plugin_id: String,
-    },
+    /// Print persisted settings JSON.
+    Get { plugin_id: String },
+    /// Replace persisted settings with a JSON object.
     Set {
         plugin_id: String,
         /// JSON settings object.
@@ -449,23 +458,28 @@ enum PluginSettingsCommands {
 
 #[derive(Subcommand)]
 enum PluginUsageCommands {
+    /// Check one contributed usage source.
     Check {
         plugin_id: String,
         source_id: String,
     },
+    /// Settled usage reports across running plugins.
     Reports,
 }
 
 #[derive(Subcommand)]
 enum PluginProviderCommands {
+    /// Contributed provider status.
     Status {
         plugin_id: String,
         provider_id: String,
     },
+    /// Contributed provider model/mode catalog.
     Catalog {
         plugin_id: String,
         provider_id: String,
     },
+    /// Run one settled contributed-provider session.
     SessionRun {
         plugin_id: String,
         provider_id: String,
@@ -476,24 +490,21 @@ enum PluginProviderCommands {
 
 #[derive(Subcommand)]
 enum PluginWorktreeCommands {
+    /// Create a worktree via the plugin manager.
     Create {
         plugin_id: String,
         /// JSON request {cwd, action, worktreeSlug?, refName?}.
         request: String,
     },
-    Remove {
-        plugin_id: String,
-        request: String,
-    },
-    Restore {
-        plugin_id: String,
-        request: String,
-    },
+    /// Remove a plugin-managed worktree.
+    Remove { plugin_id: String, request: String },
+    /// Restore a plugin-managed worktree.
+    Restore { plugin_id: String, request: String },
 }
 
 #[derive(Subcommand)]
 enum DaemonCommands {
-    /// Start the WebSocket daemon (spawns the agents-daemon binary).
+    /// Start the WebSocket daemon (execs the agents-daemon binary on Unix).
     Start {
         /// Interface to listen on. Default: `daemon.listen` from
         /// config.json, else 127.0.0.1 (resolved by agents-daemon).
