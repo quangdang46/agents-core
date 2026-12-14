@@ -371,6 +371,32 @@ pub struct Schedule {
     pub runs: Vec<ScheduleRun>,
 }
 
+/// Wire view of a schedule for daemon/MCP responses: MCP server
+/// `env`/`headers` values are secrets (API keys, bearer tokens)
+/// and never leave the daemon — keys stay visible, values become
+/// `[redacted]`, matching the daemon config redaction. The
+/// stored record keeps the real values for execution. Schedule
+/// update takes no target, so no round-trip can write the
+/// sentinel back.
+pub fn schedule_wire_json(schedule: &Schedule) -> serde_json::Value {
+    let mut value = serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null);
+    if let Some(servers) = value
+        .pointer_mut("/target/config/mcpServers")
+        .and_then(|v| v.as_object_mut())
+    {
+        for server in servers.values_mut() {
+            for field in ["env", "headers"] {
+                if let Some(entries) = server.get_mut(field).and_then(|v| v.as_object_mut()) {
+                    for entry in entries.values_mut() {
+                        *entry = serde_json::Value::String("[redacted]".to_string());
+                    }
+                }
+            }
+        }
+    }
+    value
+}
+
 /// Partial schedule update; absent fields keep current values.
 #[derive(Debug, Clone, Default)]
 pub struct ScheduleUpdate {
@@ -768,5 +794,45 @@ mod tests {
         // wrap negative or panic on overflow.
         assert!(every(u64::MAX).next_after(from).is_none());
         assert!(every(i64::MAX as u64).next_after(from).is_none());
+    }
+
+    #[test]
+    fn wire_json_redacts_mcp_env_and_headers() {
+        let target: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "new-agent",
+            "config": {
+                "provider": "codex", "cwd": "/tmp",
+                "mcpServers": {
+                    "docs": {"type": "stdio", "command": "docs-mcp", "env": {"API_KEY": "secret-1"}},
+                    "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer secret-2"}}
+                }
+            }
+        }))
+        .unwrap();
+        let schedule = Schedule::new(
+            "hi".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            target,
+        )
+        .unwrap();
+        let wire = schedule_wire_json(&schedule);
+        let text = wire.to_string();
+        assert!(
+            !text.contains("secret-1") && !text.contains("secret-2"),
+            "{text}"
+        );
+        assert_eq!(
+            wire["target"]["config"]["mcpServers"]["docs"]["env"]["API_KEY"],
+            "[redacted]"
+        );
+        assert_eq!(
+            wire["target"]["config"]["mcpServers"]["remote"]["headers"]["Authorization"],
+            "[redacted]"
+        );
+        // Stored record keeps real values for execution.
+        assert!(serde_json::to_value(&schedule)
+            .unwrap()
+            .to_string()
+            .contains("secret-1"));
     }
 }

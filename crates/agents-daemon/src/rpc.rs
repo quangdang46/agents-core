@@ -4493,7 +4493,7 @@ async fn dispatch_admitted(
                 rpc_response(
                     "schedule.list",
                     request_id,
-                    json!({ "schedules": schedules }),
+                    json!({ "schedules": schedules.iter().map(agents_core::schedule_wire_json).collect::<Vec<_>>() }),
                 ),
             );
         }
@@ -4565,7 +4565,7 @@ async fn dispatch_admitted(
                     rpc_response(
                         "schedule.create",
                         request_id,
-                        json!({ "schedule": schedule }),
+                        json!({ "schedule": agents_core::schedule_wire_json(&schedule) }),
                     ),
                 ),
                 Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
@@ -4597,12 +4597,12 @@ async fn dispatch_admitted(
                     .core
                     .pause_schedule(&id)
                     .await
-                    .map(|s| json!({ "schedule": s })),
+                    .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
                 "schedule.resume" => ctx
                     .core
                     .resume_schedule(&id)
                     .await
-                    .map(|s| json!({ "schedule": s })),
+                    .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
                 _ => ctx
                     .core
                     .delete_schedule(&id)
@@ -4647,7 +4647,7 @@ async fn dispatch_admitted(
                     rpc_response(
                         "schedule.update",
                         request_id,
-                        json!({ "schedule": schedule }),
+                        json!({ "schedule": agents_core::schedule_wire_json(&schedule) }),
                     ),
                 ),
                 Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
