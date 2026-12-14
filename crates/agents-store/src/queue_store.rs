@@ -731,6 +731,38 @@ impl SqliteAgentMessageQueueStore {
         Ok(())
     }
 
+    /// Replace one recipient's rows with `inputs` in a single
+    /// transaction: a crash or a Conflict/Full input leaves the old
+    /// queue intact instead of the clear-then-enqueue window losing
+    /// admitted messages. `Ok(None)` means the replace committed.
+    pub fn replace_recipient(
+        &self,
+        recipient_id: &str,
+        inputs: &[EnqueueStoreInput],
+    ) -> Result<Option<EnqueueStoreResult>, QueueStoreError> {
+        assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
+        for input in inputs {
+            if input.id.is_empty() || input.enqueued_at.is_empty() {
+                return Err(QueueStoreError::Message(
+                    "Queued message id and enqueuedAt must be non-empty".into(),
+                ));
+            }
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM agent_message_queue_items WHERE recipient_id = ?1",
+            params![recipient_id],
+        )?;
+        for input in inputs {
+            match self.enqueue_in_tx(&tx, input)? {
+                EnqueueStoreResult::Inserted(_) | EnqueueStoreResult::Duplicate(_) => {}
+                other => return Ok(Some(other)), // drop tx: rollback
+            }
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
     pub fn clear_recipient(
         &self,
         recipient_id: &str,
