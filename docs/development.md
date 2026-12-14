@@ -46,7 +46,7 @@ legacy `PASEO_PASSWORD`, then `AGENTS_DAEMON_PASSWORD`, then
 the persisted bcrypt hash; env-supplied
 passwords are not persisted). The daemon binary also takes
 `--host`/`--port`/`--home`/`--unsafe-disable-auth`, and `agents-mcp`
-takes `--home`; all three binaries answer `--help`/`--version`.
+takes `--home`/`--provider`/`--caller-agent`; all three binaries answer `--help`/`--version`.
 Non-loopback binds fail closed without a password or
 a live paired credential, and direct WebSocket is plaintext, so prefer
 loopback or a tunnel. Never restart a daemon that is managing live
