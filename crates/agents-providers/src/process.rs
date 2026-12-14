@@ -190,9 +190,9 @@ pub async fn run_one_shot(
         // Bounded: the reader awaits space, so a child flooding
         // stdout while `on_line` is slow backpressures into its
         // pipe instead of queueing lines without bound.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        let (tx, mut rx) = crate::transport_channel::transport_incoming_channel::<
             std::io::Result<agents_core::line_reader::BoundedLine>,
-        >(crate::TRANSPORT_INCOMING_CAPACITY);
+        >();
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout);
             loop {
@@ -202,7 +202,11 @@ pub async fn run_one_shot(
                 )
                 .await;
                 let done = !matches!(read, Ok(agents_core::line_reader::BoundedLine::Line(_)));
-                if tx.send(read).await.is_err() || done {
+                let bytes = match &read {
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => line.len(),
+                    _ => 0,
+                };
+                if tx.send(read, bytes).await.is_err() || done {
                     break;
                 }
             }

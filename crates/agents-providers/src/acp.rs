@@ -24,7 +24,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 
 /// Static spec for one ACP agent binary.
 #[derive(Debug, Clone)]
@@ -394,7 +393,10 @@ impl AcpTransport {
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         let (inner, incoming_rx) =
             JsonRpcTransport::spawn_with_env(binary, args, cwd, "acp", env).await?;
         Ok((Arc::new(AcpTransport { inner }), incoming_rx))
@@ -481,7 +483,7 @@ impl AcpClient {
         config: &AgentSessionConfig,
     ) -> Result<(
         Arc<AcpTransport>,
-        mpsc::Receiver<JsonRpcIncoming>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
         bool,
         bool,
     )> {
@@ -539,7 +541,7 @@ impl AcpClient {
         &self,
         session_id: String,
         transport: Arc<AcpTransport>,
-        incoming: mpsc::Receiver<JsonRpcIncoming>,
+        incoming: crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
         supports_close: bool,
         supports_fork: bool,
         config_options: Vec<AcpConfigOption>,
@@ -752,7 +754,7 @@ pub struct AcpSession {
     provider: String,
     session_id: String,
     transport: Arc<AcpTransport>,
-    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
+    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     cancel_notified: AtomicBool,
     closed: AtomicBool,

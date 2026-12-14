@@ -53,7 +53,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 /// `codex app-server` startup timeout budget (TS uses a 14-day request
@@ -426,7 +425,10 @@ impl CodexClient {
     async fn spawn_initialized(
         &self,
         config: &AgentSessionConfig,
-    ) -> Result<(Arc<JsonRpcTransport>, mpsc::Receiver<JsonRpcIncoming>)> {
+    ) -> Result<(
+        Arc<JsonRpcTransport>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -454,7 +456,7 @@ impl CodexClient {
         config: &AgentSessionConfig,
         thread_id: String,
         transport: Arc<JsonRpcTransport>,
-        incoming: mpsc::Receiver<JsonRpcIncoming>,
+        incoming: crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
     ) -> Arc<CodexSession> {
         Arc::new(CodexSession {
             provider_id: self.id.clone(),
@@ -610,7 +612,7 @@ pub struct CodexSession {
     modes: Vec<AgentMode>,
     thread_id: Mutex<String>,
     transport: Arc<JsonRpcTransport>,
-    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
+    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     active_turn_id: Mutex<Option<String>>,

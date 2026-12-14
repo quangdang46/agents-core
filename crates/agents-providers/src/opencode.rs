@@ -65,7 +65,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 /// Budget for the OpenCode HTTP server to become usable after spawn
@@ -1535,17 +1534,20 @@ impl AgentSession for OpenCodeSession {
         // instead of accumulating events while the turn loop is
         // busy mapping/recording the previous ones.
         let (event_tx, mut event_rx) =
-            mpsc::channel::<Result<Option<OpenCodeEvent>>>(crate::TRANSPORT_INCOMING_CAPACITY);
+            crate::transport_channel::transport_incoming_channel::<Result<Option<OpenCodeEvent>>>();
         let reader = tokio::spawn(async move {
             loop {
                 match stream.next_event().await {
                     Ok(Some(event)) => {
-                        if event_tx.send(Ok(Some(event))).await.is_err() {
+                        // Charged on the serialized payload: that
+                        // is what the queued event pins.
+                        let bytes = event.event_type.len() + event.properties.to_string().len();
+                        if event_tx.send(Ok(Some(event)), bytes).await.is_err() {
                             break;
                         }
                     }
                     other => {
-                        let _ = event_tx.send(other).await;
+                        let _ = event_tx.send(other, 0).await;
                         break;
                     }
                 }
