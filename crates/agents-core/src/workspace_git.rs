@@ -21,6 +21,13 @@ pub struct WorkspaceGitStatus {
     pub modified_files: u64,
     pub untracked_files: u64,
     pub clean: bool,
+    /// Derived `forgeWeb` (docs/forge-providers.md): browsable
+    /// forge host from `origin`, plus the fork-parent reference
+    /// repository once the background lookup settles. Omitted for
+    /// non-git directories, no `origin`, and unrecognized
+    /// remotes; never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_web: Option<crate::forge_web::ForgeWeb>,
 }
 
 fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
@@ -124,9 +131,30 @@ pub fn workspace_git_status(cwd: &str) -> Result<WorkspaceGitStatus> {
     workspace_git_status_for(None, cwd)
 }
 
+/// The `origin` remote URL for `cwd` as git resolves it
+/// (`insteadOf` rewrites included), or `None` for a non-git
+/// directory or a repository without an `origin`.
+pub fn origin_remote_url(cwd: &str) -> Option<String> {
+    if !Path::new(cwd).is_dir() {
+        return None;
+    }
+    git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+}
+
 pub fn workspace_git_status_for(
     workspace_id: Option<String>,
     cwd: &str,
+) -> Result<WorkspaceGitStatus> {
+    workspace_git_status_waiter(workspace_id, cwd, None)
+}
+
+/// [`workspace_git_status_for`] plus a waiter notified when the
+/// pending `forgeWeb` reference-repository lookup settles, so the
+/// caller can republish this snapshot enriched.
+pub fn workspace_git_status_waiter(
+    workspace_id: Option<String>,
+    cwd: &str,
+    waiter: Option<(String, crate::forge_web::ForgeWebWaiter)>,
 ) -> Result<WorkspaceGitStatus> {
     if !Path::new(cwd).is_dir() {
         return Err(AgentsError::Other(format!(
@@ -145,15 +173,25 @@ pub fn workspace_git_status_for(
             modified_files += 1;
         }
     }
+    let is_git_repository = branch.is_some();
+    // forgeWeb derives from origin at read time; the reference
+    // lookup (if any) runs in the background and never holds back
+    // the snapshot (docs/forge-providers.md).
+    let forge_web = if is_git_repository {
+        crate::forge_web::global().forge_web_for_cwd_waiter(cwd, waiter)
+    } else {
+        None
+    };
     Ok(WorkspaceGitStatus {
         workspace_id,
         cwd: cwd.to_string(),
-        is_git_repository: branch.is_some(),
+        is_git_repository,
         branch,
         head,
         modified_files,
         untracked_files,
         clean: modified_files == 0 && untracked_files == 0,
+        forge_web,
     })
 }
 

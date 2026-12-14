@@ -34,7 +34,7 @@
 
 use crate::events::CoreEvent;
 use crate::workspace_git::{
-    workspace_git_dirs, workspace_git_status_for, workspace_ignored_roots, WorkspaceGitStatus,
+    workspace_git_dirs, workspace_git_status_waiter, workspace_ignored_roots, WorkspaceGitStatus,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -109,6 +109,7 @@ impl HealthInner {
 /// One live workspace observation. Dropping without `unsubscribe`
 /// still stops the task, but only `unsubscribe` is the barrier.
 pub struct WorkspaceObservation {
+    workspace_id: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     health: Arc<HealthInner>,
@@ -123,6 +124,8 @@ impl WorkspaceObservation {
     }
 
     pub async fn unsubscribe(mut self) {
+        // No forgeWeb republish may land after the barrier.
+        crate::forge_web::global().cancel_waiter(&self.workspace_id);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -134,6 +137,7 @@ impl WorkspaceObservation {
 
 impl Drop for WorkspaceObservation {
     fn drop(&mut self) {
+        crate::forge_web::global().cancel_waiter(&self.workspace_id);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -173,7 +177,7 @@ pub(crate) fn observe_workspace_with_ready(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let health = Arc::new(HealthInner::default());
     let task = tokio::spawn(observe_loop(
-        workspace_id,
+        workspace_id.clone(),
         cwd,
         bus,
         shutdown_rx,
@@ -181,19 +185,30 @@ pub(crate) fn observe_workspace_with_ready(
         health.clone(),
     ));
     WorkspaceObservation {
+        workspace_id,
         shutdown: Some(shutdown_tx),
         task: Some(task),
         health,
     }
 }
 
-async fn refresh(workspace_id: &str, cwd: &str) -> Option<WorkspaceGitStatus> {
+async fn refresh(
+    workspace_id: &str,
+    cwd: &str,
+    bus: &crate::events::EventBus,
+) -> Option<WorkspaceGitStatus> {
     let id = workspace_id.to_string();
     let cwd = cwd.to_string();
+    let bus = bus.clone();
     tokio::task::spawn_blocking(move || {
         // Watcher-triggered refreshes are background-lane git work.
         crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
-            workspace_git_status_for(Some(id), &cwd).ok()
+            // A pending forgeWeb reference lookup republishes the
+            // enriched snapshot when it settles, even without a
+            // file change in between.
+            let waiter =
+                crate::orchestrator::forge_web_republish_waiter(bus, id.clone(), cwd.clone());
+            workspace_git_status_waiter(Some(id), &cwd, Some(waiter)).ok()
         })
     })
     .await
@@ -244,7 +259,7 @@ async fn observe_loop(
     ready: Option<oneshot::Sender<()>>,
     health: Arc<HealthInner>,
 ) {
-    let mut last = refresh(&workspace_id, &cwd).await;
+    let mut last = refresh(&workspace_id, &cwd, &bus).await;
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
 
     // Native watcher where available; `None` means degraded polling.
@@ -278,7 +293,7 @@ async fn observe_loop(
     // Polling needs no re-read: its first tick compares against the
     // baseline the same way.
     if !polling {
-        if let Some(status) = refresh(&workspace_id, &cwd).await {
+        if let Some(status) = refresh(&workspace_id, &cwd, &bus).await {
             if note_snapshot(&mut last, &status) {
                 health.publishes.fetch_add(1, Ordering::SeqCst);
                 bus.publish(CoreEvent::WorkspaceGitStatus {
@@ -377,7 +392,7 @@ async fn observe_loop(
             }
         }
         health.refreshes.fetch_add(1, Ordering::SeqCst);
-        let Some(status) = refresh(&workspace_id, &cwd).await else {
+        let Some(status) = refresh(&workspace_id, &cwd, &bus).await else {
             health.refresh_failures.fetch_add(1, Ordering::SeqCst);
             // Root disappeared mid-flight: keep the last snapshot,
             // stay subscribed, teardown remains safe.

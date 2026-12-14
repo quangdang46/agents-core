@@ -3525,9 +3525,11 @@ async fn dispatch_admitted(
             }
             let include_archived = req_bool(body, "includeArchived", false);
             let include_background = req_bool(body, "includeBackground", false);
+            // Descriptors carry the derived forgeWeb; the
+            // persisted workspace record never does.
             let workspaces = ctx
                 .core
-                .list_workspaces_filtered(include_archived, include_background)
+                .list_workspace_descriptors_filtered(include_archived, include_background)
                 .await;
             send(
                 out,

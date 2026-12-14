@@ -1,0 +1,947 @@
+//! `forgeWeb` publication (docs/forge-providers.md): the browsable
+//! forge host, plus the fork-parent `referenceRepository` once a
+//! background lookup settles, derived from the workspace's `origin`
+//! remote at read time. Nothing here is persisted: the workspace
+//! descriptor and the git-status snapshot carry the derived value,
+//! the registry record never does.
+//!
+//! Host derivation is synchronous and local: parse `origin`, resolve
+//! an SSH alias through a bounded `ssh -G`, map cloud SSH hosts
+//! (`ssh.github.com` -> `github.com`), and pass self-hosted hosts
+//! through unchanged. Non-git directories, a missing `origin`, and
+//! remotes the kernel parser does not recognize (local paths,
+//! `file://`, `git://`) publish no `forgeWeb` at all.
+//!
+//! The reference-repository lookup never blocks a snapshot: the
+//! first publish is host-only, the lookup runs on a background
+//! thread, and a successful settle notifies registered waiters so
+//! the caller can republish the git-status event. Cache entries are
+//! keyed by the pure helpers' `remoteKey` (`forge\0remoteUrl`,
+//! `agents_forge::forge_web`), so a remote change misses the cache
+//! and starts host-only again, a success is cached for as long as
+//! the remote stays the same, and a failure is retried by the next
+//! refresh once 60s have passed.
+//!
+//! Trust gate (docs/forge-providers.md): a lookup only talks to a
+//! known cloud host or a host the forge CLI is already
+//! authenticated to. Cloud hosts are recognized from the remote;
+//! a self-hosted host is probed (`gh`/`glab` auth status for
+//! exactly that host, a `tea` login whose URL host matches) and
+//! the first authenticated CLI owns the lookup. Every lookup names
+//! the `origin` repository explicitly and pins the host where the
+//! CLI supports it, so it never depends on the CLI's
+//! default-repository or default-instance choice.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Retry delay after a failed reference-repository lookup
+/// (TS `REFERENCE_REPOSITORY_RETRY_MS`).
+pub const REFERENCE_REPOSITORY_RETRY_MS: i64 = 60_000;
+
+/// Derived `forgeWeb` value on the workspace descriptor and the
+/// git-status snapshot. `reference_repository` is absent until the
+/// background lookup settles (and stays absent when no lookup is
+/// possible for the remote).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeWeb {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_repository: Option<String>,
+}
+
+/// One resolved `origin` remote, ready for a reference lookup.
+/// `forge` is `None` for a self-hosted host no cloud table claims;
+/// the lookup then probes the forge CLIs' auth state to find the
+/// owning forge (trust gate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeResolution {
+    pub forge: Option<String>,
+    pub host: String,
+    pub repo: String,
+    pub remote_url: String,
+}
+
+/// Injectable reference-repository lookup: `Ok(Some(repo))` settles
+/// enriched, `Ok(None)` settles host-only, `Err` schedules the 60s
+/// retry. Runs on a background thread; must not block forever (the
+/// default lookup's CLI runners are bounded).
+pub type ReferenceLookup =
+    Arc<dyn Fn(&ForgeResolution) -> crate::Result<Option<String>> + Send + Sync>;
+
+/// Injectable SSH alias resolver: the `hostname` an alias resolves
+/// to, or `None` when it does not resolve.
+pub type SshAliasResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Notified once when a pending lookup settles successfully, so
+/// the caller can republish the git-status event with the enriched
+/// `forgeWeb`.
+pub type ForgeWebWaiter = Arc<dyn Fn() + Send + Sync>;
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Default)]
+struct Cache {
+    /// Pure-helper entries by `remoteKey`.
+    entries: HashMap<String, Value>,
+    in_flight: HashSet<String>,
+    /// Waiters by `remoteKey`, then waiter id (a re-register with
+    /// the same id replaces, so repeated list/status reads do not
+    /// stack republishes).
+    waiters: HashMap<String, HashMap<String, ForgeWebWaiter>>,
+    /// SSH alias -> resolved hostname (`None` = did not resolve).
+    /// Cached for the process: every status refresh would
+    /// otherwise spawn `ssh -G`.
+    aliases: HashMap<String, Option<String>>,
+}
+
+/// Cache + background lookup engine. The process-wide instance is
+/// [`global`]; tests build their own with fake runners and a fake
+/// clock.
+pub struct ForgeWebResolver {
+    cache: Arc<Mutex<Cache>>,
+    lookup: ReferenceLookup,
+    ssh_alias: SshAliasResolver,
+    now_ms: Clock,
+}
+
+impl Default for ForgeWebResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ForgeWebResolver {
+    pub fn new() -> Self {
+        ForgeWebResolver {
+            cache: Arc::new(Mutex::new(Cache::default())),
+            lookup: Arc::new(|resolution| {
+                reference_repository_lookup(resolution, &ForgeCliRunners::default())
+            }),
+            ssh_alias: Arc::new(ssh_g_hostname),
+            now_ms: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            }),
+        }
+    }
+
+    pub fn with_parts(lookup: ReferenceLookup, ssh_alias: SshAliasResolver) -> Self {
+        ForgeWebResolver {
+            lookup,
+            ssh_alias,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, now_ms: Clock) -> Self {
+        self.now_ms = now_ms;
+        self
+    }
+
+    /// Derived `forgeWeb` for `cwd`, or `None` for a non-git
+    /// directory, no `origin`, or an unrecognized remote. Spawns
+    /// the background lookup when one is due; the returned value
+    /// is host-only until it settles.
+    pub fn forge_web_for_cwd(&self, cwd: &str) -> Option<ForgeWeb> {
+        self.forge_web_for_cwd_waiter(cwd, None)
+    }
+
+    /// [`Self::forge_web_for_cwd`] plus a waiter notified when the
+    /// pending lookup settles successfully. Registration is atomic
+    /// with the derivation, so a lookup settling between the
+    /// snapshot and the registration cannot be missed; a waiter
+    /// for an already-settled entry is not retained (the returned
+    /// value already carries the reference).
+    pub fn forge_web_for_cwd_waiter(
+        &self,
+        cwd: &str,
+        waiter: Option<(String, ForgeWebWaiter)>,
+    ) -> Option<ForgeWeb> {
+        let remote_url = crate::workspace_git::origin_remote_url(cwd)?;
+        let resolution = self.resolve_remote(&remote_url)?;
+        Some(self.forge_web_for_resolution(&resolution, cwd, waiter))
+    }
+
+    /// Drop every waiter registered under `waiter_id` (workspace
+    /// observation teardown: no republish may land after
+    /// unsubscribe).
+    pub fn cancel_waiter(&self, waiter_id: &str) {
+        let mut cache = self.cache.lock().expect("forge web cache");
+        for waiters in cache.waiters.values_mut() {
+            waiters.remove(waiter_id);
+        }
+        cache.waiters.retain(|_, waiters| !waiters.is_empty());
+    }
+
+    /// Parse `origin` and derive the browsable host + forge.
+    /// `None` for a remote the kernel parser does not recognize.
+    fn resolve_remote(&self, remote_url: &str) -> Option<ForgeResolution> {
+        let location = agents_forge::git_remote::parse_git_remote_location(remote_url)?;
+        let mut host = location.host.clone();
+        // Only SSH transports carry aliases; an https host is the
+        // real host. Cloud hosts need no resolution either
+        // (`ssh.github.com` maps below).
+        if matches!(location.transport.as_str(), "ssh" | "scp")
+            && !host.starts_with('[')
+            && forge_for_host(&host).is_none()
+            && host != "ssh.github.com"
+        {
+            if let Some(resolved) = self.resolve_alias(&host) {
+                host = resolved;
+            }
+        }
+        let forge = forge_for_host(&host).map(str::to_string);
+        // Cloud SSH alias -> web host; self-hosted passes through.
+        let web_host =
+            agents_forge::git_remote::forge_web_host(forge.as_deref().unwrap_or_default(), &host);
+        Some(ForgeResolution {
+            forge,
+            host: web_host,
+            repo: location.path,
+            remote_url: remote_url.to_string(),
+        })
+    }
+
+    fn resolve_alias(&self, alias: &str) -> Option<String> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .expect("forge web cache")
+            .aliases
+            .get(alias)
+        {
+            return cached.clone();
+        }
+        let resolved = (self.ssh_alias)(alias)
+            .map(|host| agents_forge::git_remote::normalize_host(&host))
+            .filter(|host| valid_web_host(host));
+        self.cache
+            .lock()
+            .expect("forge web cache")
+            .aliases
+            .insert(alias.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn forge_web_for_resolution(
+        &self,
+        resolution: &ForgeResolution,
+        cwd: &str,
+        waiter: Option<(String, ForgeWebWaiter)>,
+    ) -> ForgeWeb {
+        let forge_key = resolution.forge.as_deref().unwrap_or_default();
+        let remote_key = format!("{forge_key}\0{}", resolution.remote_url);
+        let has_lookup = lookup_possible(resolution);
+        let now = (self.now_ms)();
+        let (entry, spawn) = {
+            let mut cache = self.cache.lock().expect("forge web cache");
+            let previous = cache.entries.get(&remote_key).cloned();
+            let entry = agents_forge::forge_web::forge_web_for_resolution(
+                &resolution.remote_url,
+                forge_key,
+                &resolution.host,
+                previous.as_ref(),
+                now,
+                has_lookup,
+            );
+            // Bound the cache: distinct remotes are operator-scale,
+            // but a long-lived daemon must not grow without limit.
+            // Settled entries are cheap to re-derive/re-lookup.
+            if cache.entries.len() >= 512 && !cache.entries.contains_key(&remote_key) {
+                let in_flight = cache.in_flight.clone();
+                cache.entries.retain(|key, _| in_flight.contains(key));
+            }
+            cache.entries.insert(remote_key.clone(), entry.clone());
+            let retry_at = entry.get("retryAtMs").and_then(Value::as_i64);
+            let pending = retry_at.is_some();
+            if pending {
+                if let Some((waiter_id, callback)) = waiter {
+                    cache
+                        .waiters
+                        .entry(remote_key.clone())
+                        .or_default()
+                        .insert(waiter_id, callback);
+                }
+            }
+            let due = has_lookup
+                && retry_at.is_some_and(|at| at <= now)
+                && !cache.in_flight.contains(&remote_key);
+            if due {
+                cache.in_flight.insert(remote_key.clone());
+            }
+            (entry, due)
+        };
+        if spawn {
+            self.spawn_lookup(
+                resolution.clone(),
+                cwd.to_string(),
+                remote_key,
+                entry.clone(),
+            );
+        }
+        forge_web_from_entry(&entry, &resolution.host)
+    }
+
+    fn spawn_lookup(
+        &self,
+        resolution: ForgeResolution,
+        cwd: String,
+        remote_key: String,
+        entry: Value,
+    ) {
+        let cache = self.cache.clone();
+        let lookup = self.lookup.clone();
+        let now_ms = self.now_ms.clone();
+        std::thread::spawn(move || {
+            // A panicking lookup is a failed lookup (60s retry),
+            // never a wedged in-flight entry.
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lookup(&resolution)))
+                    .unwrap_or_else(|_| {
+                        Err(crate::AgentsError::Other(
+                            "reference-repository lookup panicked".into(),
+                        ))
+                    });
+            let (ok, reference) = match &outcome {
+                Ok(reference) => (true, reference.clone()),
+                Err(_) => (false, None),
+            };
+            let settled = agents_forge::forge_web::resolve_forge_web_reference(
+                &entry,
+                &cwd,
+                true,
+                ok,
+                reference.as_deref(),
+                now_ms(),
+                REFERENCE_REPOSITORY_RETRY_MS,
+            );
+            let waiters: Vec<ForgeWebWaiter> = {
+                let mut cache = cache.lock().expect("forge web cache");
+                cache.in_flight.remove(&remote_key);
+                // Only settle the entry this lookup started from; a
+                // remote change in the meantime keyed a fresh entry
+                // under a different remoteKey and stands.
+                if cache.entries.get(&remote_key) == Some(&entry) {
+                    cache.entries.insert(remote_key.clone(), settled);
+                }
+                if ok {
+                    cache
+                        .waiters
+                        .remove(&remote_key)
+                        .map(|waiters| waiters.into_values().collect())
+                        .unwrap_or_default()
+                } else {
+                    // Failure keeps the waiters: the retry after
+                    // 60s may still enrich and republish.
+                    Vec::new()
+                }
+            };
+            for waiter in waiters {
+                waiter();
+            }
+        });
+    }
+}
+
+/// The process-wide resolver shared by git status, the workspace
+/// list descriptor, and the file observer.
+pub fn global() -> &'static ForgeWebResolver {
+    static GLOBAL: OnceLock<ForgeWebResolver> = OnceLock::new();
+    GLOBAL.get_or_init(ForgeWebResolver::new)
+}
+
+/// Forge id for a known cloud host, else `None` (self-hosted:
+/// host passes through, lookup probes CLI auth).
+fn forge_for_host(host: &str) -> Option<&'static str> {
+    match agents_forge::git_remote::normalize_host(host).as_str() {
+        "github.com" | "ssh.github.com" => Some("github"),
+        "gitlab.com" => Some("gitlab"),
+        "codeberg.org" => Some("codeberg"),
+        "gitea.com" => Some("gitea"),
+        _ => None,
+    }
+}
+
+/// A resolved alias hostname worth publishing: plain hostname/IP
+/// characters, never a flag-shaped or path-shaped string from a
+/// hostile `ssh -G` answer.
+fn valid_web_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && host
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Whether a reference lookup can name this repository at all:
+/// the repo path must validate for the forge (GitLab nests; the
+/// others are exactly `owner/name`). A self-hosted remote validates
+/// against the nested shape until a probe picks its forge.
+fn lookup_possible(resolution: &ForgeResolution) -> bool {
+    match resolution.forge.as_deref() {
+        Some(forge) => crate::forge::validate_forge_repo(forge, &resolution.repo).is_ok(),
+        None => crate::forge::validate_forge_repo("gitlab", &resolution.repo).is_ok(),
+    }
+}
+
+fn forge_web_from_entry(entry: &Value, fallback_host: &str) -> ForgeWeb {
+    let web = entry.get("forgeWeb");
+    ForgeWeb {
+        host: web
+            .and_then(|w| w.get("host"))
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_host)
+            .to_string(),
+        reference_repository: web
+            .and_then(|w| w.get("referenceRepository"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// Bounded `ssh -G <alias>` hostname resolution. Argv only, 2s
+/// bound, small stdout cap, secrets stripped by the shared runner.
+/// The alias comes from the parsed remote host (already validated
+/// hostname-shaped, never flag-shaped). `ssh -G` evaluates the
+/// operator's own ssh config; a repo cannot inject config here
+/// because we invoke `ssh` directly, never through git.
+fn ssh_g_hostname(alias: &str) -> Option<String> {
+    let args = vec!["-G".to_string(), alias.to_string()];
+    let mut cmd = crate::subprocess::BoundedCommand::new("ssh", &args);
+    cmd.timeout = std::time::Duration::from_secs(2);
+    cmd.stdout_cap = 64 * 1024;
+    let output = crate::subprocess::run_bounded(cmd).ok()?;
+    if !output.status.success() || output.stdout_truncated {
+        return None;
+    }
+    parse_ssh_g_hostname(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_ssh_g_hostname(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("hostname"), Some(host)) => Some(host.to_string()),
+            _ => None,
+        }
+    })
+}
+
+/// Forge CLI runners for the default lookup (injectable in tests).
+pub struct ForgeCliRunners {
+    pub gh: crate::forge::ForgeCliRunner,
+    pub glab: crate::forge::ForgeCliRunner,
+    pub tea: crate::forge::ForgeCliRunner,
+}
+
+impl Default for ForgeCliRunners {
+    fn default() -> Self {
+        ForgeCliRunners {
+            gh: crate::forge::default_cli_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
+            glab: crate::forge::default_cli_runner("glab", &[]),
+            tea: crate::forge::default_cli_runner("tea", &[]),
+        }
+    }
+}
+
+/// Default reference-repository lookup with the trust gate. Cloud
+/// forge: name the origin repository on that forge's CLI, pinned
+/// to the cloud host. Self-hosted: probe each CLI's auth for
+/// exactly this host; the first authenticated CLI owns it, and no
+/// authenticated CLI is a lookup failure (60s retry), never an
+/// anonymous request to a remote-derived host.
+pub fn reference_repository_lookup(
+    resolution: &ForgeResolution,
+    runners: &ForgeCliRunners,
+) -> crate::Result<Option<String>> {
+    let host = resolution.host.as_str();
+    let repo = resolution.repo.as_str();
+    let (forge, reference) = match resolution.forge.as_deref() {
+        Some("github") => ("github", github_reference(runners, host, repo)?),
+        Some("gitlab") => ("gitlab", gitlab_reference(runners, host, repo)?),
+        Some(forge @ ("gitea" | "codeberg")) => (forge, gitea_reference(runners, host, repo)?),
+        Some(other) => {
+            return Err(crate::AgentsError::Other(format!(
+                "no reference-repository lookup for forge '{other}'"
+            )))
+        }
+        None => {
+            // Self-hosted: the authenticated CLI decides the forge.
+            if crate::forge_github::GitHubClient::with_runner(runners.gh.clone()).probe_host(host) {
+                ("github", github_reference(runners, host, repo)?)
+            } else if crate::forge_gitlab::GitLabClient::with_runner(runners.glab.clone())
+                .probe_host(host)
+            {
+                ("gitlab", gitlab_reference(runners, host, repo)?)
+            } else if crate::forge_gitea::GiteaClient::with_runner(runners.tea.clone())
+                .probe_host(host)
+            {
+                ("gitea", gitea_reference(runners, host, repo)?)
+            } else {
+                return Err(crate::AgentsError::Other(format!(
+                    "no forge CLI is authenticated to '{host}'"
+                )));
+            }
+        }
+    };
+    // The answer comes from a server: only publish a repository
+    // path that validates for the forge.
+    crate::forge::validate_forge_repo(forge, &reference).map_err(crate::AgentsError::Other)?;
+    Ok(Some(reference))
+}
+
+fn github_reference(runners: &ForgeCliRunners, host: &str, repo: &str) -> crate::Result<String> {
+    // Existing repository view, pinned to the host so `gh` cannot
+    // fall back to the operator's default login instance.
+    let client = crate::forge_github::GitHubClient::with_runner(runners.gh.clone()).pinned(host);
+    Ok(client.repository(repo)?.reference_repository().to_string())
+}
+
+fn gitlab_reference(runners: &ForgeCliRunners, host: &str, repo: &str) -> crate::Result<String> {
+    crate::forge_gitlab::GitLabClient::with_runner(runners.glab.clone())
+        .reference_repository(host, repo)
+}
+
+fn gitea_reference(runners: &ForgeCliRunners, host: &str, repo: &str) -> crate::Result<String> {
+    crate::forge_gitea::GiteaClient::with_runner(runners.tea.clone())
+        .reference_repository(host, repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn repo_with_origin(origin: Option<&str>) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        if let Some(origin) = origin {
+            git(dir.path(), &["remote", "add", "origin", origin]);
+        }
+        let cwd = dir.path().to_string_lossy().into_owned();
+        (dir, cwd)
+    }
+
+    fn no_alias() -> SshAliasResolver {
+        Arc::new(|_| None)
+    }
+
+    /// Poll until the background lookup settles into `pred`.
+    fn wait_for(
+        resolver: &ForgeWebResolver,
+        cwd: &str,
+        pred: impl Fn(&ForgeWeb) -> bool,
+    ) -> ForgeWeb {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let web = resolver.forge_web_for_cwd(cwd).expect("forgeWeb");
+            if pred(&web) {
+                return web;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lookup never settled: {web:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn host_derivation_cloud_alias_self_hosted_and_omit() {
+        let lookup: ReferenceLookup = Arc::new(|_| Ok(None));
+        let alias: SshAliasResolver = Arc::new(|host| match host {
+            "github.com-work" => Some("ssh.github.com".to_string()),
+            "git-alias" => Some("git.corp.example.com".to_string()),
+            _ => None,
+        });
+        let resolver = ForgeWebResolver::with_parts(lookup, alias);
+
+        // ssh.github.com -> github.com without an alias lookup.
+        let (_d, cwd) = repo_with_origin(Some("git@ssh.github.com:me/fork.git"));
+        assert_eq!(resolver.forge_web_for_cwd(&cwd).unwrap().host, "github.com");
+        // ssh -G alias resolves, then the cloud mapping applies.
+        let (_d, cwd) = repo_with_origin(Some("git@github.com-work:me/fork.git"));
+        assert_eq!(resolver.forge_web_for_cwd(&cwd).unwrap().host, "github.com");
+        // Self-hosted alias target and direct self-hosted pass through.
+        let (_d, cwd) = repo_with_origin(Some("git@git-alias:team/app.git"));
+        assert_eq!(
+            resolver.forge_web_for_cwd(&cwd).unwrap().host,
+            "git.corp.example.com"
+        );
+        let (_d, cwd) = repo_with_origin(Some("https://git.corp.example.com/team/app.git"));
+        assert_eq!(
+            resolver.forge_web_for_cwd(&cwd).unwrap().host,
+            "git.corp.example.com"
+        );
+        // Omit: no origin, unrecognized remote, non-git directory.
+        let (_d, cwd) = repo_with_origin(None);
+        assert_eq!(resolver.forge_web_for_cwd(&cwd), None);
+        let (_d, cwd) = repo_with_origin(Some("/srv/repos/app.git"));
+        assert_eq!(resolver.forge_web_for_cwd(&cwd), None);
+        let (_d, cwd) = repo_with_origin(Some("file:///srv/repos/app.git"));
+        assert_eq!(resolver.forge_web_for_cwd(&cwd), None);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolver.forge_web_for_cwd(&dir.path().to_string_lossy()),
+            None
+        );
+    }
+
+    #[test]
+    fn fork_reference_settles_in_background_and_caches() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        // Block the lookup until released: the first publish must
+        // be host-only and must not wait for it.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let lookup: ReferenceLookup = Arc::new(move |resolution| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(resolution.forge.as_deref(), Some("github"));
+            assert_eq!(resolution.host, "github.com");
+            assert_eq!(resolution.repo, "me/fork");
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+            Ok(Some("up/repo".to_string()))
+        });
+        let resolver = ForgeWebResolver::with_parts(lookup, no_alias());
+        let (_d, cwd) = repo_with_origin(Some("git@github.com:me/fork.git"));
+
+        // First publish is host-only; the reference follows.
+        let first = resolver.forge_web_for_cwd(&cwd).unwrap();
+        assert_eq!(first.host, "github.com");
+        assert_eq!(first.reference_repository, None);
+        release_tx.send(()).unwrap();
+        let settled = wait_for(&resolver, &cwd, |web| {
+            web.reference_repository.as_deref() == Some("up/repo")
+        });
+        assert_eq!(settled.host, "github.com");
+        // Cached for as long as the remote stays the same.
+        assert_eq!(resolver.forge_web_for_cwd(&cwd).unwrap(), settled);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn waiter_notified_on_settle_and_remote_change_resets() {
+        let lookup: ReferenceLookup = Arc::new(|resolution| {
+            Ok(Some(match resolution.repo.as_str() {
+                "me/fork" => "up/repo".to_string(),
+                other => format!("up/{other}"),
+            }))
+        });
+        let resolver = Arc::new(ForgeWebResolver::with_parts(lookup, no_alias()));
+        let (dir, cwd) = repo_with_origin(Some("git@github.com:me/fork.git"));
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = notified.clone();
+        let waiter: ForgeWebWaiter = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        resolver
+            .forge_web_for_cwd_waiter(&cwd, Some(("ws-1".into(), waiter)))
+            .unwrap();
+        wait_for(&resolver, &cwd, |web| web.reference_repository.is_some());
+        // Waiter fires after the cache settles; poll briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while notified.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter never notified"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+
+        // Remote change: new remoteKey, host-only again, fresh lookup.
+        git(
+            dir.path(),
+            &["remote", "set-url", "origin", "git@github.com:me/other.git"],
+        );
+        let settled = wait_for(&resolver, &cwd, |web| {
+            web.reference_repository.as_deref() == Some("up/me/other")
+        });
+        assert_eq!(settled.host, "github.com");
+    }
+
+    #[test]
+    fn failure_retries_only_after_sixty_seconds() {
+        let now = Arc::new(AtomicI64::new(1_000_000));
+        let clock = now.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let lookup: ReferenceLookup = Arc::new(move |_| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(crate::AgentsError::Other("signed out".into()))
+            } else {
+                Ok(Some("up/repo".to_string()))
+            }
+        });
+        let resolver = ForgeWebResolver::with_parts(lookup, no_alias())
+            .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let (_d, cwd) = repo_with_origin(Some("git@github.com:me/fork.git"));
+
+        let first = resolver.forge_web_for_cwd(&cwd).unwrap();
+        assert_eq!(first.reference_repository, None);
+        // Let the failed lookup settle, then refresh inside the
+        // retry window: still host-only, no second lookup.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        now.store(
+            1_000_000 + REFERENCE_REPOSITORY_RETRY_MS - 1,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            resolver
+                .forge_web_for_cwd(&cwd)
+                .unwrap()
+                .reference_repository,
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Once a minute has passed the next refresh retries.
+        now.store(1_000_000 + REFERENCE_REPOSITORY_RETRY_MS, Ordering::SeqCst);
+        let settled = wait_for(&resolver, &cwd, |web| {
+            web.reference_repository.as_deref() == Some("up/repo")
+        });
+        assert_eq!(settled.host, "github.com");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    type Recorded = Arc<Mutex<Vec<Vec<String>>>>;
+
+    fn fake_runner(
+        recorded: &Recorded,
+        respond: impl Fn(&str) -> crate::Result<String> + Send + Sync + 'static,
+    ) -> crate::forge::ForgeCliRunner {
+        let recorded = recorded.clone();
+        Arc::new(move |args: &[String]| {
+            recorded.lock().unwrap().push(args.to_vec());
+            respond(&args.join(" "))
+        })
+    }
+
+    fn failing_runner(recorded: &Recorded) -> crate::forge::ForgeCliRunner {
+        fake_runner(recorded, |joined| {
+            Err(crate::AgentsError::Other(format!("unexpected: {joined}")))
+        })
+    }
+
+    fn resolution(forge: Option<&str>, host: &str, repo: &str) -> ForgeResolution {
+        ForgeResolution {
+            forge: forge.map(str::to_string),
+            host: host.to_string(),
+            repo: repo.to_string(),
+            remote_url: format!("git@{host}:{repo}.git"),
+        }
+    }
+
+    #[test]
+    fn default_lookup_github_gitlab_gitea_fork_parents() {
+        // GitHub: existing repository view, pinned to the cloud
+        // host, naming the origin repository.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: fake_runner(&calls, |joined| {
+                assert_eq!(
+                    joined,
+                    "repo view github.com/me/fork --json nameWithOwner,defaultBranchRef,parent,url"
+                );
+                Ok(r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":{"nameWithOwner":"up/repo","defaultBranchRef":{"name":"main"},"parent":null,"url":"https://github.com/up/repo"},"url":"https://github.com/me/fork"}"#.to_string())
+            }),
+            glab: failing_runner(&calls),
+            tea: failing_runner(&calls),
+        };
+        assert_eq!(
+            reference_repository_lookup(
+                &resolution(Some("github"), "github.com", "me/fork"),
+                &runners
+            )
+            .unwrap()
+            .as_deref(),
+            Some("up/repo")
+        );
+
+        // GitLab: glab api pinned by --hostname, origin project
+        // URL-encoded (nested groups included), forked_from wins.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: failing_runner(&calls),
+            glab: fake_runner(&calls, |joined| {
+                assert_eq!(
+                    joined,
+                    "api --hostname gitlab.com projects/group%2Fsub%2Ffork"
+                );
+                Ok(r#"{"path_with_namespace":"group/sub/fork","forked_from_project":{"path_with_namespace":"up/sub/project"}}"#.to_string())
+            }),
+            tea: failing_runner(&calls),
+        };
+        assert_eq!(
+            reference_repository_lookup(
+                &resolution(Some("gitlab"), "gitlab.com", "group/sub/fork"),
+                &runners
+            )
+            .unwrap()
+            .as_deref(),
+            Some("up/sub/project")
+        );
+
+        // Gitea family: tea login matched by URL host, api selects
+        // that login and names the origin repository, parent wins.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: failing_runner(&calls),
+            glab: failing_runner(&calls),
+            tea: fake_runner(&calls, |joined| {
+                match joined {
+                "login list" => Ok(
+                    "│ NAME │ URL │ SSHHOST │ USER │\n│ codeberg │ https://codeberg.org │ codeberg.org │ me │\n│ other │ https://git.example.com │ git.example.com │ me │"
+                        .to_string(),
+                ),
+                "api --login codeberg /repos/me/fork" => Ok(
+                    r#"{"full_name":"me/fork","parent":{"full_name":"up/repo"}}"#.to_string(),
+                ),
+                other => Err(crate::AgentsError::Other(format!("unexpected: {other}"))),
+            }
+            }),
+        };
+        assert_eq!(
+            reference_repository_lookup(
+                &resolution(Some("codeberg"), "codeberg.org", "me/fork"),
+                &runners
+            )
+            .unwrap()
+            .as_deref(),
+            Some("up/repo")
+        );
+    }
+
+    #[test]
+    fn default_lookup_self_hosted_trust_gate() {
+        // No CLI authenticated to the self-hosted host: failure
+        // (60s retry), and no repository read is attempted.
+        let calls: Recorded = Arc::default();
+        let unauthenticated = |calls: &Recorded| {
+            fake_runner(calls, |_| {
+                Err(crate::AgentsError::Other("not logged in".into()))
+            })
+        };
+        let runners = ForgeCliRunners {
+            gh: unauthenticated(&calls),
+            glab: unauthenticated(&calls),
+            tea: fake_runner(&calls, |joined| match joined {
+                "login list" => Ok("│ other │ https://git.example.com │ x │ me │".to_string()),
+                other => Err(crate::AgentsError::Other(format!("unexpected: {other}"))),
+            }),
+        };
+        let err = reference_repository_lookup(
+            &resolution(None, "git.corp.example.com", "me/fork"),
+            &runners,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no forge CLI is authenticated"),
+            "{err}"
+        );
+        let joined: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|args| args.join(" "))
+            .collect();
+        assert_eq!(
+            joined,
+            vec![
+                "auth status --hostname git.corp.example.com",
+                "auth status --hostname git.corp.example.com",
+                "login list",
+            ]
+        );
+
+        // glab authenticated to the self-hosted host owns the
+        // lookup; the read stays pinned to that host.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: unauthenticated(&calls),
+            glab: fake_runner(&calls, |joined| {
+                match joined {
+                "auth status --hostname git.corp.example.com" => Ok("Logged in".to_string()),
+                "api --hostname git.corp.example.com projects/me%2Ffork" => Ok(
+                    r#"{"path_with_namespace":"me/fork","forked_from_project":{"path_with_namespace":"up/repo"}}"#
+                        .to_string(),
+                ),
+                other => Err(crate::AgentsError::Other(format!("unexpected: {other}"))),
+            }
+            }),
+            tea: failing_runner(&calls),
+        };
+        assert_eq!(
+            reference_repository_lookup(
+                &resolution(None, "git.corp.example.com", "me/fork"),
+                &runners
+            )
+            .unwrap()
+            .as_deref(),
+            Some("up/repo")
+        );
+
+        // A server answer that is not a valid repository path is
+        // never published.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: failing_runner(&calls),
+            glab: fake_runner(&calls, |_| {
+                Ok(r#"{"path_with_namespace":"../../etc"}"#.to_string())
+            }),
+            tea: failing_runner(&calls),
+        };
+        assert!(reference_repository_lookup(
+            &resolution(Some("gitlab"), "gitlab.com", "me/fork"),
+            &runners
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ssh_g_hostname_parse() {
+        assert_eq!(
+            parse_ssh_g_hostname("user git\nhostname ssh.github.com\nport 443\n").as_deref(),
+            Some("ssh.github.com")
+        );
+        assert_eq!(parse_ssh_g_hostname("user git\n"), None);
+    }
+}

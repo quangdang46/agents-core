@@ -75,6 +75,46 @@ fn valid_repo_path(repo: &str) -> bool {
     )
 }
 
+/// Find the login name for `host` in `tea login list` output: a
+/// table row whose URL cell's host matches, with the login name in
+/// the first cell. Box-drawing borders and the header row are
+/// skipped by construction (the header carries no URL).
+fn parse_tea_login_for_host(text: &str, host: &str) -> Option<String> {
+    let wanted = crate::forge::normalize_host(host);
+    for line in text.lines() {
+        let cells: Vec<&str> = line
+            .split(['│', '|'])
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        // Whitespace-table fallback: no border characters at all.
+        let cells: Vec<&str> = if cells.len() <= 1 {
+            line.split_whitespace().collect()
+        } else {
+            cells
+        };
+        let Some(name) = cells.first() else { continue };
+        let url_host = cells.iter().skip(1).find_map(|cell| {
+            let rest = cell
+                .strip_prefix("https://")
+                .or_else(|| cell.strip_prefix("http://"))?;
+            let authority = rest.split('/').next()?;
+            let authority = authority.rsplit('@').next()?;
+            let host = authority.split(':').next()?;
+            Some(crate::forge::normalize_host(host))
+        });
+        if url_host.as_deref() == Some(wanted.as_str())
+            && !name.eq_ignore_ascii_case("name")
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 impl Default for GiteaClient {
     fn default() -> Self {
         Self::new()
@@ -109,6 +149,54 @@ impl GiteaClient {
     /// True when `tea` has a configured login (any instance).
     pub fn probe(&self) -> bool {
         (self.runner)(&["login".into(), "list".into()]).is_ok()
+    }
+
+    /// True when `tea` has a configured login for exactly `host`
+    /// (trust gate for self-hosted instances).
+    pub fn probe_host(&self, host: &str) -> bool {
+        self.login_for_host(host).is_some()
+    }
+
+    /// The `tea` login whose configured URL host is `host`, from
+    /// `tea login list`. Fail-closed: a table this parser cannot
+    /// match to the host yields `None`, never the default login,
+    /// so credentials are not routed to another instance.
+    fn login_for_host(&self, host: &str) -> Option<String> {
+        let text = (self.runner)(&["login".into(), "list".into()]).ok()?;
+        parse_tea_login_for_host(&text, host)
+    }
+
+    /// Repository that owns issue/PR numbers for `repo` on `host`:
+    /// `parent` when `repo` is a fork, else `repo` itself
+    /// (docs/forge-providers.md `forgeWeb`). Names the origin
+    /// repository explicitly and selects the login for `host`;
+    /// any CLI failure rejects (the caller retries after 60s).
+    /// Mock-proven like the other `tea api` reads: no
+    /// authenticated tea login on this host.
+    pub fn reference_repository(&self, host: &str, repo: &str) -> crate::Result<String> {
+        if !valid_repo_path(repo) {
+            return Err(crate::AgentsError::Other(format!(
+                "invalid repo for gitea reference lookup: {repo}"
+            )));
+        }
+        let login = self.login_for_host(host).ok_or_else(|| {
+            crate::AgentsError::Other(format!("no tea login is configured for '{host}'"))
+        })?;
+        let value = self.run_json(&[
+            "api".into(),
+            "--login".into(),
+            login,
+            format!("/repos/{repo}"),
+        ])?;
+        let reference = value
+            .get("parent")
+            .and_then(|parent| parent.get("full_name"))
+            .and_then(Value::as_str)
+            .or_else(|| value.get("full_name").and_then(Value::as_str))
+            .ok_or_else(|| {
+                crate::AgentsError::Other(format!("tea api /repos/{repo} carried no full_name"))
+            })?;
+        Ok(reference.to_string())
     }
 
     pub fn pull_request(&self, repo: &str, index: u64) -> crate::Result<GiteaPullRequest> {

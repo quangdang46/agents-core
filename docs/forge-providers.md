@@ -141,6 +141,18 @@ never holds back checkout state. A failed lookup (signed out, network
 down) leaves links on `origin` and is retried by the next refresh once
 a minute has passed.
 
+The daemon derives `forgeWeb` from `origin` at read time on the
+`workspace.list` descriptor and the `workspace.git.status` snapshot
+(including the observer's status-update event); the persisted
+workspace record never carries it. Non-git workspaces, a missing
+`origin`, and remotes outside the recognized transports (local paths,
+`file://`, `git://`) publish no `forgeWeb`. SSH aliases resolve
+through a bounded `ssh -G`; a self-hosted host passes through, and
+its lookup runs only through a forge CLI already authenticated to
+exactly that host (the trust gate above) — `gh`/`glab` pinned by
+hostname, `tea` by selecting the login whose URL host matches, with
+no fallback to a CLI's default instance.
+
 ## Checklist
 
 To add `acme`:

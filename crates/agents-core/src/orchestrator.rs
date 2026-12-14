@@ -596,6 +596,30 @@ impl StartMode {
     }
 }
 
+/// Waiter that republishes a workspace's git-status event once its
+/// pending `forgeWeb` reference-repository lookup settles
+/// (docs/forge-providers.md: host first, reference follows in a
+/// later update). Runs on the lookup's background thread; the
+/// snapshot recompute is bounded git work.
+pub(crate) fn forge_web_republish_waiter(
+    bus: EventBus,
+    workspace_id: String,
+    cwd: String,
+) -> (String, crate::forge_web::ForgeWebWaiter) {
+    let waiter_id = workspace_id.clone();
+    let callback: crate::forge_web::ForgeWebWaiter = Arc::new(move || {
+        if let Ok(status) =
+            crate::workspace_git::workspace_git_status_for(Some(workspace_id.clone()), &cwd)
+        {
+            bus.publish(CoreEvent::WorkspaceGitStatus {
+                workspace_id: workspace_id.clone(),
+                status,
+            });
+        }
+    });
+    (waiter_id, callback)
+}
+
 struct Inner {
     config: CoreConfig,
     registry: RwLock<AgentRegistry>,
@@ -5492,6 +5516,54 @@ impl AgentsCore {
             .collect()
     }
 
+    /// Workspace descriptors for `workspace.list`: the persisted
+    /// record plus the derived `forgeWeb` (docs/forge-providers.md),
+    /// computed from each workspace's `origin` at read time and
+    /// never written back to the registry. A pending
+    /// reference-repository lookup republishes the workspace's
+    /// git-status event once it settles.
+    pub async fn list_workspace_descriptors_filtered(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<serde_json::Value> {
+        let workspaces = self
+            .list_workspaces_filtered(include_archived, include_background)
+            .await;
+        let bus = self.inner.bus.clone();
+        let plain: Vec<serde_json::Value> = workspaces
+            .iter()
+            .map(|workspace| serde_json::to_value(workspace).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let fallback = plain.clone();
+        tokio::task::spawn_blocking(move || {
+            workspaces
+                .iter()
+                .zip(plain)
+                .map(|(workspace, mut descriptor)| {
+                    let waiter = forge_web_republish_waiter(
+                        bus.clone(),
+                        workspace.workspace_id.clone(),
+                        workspace.cwd.clone(),
+                    );
+                    if let Some(forge_web) = crate::forge_web::global()
+                        .forge_web_for_cwd_waiter(&workspace.cwd, Some(waiter))
+                    {
+                        if let Some(object) = descriptor.as_object_mut() {
+                            object.insert(
+                                "forgeWeb".to_string(),
+                                serde_json::to_value(forge_web).unwrap_or(serde_json::Value::Null),
+                            );
+                        }
+                    }
+                    descriptor
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+
     pub async fn set_workspace_background(
         &self,
         workspace_id: &str,
@@ -5991,8 +6063,13 @@ impl AgentsCore {
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         let id = workspace.workspace_id.clone();
         let cwd = workspace.cwd.clone();
+        let bus = self.inner.bus.clone();
         tokio::task::spawn_blocking(move || {
-            crate::workspace_git::workspace_git_status_for(Some(id), &cwd)
+            // Host-only first publish; when the reference lookup
+            // settles, the waiter republishes the enriched snapshot
+            // as a git-status event.
+            let waiter = forge_web_republish_waiter(bus, id.clone(), cwd.clone());
+            crate::workspace_git::workspace_git_status_waiter(Some(id), &cwd, Some(waiter))
         })
         .await
         .map_err(|e| AgentsError::Other(format!("workspace git status task: {e}")))?
