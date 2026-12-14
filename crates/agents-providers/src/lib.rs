@@ -41,7 +41,10 @@ pub use mock::{MockClient, MockRecorder, MockSession};
 pub use msp::MspClient;
 pub use opencode::OpenCodeClient;
 pub use pi::PiClient;
-pub use registry::{builtin_registry, registry_with_overrides};
+pub use registry::{
+    builtin_registry, load_claude_settings_models, parse_claude_settings_models,
+    registry_with_overrides, registry_with_overrides_and_claude_settings,
+};
 
 /// Capacity of every provider transport's incoming channel
 /// (JSON-RPC notifications/requests, Pi events, Claude lines,
