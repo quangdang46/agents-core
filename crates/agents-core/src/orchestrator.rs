@@ -1209,10 +1209,25 @@ impl AgentsCore {
     fn session_config_for(&self, record: &AgentRecord) -> AgentSessionConfig {
         let cfg = record.config.clone().unwrap_or_default();
         let mcp_servers = self.session_mcp_servers(record, &cfg);
+        // `daemon.appendSystemPrompt` (config.json) and the
+        // embedder's `CoreConfig.append_system_prompt` append to
+        // the agent's own system prompt at session creation, so a
+        // config change reaches the next session (docs/data-model.md).
+        let daemon_append = self
+            .load_daemon_config()
+            .ok()
+            .and_then(|c| c.daemon.append_system_prompt);
+        let system_prompt = compose_system_prompt(
+            cfg.system_prompt.as_deref(),
+            [
+                self.inner.config.append_system_prompt.as_deref(),
+                daemon_append.as_deref(),
+            ],
+        );
         AgentSessionConfig {
             provider: record.provider.clone(),
             cwd: record.cwd.clone(),
-            system_prompt: cfg.system_prompt,
+            system_prompt,
             mode_id: record.last_mode_id.clone().or(cfg.mode_id),
             model: cfg.model,
             thinking_option_id: cfg.thinking_option_id,
@@ -5321,6 +5336,29 @@ fn normalize_cwd(cwd: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// Join an agent system prompt with configured appends
+/// (`daemon.appendSystemPrompt`): non-empty parts in order,
+/// blank-line separated. `None` when every part is empty/absent.
+fn compose_system_prompt<'a>(
+    base: Option<&str>,
+    appends: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(base) = base.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(base);
+    }
+    for append in appends {
+        if let Some(append) = append.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(append);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 /// Run git through the bounded, neutralized runner; stdout text
 /// or an error carrying stderr.
 pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
@@ -5773,5 +5811,35 @@ mod schedule_safety_tests {
             core.get_schedule(&schedule.id).await.unwrap().prompt,
             "original"
         );
+    }
+
+    #[test]
+    fn daemon_append_system_prompt_reaches_session_config() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"version":1,"daemon":{"appendSystemPrompt":"daemon append"}}"#,
+        )
+        .unwrap();
+        let mut config = CoreConfig::new(home.path().to_path_buf());
+        config.append_system_prompt = Some("embedder append".into());
+        let core = AgentsCore::new(config);
+        let mut record = AgentRecord::new("a1".into(), "mock".into(), "/tmp".into());
+        record.config = Some(SerializableConfig {
+            system_prompt: Some("base prompt".into()),
+            ..Default::default()
+        });
+        let session = core.session_config_for(&record);
+        assert_eq!(
+            session.system_prompt.as_deref(),
+            Some("base prompt\n\nembedder append\n\ndaemon append")
+        );
+        // No base prompt: the appends alone become the prompt.
+        record.config = Some(SerializableConfig::default());
+        assert_eq!(
+            core.session_config_for(&record).system_prompt.as_deref(),
+            Some("embedder append\n\ndaemon append")
+        );
+        assert_eq!(compose_system_prompt(None, [None, Some("  ")]), None);
     }
 }

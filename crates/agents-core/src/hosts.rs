@@ -17,10 +17,31 @@ pub const HOSTS_FILENAME: &str = "hosts.json";
 pub const SERVER_ID_FILENAME: &str = "server-id";
 pub const MAX_HOST_REGISTRATIONS: usize = 64;
 
+/// `PASEO_SERVER_ID` override: a non-empty, bounded,
+/// whitespace-free value wins over the persisted identity and is
+/// never written to `<home>/server-id` (removing the env var
+/// restores the persisted id). Invalid values are an error, not
+/// a silent fallback to a different identity than configured.
+pub fn server_id_override(raw: Option<&str>) -> crate::Result<Option<String>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(id) if id.len() <= 256 && !id.chars().any(char::is_whitespace) => {
+            Ok(Some(id.to_string()))
+        }
+        Some(_) => Err(crate::AgentsError::InvalidConfig(
+            "PASEO_SERVER_ID must be 1..=256 bytes without whitespace".into(),
+        )),
+    }
+}
+
 /// Load the persistent server identity from `<home>/server-id`,
 /// creating and persisting a fresh UUID on first use. Identity pinning
 /// by peers is meaningless if this changes every run.
+/// `PASEO_SERVER_ID` overrides it (see [`server_id_override`]).
 pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
+    if let Some(id) = server_id_override(std::env::var("PASEO_SERVER_ID").ok().as_deref())? {
+        return Ok(id);
+    }
     let path = home.join(SERVER_ID_FILENAME);
     if let Ok(text) = crate::read_to_string_capped(&path, 4096) {
         let id = text.trim().to_string();
@@ -338,6 +359,18 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn server_id_env_override_validation() {
+        assert_eq!(server_id_override(None).unwrap(), None);
+        assert_eq!(server_id_override(Some("  ")).unwrap(), None);
+        assert_eq!(
+            server_id_override(Some(" srv_pinned ")).unwrap().as_deref(),
+            Some("srv_pinned")
+        );
+        assert!(server_id_override(Some("has space")).is_err());
+        assert!(server_id_override(Some(&"x".repeat(257))).is_err());
     }
 
     #[test]

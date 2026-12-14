@@ -442,10 +442,14 @@ enum PluginWorktreeCommands {
 enum DaemonCommands {
     /// Start the WebSocket daemon (spawns the agents-daemon binary).
     Start {
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 6767)]
-        port: u16,
+        /// Interface to listen on. Default: `daemon.listen` from
+        /// config.json, else 127.0.0.1 (resolved by agents-daemon).
+        #[arg(long)]
+        host: Option<String>,
+        /// Port to listen on. Default: `daemon.listen` from
+        /// config.json, else 6767 (resolved by agents-daemon).
+        #[arg(long)]
+        port: Option<u16>,
         /// Name of an environment variable holding the daemon password
         /// (passed through to agents-daemon; never the password itself).
         #[arg(long)]
@@ -1444,12 +1448,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .filter(|p| p.exists())
                 .unwrap_or_else(|| PathBuf::from("agents-daemon"));
             let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--host")
-                .arg(&host)
-                .arg("--port")
-                .arg(port.to_string())
-                .arg("--home")
-                .arg(&home);
+            // Only explicit flags are passed: agents-daemon
+            // resolves `daemon.listen` from config.json for the
+            // rest, so the CLI cannot shadow it with defaults.
+            if let Some(host) = &host {
+                cmd.arg("--host").arg(host);
+            }
+            if let Some(port) = port {
+                cmd.arg("--port").arg(port.to_string());
+            }
+            cmd.arg("--home").arg(&home);
             if let Some(var) = &password_env {
                 cmd.arg("--password-env").arg(var);
             }

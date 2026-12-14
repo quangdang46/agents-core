@@ -129,6 +129,12 @@ impl ToolPolicy {
                 if groups.change_requests == Some(false) {
                     disabled.insert("change_requests".to_string());
                 }
+                if groups.browser == Some(false) {
+                    // No browser tools ship in the headless core;
+                    // the group is still recorded so a catalog
+                    // that ever gains one is filtered.
+                    disabled.insert("browser".to_string());
+                }
                 if !disabled.is_empty() {
                     policy.disabled_groups = Some(disabled);
                 }
@@ -145,25 +151,34 @@ impl ToolPolicy {
         policy
     }
 
-    /// Resolve from full daemon settings: `daemon.tools` wins;
-    /// when absent, the legacy `daemon.mcp.enabled` /
-    /// `daemon.mcp.injectIntoAgents` fields decide (either
-    /// `false` disables core-tool injection), matching
-    /// docs/data-model.md and the kernel
-    /// `resolve_daemon_tools_from_mutable_config`.
+    /// Resolve from full daemon settings. `daemon.mcp.enabled:
+    /// false` always disables core-tool injection, even when
+    /// `daemon.tools` is present — it is the operator's MCP kill
+    /// switch. Otherwise `daemon.tools` wins; when it is absent,
+    /// the legacy `daemon.mcp.injectIntoAgents: false` also
+    /// disables injection (docs/data-model.md).
     pub fn resolve_daemon(
         daemon: &crate::config::DaemonSettings,
         provider: Option<&crate::config::ToolPolicyConfig>,
     ) -> ToolPolicy {
-        if daemon.tools.is_some() {
-            return ToolPolicy::resolve(daemon.tools.as_ref(), provider);
-        }
         let legacy = daemon.extra.get("mcp");
-        let legacy_off = ["enabled", "injectIntoAgents"]
-            .iter()
-            .any(|key| legacy.and_then(|m| m.get(key)).and_then(|v| v.as_bool()) == Some(false));
-        let mut policy = ToolPolicy::resolve(None, provider);
-        if legacy_off {
+        let mcp_enabled = legacy
+            .and_then(|m| m.get("enabled"))
+            .and_then(|v| v.as_bool());
+        let mut policy = if daemon.tools.is_some() {
+            ToolPolicy::resolve(daemon.tools.as_ref(), provider)
+        } else {
+            let inject_off = legacy
+                .and_then(|m| m.get("injectIntoAgents"))
+                .and_then(|v| v.as_bool())
+                == Some(false);
+            let mut policy = ToolPolicy::resolve(None, provider);
+            if inject_off {
+                policy.enabled = false;
+            }
+            policy
+        };
+        if mcp_enabled == Some(false) {
             policy.enabled = false;
         }
         policy
@@ -356,5 +371,44 @@ mod tests {
             extra: Default::default(),
         });
         assert!(ToolPolicy::resolve_daemon(&daemon, None).enabled);
+    }
+
+    #[test]
+    fn resolve_daemon_mcp_enabled_false_always_disables_and_browser_group_filters() {
+        let mut daemon = crate::config::DaemonSettings::default();
+        daemon
+            .extra
+            .insert("mcp".to_string(), serde_json::json!({ "enabled": false }));
+        assert!(!ToolPolicy::resolve_daemon(&daemon, None).enabled);
+        // Even with daemon.tools explicitly enabled.
+        daemon.tools = Some(crate::config::DaemonToolsConfig {
+            enabled: Some(true),
+            groups: Some(crate::config::DaemonToolGroups {
+                browser: Some(false),
+                ..Default::default()
+            }),
+            extra: Default::default(),
+        });
+        let policy = ToolPolicy::resolve_daemon(&daemon, None);
+        assert!(!policy.enabled);
+        assert!(
+            policy
+                .disabled_groups
+                .as_ref()
+                .is_some_and(|g| g.contains("browser")),
+            "{policy:?}"
+        );
+        // Browser group off alone: catalog has no browser tools
+        // to filter (verified), other groups stay.
+        daemon.extra.remove("mcp");
+        let policy = ToolPolicy::resolve_daemon(&daemon, None);
+        assert!(policy.enabled);
+        let catalog = builtin_tool_catalog();
+        assert!(catalog.list().iter().all(|t| !t.id.starts_with("browser")));
+        assert!(catalog
+            .filtered(&policy)
+            .iter()
+            .all(|t| t.group.as_deref() != Some("browser")));
+        assert!(!catalog.filtered(&policy).is_empty());
     }
 }
