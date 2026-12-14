@@ -226,7 +226,13 @@ this file keeps only facts that are still load-bearing.
   dependabot.yml and bumps stay manual/coordinated
   (workflow + `.tool-versions` + Dockerfile + docs) once a
   release and its `rust:<version>-slim-bookworm` image exist.
-  Current pin 1.100.1 is the latest stable.
+  Current pin 1.100.1 is the latest stable. Audit units:
+  config/manifest plugin id mismatch + duplicate start
+  refused (settings cross-read / orphan process); example
+  git argv neutralizes fsmonitor/hooksPath/pager/ext
+  transport, webhook refuses redirects + plain http and
+  `includeAgent` is opt-in; password-env precedence and
+  `--json`/help text corrected to match code.
 
 ## Open issues
 
