@@ -22,7 +22,12 @@
 //! `agent.create/run/prompt/provider.switch/queue.withdraw/queue.promote/timeline.rewind/stop/archive`
 //! need `workspace.write|hub.execute`; `agent.delete` needs
 //! `workspace.write`;
-//! `agent.unsubscribe` needs none; `ping` and `server.info` need
+//! `agent.unsubscribe` needs none; `schedule.list` needs
+//! `workspace.read|automation.manage|hub.execute` and schedule
+//! mutations (`schedule.create/update/pause/resume/delete`) need
+//! `automation.manage|hub.execute` — `workspace.write` alone does
+//! not manage automation (docs/permissions.md); `ping` and
+//! `server.info` need
 //! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
 //! `principal.list`, `principal.revoke` need `access.manage` (self-revoke
 //! of one's own credential excepted); `daemon.auth.password.set` needs
@@ -34,8 +39,8 @@
 use crate::auth::{
     expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
     PrincipalKind, DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE,
-    PERM_DAEMON_MANAGE, PERM_DAEMON_READ, PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE,
-    PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
+    PERM_AUTOMATION_MANAGE, PERM_DAEMON_MANAGE, PERM_DAEMON_READ, PERM_HUB_EXECUTE,
+    PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
     agent_json, queue_snapshot_json, queued_message_json, rpc_error, rpc_response,
@@ -1973,9 +1978,16 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
                 .map_err(|_| "schedule.update 'cadence' is malformed".to_string())?,
         ),
     };
+    let prompt = match body.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(prompt)) => Some(prompt.clone()),
+        Some(_) => {
+            return Err("schedule.update 'prompt' must be a string".into());
+        }
+    };
     Ok(agents_core::ScheduleUpdate {
         name,
-        prompt: req_str(body, "prompt"),
+        prompt,
         cadence,
         max_runs,
     })
@@ -4144,7 +4156,11 @@ async fn dispatch_admitted(
                 session,
                 out,
                 request_id,
-                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+                &[
+                    PERM_WORKSPACE_READ,
+                    PERM_AUTOMATION_MANAGE,
+                    PERM_HUB_EXECUTE,
+                ],
             )
             .await
             {
@@ -4165,7 +4181,7 @@ async fn dispatch_admitted(
                 session,
                 out,
                 request_id,
-                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+                &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
             {
@@ -4188,7 +4204,41 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            match ctx.core.create_schedule(prompt, cadence, target).await {
+            // Optional name/maxRuns persist in the same write;
+            // wrong types are invalid_request, never dropped.
+            let name = match body.get("name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name.clone()),
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "schedule.create 'name' must be a string",
+                    );
+                    return;
+                }
+            };
+            let max_runs = match body.get("maxRuns") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => Some(n),
+                    None => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "schedule.create 'maxRuns' must be a non-negative integer",
+                        );
+                        return;
+                    }
+                },
+            };
+            match ctx
+                .core
+                .create_schedule_detailed(prompt, cadence, target, name, max_runs)
+                .await
+            {
                 Ok(schedule) => send(
                     out,
                     rpc_response(
@@ -4205,7 +4255,7 @@ async fn dispatch_admitted(
                 session,
                 out,
                 request_id,
-                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+                &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
             {
@@ -4248,7 +4298,7 @@ async fn dispatch_admitted(
                 session,
                 out,
                 request_id,
-                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+                &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
             {

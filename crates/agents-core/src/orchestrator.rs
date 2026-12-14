@@ -6009,15 +6009,46 @@ impl AgentsCore {
         let mut map = HashMap::new();
         if dir.exists() {
             for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
+                // A skipped schedule file must never be silent:
+                // the schedule simply not firing is otherwise
+                // indistinguishable from it never existing. The
+                // file is left in place for the operator to fix;
+                // other schedules still load.
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: skipping unreadable schedule entry in {}: {e}",
+                            dir.display()
+                        );
+                        continue;
+                    }
+                };
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                if let Ok(text) =
-                    crate::read_to_string_capped(&entry.path(), crate::MAX_STATE_FILE_BYTES)
-                {
-                    if let Ok(schedule) = serde_json::from_str::<Schedule>(&text) {
+                let text = match crate::read_to_string_capped(
+                    &entry.path(),
+                    crate::MAX_STATE_FILE_BYTES,
+                ) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: skipping unreadable schedule file {}: {e}",
+                            entry.path().display()
+                        );
+                        continue;
+                    }
+                };
+                match serde_json::from_str::<Schedule>(&text) {
+                    Ok(schedule) => {
                         map.insert(schedule.id.clone(), schedule);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: skipping malformed schedule file {}: {e}",
+                            entry.path().display()
+                        );
                     }
                 }
             }
@@ -6047,6 +6078,34 @@ impl AgentsCore {
         max_runs: Option<u32>,
     ) -> Result<Schedule> {
         self.require_writable("create_schedule")?;
+        if prompt.trim().is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "schedule prompt must not be empty".into(),
+            ));
+        }
+        target.validate()?;
+        // An `agent` target must name an existing agent now, not
+        // fail every run later. A secondary/unstarted core may
+        // hold a stale registry (the daemon created the agent
+        // after this process loaded), so re-read the records
+        // without migration before refusing; the primary's live
+        // registry is authoritative and never reloaded.
+        if let ScheduleTarget::Agent { agent_id } = &target {
+            let exists = self.inner.registry.read().await.get(agent_id).is_some();
+            if !exists {
+                if !matches!(self.start_mode(), Some(StartMode::Primary)) {
+                    let _ = self
+                        .inner
+                        .registry
+                        .write()
+                        .await
+                        .load_from_disk_without_migration();
+                }
+                if self.inner.registry.read().await.get(agent_id).is_none() {
+                    return Err(AgentsError::AgentNotFound(agent_id.clone()));
+                }
+            }
+        }
         let mut schedule = Schedule::new(prompt, cadence, target)?;
         schedule.name = name;
         schedule.max_runs = max_runs;
@@ -6258,18 +6317,37 @@ impl AgentsCore {
                             cwd,
                             model,
                             mode_id,
+                            thinking_option_id,
+                            title,
                             provider_options,
+                            feature_values,
+                            system_prompt,
+                            mcp_servers,
                         } => {
+                            // Every documented target config field
+                            // reaches the run's agent. Legacy
+                            // `featureValues` fold under explicit
+                            // `providerOptions` (options win per
+                            // key, objects deep-merge), matching
+                            // `foldFeatureValues`; the merged map
+                            // is what persists on the agent record.
                             let record = core
                                 .create_agent(AgentSessionConfig {
                                     provider: provider.clone(),
                                     cwd: cwd.clone(),
                                     model: model.clone(),
                                     mode_id: mode_id.clone(),
-                                    provider_options: provider_options.clone(),
-                                    title: schedule
-                                        .name
+                                    thinking_option_id: thinking_option_id.clone(),
+                                    system_prompt: system_prompt.clone(),
+                                    provider_options: crate::provider::merge_provider_options(
+                                        feature_values.as_ref(),
+                                        provider_options.as_ref(),
+                                    ),
+                                    mcp_servers: mcp_servers.clone(),
+                                    title: title
                                         .clone()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .or_else(|| schedule.name.clone())
                                         .or_else(|| Some(format!("schedule {}", schedule.id))),
                                     ..Default::default()
                                 })
@@ -6787,6 +6865,11 @@ mod schedule_safety_tests {
             model: None,
             mode_id: None,
             provider_options: None,
+            thinking_option_id: None,
+            title: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
         }
     }
 
@@ -6857,6 +6940,110 @@ mod schedule_safety_tests {
             core.get_schedule(&schedule.id).await.unwrap().prompt,
             "original"
         );
+    }
+
+    #[tokio::test]
+    async fn create_schedule_validates_prompt_target_and_agent_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let cadence = || ScheduleCadence::Every { every_ms: 60_000 };
+        let new_agent = |provider: &str, cwd: &str| ScheduleTarget::NewAgent {
+            provider: provider.into(),
+            cwd: cwd.into(),
+            model: None,
+            mode_id: None,
+            provider_options: None,
+            thinking_option_id: None,
+            title: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        };
+        for (prompt, target) in [
+            (" ", new_agent("mock", "/tmp")),
+            ("hi", new_agent("", "/tmp")),
+            ("hi", new_agent("mock", "")),
+        ] {
+            let err = core
+                .create_schedule(prompt.into(), cadence(), target)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("must not be empty")
+                    || err.to_string().contains("non-empty"),
+                "{err}"
+            );
+        }
+        // Missing target agent is refused at creation, not per run.
+        let err = core
+            .create_schedule(
+                "hi".into(),
+                cadence(),
+                ScheduleTarget::Agent {
+                    agent_id: "missing-agent".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::AgentNotFound(ref id) if id == "missing-agent"),
+            "{err:?}"
+        );
+        assert!(core.list_schedules().await.is_empty());
+        // Existing agent (record on disk, core never started:
+        // the existence check re-reads the registry) is accepted.
+        let mut registry = AgentRegistry::new(home.path().to_path_buf());
+        registry
+            .insert(AgentRecord::new(
+                "real-agent".into(),
+                "mock".into(),
+                "/tmp".into(),
+            ))
+            .unwrap();
+        let schedule = core
+            .create_schedule(
+                "hi".into(),
+                cadence(),
+                ScheduleTarget::Agent {
+                    agent_id: "real-agent".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&schedule.target).unwrap(),
+            serde_json::json!({ "type": "agent", "agentId": "real-agent" })
+        );
+    }
+
+    #[tokio::test]
+    async fn load_schedules_skips_malformed_file_and_keeps_valid() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("schedules");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{not json").unwrap();
+        std::fs::write(
+            dir.join("badtarget.json"),
+            r#"{"id":"badtarget","prompt":"x","cadence":{"type":"every","everyMs":1000},"target":{"type":"new-agent","config":{"provider":"mock"}},"status":"active","createdAt":"2026-12-11T00:00:00Z","updatedAt":"2026-12-11T00:00:00Z","runs":[]}"#,
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let good = core
+            .create_schedule(
+                "hello".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        // Reload: malformed files are skipped (and logged to
+        // stderr), the valid schedule survives, files stay put.
+        core.load_schedules().await.unwrap();
+        let loaded = core.list_schedules().await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, good.id);
+        assert!(dir.join("broken.json").exists());
+        assert!(dir.join("badtarget.json").exists());
     }
 
     #[test]
@@ -7663,42 +7850,124 @@ mod provider_options_tests {
     }
 
     #[tokio::test]
-    async fn schedule_new_agent_passes_provider_options() {
+    async fn schedule_tick_passes_full_target_config() {
+        // Tick capture: every documented target config field
+        // reaches the created agent and its provider session;
+        // featureValues fold under providerOptions (options win).
         let home = tempfile::tempdir().unwrap();
         write_config(home.path(), json!({ "known": "default" }));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let core = started_core(home.path(), seen.clone()).await;
-        core.create_schedule(
-            "scheduled".into(),
-            ScheduleCadence::Every { every_ms: 1_000 },
-            ScheduleTarget::NewAgent {
-                provider: "strict".into(),
-                cwd: home.path().to_string_lossy().into_owned(),
-                model: None,
-                mode_id: None,
-                provider_options: Some(options(json!({ "known": "scheduled" }))),
-            },
+        let schedule = core
+            .create_schedule_detailed(
+                "scheduled".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::NewAgent {
+                    provider: "strict".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    model: Some("m1".into()),
+                    mode_id: Some("plan".into()),
+                    thinking_option_id: Some("high".into()),
+                    title: Some("Nightly run".into()),
+                    provider_options: Some(options(json!({
+                        "known": "scheduled",
+                        "nested": { "b": 20 }
+                    }))),
+                    feature_values: Some(options(json!({
+                        "known": "feature",
+                        "nested": { "a": 1, "b": 2 }
+                    }))),
+                    system_prompt: Some("be terse".into()),
+                    mcp_servers: Some(HashMap::from([(
+                        "docs".to_string(),
+                        crate::provider::McpServerConfig::Stdio {
+                            command: "docs-mcp".into(),
+                            args: Some(vec!["--ro".into()]),
+                            env: None,
+                            always_load: Some(true),
+                        },
+                    )])),
+                },
+                Some("schedule name".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        // Persisted schedule uses the documented nested shape.
+        let on_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                home.path()
+                    .join("schedules")
+                    .join(format!("{}.json", schedule.id)),
+            )
+            .unwrap(),
         )
-        .await
         .unwrap();
+        assert_eq!(on_disk["target"]["config"]["thinkingOptionId"], "high");
+        assert_eq!(on_disk["target"]["config"]["title"], "Nightly run");
+        assert_eq!(on_disk["target"]["config"]["systemPrompt"], "be terse");
+        assert_eq!(
+            on_disk["target"]["config"]["mcpServers"]["docs"]["alwaysLoad"],
+            true
+        );
         core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
             .await;
-        // The run spawns async; poll for the created agent.
-        let mut created = None;
+        // The run spawns async; poll for the session capture.
+        let mut captured = None;
         for _ in 0..100 {
-            if let Some(snapshot) = core.list_snapshots(true, true).into_iter().next() {
-                created = Some(snapshot.record);
+            if let Some(config) = seen.lock().unwrap().last().cloned() {
+                captured = Some(config);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let record = created.expect("schedule run created an agent");
+        let captured = captured.expect("schedule run created a session");
+        assert_eq!(captured.provider, "strict");
+        assert_eq!(captured.model.as_deref(), Some("m1"));
+        assert_eq!(captured.mode_id.as_deref(), Some("plan"));
+        assert_eq!(captured.thinking_option_id.as_deref(), Some("high"));
+        assert_eq!(captured.title.as_deref(), Some("Nightly run"));
+        assert_eq!(captured.system_prompt.as_deref(), Some("be terse"));
         assert_eq!(
-            record
-                .config
+            captured.provider_options,
+            Some(options(json!({
+                "known": "scheduled",
+                "nested": { "a": 1, "b": 20 }
+            }))),
+            "featureValues under providerOptions, defaults under both"
+        );
+        assert!(matches!(
+            captured
+                .mcp_servers
                 .as_ref()
-                .and_then(|c| c.feature_values.clone()),
-            Some(options(json!({ "known": "scheduled" })))
+                .and_then(|servers| servers.get("docs")),
+            Some(crate::provider::McpServerConfig::Stdio { command, always_load: Some(true), .. })
+                if command == "docs-mcp"
+        ));
+        let record = core
+            .list_snapshots(true, true)
+            .into_iter()
+            .next()
+            .expect("schedule run created an agent")
+            .record;
+        assert_eq!(record.title.as_deref(), Some("Nightly run"));
+        let config = record.config.as_ref().expect("agent config persisted");
+        assert_eq!(config.thinking_option_id.as_deref(), Some("high"));
+        assert_eq!(config.system_prompt.as_deref(), Some("be terse"));
+        assert_eq!(
+            config.feature_values,
+            Some(options(json!({
+                "known": "scheduled",
+                "nested": { "a": 1, "b": 20 }
+            })))
+        );
+        assert_eq!(
+            config
+                .mcp_servers
+                .as_ref()
+                .and_then(|servers| servers.get("docs"))
+                .map(|docs| docs["alwaysLoad"].clone()),
+            Some(json!(true))
         );
         core.stop().await.unwrap();
     }

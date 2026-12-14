@@ -262,6 +262,11 @@ async fn workspace_and_schedule_round_trip() {
                 model: None,
                 mode_id: None,
                 provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
             },
         )
         .await

@@ -464,6 +464,26 @@ One file per schedule. ID is 8 hex characters.
 - `{ type: "agent", agentId: string }` — send to existing agent
 - `{ type: "new-agent", config: { provider, cwd, modeId?, model?, thinkingOptionId?, title?, providerOptions?, featureValues?, systemPrompt?, mcpServers? } }` — create a new agent
 
+The nested camelCase shape above is canonical: it is what the daemon
+persists and returns. Readers also accept the legacy flattened form
+(`{ type: "new-agent", provider, cwd, mode_id?, model?,
+thinking_option_id?, title?, provider_options?, feature_values?,
+system_prompt?, mcp_servers? }`, flat camelCase siblings, and
+`{ type: "agent", agent_id }`); when both are present the nested
+`config` value wins per field, and the next rewrite migrates the
+file to the canonical shape. Wrong-typed fields are parse errors,
+never silent drops. Every `config` field reaches the run's agent at
+tick time: `thinkingOptionId`, `title` (falling back to the schedule
+name, then `schedule {id}`), `systemPrompt`, and `mcpServers` pass
+through, and legacy `featureValues` fold under `providerOptions`
+(explicit options win per key, plain objects deep-merge) before
+provider-default merging. Creation validates a non-empty prompt,
+non-empty `provider`/`cwd` for `new-agent`, and that an `agent`
+target exists at creation time. A schedule file that cannot be read
+or parsed is skipped with a warning naming the file (left in place
+for the operator); the remaining schedules still load and fire.
+Schedule RPC authority is in [permissions.md](permissions.md).
+
 ### Nested: ScheduleRun
 
 | Field          | Type                                   | Description             |

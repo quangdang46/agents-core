@@ -43,7 +43,12 @@ manage their own relationship or permissions.
 
 Hub uses the same authenticated, resumable Session protocol as other clients. Its persisted
 `hub.execute` permission authorizes ordinary agent creation, workspace titling, messaging,
-cancellation, archival, agent/workspace observation, timeline subscriptions, and workspace recovery. This authority is
+cancellation, archival, agent/workspace observation, timeline subscriptions, workspace recovery,
+and schedule listing/mutation (`schedule.list` and
+`schedule.create/update/pause/resume/delete`; see
+[permissions.md](permissions.md) for why deferred execution rides
+the same grant, and why routed schedule calls over a host link
+instead require `automation.manage`). This authority is
 daemon-wide; it is not limited to agents created by that Hub. Daemon configuration, terminals,
 browser control, and permission management still require their own permissions. See
 [permissions.md](permissions.md).

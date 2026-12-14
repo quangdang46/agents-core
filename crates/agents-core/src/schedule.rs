@@ -10,8 +10,10 @@
 
 use crate::error::{AgentsError, Result};
 use crate::ids::new_schedule_id;
+use crate::provider::McpServerConfig;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Largest accepted rolling interval: 366 days. A longer
 /// `everyMs` is never a meaningful recurring schedule (cron
@@ -38,8 +40,24 @@ pub enum ScheduleCadence {
 }
 
 /// What a schedule run targets.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+///
+/// The canonical serialized form is the documented nested shape
+/// (docs/data-model.md §3): `{type:"agent", agentId}` or
+/// `{type:"new-agent", config:{provider, cwd, modeId?, model?,
+/// thinkingOptionId?, title?, providerOptions?, featureValues?,
+/// systemPrompt?, mcpServers?}}`. Deserialization additionally
+/// accepts the legacy flattened snake_case form persisted by
+/// earlier builds (`{type:"new-agent", provider, cwd, mode_id?,
+/// thinking_option_id?, provider_options?, feature_values?,
+/// system_prompt?, mcp_servers?}` and `{type:"agent", agent_id}`),
+/// plus flat camelCase siblings; when both are present the nested
+/// `config` value wins per field. Rewriting a legacy file (any
+/// schedule mutation or run record) migrates it to the doc shape.
+// Schedules are few and cloned per tick/list, never a hot
+// per-event value; boxing the config would churn every
+// construction site for no measured gain.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleTarget {
     /// Send to an existing agent.
     Agent { agent_id: String },
@@ -47,27 +65,128 @@ pub enum ScheduleTarget {
     NewAgent {
         provider: String,
         cwd: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         mode_id: Option<String>,
+        thinking_option_id: Option<String>,
+        title: Option<String>,
         /// Opaque per-agent `providerOptions` passed to agent
         /// creation on each run (docs/custom-providers.md).
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            rename = "providerOptions"
-        )]
-        provider_options: Option<std::collections::HashMap<String, serde_json::Value>>,
+        provider_options: Option<HashMap<String, serde_json::Value>>,
+        /// Legacy feature preferences; folded under
+        /// `provider_options` at tick time (explicit options win),
+        /// matching `foldFeatureValues` (docs/data-model.md).
+        feature_values: Option<HashMap<String, serde_json::Value>>,
+        system_prompt: Option<String>,
+        mcp_servers: Option<HashMap<String, McpServerConfig>>,
     },
 }
 
-/// Deserialize accepts both the flattened persisted shape
-/// (`{type:"new-agent", provider, cwd, model?, mode_id?,
-/// providerOptions?}`) and the documented nested form
-/// (`{type:"new-agent", config:{provider, cwd, modeId?, model?,
-/// providerOptions?}}`, docs/data-model.md), plus `agentId` for
-/// the agent target. Serialization stays flattened.
+impl ScheduleTarget {
+    /// Structural validation for newly created schedules. Disk
+    /// records are not re-validated on load (a target agent may
+    /// have been deleted since; its run then fails explicitly),
+    /// but a new schedule must name a non-empty prompt target:
+    /// provider/cwd for `new-agent`, agent id for `agent`.
+    /// Existence of the target agent is checked by the core,
+    /// which owns the registry.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            ScheduleTarget::Agent { agent_id } => {
+                if agent_id.trim().is_empty() {
+                    return Err(AgentsError::InvalidConfig(
+                        "schedule target 'agent' requires a non-empty 'agentId'".into(),
+                    ));
+                }
+            }
+            ScheduleTarget::NewAgent { provider, cwd, .. } => {
+                if provider.trim().is_empty() {
+                    return Err(AgentsError::InvalidConfig(
+                        "schedule target 'new-agent' requires a non-empty 'provider'".into(),
+                    ));
+                }
+                if cwd.trim().is_empty() {
+                    return Err(AgentsError::InvalidConfig(
+                        "schedule target 'new-agent' requires a non-empty 'cwd'".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for ScheduleTarget {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap as _;
+        match self {
+            ScheduleTarget::Agent { agent_id } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "agent")?;
+                map.serialize_entry("agentId", agent_id)?;
+                map.end()
+            }
+            ScheduleTarget::NewAgent {
+                provider,
+                cwd,
+                model,
+                mode_id,
+                thinking_option_id,
+                title,
+                provider_options,
+                feature_values,
+                system_prompt,
+                mcp_servers,
+            } => {
+                // Inner config object, camelCase, absent options
+                // omitted (the documented shape).
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Config<'a> {
+                    provider: &'a str,
+                    cwd: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    mode_id: &'a Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    model: &'a Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    thinking_option_id: &'a Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    title: &'a Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    provider_options: &'a Option<HashMap<String, serde_json::Value>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    feature_values: &'a Option<HashMap<String, serde_json::Value>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    system_prompt: &'a Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    mcp_servers: &'a Option<HashMap<String, McpServerConfig>>,
+                }
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "new-agent")?;
+                map.serialize_entry(
+                    "config",
+                    &Config {
+                        provider,
+                        cwd,
+                        mode_id,
+                        model,
+                        thinking_option_id,
+                        title,
+                        provider_options,
+                        feature_values,
+                        system_prompt,
+                        mcp_servers,
+                    },
+                )?;
+                map.end()
+            }
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for ScheduleTarget {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -82,61 +201,106 @@ impl<'de> Deserialize<'de> for ScheduleTarget {
             .get("type")
             .and_then(|v| v.as_str())
             .ok_or_else(|| D::Error::custom("schedule target requires 'type'"))?;
-        let str_field =
-            |map: &serde_json::Map<String, serde_json::Value>, names: &[&str]| -> Option<String> {
-                names
-                    .iter()
-                    .find_map(|name| map.get(*name).and_then(|v| v.as_str()))
-                    .map(str::to_string)
-            };
+        // A present field with the wrong type is a parse error,
+        // never a silent drop; explicit null means absent.
+        let str_in = |map: &serde_json::Map<String, serde_json::Value>,
+                      names: &[&str]|
+         -> std::result::Result<Option<String>, D::Error> {
+            for name in names {
+                match map.get(*name) {
+                    None | Some(serde_json::Value::Null) => continue,
+                    Some(serde_json::Value::String(text)) => {
+                        return Ok(Some(text.clone()));
+                    }
+                    Some(_) => {
+                        return Err(D::Error::custom(format!(
+                            "schedule target '{name}' must be a string"
+                        )));
+                    }
+                }
+            }
+            Ok(None)
+        };
         match kind {
             "agent" => {
-                let agent_id = str_field(obj, &["agentId", "agent_id"]).ok_or_else(|| {
+                let agent_id = str_in(obj, &["agentId", "agent_id"])?.ok_or_else(|| {
                     D::Error::custom("schedule target 'agent' requires 'agentId'")
                 })?;
                 Ok(ScheduleTarget::Agent { agent_id })
             }
             "new-agent" => {
+                let config = match obj.get("config") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Object(config)) => Some(config),
+                    Some(_) => {
+                        return Err(D::Error::custom(
+                            "schedule target 'config' must be an object",
+                        ));
+                    }
+                };
                 // Nested `config` wins per-field over flattened
                 // siblings when both are present.
-                let config = obj.get("config").and_then(|v| v.as_object());
-                let field = |names: &[&str]| -> Option<String> {
-                    config
-                        .and_then(|c| str_field(c, names))
-                        .or_else(|| str_field(obj, names))
+                let field = |names: &[&str]| -> std::result::Result<Option<String>, D::Error> {
+                    match config {
+                        Some(config) => match str_in(config, names)? {
+                            Some(text) => Ok(Some(text)),
+                            None => str_in(obj, names),
+                        },
+                        None => str_in(obj, names),
+                    }
                 };
-                let provider = field(&["provider"]).ok_or_else(|| {
+                let typed = |names: &[&str],
+                             label: &str|
+                 -> std::result::Result<Option<serde_json::Value>, D::Error> {
+                    let found = config
+                        .and_then(|c| names.iter().find_map(|name| c.get(*name)))
+                        .or_else(|| names.iter().find_map(|name| obj.get(*name)));
+                    match found {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(v) if v.is_object() => Ok(Some(v.clone())),
+                        Some(_) => Err(D::Error::custom(format!(
+                            "schedule target '{label}' must be an object"
+                        ))),
+                    }
+                };
+                let provider = field(&["provider"])?.ok_or_else(|| {
                     D::Error::custom("schedule target 'new-agent' requires 'provider'")
                 })?;
-                let cwd = field(&["cwd"]).ok_or_else(|| {
+                let cwd = field(&["cwd"])?.ok_or_else(|| {
                     D::Error::custom("schedule target 'new-agent' requires 'cwd'")
                 })?;
-                let options_value = config
-                    .and_then(|c| {
-                        c.get("providerOptions")
-                            .or_else(|| c.get("provider_options"))
-                    })
-                    .or_else(|| {
-                        obj.get("providerOptions")
-                            .or_else(|| obj.get("provider_options"))
-                    });
-                let provider_options = match options_value {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(v) => Some(
-                        serde_json::from_value::<
-                            std::collections::HashMap<String, serde_json::Value>,
-                        >(v.clone())
+                let provider_options =
+                    typed(&["providerOptions", "provider_options"], "providerOptions")?
+                        .map(serde_json::from_value)
+                        .transpose()
                         .map_err(|_| {
                             D::Error::custom("schedule target 'providerOptions' must be an object")
-                        })?,
-                    ),
-                };
+                        })?;
+                let feature_values = typed(&["featureValues", "feature_values"], "featureValues")?
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| {
+                        D::Error::custom("schedule target 'featureValues' must be an object")
+                    })?;
+                let mcp_servers = typed(&["mcpServers", "mcp_servers"], "mcpServers")?
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| {
+                        D::Error::custom(
+                            "schedule target 'mcpServers' must be an object of MCP server configs",
+                        )
+                    })?;
                 Ok(ScheduleTarget::NewAgent {
                     provider,
                     cwd,
-                    model: field(&["model"]),
-                    mode_id: field(&["modeId", "mode_id"]),
+                    model: field(&["model"])?,
+                    mode_id: field(&["modeId", "mode_id"])?,
+                    thinking_option_id: field(&["thinkingOptionId", "thinking_option_id"])?,
+                    title: field(&["title"])?,
                     provider_options,
+                    feature_values,
+                    system_prompt: field(&["systemPrompt", "system_prompt"])?,
+                    mcp_servers,
                 })
             }
             other => Err(D::Error::custom(format!(
@@ -218,6 +382,12 @@ pub struct ScheduleUpdate {
 
 impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
+        if prompt.trim().is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "schedule prompt must not be empty".into(),
+            ));
+        }
+        target.validate()?;
         cadence.validate()?;
         let now = Utc::now();
         Ok(Schedule {
@@ -400,6 +570,11 @@ mod tests {
                 model: None,
                 mode_id: None,
                 provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
             },
         )
         .unwrap();
@@ -411,22 +586,38 @@ mod tests {
     }
 
     #[test]
-    fn new_agent_target_parses_provider_options_flat_and_nested() {
-        // Documented nested form (docs/data-model.md).
-        let nested: ScheduleTarget = serde_json::from_value(serde_json::json!({
+    fn target_serde_doc_nested_and_flat_snake_both() {
+        // Documented nested camelCase form (docs/data-model.md §3)
+        // with every config field.
+        let doc = serde_json::json!({
             "type": "new-agent",
             "config": {
                 "provider": "codex",
                 "cwd": "/tmp/work",
                 "modeId": "plan",
-                "providerOptions": { "sandbox_mode": "read-only" }
+                "model": "m1",
+                "thinkingOptionId": "high",
+                "title": "Nightly",
+                "providerOptions": { "sandbox_mode": "read-only" },
+                "featureValues": { "fast_mode": true },
+                "systemPrompt": "be terse",
+                "mcpServers": {
+                    "docs": { "type": "stdio", "command": "docs-mcp", "args": ["--ro"], "alwaysLoad": true },
+                    "web": { "type": "http", "url": "https://example.invalid/mcp" }
+                }
             }
-        }))
-        .unwrap();
+        });
+        let nested: ScheduleTarget = serde_json::from_value(doc.clone()).unwrap();
+        // Serialization is exactly the doc shape (round-trip).
+        assert_eq!(serde_json::to_value(&nested).unwrap(), doc);
         let ScheduleTarget::NewAgent {
             provider,
             mode_id,
-            provider_options,
+            thinking_option_id,
+            title,
+            system_prompt,
+            feature_values,
+            mcp_servers,
             ..
         } = &nested
         else {
@@ -434,46 +625,130 @@ mod tests {
         };
         assert_eq!(provider, "codex");
         assert_eq!(mode_id.as_deref(), Some("plan"));
+        assert_eq!(thinking_option_id.as_deref(), Some("high"));
+        assert_eq!(title.as_deref(), Some("Nightly"));
+        assert_eq!(system_prompt.as_deref(), Some("be terse"));
         assert_eq!(
-            provider_options
-                .as_ref()
-                .and_then(|o| o.get("sandbox_mode"))
-                .and_then(|v| v.as_str()),
-            Some("read-only")
+            feature_values.as_ref().and_then(|f| f.get("fast_mode")),
+            Some(&serde_json::json!(true))
         );
-        // Flattened persisted form round-trips providerOptions.
-        let flat: ScheduleTarget = serde_json::from_value(serde_json::json!({
-            "type": "new-agent",
-            "provider": "claude",
-            "cwd": "/tmp/work",
-            "providerOptions": { "effort": "high" }
-        }))
-        .unwrap();
-        let rendered = serde_json::to_value(&flat).unwrap();
-        assert_eq!(rendered["providerOptions"]["effort"], "high");
-        let reparsed: ScheduleTarget = serde_json::from_value(rendered).unwrap();
         assert!(matches!(
-            reparsed,
-            ScheduleTarget::NewAgent {
-                provider_options: Some(_),
+            mcp_servers.as_ref().and_then(|m| m.get("docs")),
+            Some(McpServerConfig::Stdio {
+                always_load: Some(true),
                 ..
-            }
+            })
         ));
-        // Non-object providerOptions is a parse error, not a drop.
-        assert!(serde_json::from_value::<ScheduleTarget>(serde_json::json!({
+
+        // Legacy flattened snake_case parses to the same value and
+        // rewrites to the doc shape.
+        let flat: ScheduleTarget = serde_json::from_value(serde_json::json!({
             "type": "new-agent",
             "provider": "codex",
             "cwd": "/tmp/work",
-            "providerOptions": "read-only"
-        }))
-        .is_err());
-        // Agent target accepts the documented agentId spelling.
-        let agent: ScheduleTarget = serde_json::from_value(serde_json::json!({
-            "type": "agent",
-            "agentId": "a1"
+            "mode_id": "plan",
+            "model": "m1",
+            "thinking_option_id": "high",
+            "title": "Nightly",
+            "provider_options": { "sandbox_mode": "read-only" },
+            "feature_values": { "fast_mode": true },
+            "system_prompt": "be terse",
+            "mcp_servers": {
+                "docs": { "type": "stdio", "command": "docs-mcp", "args": ["--ro"], "always_load": true },
+                "web": { "type": "http", "url": "https://example.invalid/mcp" }
+            }
         }))
         .unwrap();
-        assert!(matches!(agent, ScheduleTarget::Agent { agent_id } if agent_id == "a1"));
+        assert_eq!(flat, nested);
+        assert_eq!(serde_json::to_value(&flat).unwrap(), doc);
+
+        // Flat camelCase siblings (the previous persisted shape)
+        // still parse; nested config wins per field.
+        let mixed: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "new-agent",
+            "provider": "claude",
+            "cwd": "/tmp/flat",
+            "modeId": "flat-mode",
+            "config": { "provider": "codex", "thinkingOptionId": "low" }
+        }))
+        .unwrap();
+        let ScheduleTarget::NewAgent {
+            provider,
+            cwd,
+            mode_id,
+            thinking_option_id,
+            ..
+        } = &mixed
+        else {
+            panic!("expected new-agent target");
+        };
+        assert_eq!(provider, "codex", "nested wins");
+        assert_eq!(cwd, "/tmp/flat", "flat fills gaps");
+        assert_eq!(mode_id.as_deref(), Some("flat-mode"));
+        assert_eq!(thinking_option_id.as_deref(), Some("low"));
+
+        // Agent target: both spellings in, agentId out.
+        for spelling in ["agentId", "agent_id"] {
+            let agent: ScheduleTarget = serde_json::from_value(serde_json::json!({
+                "type": "agent",
+                spelling: "a1"
+            }))
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&agent).unwrap(),
+                serde_json::json!({ "type": "agent", "agentId": "a1" })
+            );
+        }
+
+        // Wrong-typed fields are parse errors, never silent drops.
+        for bad in [
+            serde_json::json!({ "type": "new-agent", "provider": "codex", "cwd": "/tmp", "providerOptions": "read-only" }),
+            serde_json::json!({ "type": "new-agent", "config": { "provider": "codex", "cwd": "/tmp", "featureValues": [1] } }),
+            serde_json::json!({ "type": "new-agent", "config": { "provider": "codex", "cwd": "/tmp", "mcpServers": { "x": { "type": "stdio" } } } }),
+            serde_json::json!({ "type": "new-agent", "config": { "provider": "codex", "cwd": "/tmp", "thinkingOptionId": 3 } }),
+            serde_json::json!({ "type": "new-agent", "config": "codex" }),
+            serde_json::json!({ "type": "agent", "agentId": 3 }),
+        ] {
+            assert!(
+                serde_json::from_value::<ScheduleTarget>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_new_validates_prompt_and_target() {
+        let cadence = || ScheduleCadence::Every { every_ms: 60_000 };
+        let new_agent = |provider: &str, cwd: &str| ScheduleTarget::NewAgent {
+            provider: provider.into(),
+            cwd: cwd.into(),
+            model: None,
+            mode_id: None,
+            provider_options: None,
+            thinking_option_id: None,
+            title: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        };
+        for (prompt, target) in [
+            ("", new_agent("mock", "/tmp")),
+            ("  ", new_agent("mock", "/tmp")),
+            ("hi", new_agent("", "/tmp")),
+            ("hi", new_agent("mock", " ")),
+            (
+                "hi",
+                ScheduleTarget::Agent {
+                    agent_id: String::new(),
+                },
+            ),
+        ] {
+            assert!(
+                Schedule::new(prompt.into(), cadence(), target).is_err(),
+                "{prompt:?}"
+            );
+        }
+        assert!(Schedule::new("hi".into(), cadence(), new_agent("mock", "/tmp")).is_ok());
     }
 
     #[test]

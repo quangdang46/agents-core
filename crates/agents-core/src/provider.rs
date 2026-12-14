@@ -83,8 +83,14 @@ impl Default for AgentCapabilityFlags {
 }
 
 /// MCP server configuration (discriminated union on `type`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+/// Serializes camelCase (`alwaysLoad`); the legacy snake_case
+/// spelling stays readable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum McpServerConfig {
     Stdio {
         command: String,
@@ -92,21 +98,33 @@ pub enum McpServerConfig {
         args: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<HashMap<String, String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "always_load"
+        )]
         always_load: Option<bool>,
     },
     Http {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HashMap<String, String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "always_load"
+        )]
         always_load: Option<bool>,
     },
     Sse {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HashMap<String, String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "always_load"
+        )]
         always_load: Option<bool>,
     },
 }
