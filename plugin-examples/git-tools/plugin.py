@@ -234,13 +234,23 @@ class GitTools(Plugin):
             out = self.git(cwd, argv)
             return {"cwd": cwd, "commits": out.splitlines()}
         if name == "diff-stat":
-            argv = ["diff", "--stat"]
             ref = arguments.get("ref")
             if ref is not None:
-                argv.append(self.checked_ref(ref))
-            out = self.git(cwd, argv)
-            return {"cwd": cwd, "stat": out.rstrip("\n"),
-                    "clean": not out.strip()}
+                out = self.git(cwd, ["diff", "--stat", self.checked_ref(ref)])
+                untracked = ""
+            else:
+                # No ref: unstaged + staged + untracked all count,
+                # otherwise staged-only work reads as clean.
+                out = self.git(cwd, ["diff", "--stat"])
+                staged = self.git(cwd, ["diff", "--cached", "--stat"])
+                if staged.strip():
+                    out += staged
+                untracked = self.git(
+                    cwd, ["ls-files", "--others", "--exclude-standard"])
+            stat = out.rstrip("\n")
+            if untracked.strip():
+                stat += ("\n" if stat else "") + "untracked:\n" + untracked.rstrip("\n")
+            return {"cwd": cwd, "stat": stat, "clean": not stat.strip()}
         raise PluginError(-32601, f"unknown tool {name}")
 
     def checked_cwd(self, cwd):

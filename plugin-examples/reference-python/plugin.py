@@ -331,9 +331,11 @@ class Plugin:
             "hook": name,
             "agentId": agent_id,
             "reason": payload.get("reason"),
-            "status": (agent or {}).get("status"),
-            "title": (agent or {}).get("title"),
-            "cwd": (agent or {}).get("cwd"),
+            # Enriched hook payload already carries these; host
+            # enrichment only fills gaps.
+            "status": (agent or {}).get("status") or payload.get("status"),
+            "title": (agent or {}).get("title") or payload.get("title"),
+            "cwd": (agent or {}).get("cwd") or payload.get("cwd"),
         }
         self.log(f"hook {json.dumps(summary)}")
         settings = self.refresh_settings()
