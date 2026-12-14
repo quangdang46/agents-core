@@ -119,16 +119,32 @@ talk to the running daemon.
 }
 ```
 
-- `id`: lowercase, starts with a letter, then letters/digits/dashes.
-- `command`: argv array, spawned directly. A program containing `/`
-  resolves relative to the plugin directory; a bare name uses `PATH`.
-  Arguments are never shell-interpolated.
+- `id`: lowercase, starts with a letter, then letters/digits/dashes,
+  at most 64 chars.
+- `command`: argv array, spawned directly, at most 64 entries of at
+  most 4 KiB each. A program containing `/` resolves relative to the
+  plugin directory; a bare name uses `PATH`. Arguments are never
+  shell-interpolated.
 - `permissions`: subset of the daemon permissions in
   [permissions.md](permissions.md). Unknown names fail validation.
-- `env`: extra environment. Keys that look secret-bearing
-  (`PASSWORD`, `TOKEN`, `SECRET`, `CREDENTIAL`) are rejected. The
-  daemon also strips its own secrets (`AGENTS_CORE_PASSWORD`, tokens) from
-  the child environment and sets `AGENTS_PLUGIN_ID`,
+- `env`: extra environment, at most 64 entries; keys match
+  `[A-Za-z_][A-Za-z0-9_]*` (at most 128 chars, no
+  case-insensitive duplicates), values at most 8 KiB each and
+  64 KiB in total. Denied keys fail validation, case-insensitively:
+  - secret-bearing names, matched per `_`-separated token
+    (`API_KEY`, `DB_PASS`, `CLIENT_SECRET`, `OAUTH2_CALLBACK`;
+    `MONKEY`, `TOKENIZER`, and `AUTHOR_NAME` pass) — put secrets
+    in settings, not the manifest;
+  - the host-reserved `AGENTS_` and `PASEO_` prefixes;
+  - host-environment overrides: `PATH`, `HOME`, `TMPDIR` and kin,
+    plus `XDG_*`;
+  - loader, interpreter, shell, and TLS-trust redirection:
+    `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`,
+    `SSL_CERT_FILE`, and similar (benign flags such as
+    `PYTHONUNBUFFERED`, `NODE_ENV`, and `RUST_LOG` pass);
+  - `GIT_*` and forge-CLI redirection (`GH_HOST`, `GH_CONFIG_DIR`).
+  The daemon also strips its own secrets (`AGENTS_CORE_PASSWORD`,
+  tokens) from the child environment and sets `AGENTS_PLUGIN_ID`,
   `AGENTS_PLUGIN_DIRECTORY`, and `AGENTS_CORE_HOME`.
 - `icon`, `media`, `requirements`, `build` keep their old validation
   rules; `build` is not executed by this runtime.
