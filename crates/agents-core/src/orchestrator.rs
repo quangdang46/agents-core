@@ -710,6 +710,12 @@ struct Inner {
     workspaces: Mutex<WorkspaceRegistry>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
+    /// Serializes schedule file IO in this process (load /
+    /// mutate / delete / tick record + completion) so a reload
+    /// cannot replace the map with a pre-mutation snapshot.
+    /// Cross-process, each schedule file additionally takes its
+    /// sibling flock across reload -> mutate -> rename.
+    schedules_io: Mutex<()>,
     /// Schedule ids with a run currently executing in this
     /// process: a due tick skips instead of overlapping runs of
     /// the same schedule (a 1ms cadence must not spawn an agent
@@ -759,6 +765,7 @@ impl AgentsCore {
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
+                schedules_io: Mutex::new(()),
                 schedule_running: Mutex::new(HashSet::new()),
                 providers: RwLock::new(ProviderRegistry::new()),
                 bus: EventBus::new(),
@@ -6556,7 +6563,41 @@ impl AgentsCore {
         self.home().join("schedules")
     }
 
+    fn schedule_file(&self, id: &str) -> PathBuf {
+        self.schedules_path().join(format!("{id}.json"))
+    }
+
+    /// Cross-process flock for one schedule file, held across
+    /// reload -> mutate -> rename so a secondary CLI/MCP edit
+    /// and the daemon tick (or two CLI edits) cannot lose each
+    /// other's changes by persisting a stale whole-file copy.
+    fn schedule_file_lock(&self, id: &str) -> Result<agents_fs::file_lock::FileLock> {
+        validate_schedule_id(id)?;
+        Ok(agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&self.schedule_file(id)),
+            std::time::Duration::from_secs(10),
+        )?)
+    }
+
+    /// Fresh on-disk copy of one schedule. Missing file is
+    /// `None`; a corrupt file is an error, never a silent
+    /// not-found that a later write would paper over.
+    fn read_schedule_file(&self, id: &str) -> Result<Option<Schedule>> {
+        validate_schedule_id(id)?;
+        match crate::read_to_string_capped(&self.schedule_file(id), crate::MAX_STATE_FILE_BYTES) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn load_schedules(&self) -> Result<()> {
+        let _io = self.inner.schedules_io.lock().await;
+        self.load_schedules_locked().await
+    }
+
+    /// [`Self::load_schedules`] with `schedules_io` already held.
+    async fn load_schedules_locked(&self) -> Result<()> {
         let dir = self.schedules_path();
         let mut map = HashMap::new();
         if dir.exists() {
@@ -6661,10 +6702,15 @@ impl AgentsCore {
         let mut schedule = Schedule::new(prompt, cadence, target)?;
         schedule.name = name;
         schedule.max_runs = max_runs;
-        write_json_atomic(
-            &self.schedules_path().join(format!("{}.json", schedule.id)),
-            &schedule,
-        )?;
+        let _io = self.inner.schedules_io.lock().await;
+        let _lock = self.schedule_file_lock(&schedule.id)?;
+        if self.schedule_file(&schedule.id).exists() {
+            return Err(AgentsError::Other(format!(
+                "schedule '{}' already exists",
+                schedule.id
+            )));
+        }
+        self.persist_schedule(&schedule)?;
         self.inner
             .schedules
             .lock()
@@ -6692,28 +6738,32 @@ impl AgentsCore {
         F: FnOnce(&mut Schedule) -> Result<()>,
     {
         self.require_writable("mutate_schedule")?;
-        // Reload so cross-process (MCP/CLI) schedules are visible.
-        let _ = self.load_schedules().await;
-        let mut map = self.inner.schedules.lock().await;
-        let stored = map
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::InvalidConfig(format!("schedule '{id}' not found")))?;
-        let original = stored.clone();
-        mutate(stored)?;
+        validate_schedule_id(id)?;
+        // Serialize against this process's tick/load and, via
+        // the file flock, against other processes: the mutation
+        // applies to the freshest on-disk record, so a CLI pause
+        // cannot be overwritten by the daemon persisting its
+        // stale in-memory copy (and vice versa).
+        let _io = self.inner.schedules_io.lock().await;
+        let _lock = self.schedule_file_lock(id)?;
+        let mut stored = match self.read_schedule_file(id)? {
+            Some(schedule) => schedule,
+            None => {
+                self.inner.schedules.lock().await.remove(id);
+                return Err(AgentsError::InvalidConfig(format!(
+                    "schedule '{id}' not found"
+                )));
+            }
+        };
+        mutate(&mut stored)?;
         stored.updated_at = Utc::now();
-        let snapshot = stored.clone();
-        drop(map);
-        if let Err(e) = self.persist_schedule(&snapshot) {
-            // The mutation never reached disk; roll the in-memory
-            // copy back so memory and disk do not diverge.
-            self.inner
-                .schedules
-                .lock()
-                .await
-                .insert(id.to_string(), original);
-            return Err(e);
-        }
-        Ok(snapshot)
+        self.persist_schedule(&stored)?;
+        self.inner
+            .schedules
+            .lock()
+            .await
+            .insert(id.to_string(), stored.clone());
+        Ok(stored)
     }
 
     pub async fn pause_schedule(&self, id: &str) -> Result<Schedule> {
@@ -6774,18 +6824,16 @@ impl AgentsCore {
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
         self.require_writable("delete_schedule")?;
         validate_schedule_id(id)?;
-        // Reload so cross-process (MCP/CLI) schedules are visible.
-        let _ = self.load_schedules().await;
-        let path = self.schedules_path().join(format!("{id}.json"));
-        let in_map = self.inner.schedules.lock().await.contains_key(id);
-        if !in_map && !path.exists() {
+        let _io = self.inner.schedules_io.lock().await;
+        let _lock = self.schedule_file_lock(id)?;
+        let path = self.schedule_file(id);
+        if !path.exists() {
+            self.inner.schedules.lock().await.remove(id);
             return Err(AgentsError::InvalidConfig(format!(
                 "schedule '{id}' not found"
             )));
         }
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
+        std::fs::remove_file(&path)?;
         self.inner.schedules.lock().await.remove(id);
         Ok(())
     }
@@ -6839,76 +6887,103 @@ impl AgentsCore {
         }
         let _ = self.load_schedules().await;
         self.prune_schedule_claims(now);
-        for schedule in self.due_schedules(now).await {
-            if self
-                .inner
-                .schedule_running
-                .lock()
-                .await
-                .contains(&schedule.id)
-            {
+        for due in self.due_schedules(now).await {
+            if self.inner.schedule_running.lock().await.contains(&due.id) {
                 continue;
             }
-            let from = schedule.last_run_at.unwrap_or(schedule.created_at);
-            let Some(scheduled_for) = schedule.next_run_after(from) else {
-                continue;
-            };
-            let claims = self.schedules_path().join(".claims");
-            let _ = std::fs::create_dir_all(&claims);
-            let claim = claims.join(format!(
-                "{}-{}.lock",
-                schedule.id,
-                scheduled_for.timestamp()
-            ));
-            if std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&claim)
-                .is_err()
-            {
-                continue;
-            }
-            if !self
-                .inner
-                .schedule_running
-                .lock()
-                .await
-                .insert(schedule.id.clone())
-            {
-                continue;
-            }
-            let run_id = format!("run-{}", scheduled_for.timestamp_millis());
-            {
-                let mut map = self.inner.schedules.lock().await;
-                if let Some(stored) = map.get_mut(&schedule.id) {
-                    stored.last_run_at = Some(now);
-                    stored.updated_at = now;
-                    // Bounded history: keep the newest runs so
-                    // the schedule file (rewritten per run, read
-                    // capped) cannot grow until it is skipped on
-                    // load and the schedule silently stops.
-                    const MAX_SCHEDULE_RUNS_KEPT: usize = 50;
-                    if stored.runs.len() >= MAX_SCHEDULE_RUNS_KEPT {
-                        let excess = stored.runs.len() + 1 - MAX_SCHEDULE_RUNS_KEPT;
-                        stored.runs.drain(..excess);
+            // Re-read under the file flock and re-check due-ness
+            // on the fresh record: a pause/update/delete that
+            // landed after the load above (CLI/MCP, another
+            // process) wins over this tick, and the run record
+            // merges into the fresh copy instead of persisting
+            // the stale loaded one over that edit.
+            let claimed = {
+                let _io = self.inner.schedules_io.lock().await;
+                let Ok(_lock) = self.schedule_file_lock(&due.id) else {
+                    continue;
+                };
+                let fresh = match self.read_schedule_file(&due.id) {
+                    Ok(Some(fresh)) => fresh,
+                    Ok(None) => {
+                        self.inner.schedules.lock().await.remove(&due.id);
+                        continue;
                     }
-                    stored.runs.push(ScheduleRun {
-                        id: run_id.clone(),
-                        scheduled_for,
-                        started_at: Some(now),
-                        ended_at: None,
-                        status: ScheduleRunStatus::Running,
-                        agent_id: None,
-                        output: None,
-                        error: None,
-                    });
-                    let snapshot = stored.clone();
-                    drop(map);
-                    if let Err(e) = self.persist_schedule(&snapshot) {
-                        eprintln!("warning: schedule {} persist failed: {e}", snapshot.id);
+                    Err(e) => {
+                        eprintln!("warning: schedule {} reload failed: {e}", due.id);
+                        continue;
                     }
+                };
+                let from = fresh.last_run_at.unwrap_or(fresh.created_at);
+                let Some(scheduled_for) = fresh.next_run_after(from) else {
+                    self.inner
+                        .schedules
+                        .lock()
+                        .await
+                        .insert(fresh.id.clone(), fresh);
+                    continue;
+                };
+                if scheduled_for > now {
+                    self.inner
+                        .schedules
+                        .lock()
+                        .await
+                        .insert(fresh.id.clone(), fresh);
+                    continue;
                 }
-            }
+                let claims = self.schedules_path().join(".claims");
+                let _ = std::fs::create_dir_all(&claims);
+                let claim = claims.join(format!("{}-{}.lock", fresh.id, scheduled_for.timestamp()));
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&claim)
+                    .is_err()
+                {
+                    continue;
+                }
+                if !self
+                    .inner
+                    .schedule_running
+                    .lock()
+                    .await
+                    .insert(fresh.id.clone())
+                {
+                    continue;
+                }
+                let run_id = format!("run-{}", scheduled_for.timestamp_millis());
+                let mut stored = fresh;
+                stored.last_run_at = Some(now);
+                stored.updated_at = now;
+                // Bounded history: keep the newest runs so the
+                // schedule file (rewritten per run, read capped)
+                // cannot grow until it is skipped on load and
+                // the schedule silently stops.
+                const MAX_SCHEDULE_RUNS_KEPT: usize = 50;
+                if stored.runs.len() >= MAX_SCHEDULE_RUNS_KEPT {
+                    let excess = stored.runs.len() + 1 - MAX_SCHEDULE_RUNS_KEPT;
+                    stored.runs.drain(..excess);
+                }
+                stored.runs.push(ScheduleRun {
+                    id: run_id.clone(),
+                    scheduled_for,
+                    started_at: Some(now),
+                    ended_at: None,
+                    status: ScheduleRunStatus::Running,
+                    agent_id: None,
+                    output: None,
+                    error: None,
+                });
+                if let Err(e) = self.persist_schedule(&stored) {
+                    eprintln!("warning: schedule {} persist failed: {e}", stored.id);
+                }
+                self.inner
+                    .schedules
+                    .lock()
+                    .await
+                    .insert(stored.id.clone(), stored.clone());
+                (stored, run_id)
+            };
+            let (schedule, run_id) = claimed;
             let core = self.clone();
             tokio::spawn(async move {
                 let outcome: Result<String> = async {
@@ -6963,26 +7038,57 @@ impl AgentsCore {
                     }
                 }
                 .await;
-                let mut map = core.inner.schedules.lock().await;
-                if let Some(stored) = map.get_mut(&schedule.id) {
-                    if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {
-                        run.ended_at = Some(Utc::now());
-                        match &outcome {
-                            Ok(agent_id) => {
-                                run.status = ScheduleRunStatus::Succeeded;
-                                run.agent_id = Some(agent_id.clone());
+                // Merge the outcome into the freshest record
+                // under the flock: edits made while the run
+                // executed survive, and a schedule deleted
+                // mid-run is not resurrected by this persist.
+                {
+                    let _io = core.inner.schedules_io.lock().await;
+                    match core.schedule_file_lock(&schedule.id) {
+                        Ok(_lock) => match core.read_schedule_file(&schedule.id) {
+                            Ok(Some(mut stored)) => {
+                                if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {
+                                    run.ended_at = Some(Utc::now());
+                                    match &outcome {
+                                        Ok(agent_id) => {
+                                            run.status = ScheduleRunStatus::Succeeded;
+                                            run.agent_id = Some(agent_id.clone());
+                                        }
+                                        Err(e) => {
+                                            run.status = ScheduleRunStatus::Failed;
+                                            run.error = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                stored.updated_at = Utc::now();
+                                if let Err(e) = core.persist_schedule(&stored) {
+                                    eprintln!(
+                                        "warning: schedule {} persist failed: {e}",
+                                        stored.id
+                                    );
+                                }
+                                core.inner
+                                    .schedules
+                                    .lock()
+                                    .await
+                                    .insert(stored.id.clone(), stored);
+                            }
+                            Ok(None) => {
+                                core.inner.schedules.lock().await.remove(&schedule.id);
                             }
                             Err(e) => {
-                                run.status = ScheduleRunStatus::Failed;
-                                run.error = Some(e.to_string());
+                                eprintln!(
+                                    "warning: schedule {} completion reload failed: {e}",
+                                    schedule.id
+                                );
                             }
+                        },
+                        Err(e) => {
+                            eprintln!(
+                                "warning: schedule {} completion lock failed: {e}",
+                                schedule.id
+                            );
                         }
-                    }
-                    stored.updated_at = Utc::now();
-                    let snapshot = stored.clone();
-                    drop(map);
-                    if let Err(e) = core.persist_schedule(&snapshot) {
-                        eprintln!("warning: schedule {} persist failed: {e}", snapshot.id);
                     }
                 }
                 core.inner
@@ -8038,6 +8144,74 @@ mod schedule_safety_tests {
             core.get_schedule(&schedule.id).await.unwrap().prompt,
             "original"
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_mutations_across_cores_lose_no_edits() {
+        // Two cores on one home (daemon + secondary CLI): a
+        // pause from one and a prompt update from the other,
+        // issued concurrently, must both survive — each
+        // mutation reloads under the schedule file flock
+        // instead of persisting its stale in-memory copy.
+        let home = tempfile::tempdir().unwrap();
+        let core_a = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core_a
+            .create_schedule(
+                "original".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let core_b = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core_b.load_schedules().await.unwrap();
+        let (paused, updated) = tokio::join!(
+            core_a.pause_schedule(&schedule.id),
+            core_b.update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    prompt: Some("updated".into()),
+                    ..Default::default()
+                },
+            )
+        );
+        paused.unwrap();
+        updated.unwrap();
+        let on_disk = core_a.read_schedule_file(&schedule.id).unwrap().unwrap();
+        assert_eq!(on_disk.status, ScheduleStatus::Paused);
+        assert_eq!(on_disk.prompt, "updated");
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_does_not_resurrect_deleted_schedule() {
+        // Delete lands while the run executes; the completion
+        // persist must merge into the fresh record (absent)
+        // instead of rewriting its stale copy back to disk.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule(
+                "hi".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        core.delete_schedule(&schedule.id).await.unwrap();
+        // Give the spawned run + completion persist time to land.
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if core.inner.schedule_running.lock().await.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !core.schedule_file(&schedule.id).exists(),
+            "completion resurrected a deleted schedule"
+        );
+        assert!(core.get_schedule(&schedule.id).await.is_none());
     }
 
     #[tokio::test]
