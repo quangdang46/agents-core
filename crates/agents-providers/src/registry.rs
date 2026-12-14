@@ -11,6 +11,7 @@ use crate::pi::PiClient;
 use agents_core::provider::AgentModelDefinition;
 use agents_core::{ProviderDiagnostic, ProviderMetadata, ProviderOverride, ProviderRegistry};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn leak(s: &str) -> &'static str {
@@ -142,6 +143,101 @@ fn merged_models(
     models
 }
 
+/// Cap for `~/.claude/settings.json` reads: a settings file is
+/// small; anything larger is not parsed for model discovery.
+pub const MAX_CLAUDE_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+/// `env` keys in `~/.claude/settings.json` that name a concrete
+/// model, in discovery order (docs/custom-providers.md "Claude
+/// settings.json model discovery"). The top-level `model` field
+/// is read first.
+const CLAUDE_SETTINGS_ENV_MODEL_KEYS: [&str; 6] = [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+];
+
+/// Concrete model ids from Claude settings JSON text: top-level
+/// `model`, then the `env` keys above. Non-string, blank, and
+/// over-long values are skipped; duplicates collapse keeping
+/// first occurrence. Malformed JSON (or a non-object document)
+/// yields no ids — discovery must never break provider listing.
+pub fn parse_claude_settings_models(text: &str) -> Vec<String> {
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(document) = document.as_object() else {
+        return Vec::new();
+    };
+    let env = document.get("env").and_then(serde_json::Value::as_object);
+    let candidates = std::iter::once(document.get("model")).chain(
+        CLAUDE_SETTINGS_ENV_MODEL_KEYS
+            .iter()
+            .map(|key| env.and_then(|env| env.get(*key))),
+    );
+    let mut models: Vec<String> = Vec::new();
+    for candidate in candidates.flatten() {
+        let Some(id) = candidate.as_str().map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || id.len() > 512 || models.iter().any(|seen| seen == id) {
+            continue;
+        }
+        models.push(id.to_string());
+    }
+    models
+}
+
+/// Load discovered model ids from a Claude settings file,
+/// capped at [`MAX_CLAUDE_SETTINGS_BYTES`]. A missing,
+/// unreadable, oversized, or malformed file yields no ids.
+pub fn load_claude_settings_models(path: &Path) -> Vec<String> {
+    match agents_core::read_to_string_capped(path, MAX_CLAUDE_SETTINGS_BYTES) {
+        Ok(text) => parse_claude_settings_models(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `~/.claude/settings.json` for the current user, when `$HOME`
+/// is set.
+fn default_claude_settings_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".claude").join("settings.json"))
+}
+
+/// Append settings-discovered models to the built-in Claude
+/// list. An id already in the base list is not duplicated; the
+/// explicit id itself is what gets passed to Claude Code when
+/// selected (docs/custom-providers.md).
+fn append_discovered_claude_models(
+    mut base: Vec<AgentModelDefinition>,
+    discovered: &[String],
+) -> Vec<AgentModelDefinition> {
+    for id in discovered {
+        if base.iter().any(|model| &model.id == id) {
+            continue;
+        }
+        base.push(AgentModelDefinition {
+            provider: "claude".to_string(),
+            id: id.clone(),
+            aliases: None,
+            is_selectable: Some(true),
+            label: id.clone(),
+            description: None,
+            is_default: Some(false),
+            context_window_max_tokens: None,
+            thinking_options: None,
+            default_thinking_option_id: None,
+            legacy: None,
+        });
+    }
+    base
+}
+
 fn register_cli(registry: &mut ProviderRegistry, spec: ProviderSpec, metadata: ProviderMetadata) {
     // The interactive drivers are the registered clients for
     // their base providers (proven real in the dogfood loops);
@@ -185,6 +281,38 @@ pub fn builtin_registry() -> ProviderRegistry {
 /// dropped. `enabled: false` hides a provider without a
 /// diagnostic.
 pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) -> ProviderRegistry {
+    let discovered = default_claude_settings_path()
+        .map(|path| load_claude_settings_models(&path))
+        .unwrap_or_default();
+    registry_with_discovered_claude_models(overrides, &discovered)
+}
+
+/// [`registry_with_overrides`] with Claude settings discovery
+/// read from `settings_path` instead of
+/// `~/.claude/settings.json` (`None` disables discovery).
+/// Embedders and tests use this to keep discovery explicit.
+pub fn registry_with_overrides_and_claude_settings(
+    overrides: &HashMap<String, ProviderOverride>,
+    settings_path: Option<&Path>,
+) -> ProviderRegistry {
+    let discovered = settings_path
+        .map(load_claude_settings_models)
+        .unwrap_or_default();
+    registry_with_discovered_claude_models(overrides, &discovered)
+}
+
+/// Registry construction with the settings-discovered Claude
+/// model ids already resolved. Discovery applies to the
+/// built-in `claude` provider only: a custom provider extending
+/// `claude` keeps its own configured/discovered list, and
+/// `agents.providers.claude.models` replaces both the
+/// first-party list and the discovered entries while
+/// `additionalModels` appends over them
+/// (docs/custom-providers.md).
+fn registry_with_discovered_claude_models(
+    overrides: &HashMap<String, ProviderOverride>,
+    discovered_claude_models: &[String],
+) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register_with_metadata(
         Arc::new(MockClient::new()),
@@ -193,7 +321,10 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             ..Default::default()
         },
     );
-    for spec in builtin_specs() {
+    for mut spec in builtin_specs() {
+        if spec.id == "claude" {
+            spec.models = append_discovered_claude_models(spec.models, discovered_claude_models);
+        }
         let metadata = ProviderMetadata {
             label: Some(spec.label.to_string()),
             ..Default::default()
@@ -363,7 +494,15 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             .and_then(|o| o.get("rpcTimeoutMs"))
             .and_then(|v| v.as_u64())
             .filter(|ms| *ms > 0);
-        if !over.models.is_empty() || !over.additional_models.is_empty() {
+        if id == "claude" && over.models.is_empty() {
+            // Built-in claude reconfigured in place: the base is
+            // the first-party list plus settings-discovered ids;
+            // `additionalModels` appends over both. A non-empty
+            // `models` (below) replaces both instead.
+            let base =
+                append_discovered_claude_models(spec.models.clone(), discovered_claude_models);
+            spec.models = merged_models(id, base, over);
+        } else if !over.models.is_empty() || !over.additional_models.is_empty() {
             let base = if over.models.is_empty() {
                 spec.models.clone()
             } else {
@@ -741,5 +880,166 @@ mod tests {
         assert_eq!(thinking[1].description.as_deref(), Some("Think hard"));
         assert!(thinking[1].is_default);
         assert_eq!(model.default_thinking_option_id.as_deref(), Some("high"));
+    }
+    #[test]
+    fn claude_settings_parser_reads_seven_keys_in_order() {
+        let models = parse_claude_settings_models(
+            r#"{
+                "model": " top-model ",
+                "effortLevel": "high",
+                "env": {
+                    "ANTHROPIC_MODEL": "env-model",
+                    "ANTHROPIC_SMALL_FAST_MODEL": "small-fast",
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL": "fable-x",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "opus-x",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "sonnet-x",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "haiku-x",
+                    "ANTHROPIC_BASE_URL": "https://example.invalid"
+                }
+            }"#,
+        );
+        assert_eq!(
+            models,
+            [
+                "top-model",
+                "env-model",
+                "small-fast",
+                "fable-x",
+                "opus-x",
+                "sonnet-x",
+                "haiku-x"
+            ]
+        );
+        // Duplicates collapse, blanks/non-strings/over-long skip.
+        let long = "x".repeat(513);
+        let models = parse_claude_settings_models(&format!(
+            r#"{{"model":"dup","env":{{"ANTHROPIC_MODEL":"dup","ANTHROPIC_SMALL_FAST_MODEL":"  ","ANTHROPIC_DEFAULT_OPUS_MODEL":42,"ANTHROPIC_DEFAULT_SONNET_MODEL":"{long}","ANTHROPIC_DEFAULT_HAIKU_MODEL":"kept"}}}}"#
+        ));
+        assert_eq!(models, ["dup", "kept"]);
+        // Malformed / non-object / env-not-object: no ids, no error.
+        for text in ["{not json", "[]", "\"model\"", ""] {
+            assert!(parse_claude_settings_models(text).is_empty(), "{text}");
+        }
+        assert_eq!(
+            parse_claude_settings_models(r#"{"model":"m","env":"nope"}"#),
+            ["m"]
+        );
+    }
+
+    #[test]
+    fn claude_settings_loader_is_capped_and_forgiving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(load_claude_settings_models(&path).is_empty(), "missing");
+        std::fs::write(&path, r#"{"model":"from-file"}"#).unwrap();
+        assert_eq!(load_claude_settings_models(&path), ["from-file"]);
+        std::fs::write(&path, "{malformed").unwrap();
+        assert!(load_claude_settings_models(&path).is_empty());
+        // Oversized: refused whole, never partially parsed.
+        let mut big = String::from(r#"{"model":"too-big","pad":""#);
+        big.push_str(&"x".repeat(MAX_CLAUDE_SETTINGS_BYTES as usize));
+        big.push_str(r#""}"#);
+        std::fs::write(&path, big).unwrap();
+        assert!(load_claude_settings_models(&path).is_empty());
+    }
+
+    async fn catalog_model_ids(registry: &ProviderRegistry, id: &str) -> Vec<String> {
+        registry
+            .get(id)
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap()
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn claude_settings_discovery_builtin_only_replace_and_append() {
+        let discovered = vec!["gateway-model".to_string(), "claude-opus-4-6".to_string()];
+        // Built-in only: appended after the first-party list,
+        // an id already listed is not duplicated, and a custom
+        // provider extending claude does not inherit discovery.
+        let registry = registry_with_discovered_claude_models(
+            &overrides_from_json(serde_json::json!({
+                "claude-gateway": { "extends": "claude", "label": "Gateway" }
+            })),
+            &discovered,
+        );
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["claude-opus-4-6", "gateway-model"]
+        );
+        assert_eq!(
+            catalog_model_ids(&registry, "claude-gateway").await,
+            ["claude-opus-4-6"]
+        );
+        let catalog = registry
+            .get("claude")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert!(catalog.models.iter().all(|m| m.is_default != Some(true)));
+        assert_eq!(catalog.models[1].label, "gateway-model");
+
+        // `models` on built-in claude replaces first-party +
+        // discovered; `additionalModels` appends over `models`.
+        let registry = registry_with_discovered_claude_models(
+            &overrides_from_json(serde_json::json!({
+                "claude": {
+                    "models": [{ "id": "only-this", "label": "Only" }],
+                    "additionalModels": [{ "id": "plus-this", "label": "Plus" }]
+                }
+            })),
+            &discovered,
+        );
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["only-this", "plus-this"]
+        );
+
+        // `additionalModels` alone appends over first-party +
+        // discovered; a label-only override keeps discovery.
+        let registry = registry_with_discovered_claude_models(
+            &overrides_from_json(serde_json::json!({
+                "claude": {
+                    "label": "Claude Renamed",
+                    "additionalModels": [{ "id": "curated", "label": "Curated" }]
+                }
+            })),
+            &discovered,
+        );
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["claude-opus-4-6", "gateway-model", "curated"]
+        );
+        let registry = registry_with_discovered_claude_models(
+            &overrides_from_json(serde_json::json!({
+                "claude": { "label": "Claude Renamed" }
+            })),
+            &discovered,
+        );
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["claude-opus-4-6", "gateway-model"]
+        );
+
+        // Public path-based entry point reads the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"env":{"ANTHROPIC_MODEL":"file-model"}}"#).unwrap();
+        let registry = registry_with_overrides_and_claude_settings(&HashMap::new(), Some(&path));
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["claude-opus-4-6", "file-model"]
+        );
+        let registry = registry_with_overrides_and_claude_settings(&HashMap::new(), None);
+        assert_eq!(
+            catalog_model_ids(&registry, "claude").await,
+            ["claude-opus-4-6"]
+        );
     }
 }

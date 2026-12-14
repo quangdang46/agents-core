@@ -26,10 +26,10 @@
 > target contract: `omp`, `options.*` beyond
 > `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities` and
 > the provider option keys below, OpenCode v2 server reuse,
-> top-level
-> `disallowedTools`, and Claude settings model discovery are
-> NOT wired in the Rust build yet — unknown fields are
-> preserved on load/save but have no effect.
+> and top-level `disallowedTools` are NOT wired in the Rust
+> build yet — unknown fields are preserved on load/save but
+> have no effect. Claude settings.json model discovery
+> (below) is wired for the built-in `claude` provider.
 
 Custom agent providers are configured through `config.json` in the core home (`$AGENTS_CORE_HOME/config.json`, typically `~/.agents-core/config.json`). You can extend built-in providers with different API backends, add ACP-compatible agents, set custom binaries, disable providers, and create multiple profiles for the same underlying provider.
 
@@ -821,7 +821,7 @@ The built-in `claude` provider appends concrete model IDs from `~/.claude/settin
 
 This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in the core. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top.
 
-the core's effort selector does not inherit `effortLevel` from Claude's settings.json. Select an effort in the core to choose a specific value.
+the core's effort selector does not inherit `effortLevel` from Claude's settings.json. Select an effort in the core to choose a specific value. A missing, malformed, or oversized (over 1 MiB) settings file contributes no entries, and discovery applies to the built-in `claude` provider only — a custom provider extending `claude` does not inherit it.
 
 ### Gotcha: `extends: "claude"` with third-party endpoints
 
