@@ -905,7 +905,8 @@ impl AgentsCore {
             self.load_daemon_config()
                 .ok()
                 .and_then(|config| config.agents.catalog_refresh_timeout_ms),
-            std::env::var("PASEO_PROVIDER_REFRESH_TIMEOUT_MS")
+            agents_config::env_alias::var("PROVIDER_REFRESH_TIMEOUT_MS")
+                .ok_or(std::env::VarError::NotPresent)
                 .ok()
                 .as_deref(),
         );

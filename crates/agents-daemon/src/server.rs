@@ -264,7 +264,8 @@ impl Daemon {
             .as_ref()
             .map(HostnamesConfig::from_json)
             .unwrap_or(HostnamesConfig::Undefined);
-        let env_hostnames = parse_hostnames_env(std::env::var("PASEO_HOSTNAMES").ok().as_deref());
+        let env_hostnames =
+            parse_hostnames_env(agents_config::env_alias::var("HOSTNAMES").as_deref());
         let override_hostnames = self
             .config
             .hostnames
@@ -285,7 +286,7 @@ impl Daemon {
         if let Some(cors) = &file.daemon.cors {
             push_origins(&cors.allowed_origins);
         }
-        if let Ok(raw) = std::env::var("PASEO_CORS_ORIGINS") {
+        if let Some(raw) = agents_config::env_alias::var("CORS_ORIGINS") {
             let entries: Vec<String> = raw.split(',').map(str::to_string).collect();
             push_origins(&entries);
         }

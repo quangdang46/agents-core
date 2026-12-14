@@ -72,7 +72,7 @@ pub fn server_id_override(raw: Option<&str>) -> crate::Result<Option<String>> {
 /// by peers is meaningless if this changes every run.
 /// `PASEO_SERVER_ID` overrides it (see [`server_id_override`]).
 pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
-    if let Some(id) = server_id_override(std::env::var("PASEO_SERVER_ID").ok().as_deref())? {
+    if let Some(id) = server_id_override(agents_config::env_alias::var("SERVER_ID").as_deref())? {
         return Ok(id);
     }
     crate::config::ensure_core_home(home)?;
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn server_id_concurrent_first_start_agrees_and_corrupt_refuses() {
-        if std::env::var_os("PASEO_SERVER_ID").is_some() {
+        if agents_config::env_alias::is_present("SERVER_ID") {
             return;
         }
         let home = tempfile::tempdir().unwrap();

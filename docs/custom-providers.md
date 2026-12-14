@@ -60,7 +60,7 @@ agent catalog during startup, raise the limit in milliseconds:
 ```
 
 The limit applies independently to every provider refresh and covers availability plus the entire
-catalog probe. `PASEO_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
+catalog probe. `AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
 
 ## Provider options
 
@@ -160,7 +160,7 @@ See [Codex with a custom OpenAI-compatible endpoint](#codex-with-a-custom-openai
 ## OpenCode with an existing v2 server
 
 > **Not wired in the Rust build yet.** The
-> `PASEO_OPENCODE_SERVER_URL` / `_PASSWORD` / `_BRIDGE_*`
+> `AGENTS_CORE_OPENCODE_SERVER_URL` / `_PASSWORD` / `_BRIDGE_*`
 > variables below are not read; the core always starts its own
 > `opencode serve` helper. This section is the upstream target
 > contract.
@@ -173,8 +173,8 @@ the core first uses an explicitly configured server, then a healthy locally regi
     "providers": {
       "opencode": {
         "env": {
-          "PASEO_OPENCODE_SERVER_URL": "http://127.0.0.1:4096",
-          "PASEO_OPENCODE_SERVER_PASSWORD": "<server password>"
+          "AGENTS_CORE_OPENCODE_SERVER_URL": "http://127.0.0.1:4096",
+          "AGENTS_CORE_OPENCODE_SERVER_PASSWORD": "<server password>"
         }
       }
     }
@@ -182,11 +182,11 @@ the core first uses an explicitly configured server, then a healthy locally regi
 }
 ```
 
-`PASEO_OPENCODE_SERVER_URL` must be an absolute `http` or `https` URL. Omit `PASEO_OPENCODE_SERVER_PASSWORD` when the server has no authentication; when set, the core authenticates with HTTP Basic auth as `opencode`.
+`AGENTS_CORE_OPENCODE_SERVER_URL` must be an absolute `http` or `https` URL. Omit `AGENTS_CORE_OPENCODE_SERVER_PASSWORD` when the server has no authentication; when set, the core authenticates with HTTP Basic auth as `opencode`.
 
 A configured URL takes precedence even when unreachable; the core reports the connection error. The local service registration supplies its own authentication. For a discovered local service, the core installs its bridge package in OpenCode's watched global plugin directory without changing the existing configuration. Refresh reads the existing service's catalogs without starting another server.
 
-An explicitly configured server needs the bridge installed separately. Connect once and start a session: the setup error gives the local package directory. Copy that directory to the server's OpenCode global `plugins` directory, then retry. For a server on another machine, set `PASEO_OPENCODE_BRIDGE_PORT` in the the core OpenCode provider environment before starting the core, and set `PASEO_OPENCODE_BRIDGE_URL` to the URL the OpenCode server can use to reach that port. For example, an SSH reverse tunnel can expose the the core loopback port on the OpenCode host. The bridge token is exchanged through the OpenCode connection and is not written into the plugin package.
+An explicitly configured server needs the bridge installed separately. Connect once and start a session: the setup error gives the local package directory. Copy that directory to the server's OpenCode global `plugins` directory, then retry. For a server on another machine, set `AGENTS_CORE_OPENCODE_BRIDGE_PORT` in the the core OpenCode provider environment before starting the core, and set `AGENTS_CORE_OPENCODE_BRIDGE_URL` to the URL the OpenCode server can use to reach that port. For example, an SSH reverse tunnel can expose the the core loopback port on the OpenCode host. The bridge token is exchanged through the OpenCode connection and is not written into the plugin package.
 
 Agent MCP servers and per-agent environment work on a reused server with OpenCode 2.0.29 or newer. the core connects each agent's MCP servers itself and shows their tools only to that agent and its subagents. Other agents in the same directory and your own OpenCode sessions do not see them. The agent's environment applies to its shell commands, its subagents, and its stdio MCP servers.
 

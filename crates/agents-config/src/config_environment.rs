@@ -71,8 +71,20 @@ pub fn configuration_environment(env: &Map<String, Value>) -> Map<String, Value>
         .iter()
         .chain(CONFIG_CONTEXT_ENV_KEYS)
     {
-        if let Some(v) = env_get(env, key) {
+        // AGENTS_CORE_* primary, PASEO_* compat alias: new
+        // wins, both spellings emitted so old consumers work.
+        let alias = key
+            .strip_prefix("PASEO_")
+            .map(|s| format!("AGENTS_CORE_{s}"));
+        let value = alias
+            .as_deref()
+            .and_then(|a| env_get(env, a))
+            .or_else(|| env_get(env, key));
+        if let Some(v) = value {
             out.insert(key.to_string(), Value::String(v.to_string()));
+            if let Some(alias) = alias {
+                out.insert(alias, Value::String(v.to_string()));
+            }
         }
     }
     out
@@ -181,12 +193,19 @@ pub fn daemon_launch_environment(
     if mode == "managed" {
         for key in DAEMON_SETTING_ENV_KEYS {
             out.shift_remove(*key);
+            if let Some(suffix) = key.strip_prefix("PASEO_") {
+                out.shift_remove(&format!("AGENTS_CORE_{suffix}"));
+            }
         }
     }
     out.shift_remove("PASEO_HOST");
     out.shift_remove("PASEO_DESKTOP_MANAGED");
     strip_app_image_runtime_env(&mut out, platform);
     out.insert("PASEO_HOME".to_string(), Value::String(home.to_string()));
+    out.insert(
+        "AGENTS_CORE_HOME".to_string(),
+        Value::String(home.to_string()),
+    );
     if desktop_managed {
         out.insert(
             "PASEO_DESKTOP_MANAGED".to_string(),

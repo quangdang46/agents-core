@@ -125,6 +125,7 @@ pub use hosts::{
 /// inheritance is stripped.
 pub const SECRET_ENV_KEYS: &[&str] = &[
     "PASEO_PASSWORD",
+    "AGENTS_CORE_PASSWORD",
     "AGENTS_DAEMON_PASSWORD",
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -166,6 +167,7 @@ pub const PROVIDER_API_KEY_ENV_KEYS: &[&str] = &[
     "CURSOR_AUTH_TOKEN",
     "COPILOT_GITHUB_TOKEN",
     "PASEO_HUB_API_KEY",
+    "AGENTS_CORE_HUB_API_KEY",
 ];
 
 /// Cap for small JSON state files (hosts, auth store, agent

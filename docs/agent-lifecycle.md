@@ -210,7 +210,7 @@ response is `agent.timeline.rewind.response` with
 `agent.timeline.retired`. Semantics, provider support, and error codes are in
 [timeline-sync.md](timeline-sync.md#rewind-retires-rows).
 
-The queue is saved in `$PASEO_HOME/paseo.db` ([data model](data-model.md#agent-message-queues)),
+The queue is saved in `$AGENTS_CORE_HOME/paseo.db` ([data model](data-model.md#agent-message-queues)),
 and a message is saved before its receipt is sent. Inline images are first saved as uploads, so the
 queue holds references. Until attachment storage lands (owner design), this host refuses a
 non-empty `images`/`attachments` field on prompt-bearing requests with
@@ -270,7 +270,7 @@ see [hub.md](hub.md)), and the daemon advertises
 
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses
-`$PASEO_HOME/finish-subscriptions.json`. Registration must commit before creation or queued-prompt
+`$AGENTS_CORE_HOME/finish-subscriptions.json`. Registration must commit before creation or queued-prompt
 acknowledgment promises a notification. A pending replacement retains its predecessor until dispatch
 accepts; rejected dispatch removes only the candidate. The record keeps the prompt's `messageId`, so
 withdrawing that message removes the subscription, also after a restart. Recovery coalesces

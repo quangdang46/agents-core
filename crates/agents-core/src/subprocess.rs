@@ -204,13 +204,9 @@ struct GitLimiter {
 
 fn resolve_limits(persisted: Option<(u32, u32)>) -> (u32, u32) {
     let policy = agents_git::git_process_policy::resolve_git_process_policy(
-        std::env::var("PASEO_GIT_MAX_PROCESSES_PER_SECOND")
-            .ok()
-            .as_deref(),
-        std::env::var("PASEO_GIT_MAX_PROCESS_CONCURRENCY")
-            .ok()
-            .as_deref(),
-        std::env::var("PASEO_GIT_CONCURRENCY").ok().as_deref(),
+        agents_config::env_alias::var("GIT_MAX_PROCESSES_PER_SECOND").as_deref(),
+        agents_config::env_alias::var("GIT_MAX_PROCESS_CONCURRENCY").as_deref(),
+        agents_config::env_alias::var("GIT_CONCURRENCY").as_deref(),
         persisted.map(|(rate, _)| rate as i64),
         persisted.map(|(_, conc)| conc as i64),
     );

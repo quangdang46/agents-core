@@ -1,6 +1,6 @@
 # Headless Rust core image: agents CLI + WebSocket daemon + MCP server.
 # No UI. Daemon auth is required: the daemon refuses a non-loopback bind
-# without PASEO_PASSWORD (or a paired credential in the home volume).
+# without AGENTS_CORE_PASSWORD (or a paired credential in the home volume).
 
 # Pinned to the CI/.tool-versions toolchain so image builds do
 # not drift with the latest stable.

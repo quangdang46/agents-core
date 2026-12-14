@@ -40,7 +40,7 @@ final JSON object, so its stdout is not pure JSON.
 The daemon binds loopback by default and authentication is required:
 same-user clients use the per-run `local-credential` file (0600) in the
 core home, remote clients use a paired credential or the daemon password
-(`--password-env <VAR>`, else `PASEO_PASSWORD`, then
+(`--password-env <VAR>`, else `AGENTS_CORE_PASSWORD`, then
 `AGENTS_DAEMON_PASSWORD`, then the persisted bcrypt hash; env-supplied
 passwords are not persisted). The daemon binary also takes
 `--host`/`--port`/`--home`/`--unsafe-disable-auth`, and `agents-mcp`

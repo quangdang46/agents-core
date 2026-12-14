@@ -103,7 +103,7 @@ agents plugin call echo-python echo '{"hello":"world"}'
   [permissions.md](permissions.md). Unknown names fail validation.
 - `env`: extra environment. Keys that look secret-bearing
   (`PASSWORD`, `TOKEN`, `SECRET`, `CREDENTIAL`) are rejected. The
-  daemon also strips its own secrets (`PASEO_PASSWORD`, tokens) from
+  daemon also strips its own secrets (`AGENTS_CORE_PASSWORD`, tokens) from
   the child environment and sets `AGENTS_PLUGIN_ID`,
   `AGENTS_PLUGIN_DIRECTORY`, and `AGENTS_CORE_HOME`.
 - `icon`, `media`, `requirements`, `build` keep their old validation
