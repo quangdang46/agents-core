@@ -1095,16 +1095,14 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    async fn next_status(
-        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
-    ) -> WorkspaceGitStatus {
+    async fn next_status(rx: &mut crate::events::EventReceiver) -> WorkspaceGitStatus {
         next_status_where(rx, |_| true).await
     }
 
     /// Wait for a status satisfying `pred`, skipping intermediate
     /// snapshots (rename/move sequences can publish several).
     async fn next_status_where(
-        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        rx: &mut crate::events::EventReceiver,
         pred: impl Fn(&WorkspaceGitStatus) -> bool,
     ) -> WorkspaceGitStatus {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1132,7 +1130,7 @@ mod tests {
 
     /// Assert no status publishes for longer than the debounce window
     /// plus margin, so a late event cannot leak into the next assert.
-    async fn assert_no_status(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>, why: &str) {
+    async fn assert_no_status(rx: &mut crate::events::EventReceiver, why: &str) {
         let deadline = tokio::time::Instant::now() + DEBOUNCE + Duration::from_millis(700);
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {

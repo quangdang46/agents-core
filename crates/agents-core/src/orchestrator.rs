@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 
 /// Locate the `agents-mcp` binary for per-session injection:
 /// `$AGENTS_MCP_BIN`, then a sibling of the current executable
@@ -909,7 +909,7 @@ impl AgentsCore {
     }
 
     /// Subscribe to all core events.
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+    pub fn subscribe(&self) -> crate::events::EventReceiver {
         self.inner.bus.subscribe()
     }
 
@@ -3491,9 +3491,16 @@ impl AgentsCore {
             }
             _ => {}
         }
+        // Live copy carries the same bounded item as the stored
+        // row (docs/timeline-sync.md): an unbounded stream event
+        // would pin the event ring and the daemon outbound budget.
+        let mut event = event.clone();
+        if let AgentStreamEvent::Timeline { item, .. } = &mut event {
+            *item = crate::timeline::limit_timeline_item(item.clone());
+        }
         self.inner.bus.publish(CoreEvent::AgentStream {
             agent_id: agent_id.to_string(),
-            event: event.clone(),
+            event,
         });
     }
 
@@ -3612,6 +3619,11 @@ impl AgentsCore {
         commit_switch: bool,
     ) -> Result<()> {
         let _ = commit_switch;
+        // Every stored row is content-bounded (256 KiB, tool
+        // calls 64 KiB; docs/timeline-sync.md) so a timeline page
+        // stays one bounded WebSocket message. The live publish
+        // path applies the same limiter to the stream copy.
+        let item = crate::timeline::limit_timeline_item(item);
         #[cfg(feature = "sqlite")]
         {
             let sqlite_result = {
