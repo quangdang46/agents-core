@@ -27,6 +27,7 @@ agents-activity.workspace = true
 agents-checkout = { path = "../agents-checkout" }
 agents-git = { path = "../agents-git" }
 agents-js = { path = "../agents-js" }
+agents-workspace = { path = "../agents-workspace" }
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true

@@ -9,10 +9,13 @@
 use crate::error::{AgentsError, Result};
 use crate::ids::{new_project_id, new_workspace_id};
 use crate::registry::write_json_atomic;
+use agents_workspace::workspace_labels::{
+    normalize_workspace_label_name, workspace_label_key, WORKSPACE_LABEL_COLORS,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Project kind: git observation about `rootPath`, never a membership key.
@@ -28,19 +31,27 @@ pub enum ProjectKind {
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub project_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `string | null` in the data model: serialized explicitly,
+    /// never omitted, so a round trip cannot turn null into absent.
+    #[serde(default)]
     pub project_key: Option<String>,
     pub root_path: String,
     pub kind: ProjectKind,
     pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub custom_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub custom_icon_revision: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub archived_at: Option<DateTime<Utc>>,
+    /// Unknown fields preserved through load/save (a newer peer's
+    /// additions, `untrustedSource`-style provenance on workspaces):
+    /// dropping them on the next save would silently lose state
+    /// this build does not model yet.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Project {
@@ -61,6 +72,7 @@ impl Project {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            extra: Map::new(),
         }
     }
 
@@ -87,30 +99,38 @@ pub struct Workspace {
     pub cwd: String,
     pub kind: WorkspaceKind,
     pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub worktree_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]
     pub is_paseo_owned_worktree: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub main_repo_root: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub archived_at: Option<DateTime<Utc>>,
+    /// `string[]?`: missing means unlabelled, so `None` stays
+    /// omitted (unlike the `| null` fields above, which serialize
+    /// explicit nulls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
     #[serde(default)]
     pub metadata: HashMap<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pinned_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// Unknown fields preserved through load/save; see
+    /// [`Project::extra`]. `untrustedSource` rides here until it is
+    /// modeled.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Workspace {
@@ -150,6 +170,7 @@ impl Workspace {
             metadata: HashMap::new(),
             pinned_at: None,
             background: None,
+            extra: Map::new(),
         }
     }
 
@@ -162,12 +183,106 @@ impl Workspace {
     }
 }
 
-/// JSON registries for projects and workspaces.
+/// One shared host-local label definition
+/// (`projects/workspace-labels.json`, docs/data-model.md). The
+/// display name is stored normalized (kernel
+/// `normalizeWorkspaceLabelName`: whitespace collapsed/trimmed);
+/// identity is the case-insensitive kernel key. `color` is one of
+/// the ten kernel identity colours, stored in canonical spelling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceLabel {
+    pub name: String,
+    pub color: String,
+    /// Unknown fields preserved through load/save, like
+    /// [`Project::extra`].
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The ten label colours clients may pick from (kernel order).
+pub fn workspace_label_colors() -> &'static [&'static str] {
+    &WORKSPACE_LABEL_COLORS
+}
+
+/// Normalize a requested label name (kernel rules); empty after
+/// normalization is invalid, never a nameless catalog entry.
+fn normalized_label_name(raw: &str) -> Result<String> {
+    let name = normalize_workspace_label_name(raw);
+    if name.is_empty() {
+        return Err(AgentsError::WorkspaceLabelInvalid(
+            "label name is empty".into(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Normalize a requested colour to its canonical kernel spelling
+/// (trimmed, case-insensitive); anything outside the ten identity
+/// colours is invalid.
+fn normalized_label_color(raw: &str) -> Result<String> {
+    let wanted = raw.trim().to_lowercase();
+    WORKSPACE_LABEL_COLORS
+        .iter()
+        .find(|color| **color == wanted)
+        .map(|color| color.to_string())
+        .ok_or_else(|| {
+            AgentsError::WorkspaceLabelInvalid(format!(
+                "color '{raw}' is not one of: {}",
+                WORKSPACE_LABEL_COLORS.join(", ")
+            ))
+        })
+}
+
+/// Before/after images of one compound label commit: the whole
+/// catalog and the whole workspace registry, so recovery never has
+/// to guess which assignments a rename/delete touched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LabelImages {
+    labels: Vec<WorkspaceLabel>,
+    workspaces: Vec<Workspace>,
+}
+
+/// `projects/workspace-labels.transaction.json`: a `prepared`
+/// marker is rolled back on recovery; flipping it to `committed`
+/// (one atomic write, after both data files) is the durable commit
+/// point (docs/data-model.md).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LabelTransaction {
+    phase: String,
+    before: LabelImages,
+    after: LabelImages,
+}
+
+/// Write points a test can fail to prove rollback/freeze. Compiled
+/// in only for tests; production writes never consult it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LabelFault {
+    PreparedMarker,
+    Catalog,
+    Workspaces,
+    CommitMarker,
+    RollbackCatalog,
+    RollbackWorkspaces,
+}
+
+/// JSON registries for projects and workspaces, plus the shared
+/// workspace label catalog.
 #[derive(Debug)]
 pub struct WorkspaceRegistry {
     home: PathBuf,
     pub projects: Vec<Project>,
     pub workspaces: Vec<Workspace>,
+    pub labels: Vec<WorkspaceLabel>,
+    /// A compound label commit could not be determined or rolled
+    /// back (or a prepared/corrupt transaction was found by a
+    /// load that may not recover): every registry write refuses
+    /// with `workspace_label_storage_uncertain` until a primary
+    /// restart performs recovery. Reads stay available on the
+    /// last acknowledged cache.
+    frozen: bool,
+    #[cfg(test)]
+    label_faults: HashSet<LabelFault>,
 }
 
 impl WorkspaceRegistry {
@@ -176,6 +291,10 @@ impl WorkspaceRegistry {
             home: home.into(),
             projects: Vec::new(),
             workspaces: Vec::new(),
+            labels: Vec::new(),
+            frozen: false,
+            #[cfg(test)]
+            label_faults: HashSet::new(),
         }
     }
 
@@ -187,16 +306,419 @@ impl WorkspaceRegistry {
         self.home.join("projects").join("workspaces.json")
     }
 
+    fn labels_path(&self) -> PathBuf {
+        self.home.join("projects").join("workspace-labels.json")
+    }
+
+    fn label_transaction_path(&self) -> PathBuf {
+        self.home
+            .join("projects")
+            .join("workspace-labels.transaction.json")
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Gate every registry write on the freeze, checked before any
+    /// in-memory mutation so reads never show unacknowledged state.
+    pub fn ensure_not_frozen(&self) -> Result<()> {
+        if self.frozen {
+            return Err(AgentsError::WorkspaceLabelStorageUncertain);
+        }
+        Ok(())
+    }
+
+    fn catalog_is_valid(labels: &[WorkspaceLabel]) -> bool {
+        let mut keys = HashSet::new();
+        labels.iter().all(|label| {
+            !normalize_workspace_label_name(&label.name).is_empty()
+                && WORKSPACE_LABEL_COLORS.contains(&label.color.as_str())
+                && keys.insert(workspace_label_key(&label.name))
+        })
+    }
+
+    /// Primary load: recover a leftover label transaction before
+    /// anything is served, then load projects/workspaces/catalog.
+    /// A prepared transaction rolls back to its before images (a
+    /// request rejected before the commit point cannot take effect
+    /// after restart); a committed marker only gets its cleanup
+    /// retried — the current data files already hold the commit
+    /// and stale after-images are never reapplied over later
+    /// mutations. A corrupt transaction, a failed rollback, or a
+    /// semantically invalid catalog (duplicate keys, bad colour)
+    /// loads the current files for reads and freezes writes.
+    /// Read the label transaction marker, capped like other state
+    /// files (it holds two images of two capped files, hence 4x).
+    /// `Ok(None)` = no marker; `Ok(Some(None))` = present but
+    /// unreadable/corrupt/oversized, which freezes writes rather
+    /// than guessing an outcome.
+    fn read_label_transaction(&self) -> Result<Option<Option<LabelTransaction>>> {
+        match crate::read_to_string_capped(
+            &self.label_transaction_path(),
+            4 * crate::MAX_STATE_FILE_BYTES,
+        ) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text).ok())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(Some(None)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn load(&mut self) -> Result<()> {
+        self.frozen = false;
+        match self.read_label_transaction()? {
+            Some(Some(txn)) if txn.phase == "prepared" => {
+                let rolled_back = write_json_atomic(&self.labels_path(), &txn.before.labels)
+                    .and_then(|()| {
+                        write_json_atomic(&self.workspaces_path(), &txn.before.workspaces)
+                    })
+                    .and_then(|()| {
+                        std::fs::remove_file(self.label_transaction_path())
+                            .map_err(AgentsError::from)
+                    });
+                if let Err(e) = rolled_back {
+                    eprintln!(
+                        "warning: workspace label transaction rollback failed ({e}); \
+                         registry writes are frozen until restart"
+                    );
+                    self.frozen = true;
+                }
+            }
+            Some(Some(txn)) if txn.phase == "committed" => {
+                // Both data files were written before the commit
+                // point; only marker cleanup remains.
+                let _ = std::fs::remove_file(self.label_transaction_path());
+            }
+            Some(_) => {
+                eprintln!(
+                    "warning: unreadable workspace label transaction; \
+                     registry writes are frozen until restart"
+                );
+                self.frozen = true;
+            }
+            None => {}
+        }
+        self.load_files()
+    }
+
+    /// Secondary/read-only load: a pure read that performs no
+    /// recovery and writes nothing to a home the primary daemon
+    /// owns. A prepared or corrupt transaction found here freezes
+    /// writes (its outcome belongs to the primary's recovery); a
+    /// committed marker is inert because the data files are truth.
+    pub fn load_read_only(&mut self) -> Result<()> {
+        self.frozen = false;
+        match self.read_label_transaction()? {
+            Some(Some(txn)) if txn.phase == "committed" => {}
+            Some(_) => self.frozen = true,
+            None => {}
+        }
+        self.load_files()
+    }
+
+    fn load_files(&mut self) -> Result<()> {
         self.projects = load_json_file(&self.projects_path())?;
         self.workspaces = load_json_file(&self.workspaces_path())?;
+        self.labels = load_json_file(&self.labels_path())?;
+        if !Self::catalog_is_valid(&self.labels) {
+            eprintln!(
+                "warning: workspace label catalog is invalid (duplicate names or bad colour);                  registry writes are frozen until restart"
+            );
+            self.frozen = true;
+        }
         Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
+        self.ensure_not_frozen()?;
         write_json_atomic(&self.projects_path(), &self.projects)?;
         write_json_atomic(&self.workspaces_path(), &self.workspaces)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_at(&self, point: LabelFault) -> Result<()> {
+        if self.label_faults.contains(&point) {
+            return Err(AgentsError::storage(format!(
+                "injected label fault at {point:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One serialized compound commit of catalog + assignments
+    /// (rename/delete). The in-memory state swaps only after the
+    /// committed marker lands, so a rejected request leaves reads
+    /// on the last acknowledged cache. Any failure before the
+    /// commit point attempts a rollback to the before images; if
+    /// the durable state cannot be determined or restored, the
+    /// registry freezes and the caller gets
+    /// `workspace_label_storage_uncertain`. Marker cleanup after
+    /// the commit point is best-effort: a leftover committed
+    /// marker is inert and cleaned by the next recovery.
+    fn commit_label_images(
+        &mut self,
+        after_labels: Vec<WorkspaceLabel>,
+        after_workspaces: Vec<Workspace>,
+    ) -> Result<()> {
+        self.ensure_not_frozen()?;
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: self.labels.clone(),
+                workspaces: self.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: after_labels,
+                workspaces: after_workspaces,
+            },
+        };
+        let attempt = (|| -> Result<()> {
+            #[cfg(test)]
+            self.fail_at(LabelFault::PreparedMarker)?;
+            write_json_atomic(&self.label_transaction_path(), &txn)?;
+            #[cfg(test)]
+            self.fail_at(LabelFault::Catalog)?;
+            write_json_atomic(&self.labels_path(), &txn.after.labels)?;
+            #[cfg(test)]
+            self.fail_at(LabelFault::Workspaces)?;
+            write_json_atomic(&self.workspaces_path(), &txn.after.workspaces)?;
+            #[cfg(test)]
+            self.fail_at(LabelFault::CommitMarker)?;
+            let committed = LabelTransaction {
+                phase: "committed".to_string(),
+                ..txn.clone()
+            };
+            write_json_atomic(&self.label_transaction_path(), &committed)?;
+            Ok(())
+        })();
+        if let Err(e) = attempt {
+            let rollback = (|| -> Result<()> {
+                #[cfg(test)]
+                self.fail_at(LabelFault::RollbackCatalog)?;
+                write_json_atomic(&self.labels_path(), &txn.before.labels)?;
+                #[cfg(test)]
+                self.fail_at(LabelFault::RollbackWorkspaces)?;
+                write_json_atomic(&self.workspaces_path(), &txn.before.workspaces)?;
+                match std::fs::remove_file(self.label_transaction_path()) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
+            })();
+            return match rollback {
+                Ok(()) => Err(e),
+                Err(_) => {
+                    self.frozen = true;
+                    Err(AgentsError::WorkspaceLabelStorageUncertain)
+                }
+            };
+        }
+        self.labels = txn.after.labels;
+        self.workspaces = txn.after.workspaces;
+        let _ = std::fs::remove_file(self.label_transaction_path());
+        Ok(())
+    }
+
+    /// Catalog-only write (create/recolour): one atomic file, no
+    /// transaction. In-memory swaps only after the write lands.
+    fn commit_catalog(&mut self, after_labels: Vec<WorkspaceLabel>) -> Result<()> {
+        self.ensure_not_frozen()?;
+        #[cfg(test)]
+        self.fail_at(LabelFault::Catalog)?;
+        write_json_atomic(&self.labels_path(), &after_labels)?;
+        self.labels = after_labels;
+        Ok(())
+    }
+
+    fn label_index(&self, name: &str) -> Option<usize> {
+        let key = workspace_label_key(name);
+        self.labels
+            .iter()
+            .position(|label| workspace_label_key(&label.name) == key)
+    }
+
+    pub fn list_labels(&self) -> Vec<WorkspaceLabel> {
+        self.labels.clone()
+    }
+
+    /// Create a catalog label. Names are normalized (kernel) and
+    /// unique case-insensitively; definitions remain after their
+    /// last assignment, so creation never touches workspaces.
+    pub fn create_label(&mut self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+        self.ensure_not_frozen()?;
+        let name = normalized_label_name(name)?;
+        let color = normalized_label_color(color)?;
+        if self.label_index(&name).is_some() {
+            return Err(AgentsError::WorkspaceLabelAlreadyExists(name));
+        }
+        let label = WorkspaceLabel {
+            name,
+            color,
+            extra: Map::new(),
+        };
+        let mut after = self.labels.clone();
+        after.push(label.clone());
+        self.commit_catalog(after)?;
+        Ok(label)
+    }
+
+    /// Edit a label in one commit: a new name, a new colour, or
+    /// both, so the two fields cannot land half-applied. A rename
+    /// (any display-name change, including case-only) rewrites
+    /// every assignment through the compound commit; a rename onto
+    /// an existing name is refused rather than merged; a
+    /// recolour-only edit is catalog-only.
+    pub fn update_label(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        new_color: Option<&str>,
+    ) -> Result<WorkspaceLabel> {
+        self.ensure_not_frozen()?;
+        if new_name.is_none() && new_color.is_none() {
+            return Err(AgentsError::WorkspaceLabelInvalid(
+                "update requires a new name, a new colour, or both".into(),
+            ));
+        }
+        let index = self
+            .label_index(name)
+            .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(name.to_string()))?;
+        let old = self.labels[index].clone();
+        let edited_name = match new_name {
+            Some(raw) => normalized_label_name(raw)?,
+            None => old.name.clone(),
+        };
+        let edited_color = match new_color {
+            Some(raw) => normalized_label_color(raw)?,
+            None => old.color.clone(),
+        };
+        if workspace_label_key(&edited_name) != workspace_label_key(&old.name)
+            && self.label_index(&edited_name).is_some()
+        {
+            return Err(AgentsError::WorkspaceLabelAlreadyExists(edited_name));
+        }
+        let edited = WorkspaceLabel {
+            name: edited_name,
+            color: edited_color,
+            extra: old.extra.clone(),
+        };
+        let mut after_labels = self.labels.clone();
+        after_labels[index] = edited.clone();
+        if edited.name == old.name {
+            self.commit_catalog(after_labels)?;
+        } else {
+            let old_key = workspace_label_key(&old.name);
+            let mut after_workspaces = self.workspaces.clone();
+            for workspace in &mut after_workspaces {
+                if let Some(assigned) = &mut workspace.labels {
+                    let mut changed = false;
+                    for entry in assigned.iter_mut() {
+                        if workspace_label_key(entry) == old_key {
+                            *entry = edited.name.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        workspace.updated_at = Utc::now();
+                    }
+                }
+            }
+            self.commit_label_images(after_labels, after_workspaces)?;
+        }
+        Ok(edited)
+    }
+
+    /// Delete a catalog label and strip it from every assignment,
+    /// through the compound commit.
+    pub fn delete_label(&mut self, name: &str) -> Result<WorkspaceLabel> {
+        self.ensure_not_frozen()?;
+        let index = self
+            .label_index(name)
+            .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(name.to_string()))?;
+        let removed = self.labels[index].clone();
+        let mut after_labels = self.labels.clone();
+        after_labels.remove(index);
+        let key = workspace_label_key(&removed.name);
+        let mut after_workspaces = self.workspaces.clone();
+        for workspace in &mut after_workspaces {
+            if let Some(assigned) = &mut workspace.labels {
+                let before_len = assigned.len();
+                assigned.retain(|entry| workspace_label_key(entry) != key);
+                if assigned.len() != before_len {
+                    workspace.updated_at = Utc::now();
+                    if assigned.is_empty() {
+                        workspace.labels = None;
+                    }
+                }
+            }
+        }
+        self.commit_label_images(after_labels, after_workspaces)?;
+        Ok(removed)
+    }
+
+    /// Replace one workspace's label assignment wholesale. Every
+    /// name must exist in the catalog (looked up case-insensitively
+    /// after normalization); the stored names are the catalog
+    /// display names, deduplicated in request order. An empty
+    /// assignment is unlabelled (`labels` absent).
+    pub fn set_workspace_labels(
+        &mut self,
+        workspace_id: &str,
+        names: &[String],
+    ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
+        let mut assigned: Vec<String> = Vec::new();
+        for raw in names {
+            let normalized = normalized_label_name(raw)?;
+            let index = self
+                .label_index(&normalized)
+                .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(normalized.clone()))?;
+            let display = self.labels[index].name.clone();
+            if !assigned.contains(&display) {
+                assigned.push(display);
+            }
+        }
+        let mut after_workspaces = self.workspaces.clone();
+        let workspace = after_workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        workspace.labels = if assigned.is_empty() {
+            None
+        } else {
+            Some(assigned)
+        };
+        workspace.updated_at = Utc::now();
+        let out = workspace.clone();
+        // Single-file write: swap in-memory only after it lands.
+        write_json_atomic(&self.workspaces_path(), &after_workspaces)?;
+        self.workspaces = after_workspaces;
+        Ok(out)
+    }
+
+    /// Pin or unpin a workspace (`pinnedAt`: pin stamps now,
+    /// unpin clears to explicit null). Re-pinning an already
+    /// pinned workspace keeps the original timestamp so a retry
+    /// cannot reorder the sidebar; a no-change set writes nothing.
+    pub fn set_workspace_pinned(&mut self, workspace_id: &str, pinned: bool) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
+        let workspace = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let changed = pinned != workspace.pinned_at.is_some();
+        if changed {
+            workspace.pinned_at = pinned.then(Utc::now);
+            workspace.updated_at = Utc::now();
+        }
+        let out = workspace.clone();
+        if changed {
+            self.save()?;
+        }
+        Ok(out)
     }
 
     /// Find an active project by exact root (idempotent open), or create one.
@@ -208,6 +730,7 @@ impl WorkspaceRegistry {
         {
             return Ok(p.clone());
         }
+        self.ensure_not_frozen()?;
         let project = Project::new(root_path.to_string());
         self.projects.push(project.clone());
         self.save()?;
@@ -260,6 +783,7 @@ impl WorkspaceRegistry {
         worktree_root: Option<String>,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
@@ -284,6 +808,7 @@ impl WorkspaceRegistry {
         base_branch: Option<String>,
         main_repo_root: String,
     ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
@@ -300,6 +825,8 @@ impl WorkspaceRegistry {
 
     /// Clear `archivedAt` (workspace unarchive/recovery).
     pub fn unarchive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
+        self.ensure_not_frozen()?;
         let ws = self
             .workspaces
             .iter_mut()
@@ -342,6 +869,7 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         background: bool,
     ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         let ws = self
             .workspaces
             .iter_mut()
@@ -362,6 +890,7 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         title: Option<&str>,
     ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         let ws = self
             .workspaces
             .iter_mut()
@@ -385,6 +914,7 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         let ws = self
             .workspaces
             .iter_mut()
@@ -400,6 +930,7 @@ impl WorkspaceRegistry {
     /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
     /// history must not infer workspace lifecycle from agent state.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.ensure_not_frozen()?;
         let ws = self
             .workspaces
             .iter_mut()
@@ -558,5 +1089,382 @@ mod tests {
         reg2.archive_workspace(&ws.workspace_id).unwrap();
         assert_eq!(reg2.list_workspaces(false).len(), 0);
         assert_eq!(reg2.list_workspaces(true).len(), 1);
+    }
+    fn registry_with_workspace(dir: &tempfile::TempDir) -> (WorkspaceRegistry, String) {
+        let mut reg = WorkspaceRegistry::new(dir.path());
+        let project = reg.find_or_create_project("/tmp/work").unwrap();
+        let ws = reg
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work".into(),
+                WorkspaceKind::LocalCheckout,
+            )
+            .unwrap();
+        (reg, ws.workspace_id)
+    }
+
+    #[test]
+    fn extra_fields_and_explicit_nulls_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects_dir = dir.path().join("projects");
+        std::fs::create_dir_all(&projects_dir).unwrap();
+        std::fs::write(
+            projects_dir.join("projects.json"),
+            serde_json::json!([{
+                "projectId": "prj_1", "projectKey": null, "rootPath": "/tmp/work",
+                "kind": "git", "displayName": "work", "customName": null,
+                "customIconRevision": null,
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                "archivedAt": null, "futureProjectField": {"nested": [1, null]}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            projects_dir.join("workspaces.json"),
+            serde_json::json!([{
+                "workspaceId": "wks_1", "projectId": "prj_1", "cwd": "/tmp/work",
+                "kind": "local_checkout", "displayName": "work", "title": null,
+                "branch": null, "worktreeRoot": null, "baseBranch": null,
+                "isPaseoOwnedWorktree": false, "mainRepoRoot": null,
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                "archivedAt": null, "metadata": {}, "pinnedAt": null,
+                "untrustedSource": {"kind": "change_request", "forge": "github",
+                    "number": 7, "headRepository": "fork/work"},
+                "futureWorkspaceField": "kept"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let mut reg = WorkspaceRegistry::new(dir.path());
+        reg.load().unwrap();
+        // A mutation save must not drop unknown fields or turn
+        // explicit nulls into absent keys.
+        reg.set_workspace_pinned("wks_1", true).unwrap();
+        let projects: Value = serde_json::from_str(
+            &std::fs::read_to_string(projects_dir.join("projects.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            projects[0]["futureProjectField"],
+            serde_json::json!({"nested": [1, null]})
+        );
+        for field in [
+            "projectKey",
+            "customName",
+            "customIconRevision",
+            "archivedAt",
+        ] {
+            assert!(
+                projects[0][field].is_null(),
+                "{field} must stay explicit null"
+            );
+        }
+        let workspaces: Value = serde_json::from_str(
+            &std::fs::read_to_string(projects_dir.join("workspaces.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(workspaces[0]["futureWorkspaceField"], "kept");
+        assert_eq!(workspaces[0]["untrustedSource"]["number"], 7);
+        for field in [
+            "title",
+            "branch",
+            "worktreeRoot",
+            "baseBranch",
+            "mainRepoRoot",
+            "archivedAt",
+        ] {
+            assert!(
+                workspaces[0][field].is_null(),
+                "{field} must stay explicit null"
+            );
+        }
+        assert!(workspaces[0]["pinnedAt"].is_string());
+        // `labels` is `string[]?`: absent stays absent.
+        assert!(workspaces[0].get("labels").is_none());
+        // Unpin restores the explicit null.
+        let ws = reg.set_workspace_pinned("wks_1", false).unwrap();
+        assert_eq!(serde_json::to_value(&ws).unwrap()["pinnedAt"], Value::Null);
+        // Re-pin keeps the first timestamp (retry cannot reorder).
+        let first = reg.set_workspace_pinned("wks_1", true).unwrap().pinned_at;
+        let again = reg.set_workspace_pinned("wks_1", true).unwrap().pinned_at;
+        assert_eq!(first, again);
+        assert!(first.is_some());
+    }
+
+    #[test]
+    fn label_catalog_uniqueness_assignment_rename_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        // Kernel normalization: whitespace collapsed/trimmed,
+        // colour canonicalized case-insensitively.
+        let label = reg.create_label("  Needs   Review ", " VIOLET ").unwrap();
+        assert_eq!(label.name, "Needs Review");
+        assert_eq!(label.color, "violet");
+        // Case-insensitive uniqueness.
+        assert!(matches!(
+            reg.create_label("needs review", "sky"),
+            Err(AgentsError::WorkspaceLabelAlreadyExists(_))
+        ));
+        assert!(matches!(
+            reg.create_label("Other", "chartreuse"),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        assert!(matches!(
+            reg.create_label("   ", "sky"),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        reg.create_label("Blocked", "red").unwrap();
+        // Assignment stores catalog display names, deduplicated;
+        // unknown names are refused.
+        let ws = reg
+            .set_workspace_labels(
+                &wid,
+                &[
+                    "needs  review".to_string(),
+                    "BLOCKED".to_string(),
+                    "Blocked".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            ws.labels.as_deref(),
+            Some(&["Needs Review".to_string(), "Blocked".to_string()][..])
+        );
+        assert!(matches!(
+            reg.set_workspace_labels(&wid, &["ghost".to_string()]),
+            Err(AgentsError::WorkspaceLabelNotFound(_))
+        ));
+        // Rename onto an existing name is refused, not merged.
+        assert!(matches!(
+            reg.update_label("Blocked", Some("needs review"), None),
+            Err(AgentsError::WorkspaceLabelAlreadyExists(_))
+        ));
+        // Rename + recolour in one commit rewrites assignments.
+        let edited = reg
+            .update_label("needs review", Some("Ready"), Some("emerald"))
+            .unwrap();
+        assert_eq!(edited.name, "Ready");
+        assert_eq!(edited.color, "emerald");
+        assert_eq!(
+            reg.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["Ready".to_string(), "Blocked".to_string()][..])
+        );
+        // Case-only rename also rewrites the stored display name.
+        reg.update_label("Ready", Some("READY"), None).unwrap();
+        assert_eq!(
+            reg.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["READY".to_string(), "Blocked".to_string()][..])
+        );
+        // Recolour-only is catalog-only and leaves assignments.
+        reg.update_label("blocked", None, Some("amber")).unwrap();
+        assert_eq!(reg.list_labels()[1].color, "amber");
+        // Empty edit and unknown label are errors.
+        assert!(matches!(
+            reg.update_label("READY", None, None),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        assert!(matches!(
+            reg.delete_label("ghost"),
+            Err(AgentsError::WorkspaceLabelNotFound(_))
+        ));
+        // Delete strips assignments; clearing the last one makes
+        // the workspace unlabelled (field absent).
+        reg.delete_label("READY").unwrap();
+        assert_eq!(
+            reg.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["Blocked".to_string()][..])
+        );
+        reg.delete_label("blocked").unwrap();
+        assert_eq!(reg.get_workspace(&wid).unwrap().labels, None);
+        assert!(reg.list_labels().is_empty());
+        // Catalog + assignments survive a reload; no transaction
+        // marker is left behind.
+        assert!(!dir
+            .path()
+            .join("projects/workspace-labels.transaction.json")
+            .exists());
+        let mut reg2 = WorkspaceRegistry::new(dir.path());
+        reg2.load().unwrap();
+        assert!(reg2.list_labels().is_empty());
+        assert_eq!(reg2.get_workspace(&wid).unwrap().labels, None);
+    }
+
+    #[test]
+    fn label_rename_crash_recovery_prepared_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        reg.set_workspace_labels(&wid, &["Old".to_string()])
+            .unwrap();
+        // Simulate a crash mid-rename: prepared marker written and
+        // the catalog after-image landed, workspaces did not.
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: vec![WorkspaceLabel {
+                    name: "New".into(),
+                    color: "sky".into(),
+                    extra: Map::new(),
+                }],
+                workspaces: reg
+                    .workspaces
+                    .iter()
+                    .cloned()
+                    .map(|mut w| {
+                        w.labels = Some(vec!["New".into()]);
+                        w
+                    })
+                    .collect(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        write_json_atomic(&reg.labels_path(), &txn.after.labels).unwrap();
+        drop(reg);
+        let mut recovered = WorkspaceRegistry::new(dir.path());
+        recovered.load().unwrap();
+        assert!(!recovered.is_frozen());
+        assert_eq!(recovered.list_labels()[0].name, "Old");
+        assert_eq!(
+            recovered.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["Old".to_string()][..])
+        );
+        assert!(!recovered.label_transaction_path().exists());
+    }
+
+    #[test]
+    fn label_committed_marker_never_reapplies_stale_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("New", "sky").unwrap();
+        reg.set_workspace_labels(&wid, &["New".to_string()])
+            .unwrap();
+        // Committed marker from the rename, then a later registry
+        // mutation (title) that the stale after-image lacks.
+        let txn = LabelTransaction {
+            phase: "committed".to_string(),
+            before: LabelImages {
+                labels: Vec::new(),
+                workspaces: Vec::new(),
+            },
+            after: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        reg.set_workspace_title(&wid, Some("Later title")).unwrap();
+        drop(reg);
+        let mut recovered = WorkspaceRegistry::new(dir.path());
+        recovered.load().unwrap();
+        assert!(!recovered.is_frozen());
+        assert_eq!(recovered.list_labels()[0].name, "New");
+        assert_eq!(
+            recovered.get_workspace(&wid).unwrap().title.as_deref(),
+            Some("Later title")
+        );
+        assert!(!recovered.label_transaction_path().exists());
+    }
+
+    #[test]
+    fn label_rename_failure_rolls_back_and_freeze_on_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        reg.set_workspace_labels(&wid, &["Old".to_string()])
+            .unwrap();
+        // Failure before the commit point with a working rollback:
+        // the request is rejected, state stays at the before
+        // image, the marker is gone, and a retry succeeds.
+        reg.label_faults.insert(LabelFault::Workspaces);
+        assert!(reg.update_label("Old", Some("New"), None).is_err());
+        assert!(!reg.is_frozen());
+        assert_eq!(reg.list_labels()[0].name, "Old");
+        assert!(!reg.label_transaction_path().exists());
+        let mut reloaded = WorkspaceRegistry::new(dir.path());
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.list_labels()[0].name, "Old");
+        reg.label_faults.clear();
+        reg.update_label("Old", Some("New"), None).unwrap();
+        assert_eq!(
+            reg.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["New".to_string()][..])
+        );
+        // Failure whose rollback also fails: uncertain, frozen.
+        // Reads keep the last acknowledged cache; every write —
+        // label or not — refuses with the uncertain error.
+        reg.label_faults.insert(LabelFault::Workspaces);
+        reg.label_faults.insert(LabelFault::RollbackCatalog);
+        assert!(matches!(
+            reg.update_label("New", Some("Newer"), None),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        assert!(reg.is_frozen());
+        assert_eq!(reg.list_labels()[0].name, "New");
+        assert!(matches!(
+            reg.create_label("Other", "red"),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        assert!(matches!(
+            reg.set_workspace_pinned(&wid, true),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        assert!(matches!(
+            reg.set_workspace_title(&wid, Some("Nope")),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        assert!(reg.get_workspace(&wid).is_some());
+        // Restart recovery rolls the prepared transaction back
+        // and unfreezes.
+        drop(reg);
+        let mut recovered = WorkspaceRegistry::new(dir.path());
+        recovered.load().unwrap();
+        assert!(!recovered.is_frozen());
+        assert_eq!(recovered.list_labels()[0].name, "New");
+        assert_eq!(
+            recovered.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["New".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn label_prepared_transaction_freezes_read_only_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: Vec::new(),
+                workspaces: Vec::new(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        drop(reg);
+        // A secondary/read-only load performs no recovery: the
+        // marker stays and writes freeze until the primary runs.
+        let mut secondary = WorkspaceRegistry::new(dir.path());
+        secondary.load_read_only().unwrap();
+        assert!(secondary.is_frozen());
+        assert!(secondary.label_transaction_path().exists());
+        assert!(matches!(
+            secondary.set_workspace_pinned(&wid, true),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        // Corrupt transaction: primary load freezes instead of
+        // guessing, reads still available.
+        std::fs::write(secondary.label_transaction_path(), "{not json").unwrap();
+        let mut primary = WorkspaceRegistry::new(dir.path());
+        primary.load().unwrap();
+        assert!(primary.is_frozen());
+        assert_eq!(primary.list_labels()[0].name, "Old");
     }
 }

@@ -106,7 +106,7 @@ pub use tasks::{
     QueuedMessage,
 };
 pub use timeline::{TimelineItem, TimelineKind};
-pub use workspace::{Project, Workspace, WorkspaceKind};
+pub use workspace::{workspace_label_colors, Project, Workspace, WorkspaceKind, WorkspaceLabel};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 
 pub use hosts::{

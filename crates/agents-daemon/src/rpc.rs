@@ -26,7 +26,11 @@
 //! `workspace.read|automation.manage|hub.execute` and schedule
 //! mutations (`schedule.create/update/pause/resume/delete`) need
 //! `automation.manage|hub.execute` — `workspace.write` alone does
-//! not manage automation (docs/permissions.md); `ping` and
+//! not manage automation (docs/permissions.md);
+//! `workspace.pin.set` and label mutations
+//! (`workspace.labels.create/update/delete/set`) need
+//! `workspace.manage`, `workspace.labels.list` needs
+//! `workspace.read|hub.execute`; `ping` and
 //! `server.info` need
 //! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
 //! `principal.list`, `principal.revoke` need `access.manage` (self-revoke
@@ -469,6 +473,28 @@ fn queue_rpc_error(
         }
         _ => err(out, request_id, fallback, &error.to_string()),
     }
+}
+
+/// Map a workspace pin/label core error to its wire code;
+/// `fallback` is the per-operation failure code for anything
+/// unmapped. The frozen-registry code is the documented
+/// `workspace_label_storage_uncertain` (docs/data-model.md).
+fn workspace_label_rpc_error(
+    out: &Out,
+    request_id: Option<&str>,
+    fallback: &str,
+    error: &agents_core::AgentsError,
+) {
+    use agents_core::AgentsError;
+    let code = match error {
+        AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
+        AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
+        AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
+        AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
+        AgentsError::WorkspaceLabelStorageUncertain => "workspace_label_storage_uncertain",
+        _ => fallback,
+    };
+    err(out, request_id, code, &error.to_string());
 }
 
 fn err(out: &Out, request_id: Option<&str>, code: &str, message: &str) {
@@ -3649,6 +3675,230 @@ async fn dispatch_admitted(
                     "workspace_title_set_failed",
                     &e.to_string(),
                 ),
+            }
+        }
+        "workspace.pin.set.request" => {
+            // Pinning is workspace management: workspace.manage
+            // only (no hub.execute widening, unlike title.set).
+            // Gate on server_info.features.workspacePinSet.
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.pin.set requires 'workspaceId'",
+                );
+                return;
+            };
+            let Some(pinned) = body.get("pinned").and_then(|v| v.as_bool()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.pin.set requires 'pinned' as a boolean",
+                );
+                return;
+            };
+            match ctx.core.set_workspace_pinned(&workspace_id, pinned).await {
+                Ok(workspace) => send(
+                    out,
+                    rpc_response(
+                        "workspace.pin.set",
+                        request_id,
+                        json!({ "workspace": workspace }),
+                    ),
+                ),
+                Err(e) => {
+                    workspace_label_rpc_error(out, request_id, "workspace_pin_set_failed", &e)
+                }
+            }
+        }
+        "workspace.labels.list.request" => {
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            send(
+                out,
+                rpc_response(
+                    "workspace.labels.list",
+                    request_id,
+                    json!({
+                        "labels": ctx.core.list_workspace_labels().await,
+                        "colors": agents_core::workspace_label_colors(),
+                    }),
+                ),
+            );
+        }
+        "workspace.labels.create.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let (Some(name), Some(color)) = (req_str(body, "name"), req_str(body, "color")) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.create requires 'name' and 'color'",
+                );
+                return;
+            };
+            match ctx.core.create_workspace_label(&name, &color).await {
+                Ok(label) => send(
+                    out,
+                    rpc_response(
+                        "workspace.labels.create",
+                        request_id,
+                        json!({
+                            "label": label,
+                            "labels": ctx.core.list_workspace_labels().await,
+                        }),
+                    ),
+                ),
+                Err(e) => {
+                    workspace_label_rpc_error(out, request_id, "workspace_labels_create_failed", &e)
+                }
+            }
+        }
+        "workspace.labels.update.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let Some(name) = req_str(body, "name") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.update requires 'name'",
+                );
+                return;
+            };
+            // `newName`/`color` are independently optional, but a
+            // present non-string is malformed, and at least one
+            // must be present (the core refuses an empty edit).
+            let mut fields = Vec::new();
+            for field in ["newName", "color"] {
+                match body.get(field) {
+                    None | Some(Value::Null) => fields.push(None),
+                    Some(Value::String(v)) => fields.push(Some(v.clone())),
+                    Some(_) => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            &format!("workspace.labels.update '{field}' must be a string"),
+                        );
+                        return;
+                    }
+                }
+            }
+            match ctx
+                .core
+                .update_workspace_label(&name, fields[0].as_deref(), fields[1].as_deref())
+                .await
+            {
+                Ok(label) => send(
+                    out,
+                    rpc_response(
+                        "workspace.labels.update",
+                        request_id,
+                        json!({
+                            "label": label,
+                            "labels": ctx.core.list_workspace_labels().await,
+                        }),
+                    ),
+                ),
+                Err(e) => {
+                    workspace_label_rpc_error(out, request_id, "workspace_labels_update_failed", &e)
+                }
+            }
+        }
+        "workspace.labels.delete.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let Some(name) = req_str(body, "name") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.delete requires 'name'",
+                );
+                return;
+            };
+            match ctx.core.delete_workspace_label(&name).await {
+                Ok(label) => send(
+                    out,
+                    rpc_response(
+                        "workspace.labels.delete",
+                        request_id,
+                        json!({
+                            "label": label,
+                            "labels": ctx.core.list_workspace_labels().await,
+                        }),
+                    ),
+                ),
+                Err(e) => {
+                    workspace_label_rpc_error(out, request_id, "workspace_labels_delete_failed", &e)
+                }
+            }
+        }
+        "workspace.labels.set.request" => {
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.set requires 'workspaceId'",
+                );
+                return;
+            };
+            let Some(raw) = body.get("labels").and_then(|v| v.as_array()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.set requires 'labels' as an array of strings",
+                );
+                return;
+            };
+            let mut names = Vec::new();
+            for entry in raw {
+                let Some(name) = entry.as_str() else {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.labels.set requires 'labels' as an array of strings",
+                    );
+                    return;
+                };
+                names.push(name.to_string());
+            }
+            match ctx.core.set_workspace_labels(&workspace_id, &names).await {
+                Ok(workspace) => send(
+                    out,
+                    rpc_response(
+                        "workspace.labels.set",
+                        request_id,
+                        json!({ "workspace": workspace }),
+                    ),
+                ),
+                Err(e) => {
+                    workspace_label_rpc_error(out, request_id, "workspace_labels_set_failed", &e)
+                }
             }
         }
         "workspace.git.status.request" => {

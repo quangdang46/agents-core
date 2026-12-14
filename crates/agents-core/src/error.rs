@@ -33,6 +33,29 @@ pub enum AgentsError {
     #[error("project not found: {0}")]
     ProjectNotFound(String),
 
+    /// No catalog label with this (normalized, case-insensitive)
+    /// name. Wire code `workspace_label_not_found`.
+    #[error("workspace label not found: {0}")]
+    WorkspaceLabelNotFound(String),
+
+    /// A catalog label already owns this case-insensitive name;
+    /// rename onto an existing name is refused, never merged.
+    /// Wire code `workspace_label_already_exists`.
+    #[error("workspace label already exists: {0}")]
+    WorkspaceLabelAlreadyExists(String),
+
+    /// Empty label name or a colour outside the ten identity
+    /// colours. Wire code `workspace_label_invalid`.
+    #[error("invalid workspace label: {0}")]
+    WorkspaceLabelInvalid(String),
+
+    /// A compound label commit could not be determined or rolled
+    /// back; the workspace registry is frozen for writes until a
+    /// restart performs recovery (docs/data-model.md). Wire code
+    /// `workspace_label_storage_uncertain`.
+    #[error("workspace label storage uncertain; registry writes are frozen until restart")]
+    WorkspaceLabelStorageUncertain,
+
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
 

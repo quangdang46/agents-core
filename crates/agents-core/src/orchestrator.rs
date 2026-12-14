@@ -32,7 +32,7 @@ use crate::tasks::{
     ProviderSwitchSettings, QueuedMessage,
 };
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
-use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceRegistry};
+use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceLabel, WorkspaceRegistry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -996,7 +996,17 @@ impl AgentsCore {
                 registry.load_from_disk_without_migration()?;
             }
         }
-        self.inner.workspaces.lock().await.load()?;
+        // Only the primary recovers a leftover label transaction;
+        // secondary/read-only loads are pure reads that freeze
+        // writes instead of racing the daemon's compound commit.
+        {
+            let mut workspaces = self.inner.workspaces.lock().await;
+            if mode.is_primary() {
+                workspaces.load()?;
+            } else {
+                workspaces.load_read_only()?;
+            }
+        }
         if mode.is_primary() {
             // File observation: one observer per active workspace
             // (docs/file-observation.md). Baseline snapshots are not
@@ -1177,7 +1187,7 @@ impl AgentsCore {
             .write()
             .await
             .load_from_disk_without_migration()?;
-        self.inner.workspaces.lock().await.load()?;
+        self.inner.workspaces.lock().await.load_read_only()?;
         self.load_schedules().await?;
         // Seed machines for agents that appeared since load;
         // existing machines may hold a live turn in this process
@@ -5603,6 +5613,69 @@ impl AgentsCore {
             .set_workspace_metadata(workspace_id, metadata)
     }
 
+    /// Pin/unpin a workspace (`workspace.pin.set.request`,
+    /// `workspace.manage` at the daemon).
+    pub async fn set_workspace_pinned(
+        &self,
+        workspace_id: &str,
+        pinned: bool,
+    ) -> Result<Workspace> {
+        self.require_writable("set_workspace_pinned")?;
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_pinned(workspace_id, pinned)
+    }
+
+    /// The shared host-local label catalog
+    /// (`workspace.labels.list.request`).
+    pub async fn list_workspace_labels(&self) -> Vec<WorkspaceLabel> {
+        self.inner.workspaces.lock().await.list_labels()
+    }
+
+    pub async fn create_workspace_label(&self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+        self.require_writable("create_workspace_label")?;
+        self.inner.workspaces.lock().await.create_label(name, color)
+    }
+
+    /// Edit a label in one commit (rename rewrites assignments
+    /// through the compound transaction; recolour is catalog-only).
+    pub async fn update_workspace_label(
+        &self,
+        name: &str,
+        new_name: Option<&str>,
+        new_color: Option<&str>,
+    ) -> Result<WorkspaceLabel> {
+        self.require_writable("update_workspace_label")?;
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .update_label(name, new_name, new_color)
+    }
+
+    pub async fn delete_workspace_label(&self, name: &str) -> Result<WorkspaceLabel> {
+        self.require_writable("delete_workspace_label")?;
+        self.inner.workspaces.lock().await.delete_label(name)
+    }
+
+    /// Replace one workspace's label assignment wholesale
+    /// (`workspace.labels.set.request`); names must exist in the
+    /// catalog and are stored as catalog display names.
+    pub async fn set_workspace_labels(
+        &self,
+        workspace_id: &str,
+        names: &[String],
+    ) -> Result<Workspace> {
+        self.require_writable("set_workspace_labels")?;
+        self.inner
+            .workspaces
+            .lock()
+            .await
+            .set_workspace_labels(workspace_id, names)
+    }
+
     /// Replace an agent's plugin-owned metadata object wholesale
     /// (`agent.metadata.update.request`), persist, and publish the
     /// state change so subscribers re-read the snapshot.
@@ -5733,6 +5806,9 @@ impl AgentsCore {
     /// data loss); ordinary directories stay intact.
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         self.require_writable("archive_workspace")?;
+        // A frozen registry refuses before the agent cascade, so
+        // archive cannot half-apply against uncertain label state.
+        self.inner.workspaces.lock().await.ensure_not_frozen()?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.archive_arrived(seq);
@@ -5914,6 +5990,7 @@ impl AgentsCore {
     /// already-active workspace.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         self.require_writable("restore_workspace")?;
+        self.inner.workspaces.lock().await.ensure_not_frozen()?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.undo_arrived(seq);

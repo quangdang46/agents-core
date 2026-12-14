@@ -524,6 +524,12 @@ receives or fetches the URL; it validates the uploaded bytes, stores them, and r
 `customIconRevision`. Going back to automatic deletes the stored image, as does removing the
 project.
 
+Custom icons are not implemented yet: no upload RPC, no `projects/icons/` storage, and no
+discovery scan. The acquisition shape above is the design contract; the remaining choices
+(accepted formats and size limits, revision naming, serving bytes back to clients) are owner
+decisions, so this unit only preserves `customIconRevision` (explicit null included) and any
+unknown project fields through load/save instead of inventing them.
+
 Active exact roots are idempotent using lexical platform-equivalence semantics. Existing legacy
 remote-shaped and path-shaped IDs remain readable, including duplicate roots; reconciliation never
 merges them, transfers names, archives them, or moves workspace foreign keys. An explicit
@@ -586,6 +592,28 @@ the workspace registry freezes every write and later label mutations fail with
 `workspace_label_storage_uncertain` until daemon restart performs recovery. Reads remain available,
 but may reflect the last acknowledged cache until restart. Workspace directory and catalog updates
 publish only after the commit point; publication failure does not roll durable state back.
+
+The catalog is served by `workspace.labels.list.request` (`workspace.read|hub.execute`, feature
+`workspaceLabels`; the payload also carries the ten `colors`) and mutated under
+`workspace.manage` only: `workspace.labels.create.request` (`{name, color}`),
+`workspace.labels.update.request` (`{name, newName?, color?}` — at least one edit field), and
+`workspace.labels.delete.request` (`{name}`), each answering `{label, labels}` with the whole
+catalog. Assignment is `workspace.labels.set.request` (`{workspaceId, labels}`, also
+`workspace.manage`): names are normalized and looked up case-insensitively, unknown names fail
+with `workspace_label_not_found`, duplicates collapse, the stored names are the catalog display
+names, and an empty array clears the assignment back to absent. Duplicate creation or a rename
+onto an existing name fails with `workspace_label_already_exists`; an empty name or a colour
+outside the ten fails with `workspace_label_invalid`. The CLI mirrors this as
+`agents workspace labels ls|create|update|delete|set`. Secondary/read-only loads never perform
+transaction recovery: a prepared or corrupt marker freezes their writes with the same uncertain
+error until the primary daemon restarts and recovers.
+
+Pinning is `workspace.pin.set.request` (`{workspaceId, pinned}`, `workspace.manage` only — no
+`hub.execute` widening — feature `workspacePinSet`; CLI `agents workspace pin|unpin`): pin stamps
+`pinnedAt`, unpin clears it to explicit null, and re-pinning keeps the original timestamp so a
+retry cannot reorder the sidebar. Project and workspace records preserve unknown fields through
+load/save, and every `| null` field above serializes as an explicit null; only the `?` fields
+(`labels`, `untrustedSource`) stay absent when unset.
 
 `projectId` is still a real FK: workspace records should have a matching project record. Read-only
 history surfaces tolerate transient orphaned workspaces by omitting those rows so one bad FK cannot
