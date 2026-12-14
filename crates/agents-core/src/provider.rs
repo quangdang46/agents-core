@@ -286,6 +286,11 @@ pub struct AgentSessionConfig {
     pub background: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_archive: Option<bool>,
+    /// Finish-notification opt-out for agent-scoped creation:
+    /// `Some(false)` stamps `paseo.notify-on-finish=false` and
+    /// the parent gets no finish notice (docs/agent-lifecycle.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_finish: Option<bool>,
 }
 
 /// Normalized tool-call detail (see `packages/protocol/...` timeline types).

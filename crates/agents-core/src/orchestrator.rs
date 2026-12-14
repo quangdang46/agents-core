@@ -1400,6 +1400,11 @@ impl AgentsCore {
                 parent.clone(),
             );
         }
+        if config.notify_on_finish == Some(false) {
+            record
+                .labels
+                .insert("paseo.notify-on-finish".to_string(), "false".to_string());
+        }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
         }
@@ -1799,6 +1804,7 @@ impl AgentsCore {
             workspace_id: record.workspace_id.clone(),
             background: record.background,
             auto_archive: record.auto_archive,
+            notify_on_finish: None,
         }
     }
 
@@ -3502,9 +3508,13 @@ impl AgentsCore {
         tokio::spawn(async move {
             let parent_id = {
                 let registry = core.inner.registry.read().await;
-                registry
-                    .get(&child_id)
-                    .and_then(|r| r.parent_agent_id().map(str::to_string))
+                registry.get(&child_id).and_then(|r| {
+                    if r.labels.get("paseo.notify-on-finish").map(String::as_str) == Some("false") {
+                        None
+                    } else {
+                        r.parent_agent_id().map(str::to_string)
+                    }
+                })
             };
             let Some(parent_id) = parent_id else {
                 return;
@@ -5765,6 +5775,28 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
+        Ok(snapshot)
+    }
+
+    /// Set/clear the finish-notification opt-out label
+    /// (`notifyOnFinish` on MCP create/send). Absent label means
+    /// notify (the default); explicit true clears the opt-out.
+    pub async fn set_notify_on_finish(&self, id: &str, notify: bool) -> Result<AgentRecord> {
+        self.require_writable("set_notify_on_finish")?;
+        let mut registry = self.inner.registry.write().await;
+        let record = registry
+            .get_mut(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if notify {
+            record.labels.remove("paseo.notify-on-finish");
+        } else {
+            record
+                .labels
+                .insert("paseo.notify-on-finish".to_string(), "false".to_string());
+        }
+        record.touch();
+        let snapshot = record.clone();
+        registry.save(&snapshot)?;
         Ok(snapshot)
     }
 

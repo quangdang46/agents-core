@@ -1129,22 +1129,38 @@ mod tests {
         let mut reg = WorkspaceRegistry::new(dir.path());
         let project = reg.find_or_create_project("/tmp/work").unwrap();
         let parent = reg
-            .create_workspace(&project.project_id, "/tmp/work".into(), WorkspaceKind::LocalCheckout)
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work".into(),
+                WorkspaceKind::LocalCheckout,
+            )
             .unwrap();
         let child = reg
-            .create_workspace(&project.project_id, "/tmp/work2".into(), WorkspaceKind::LocalCheckout)
+            .create_workspace(
+                &project.project_id,
+                "/tmp/work2".into(),
+                WorkspaceKind::LocalCheckout,
+            )
             .unwrap();
         assert!(child.parent_workspace_id.is_none());
         let child = reg
             .set_workspace_parent(&child.workspace_id, &parent.workspace_id)
             .unwrap();
-        assert_eq!(child.parent_workspace_id.as_deref(), Some(parent.workspace_id.as_str()));
+        assert_eq!(
+            child.parent_workspace_id.as_deref(),
+            Some(parent.workspace_id.as_str())
+        );
         // Recorded once: a later stamp does not rewrite ancestry.
         let child = reg
             .set_workspace_parent(&child.workspace_id, "wks_other")
             .unwrap();
-        assert_eq!(child.parent_workspace_id.as_deref(), Some(parent.workspace_id.as_str()));
-        assert!(reg.set_workspace_parent(&child.workspace_id, &child.workspace_id).is_err());
+        assert_eq!(
+            child.parent_workspace_id.as_deref(),
+            Some(parent.workspace_id.as_str())
+        );
+        assert!(reg
+            .set_workspace_parent(&child.workspace_id, &child.workspace_id)
+            .is_err());
         let mut reg2 = WorkspaceRegistry::new(dir.path());
         reg2.load().unwrap();
         let loaded = reg2
@@ -1152,7 +1168,10 @@ mod tests {
             .into_iter()
             .find(|w| w.workspace_id == child.workspace_id)
             .unwrap();
-        assert_eq!(loaded.parent_workspace_id.as_deref(), Some(parent.workspace_id.as_str()));
+        assert_eq!(
+            loaded.parent_workspace_id.as_deref(),
+            Some(parent.workspace_id.as_str())
+        );
     }
     fn registry_with_workspace(dir: &tempfile::TempDir) -> (WorkspaceRegistry, String) {
         let mut reg = WorkspaceRegistry::new(dir.path());
