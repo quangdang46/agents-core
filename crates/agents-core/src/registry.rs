@@ -18,6 +18,14 @@ pub struct AgentRegistry {
     /// In-memory index: agent id -> record (source of truth for reads;
     /// every mutation also writes the file).
     agents: HashMap<String, AgentRecord>,
+    /// Serialized record as last loaded/written by this
+    /// instance, per agent. Saves compare the fresh disk
+    /// record against it under the record flock: if another
+    /// process (daemon vs secondary CLI) changed the record
+    /// meanwhile, the save refuses and refreshes memory
+    /// instead of persisting a stale whole-record copy over
+    /// that change.
+    baseline: HashMap<String, serde_json::Value>,
 }
 
 impl AgentRegistry {
@@ -25,6 +33,7 @@ impl AgentRegistry {
         AgentRegistry {
             root: home.into().join("agents"),
             agents: HashMap::new(),
+            baseline: HashMap::new(),
         }
     }
 
@@ -49,6 +58,7 @@ impl AgentRegistry {
 
     fn load_from_disk_inner(&mut self, migrate_legacy: bool) -> Result<usize> {
         self.agents.clear();
+        self.baseline.clear();
         if !self.root.exists() {
             return Ok(0);
         }
@@ -82,6 +92,11 @@ impl AgentRegistry {
                 .entry(record.id.clone())
                 .or_insert_with(|| record.clone());
         }
+        self.baseline = self
+            .agents
+            .values()
+            .map(|record| (record.id.clone(), record_json(record)))
+            .collect();
         let count = self.agents.len();
         if migrate_legacy {
             self.migrate_legacy_files(&loaded);
@@ -184,34 +199,101 @@ impl AgentRegistry {
         out
     }
 
+    fn record_lock(&self, record: &AgentRecord) -> Result<agents_fs::file_lock::FileLock> {
+        Ok(agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&self.path_for(record)),
+            std::time::Duration::from_secs(10),
+        )?)
+    }
+
+    /// Fresh disk record for `record`'s id (canonical path,
+    /// then legacy), if present and parseable.
+    fn read_disk_record(&self, record: &AgentRecord) -> Result<Option<AgentRecord>> {
+        for path in [self.path_for(record), self.legacy_path_for(record)] {
+            if path.exists() {
+                return self.read_file(&path);
+            }
+        }
+        Ok(None)
+    }
+
+    fn conflict(&mut self, disk: AgentRecord) -> AgentsError {
+        let id = disk.id.clone();
+        self.baseline.insert(id.clone(), record_json(&disk));
+        self.agents.insert(id.clone(), disk);
+        AgentsError::Other(format!(
+            "agent '{id}' changed on disk in another process;              local copy refreshed, retry the operation"
+        ))
+    }
+
     /// Insert a new record (fails if the id already exists) and persist it.
     pub fn insert(&mut self, mut record: AgentRecord) -> Result<AgentRecord> {
         if self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentAlreadyExists(record.id.clone()));
         }
+        let _lock = self.record_lock(&record)?;
+        if let Some(disk) = self.read_disk_record(&record)? {
+            let id = disk.id.clone();
+            self.baseline.insert(id.clone(), record_json(&disk));
+            self.agents.insert(id.clone(), disk);
+            return Err(AgentsError::AgentAlreadyExists(id));
+        }
         record.touch();
         self.persist(&record)?;
+        self.baseline
+            .insert(record.id.clone(), record_json(&record));
         self.agents.insert(record.id.clone(), record.clone());
         Ok(record)
     }
 
-    /// Persist an already-known record after mutation.
+    /// Persist an already-known record after mutation. Refuses
+    /// (and refreshes memory) when another process changed the
+    /// record since this instance loaded it.
     pub fn save(&mut self, record: &AgentRecord) -> Result<()> {
         if !self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
         }
+        let _lock = self.record_lock(record)?;
+        match self.read_disk_record(record)? {
+            Some(disk) => {
+                let disk_json = record_json(&disk);
+                if self.baseline.get(&record.id) != Some(&disk_json)
+                    && disk_json != record_json(record)
+                {
+                    return Err(self.conflict(disk));
+                }
+            }
+            None if self.baseline.contains_key(&record.id) => {
+                // Deleted by another process: do not resurrect.
+                self.agents.remove(&record.id);
+                self.baseline.remove(&record.id);
+                return Err(AgentsError::AgentNotFound(record.id.clone()));
+            }
+            None => {}
+        }
         self.persist(record)?;
+        self.baseline.insert(record.id.clone(), record_json(record));
         self.agents.insert(record.id.clone(), record.clone());
         Ok(())
     }
 
     /// Remove a record entirely (delete). Archive is preferred; see
     /// [`crate::session`] and the orchestrator's `archive_agent`.
+    /// Refuses when another process changed the record meanwhile.
     pub fn remove(&mut self, id: &str) -> Result<AgentRecord> {
         let record = self
             .agents
-            .remove(id)
+            .get(id)
+            .cloned()
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let _lock = self.record_lock(&record)?;
+        if let Some(disk) = self.read_disk_record(&record)? {
+            if self.baseline.get(id) != Some(&record_json(&disk)) {
+                return Err(self.conflict(disk));
+            }
+        }
+        self.agents.remove(id);
+        self.baseline.remove(id);
         for path in [self.path_for(&record), self.legacy_path_for(&record)] {
             if path.exists() {
                 std::fs::remove_file(&path)?;
@@ -279,6 +361,10 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     Ok(())
 }
 
+fn record_json(record: &AgentRecord) -> serde_json::Value {
+    serde_json::to_value(record).unwrap_or(serde_json::Value::Null)
+}
+
 fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(path) {
@@ -342,6 +428,55 @@ mod tests {
         reg.insert(rec.clone()).unwrap();
         assert!(matches!(
             reg.insert(rec),
+            Err(AgentsError::AgentAlreadyExists(_))
+        ));
+    }
+
+    #[test]
+    fn stale_save_conflicts_and_refreshes_instead_of_clobbering() {
+        let dir = tmp_home();
+        let mut daemon = AgentRegistry::new(dir.path());
+        let rec = daemon
+            .insert(AgentRecord::new(
+                "a1".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        let mut cli = AgentRegistry::new(dir.path());
+        cli.load_from_disk_without_migration().unwrap();
+
+        // Daemon updates the record; stale CLI save must refuse
+        // and refresh, not overwrite the daemon's change.
+        let mut daemon_rec = rec.clone();
+        daemon_rec.title = Some("daemon".into());
+        daemon.save(&daemon_rec).unwrap();
+        let mut cli_rec = cli.get("a1").unwrap().clone();
+        cli_rec.title = Some("cli".into());
+        let err = cli.save(&cli_rec).unwrap_err();
+        assert!(err.to_string().contains("changed on disk"), "{err}");
+        assert_eq!(cli.get("a1").unwrap().title.as_deref(), Some("daemon"));
+        // Retry on the refreshed copy succeeds.
+        let mut retry = cli.get("a1").unwrap().clone();
+        retry.title = Some("cli".into());
+        cli.save(&retry).unwrap();
+        let mut check = AgentRegistry::new(dir.path());
+        check.load_from_disk_without_migration().unwrap();
+        assert_eq!(check.get("a1").unwrap().title.as_deref(), Some("cli"));
+
+        // Remove with a stale baseline also refuses; insert of
+        // an id another process created is AlreadyExists even
+        // when this instance never loaded it.
+        let mut stale = AgentRegistry::new(dir.path());
+        stale.load_from_disk_without_migration().unwrap();
+        let mut newer = check.get("a1").unwrap().clone();
+        newer.title = Some("newer".into());
+        check.save(&newer).unwrap();
+        assert!(stale.remove("a1").is_err());
+        assert_eq!(stale.get("a1").unwrap().title.as_deref(), Some("newer"));
+        let mut blind = AgentRegistry::new(dir.path());
+        assert!(matches!(
+            blind.insert(AgentRecord::new("a1".into(), "x".into(), "/tmp/w".into())),
             Err(AgentsError::AgentAlreadyExists(_))
         ));
     }
