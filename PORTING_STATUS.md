@@ -270,6 +270,24 @@ this file keeps only facts that are still load-bearing.
   resolution, Claude MCP config secrets in argv, ambient secret
   env inheritance, password-env scrub timing.
 
+- Loop 23 (stacked audit units): ambient secret env stripped by
+  pattern (`*_TOKEN/*_SECRET/*_API_KEY/...`, `SSH_AUTH_SOCK`,
+  cloud prefixes) not just the 9-key denylist; trusted binary
+  resolution scans absolute `PATH` entries only and slash paths
+  canonicalize against the daemon cwd (multicall argv0 kept);
+  Claude MCP config passed via 0600 temp file, never argv;
+  password env read+scrubbed before primary start, empty primary
+  no longer shadows legacy; config live-path classification
+  matches real consumers (`browserTools`/`clientCapabilities`
+  stored-no-consumer, `rpcTimeoutMs` restart-required,
+  `disallowedTools` live, typo subkeys not applied); plugin
+  settings require `daemon.manage` and config seeds redact;
+  non-UTC schedule timezone rejected instead of ignored.
+  Residuals: service-principal self-management guard, CLI
+  revocation evicting live sessions, host-link plain-frame
+  nested-permission bypass, forge read scoping, plugin
+  stop/reload, long-RPC connection serialization.
+
 ## Open issues
 
 - **#1 providers authenticated proof** — interactive clients do
