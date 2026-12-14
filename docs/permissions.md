@@ -52,6 +52,13 @@ Connected-host management uses `tunnel.manage`; source-owned connection and meta
 requires the producer or `access.manage`. Routed operations retain both caller and link authority,
 see [Connected hosts](connected-hosts.md#ownership-and-authority).
 
+Daemon configuration follows the table directly: `daemon.config.get` needs `daemon.read` and
+returns the stored config with the auth password and provider `env` values redacted;
+`daemon.config.update` needs `daemon.manage` and applies a sparse patch through the config
+store. The password itself is never patchable through config — `daemon.auth.password.set`
+keeps its `daemon.manage` + `access.manage` gate. Config RPCs are not forwarded over
+connected-host links. See [data-model.md](data-model.md) §2.
+
 Owner, operator, and viewer are UI presets expanded into explicit permissions. Do not persist them as roles. Adding a permission must not silently widen an existing principal.
 
 Permissions are additive allows. Missing authority denies the operation. Do not add deny precedence.

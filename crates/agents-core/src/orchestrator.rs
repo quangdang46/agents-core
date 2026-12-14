@@ -13,6 +13,7 @@ use crate::agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
 };
 use crate::config::{CoreConfig, DaemonConfig};
+use crate::config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 use crate::error::{AgentsError, Result};
 use crate::events::{CoreEvent, EventBus};
 use crate::ids::new_agent_id;
@@ -622,6 +623,11 @@ pub(crate) fn forge_web_republish_waiter(
 
 struct Inner {
     config: CoreConfig,
+    /// Single writer for `config.json`; its launch snapshot is
+    /// taken here, at core construction (daemon launch), which
+    /// is when listen/provider-registry resolution reads the
+    /// same file (docs/data-model.md §2).
+    config_store: DaemonConfigStore,
     registry: RwLock<AgentRegistry>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
@@ -681,6 +687,7 @@ impl AgentsCore {
         let home = config.home.clone();
         AgentsCore {
             inner: Arc::new(Inner {
+                config_store: DaemonConfigStore::new(&home),
                 config,
                 registry: RwLock::new(AgentRegistry::new(home.clone())),
                 timelines: TimelineStore::new(home.clone()),
@@ -6564,9 +6571,32 @@ impl AgentsCore {
         }
     }
 
+    /// Whole-file typed save. Prefer
+    /// [`AgentsCore::update_daemon_config`]: a typed save
+    /// materializes defaults into the file, while a store
+    /// patch writes only the requested fields
+    /// (docs/data-model.md §2).
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
         self.require_writable("save_daemon_config")?;
         write_json_atomic(&self.home().join("config.json"), config)
+    }
+
+    /// Redacted config read view (`daemon.config.get`):
+    /// secrets replaced, effective
+    /// `relay.requireProtectedSecurity` mirrored, plus the
+    /// startup-only paths pending a restart.
+    pub fn daemon_config_view(&self) -> Result<ConfigView> {
+        self.inner.config_store.get()
+    }
+
+    /// Apply one sparse config patch (`daemon.config.update`)
+    /// through the config store: only requested fields are
+    /// written, `null` removes, lists replace whole, known
+    /// fields are validated, and the result names the live
+    /// paths applied vs the paths requiring a restart.
+    pub fn update_daemon_config(&self, patch: &serde_json::Value) -> Result<ConfigPatchResult> {
+        self.require_writable("update_daemon_config")?;
+        self.inner.config_store.apply_patch(patch)
     }
 }
 

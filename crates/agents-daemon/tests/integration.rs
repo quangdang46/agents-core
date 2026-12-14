@@ -134,7 +134,20 @@ async fn start_daemon() -> TestDaemon {
 }
 
 async fn start_daemon_with(configure: impl FnOnce(&mut DaemonConfig)) -> TestDaemon {
+    start_daemon_seeded(None, configure).await
+}
+
+/// Daemon whose home already holds `config_json` before the
+/// core is constructed, so the config store's launch snapshot
+/// matches a real daemon launch over that file.
+async fn start_daemon_seeded(
+    config_json: Option<&str>,
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> TestDaemon {
     let home = tempfile::tempdir().expect("temp home");
+    if let Some(config_json) = config_json {
+        std::fs::write(home.path().join("config.json"), config_json).expect("seed config.json");
+    }
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -4787,6 +4800,181 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
     }
 
     reader.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn daemon_config_get_update_permissions_redaction_and_classification() {
+    let daemon = start_daemon_seeded(
+        Some(
+            r#"{"version":1,"futureSection":{"x":1},"daemon":{"listen":"127.0.0.1:6767","auth":{"password":"$2b$stored-hash"}},"agents":{"providers":{"claude":{"label":"Claude","env":{"ANTHROPIC_API_KEY":"sk-secret"}}}}}"#,
+        ),
+        |_| {},
+    )
+    .await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut owner, &daemon.home).await;
+    assert_eq!(info["features"]["daemonConfig"], true);
+
+    // get: daemon.read, secrets redacted, relay flag mirrored
+    // at its effective default, nothing pending restart.
+    owner
+        .send(json!({ "type": "daemon.config.get.request", "requestId": "cfg-1" }))
+        .await;
+    let got = owner.next_of_type("daemon.config.get.response").await;
+    let config = &got["payload"]["config"];
+    assert_eq!(config["daemon"]["auth"]["password"], "[redacted]");
+    assert_eq!(
+        config["agents"]["providers"]["claude"]["env"]["ANTHROPIC_API_KEY"],
+        "[redacted]"
+    );
+    assert_eq!(config["relay"]["requireProtectedSecurity"], true);
+    assert_eq!(config["daemon"]["relay"]["requireProtectedSecurity"], true);
+    assert_eq!(got["payload"]["restartRequired"], json!([]));
+    assert!(
+        !got.to_string().contains("sk-secret") && !got.to_string().contains("$2b$stored-hash"),
+        "secrets never leave the daemon: {got}"
+    );
+
+    // A daemon.read principal reads but cannot update; a
+    // workspace.read principal cannot even read config.
+    let (reader_token, _, _) = pair_via_rpc(&mut owner, &daemon.url, json!(["daemon.read"])).await;
+    let mut reader = Client::connect(&daemon.url).await;
+    hello_credential(&mut reader, &reader_token).await;
+    reader
+        .send(json!({ "type": "daemon.config.get.request", "requestId": "cfg-2" }))
+        .await;
+    reader.next_of_type("daemon.config.get.response").await;
+    reader
+        .send(json!({
+            "type": "daemon.config.update.request",
+            "requestId": "cfg-3",
+            "patch": { "daemon": { "appendSystemPrompt": "nope" } },
+        }))
+        .await;
+    let denied = reader.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    reader.close().await;
+
+    let (viewer_token, _, _) =
+        pair_via_rpc(&mut owner, &daemon.url, json!(["workspace.read"])).await;
+    let mut viewer = Client::connect(&daemon.url).await;
+    hello_credential(&mut viewer, &viewer_token).await;
+    viewer
+        .send(json!({ "type": "daemon.config.get.request", "requestId": "cfg-4" }))
+        .await;
+    let denied = viewer.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    viewer.close().await;
+
+    // Mixed sparse patch: the live field applies, the listen
+    // change and the relay opt-out map/classify per contract,
+    // and only the requested fields are written.
+    owner
+        .send(json!({
+            "type": "daemon.config.update.request",
+            "requestId": "cfg-5",
+            "patch": {
+                "daemon": {
+                    "listen": "127.0.0.1:7001",
+                    "appendSystemPrompt": "be terse",
+                },
+                "relay": { "requireProtectedSecurity": false },
+            },
+        }))
+        .await;
+    let updated = owner.next_of_type("daemon.config.update.response").await;
+    assert_eq!(
+        updated["payload"]["applied"],
+        json!([
+            "daemon.appendSystemPrompt",
+            "daemon.relay.requireProtectedSecurity"
+        ])
+    );
+    assert_eq!(
+        updated["payload"]["restartRequired"],
+        json!(["daemon.listen"])
+    );
+    assert_eq!(
+        updated["payload"]["config"]["relay"]["requireProtectedSecurity"],
+        false
+    );
+    let stored: Value = serde_json::from_str(
+        &std::fs::read_to_string(daemon.home.path().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored["futureSection"],
+        json!({"x": 1}),
+        "unknown preserved"
+    );
+    assert_eq!(stored["daemon"]["listen"], "127.0.0.1:7001");
+    assert_eq!(
+        stored["daemon"]["relay"],
+        json!({"requireProtectedSecurity": false}),
+        "relay patch maps to the stored daemon.relay path"
+    );
+    assert!(stored.get("relay").is_none(), "no top-level relay stored");
+    assert!(
+        stored["daemon"].get("git").is_none() && stored.get("pluginsEnabled").is_none(),
+        "no defaults leak into the file: {stored}"
+    );
+    assert_eq!(
+        stored["agents"]["providers"]["claude"]["env"]["ANTHROPIC_API_KEY"], "sk-secret",
+        "redaction is read-only; the file keeps the real value"
+    );
+
+    // Malformed patches are invalid_request and leave the file
+    // byte-for-byte unchanged, password patching included.
+    let before = std::fs::read_to_string(daemon.home.path().join("config.json")).unwrap();
+    for patch in [
+        json!({ "daemon": { "listen": "bogus" } }),
+        json!({ "daemon": { "auth": { "password": "plaintext" } } }),
+        json!({ "relay": { "requireProtectedSecurity": "false" } }),
+        json!({ "agents": { "providers": { "claude": { "env": { "ANTHROPIC_API_KEY": "[redacted]" } } } } }),
+    ] {
+        owner
+            .send(json!({
+                "type": "daemon.config.update.request",
+                "requestId": "cfg-bad",
+                "patch": patch,
+            }))
+            .await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(
+            std::fs::read_to_string(daemon.home.path().join("config.json")).unwrap(),
+            before,
+            "file unchanged after malformed patch"
+        );
+    }
+    // A missing/non-object patch is malformed too.
+    owner
+        .send(json!({ "type": "daemon.config.update.request", "requestId": "cfg-6" }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request");
+
+    // Null removal restores defaults and clears pending
+    // restart paths back at their launch values.
+    owner
+        .send(json!({
+            "type": "daemon.config.update.request",
+            "requestId": "cfg-7",
+            "patch": {
+                "daemon": { "listen": "127.0.0.1:6767", "appendSystemPrompt": null },
+                "relay": { "requireProtectedSecurity": null },
+            },
+        }))
+        .await;
+    let reverted = owner.next_of_type("daemon.config.update.response").await;
+    assert_eq!(reverted["payload"]["restartRequired"], json!([]));
+    assert_eq!(
+        reverted["payload"]["config"]["relay"]["requireProtectedSecurity"], true,
+        "removal restores the fail-closed default"
+    );
+
     owner.close().await;
     let _ = daemon.shutdown.send(());
 }

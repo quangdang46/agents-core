@@ -37,6 +37,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod config_store;
 pub mod error;
 pub mod events;
 pub mod file_observer;
@@ -72,8 +73,9 @@ pub use agent::{
 pub use config::{
     parse_listen, resolve_listen, CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups,
     DaemonToolsConfig, PluginSourceConfig, ProviderCommand, ProviderModel, ProviderModelDetailed,
-    ProviderOverride, ProviderThinkingOption, SkillsSettings, ToolPolicyConfig,
+    ProviderOverride, ProviderThinkingOption, RelaySettings, SkillsSettings, ToolPolicyConfig,
 };
+pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};

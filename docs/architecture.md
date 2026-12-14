@@ -84,7 +84,10 @@ in `crates/agents-daemon/src/protocol.rs`; dispatch lives in
 Implemented RPCs are dotted `.request`/`.response` pairs across the
 `agent.*` lifecycle and skills sets, `workspace.*`, `host.*` connected-host
 routing, `plugin.*` runtime and contribution surfaces, `forge.*`
-GitHub/GitLab/Gitea clients, `usage.*`, `daemon.auth.*`, and `server.info`.
+GitHub/GitLab/Gitea clients, `usage.*`, `daemon.auth.*`,
+`daemon.config.get`/`daemon.config.update` (redacted config read and sparse
+patch through the core config store; feature `daemonConfig`), and
+`server.info`.
 Every RPC and outbound fan-out is permission-gated; see
 [permissions.md](permissions.md). Stream events flow to subscribers while
 a turn runs.

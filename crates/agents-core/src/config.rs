@@ -491,8 +491,86 @@ pub struct DaemonSettings {
     /// `daemon.tools` global core-tool policy (docs/data-model.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<DaemonToolsConfig>,
+    /// `daemon.relay` settings (docs/relay-endpoint-security.md).
+    /// No relay transport consumes these yet; they parse and
+    /// persist so the enforcement flag is already stored when
+    /// the relay port lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelaySettings>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `daemon.relay` settings (docs/data-model.md §2,
+/// docs/relay-endpoint-security.md). Unknown fields are preserved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelaySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_use_tls: Option<bool>,
+    /// Refuse legacy (non-Noise) relay clients. Default `true`;
+    /// only an explicit stored `false` opts out. A malformed
+    /// stored value (string, number, null, …) parses as `true`:
+    /// enforcement fails closed instead of breaking config load
+    /// or silently downgrading. The config store still rejects
+    /// a non-boolean *patch* value, so the forgiving parse only
+    /// covers hand-edited or legacy files. Serialized only when
+    /// `false`, so the default never leaks into a typed save.
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_require_protected_security",
+        skip_serializing_if = "is_true"
+    )]
+    pub require_protected_security: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Fail-closed parse for `requireProtectedSecurity`: anything
+/// that is not the boolean `false` means enforcement stays on.
+fn deserialize_require_protected_security<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
+}
+
+impl Default for RelaySettings {
+    fn default() -> Self {
+        RelaySettings {
+            enabled: None,
+            endpoint: None,
+            public_endpoint: None,
+            use_tls: None,
+            public_use_tls: None,
+            require_protected_security: true,
+            extra: Default::default(),
+        }
+    }
+}
+
+impl DaemonSettings {
+    /// Effective `daemon.relay.requireProtectedSecurity`:
+    /// `true` unless explicitly stored `false` (fail-closed).
+    pub fn relay_require_protected_security(&self) -> bool {
+        self.relay
+            .as_ref()
+            .map(|relay| relay.require_protected_security)
+            .unwrap_or(true)
+    }
 }
 
 /// `daemon.tools`: global override over per-provider `paseoTools`.
@@ -599,6 +677,7 @@ impl Default for DaemonSettings {
             hostnames: None,
             cors: None,
             tools: None,
+            relay: None,
             extra: Default::default(),
         }
     }
@@ -844,6 +923,39 @@ mod tests {
         let back = serde_json::to_string(&cfg).unwrap();
         assert!(back.contains("\"browser\":false"), "{back}");
         assert!(back.contains("\"enabled\":false"), "{back}");
+    }
+
+    #[test]
+    fn relay_require_protected_security_defaults_true_and_fails_closed() {
+        // Absent relay section / absent flag: enforcement on.
+        let cfg: DaemonConfig = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(cfg.daemon.relay_require_protected_security());
+        let cfg: DaemonConfig =
+            serde_json::from_str(r#"{"daemon":{"relay":{"enabled":true}}}"#).unwrap();
+        assert!(cfg.daemon.relay_require_protected_security());
+        // Only an explicit false opts out, and it round-trips.
+        let cfg: DaemonConfig = serde_json::from_str(
+            r#"{"daemon":{"relay":{"requireProtectedSecurity":false,"future":1}}}"#,
+        )
+        .unwrap();
+        assert!(!cfg.daemon.relay_require_protected_security());
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            back.contains("\"requireProtectedSecurity\":false"),
+            "{back}"
+        );
+        assert!(back.contains("\"future\":1"), "{back}");
+        // Malformed stored values fail closed, never break load,
+        // and never serialize back as an opt-out.
+        for bad in [r#""false""#, "0", "null", "[]", "{}"] {
+            let cfg: DaemonConfig = serde_json::from_str(&format!(
+                r#"{{"daemon":{{"relay":{{"requireProtectedSecurity":{bad}}}}}}}"#
+            ))
+            .unwrap();
+            assert!(cfg.daemon.relay_require_protected_security(), "{bad}");
+            let back = serde_json::to_string(&cfg).unwrap();
+            assert!(!back.contains("requireProtectedSecurity"), "{bad}: {back}");
+        }
     }
 
     #[test]
