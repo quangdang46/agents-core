@@ -118,6 +118,42 @@ impl GitLabClient {
         (self.runner)(&args).is_ok()
     }
 
+    /// Repository that owns issue/MR numbers for `repo` on `host`:
+    /// `forked_from_project` when `repo` is a fork, else `repo`
+    /// itself (docs/forge-providers.md `forgeWeb`). Names the
+    /// origin project explicitly and pins `--hostname`, so the
+    /// read never depends on glab's default instance; any CLI
+    /// failure rejects (the caller retries after 60s).
+    pub fn reference_repository(&self, host: &str, repo: &str) -> crate::Result<String> {
+        crate::forge::validate_forge_repo("gitlab", repo).map_err(crate::AgentsError::Other)?;
+        let encoded: String = repo
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let value = self.run_json(&[
+            "api".into(),
+            "--hostname".into(),
+            host.into(),
+            format!("projects/{encoded}"),
+        ])?;
+        let reference = value
+            .get("forked_from_project")
+            .and_then(|parent| parent.get("path_with_namespace"))
+            .and_then(Value::as_str)
+            .or_else(|| value.get("path_with_namespace").and_then(Value::as_str))
+            .ok_or_else(|| {
+                crate::AgentsError::Other(format!(
+                    "glab api projects/{encoded} carried no path_with_namespace"
+                ))
+            })?;
+        Ok(reference.to_string())
+    }
+
     pub fn merge_request(&self, repo: &str, iid: u64) -> crate::Result<GitLabMergeRequest> {
         let value = self.run_json(&[
             "mr".into(),

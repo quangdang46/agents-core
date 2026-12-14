@@ -1916,6 +1916,83 @@ async fn workspace_list_and_create_rpc() {
 }
 
 #[tokio::test]
+async fn workspace_forge_web_published_on_list_and_git_status_not_persisted() {
+    let daemon = start_daemon().await;
+    // Real git repo whose origin is the GitHub cloud SSH host;
+    // the single-segment path keeps the reference lookup out of
+    // this wiring test (host derivation only).
+    let repo = tempfile::tempdir().expect("temp repo");
+    std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["remote", "add", "origin", "git@ssh.github.com:onlyone.git"],
+        vec!["add", "tracked.txt"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(repo.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let cwd = repo.path().to_string_lossy().into_owned();
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    client
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "fw1",
+            "cwd": cwd,
+        }))
+        .await;
+    let created = client.next_of_type("workspace.create.response").await;
+    let workspace_id = created["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    client
+        .send(json!({ "type": "workspace.list.request", "requestId": "fw2" }))
+        .await;
+    let list = client.next_of_type("workspace.list.response").await;
+    let descriptor = &list["payload"]["workspaces"][0];
+    assert_eq!(descriptor["forgeWeb"]["host"], "github.com", "{descriptor}");
+    assert!(descriptor["forgeWeb"].get("referenceRepository").is_none());
+
+    client
+        .send(json!({
+            "type": "workspace.git.status.request",
+            "requestId": "fw3",
+            "workspaceId": workspace_id,
+        }))
+        .await;
+    let status = client.next_of_type("workspace.git.status.response").await;
+    assert_eq!(
+        status["payload"]["status"]["forgeWeb"]["host"],
+        "github.com"
+    );
+
+    // Derived, not persisted: the registry record has no forgeWeb.
+    let persisted =
+        std::fs::read_to_string(daemon.home.path().join("projects").join("workspaces.json"))
+            .unwrap();
+    assert!(!persisted.contains("forgeWeb"), "{persisted}");
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn workspace_create_routes_through_plugin_worktree_manager() {
     let home = tempfile::tempdir().expect("temp home");
     let plugin_dir = home.path().join("wt-plugin");

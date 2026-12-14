@@ -44,6 +44,7 @@ pub mod forge;
 pub mod forge_gitea;
 pub mod forge_github;
 pub mod forge_gitlab;
+pub mod forge_web;
 pub mod hosts;
 pub mod ids;
 pub mod line_reader;
@@ -76,6 +77,7 @@ pub use config::{
 pub use error::{AgentsError, Result};
 pub use events::{CoreEvent, EventBus};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
+pub use forge_web::ForgeWeb;
 pub use orchestrator::{
     prompt_request_hash, AgentSnapshot, AgentsCore, AgentsHandle, MessageAdmission,
     ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata, ProviderRegistry,
