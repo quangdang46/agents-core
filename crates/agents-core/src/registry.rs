@@ -34,7 +34,20 @@ impl AgentRegistry {
 
     /// Load every agent record from disk (used at core start and by the
     /// CLI, which reads the registry without a running core).
+    /// Legacy-named record files are migrated to the canonical path.
     pub fn load_from_disk(&mut self) -> Result<usize> {
+        self.load_from_disk_inner(true)
+    }
+
+    /// [`AgentRegistry::load_from_disk`] without the legacy-file
+    /// migration: a pure read that creates, moves, and deletes
+    /// nothing. Secondary/read-only cores load this way so they
+    /// never write to a home a primary daemon owns.
+    pub fn load_from_disk_without_migration(&mut self) -> Result<usize> {
+        self.load_from_disk_inner(false)
+    }
+
+    fn load_from_disk_inner(&mut self, migrate_legacy: bool) -> Result<usize> {
         self.agents.clear();
         if !self.root.exists() {
             return Ok(0);
@@ -70,7 +83,9 @@ impl AgentRegistry {
                 .or_insert_with(|| record.clone());
         }
         let count = self.agents.len();
-        self.migrate_legacy_files(&loaded);
+        if migrate_legacy {
+            self.migrate_legacy_files(&loaded);
+        }
         Ok(count)
     }
 

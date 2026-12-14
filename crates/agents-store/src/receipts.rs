@@ -15,7 +15,7 @@
 //! prompt text or any other request payload.
 
 use crate::error::StoreError;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 /// Schema module name stamped in `schema_versions`.
@@ -111,6 +111,32 @@ impl ReceiptStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::setup(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Open an existing database read-only (see
+    /// `SqliteTimelineBackend::open_read_only`): no creation, no
+    /// migration, writes refused by SQLite itself.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        let min_reader: Option<i64> = conn
+            .query_row(
+                "SELECT min_reader_version FROM schema_versions WHERE module = ?1",
+                params![RECEIPTS_MODULE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if min_reader.is_some_and(|v| v > 1) {
+            return Err(StoreError::Message(format!(
+                "agent_request_receipts schema min_reader_version {} is newer than supported (1)",
+                min_reader.unwrap()
+            )));
+        }
         Ok(Self { conn })
     }
 

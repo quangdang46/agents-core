@@ -67,6 +67,20 @@ pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
     SqliteStore::open(&paseo_db_path(home)).map_err(store_error)
 }
 
+/// Open the home's existing `paseo.db` read-only for a
+/// `StartMode::ReadOnly` core: `Ok(None)` when the file is absent
+/// (a missing home reads as empty and creates nothing), never
+/// creates or migrates the database.
+pub fn open_sqlite_store_read_only(home: &Path) -> Result<Option<SqliteStore>> {
+    let db_path = paseo_db_path(home);
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    SqliteStore::open_read_only(&db_path)
+        .map(Some)
+        .map_err(store_error)
+}
+
 /// What [`ensure_sqlite_store`] did.
 pub struct EnsuredStore {
     pub store: SqliteStore,

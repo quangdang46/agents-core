@@ -7,7 +7,7 @@
 //!
 //! Usage: `agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`
 
-use agents_core::{AgentsCore, CoreConfig};
+use agents_core::{AgentsCore, CoreConfig, StartMode};
 use agents_mcp::core_mcp_server_with_policy_and_caller;
 use agents_providers::registry_with_overrides;
 use clap::Parser;
@@ -53,7 +53,10 @@ async fn main() -> std::io::Result<()> {
             core.register_provider(client).await;
         }
     }
-    core.start()
+    // Secondary: the injected MCP server shares the daemon's
+    // home. Explicit tool calls may mutate, but startup must not
+    // repair/resume/dispatch/tick against the running daemon.
+    core.start_with_mode(StartMode::Secondary)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);

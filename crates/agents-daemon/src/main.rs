@@ -4,7 +4,7 @@
 //! daemon's port) against a home directory (`--home`, default
 //! `~/.agents-core`). Stops cleanly on SIGTERM / SIGINT.
 
-use agents_core::{AgentsCore, CoreConfig};
+use agents_core::{AgentsCore, CoreConfig, StartMode};
 use agents_daemon::{Daemon, DaemonConfig};
 use agents_providers::registry_with_overrides;
 use clap::Parser;
@@ -65,7 +65,9 @@ async fn main() -> std::io::Result<()> {
             core.register_provider(client).await;
         }
     }
-    core.start()
+    // The daemon is the home's primary owner: recovery, queue
+    // dispatch, schedule ticker, observers, idle collection.
+    core.start_with_mode(StartMode::Primary)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 

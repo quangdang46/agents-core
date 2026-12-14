@@ -14,6 +14,13 @@ pub enum AgentsError {
     #[error("core is already started")]
     AlreadyStarted,
 
+    /// A mutation was attempted on a core started read-only
+    /// (`StartMode::ReadOnly`): reads load state without repair or
+    /// recovery, and every write path refuses with this error
+    /// instead of touching the home a primary daemon owns.
+    #[error("core is read-only: {0} is not allowed")]
+    ReadOnly(String),
+
     #[error("agent not found: {0}")]
     AgentNotFound(String),
 

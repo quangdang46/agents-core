@@ -79,7 +79,7 @@ pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use orchestrator::{
     prompt_request_hash, AgentSnapshot, AgentsCore, AgentsHandle, MessageAdmission,
     ProviderCatalogEntry, ProviderRegistry, ProviderSwitchReceipt, SendMessageReceipt,
-    SendMessageStatus, TimelineHeadInfo, PROMPT_RECEIPT_NAMESPACE,
+    SendMessageStatus, StartMode, TimelineHeadInfo, PROMPT_RECEIPT_NAMESPACE,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
