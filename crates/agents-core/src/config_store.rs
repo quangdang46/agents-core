@@ -448,6 +448,7 @@ fn is_live_path(path: &[String]) -> bool {
             | ["daemon", "relay", "requireProtectedSecurity"]
             | ["agents", "skills", ..]
             | ["agents", "idleRuntimeCleanup"]
+            | ["agents", "catalogRefreshTimeoutMs"]
             | ["agents", "providers", _, "options", ..]
             | ["agents", "providers", _, "paseoTools", ..]
             | ["worktrees", "root"]
@@ -823,6 +824,14 @@ fn validate_agents_patch(value: &Value) -> Result<()> {
                 check_bool(value, &format!("agents.{key}"))?;
             }
             "resumePrompt" => check_string(value, "agents.resumePrompt")?,
+            "catalogRefreshTimeoutMs" => {
+                if !value.is_null() && !value.as_u64().is_some_and(|ms| ms > 0) {
+                    return Err(invalid(
+                        "agents.catalogRefreshTimeoutMs",
+                        "a positive integer or null",
+                    ));
+                }
+            }
             "metadataGeneration" => {
                 if let Some(generation) = check_object(value, "agents.metadataGeneration")? {
                     if let Some(providers) = generation.get("providers") {
@@ -1184,6 +1193,29 @@ mod tests {
     }
 
     #[test]
+    fn catalog_refresh_timeout_patch_is_live_and_nullable() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let result = store
+            .apply_patch(&json!({"agents": {"catalogRefreshTimeoutMs": 180000}}))
+            .unwrap();
+        assert_eq!(result.applied, ["agents.catalogRefreshTimeoutMs"]);
+        assert!(result.restart_required.is_empty());
+        assert_eq!(
+            stored(home.path())["agents"]["catalogRefreshTimeoutMs"],
+            180000
+        );
+        // Null removes it, restoring env/default resolution.
+        let result = store
+            .apply_patch(&json!({"agents": {"catalogRefreshTimeoutMs": null}}))
+            .unwrap();
+        assert_eq!(result.applied, ["agents.catalogRefreshTimeoutMs"]);
+        assert!(stored(home.path())["agents"]
+            .get("catalogRefreshTimeoutMs")
+            .is_none());
+    }
+
+    #[test]
     fn get_redacts_password_and_provider_env() {
         let home = tempfile::tempdir().unwrap();
         let store = store_with(
@@ -1297,6 +1329,10 @@ mod tests {
             json!({"agents": {"providers": {"claude": {"env": {"A": REDACTED}}}}}),
             json!({"agents": {"skills": {"selection": {"mode": "some"}}}}),
             json!({"pluginsEnabled": "yes"}),
+            json!({"agents": {"catalogRefreshTimeoutMs": 0}}),
+            json!({"agents": {"catalogRefreshTimeoutMs": -5}}),
+            json!({"agents": {"catalogRefreshTimeoutMs": 1.5}}),
+            json!({"agents": {"catalogRefreshTimeoutMs": "180000"}}),
             json!({"version": 2}),
             json!({"daemon": {"terminalProfiles": {"id": "a"}}}),
             json!(["not", "an", "object"]),
