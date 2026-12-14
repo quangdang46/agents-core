@@ -748,8 +748,40 @@ pub struct AgentsSettings {
     /// `true` (default): collect idle runtimes after 1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_runtime_cleanup: Option<bool>,
+    /// Per-provider catalog-refresh timeout in milliseconds
+    /// (`agents.catalogRefreshTimeoutMs`, docs/custom-providers.md).
+    /// Covers availability plus the whole catalog probe for each
+    /// provider independently. `None` falls back to
+    /// `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS`, then 120s. Re-read on
+    /// every catalog refresh, so a patch applies live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_refresh_timeout_ms: Option<u64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Default per-provider catalog-refresh timeout (2 minutes).
+pub const DEFAULT_CATALOG_REFRESH_TIMEOUT_MS: u64 = 120_000;
+
+/// Resolve the catalog-refresh timeout: config field wins, then
+/// `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS`, then the 120s default.
+/// Non-positive or unparsable values are ignored (a hand-edited
+/// config must not turn every refresh into an instant timeout);
+/// patch validation rejects them on the write path. Pure: the
+/// env value is a parameter so tests do not mutate process env.
+pub fn resolve_catalog_refresh_timeout(
+    config_ms: Option<u64>,
+    env_ms: Option<&str>,
+) -> std::time::Duration {
+    let ms = config_ms
+        .filter(|ms| *ms > 0)
+        .or_else(|| {
+            env_ms
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+        })
+        .unwrap_or(DEFAULT_CATALOG_REFRESH_TIMEOUT_MS);
+    std::time::Duration::from_millis(ms)
 }
 
 #[cfg(test)]
@@ -762,6 +794,44 @@ mod tests {
         assert!(cfg.connected_hosts_enabled);
         assert!(cfg.terminals_enabled);
         assert_eq!(cfg.home, PathBuf::from("/tmp/home"));
+    }
+
+    #[test]
+    fn catalog_refresh_timeout_resolution_precedence() {
+        use std::time::Duration;
+        // Config wins over env; env wins over the 120s default.
+        assert_eq!(
+            resolve_catalog_refresh_timeout(Some(180_000), Some("5000")),
+            Duration::from_millis(180_000)
+        );
+        assert_eq!(
+            resolve_catalog_refresh_timeout(None, Some("5000")),
+            Duration::from_millis(5000)
+        );
+        assert_eq!(
+            resolve_catalog_refresh_timeout(None, None),
+            Duration::from_millis(120_000)
+        );
+        // Non-positive / unparsable values fall through, never
+        // to an instant timeout.
+        assert_eq!(
+            resolve_catalog_refresh_timeout(Some(0), Some("5000")),
+            Duration::from_millis(5000)
+        );
+        for bad in ["0", "-1", "1.5", "abc", ""] {
+            assert_eq!(
+                resolve_catalog_refresh_timeout(None, Some(bad)),
+                Duration::from_millis(120_000),
+                "{bad}"
+            );
+        }
+        // Field parses/round-trips under its config spelling.
+        let cfg: DaemonConfig =
+            serde_json::from_str(r#"{"agents":{"catalogRefreshTimeoutMs":180000}}"#).unwrap();
+        assert_eq!(cfg.agents.catalog_refresh_timeout_ms, Some(180_000));
+        assert!(serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("\"catalogRefreshTimeoutMs\":180000"));
     }
 
     #[test]

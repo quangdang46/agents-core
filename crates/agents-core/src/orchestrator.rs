@@ -12,7 +12,7 @@
 use crate::agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
 };
-use crate::config::{CoreConfig, DaemonConfig};
+use crate::config::{resolve_catalog_refresh_timeout, CoreConfig, DaemonConfig};
 use crate::config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 use crate::error::{AgentsError, Result};
 use crate::events::{CoreEvent, EventBus};
@@ -807,6 +807,15 @@ impl AgentsCore {
     /// Entries sort by configured `order`, then provider id. An
     /// unknown/disabled single id with no diagnostic is
     /// `ProviderUnavailable`.
+    ///
+    /// Each provider's availability + catalog probe is bounded
+    /// independently by `agents.catalogRefreshTimeoutMs`
+    /// (config > `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS` > 120s,
+    /// docs/custom-providers.md), re-read from `config.json` on
+    /// every call so a patch applies live. A provider that
+    /// exceeds the limit degrades to an `incomplete` entry with
+    /// empty models/modes and a timeout `error`; the remaining
+    /// providers still list.
     pub async fn provider_catalogs(
         &self,
         provider_id: Option<&str>,
@@ -848,6 +857,18 @@ impl AgentsCore {
                 })
                 .collect()
         };
+        // Re-read per call: `agents.catalogRefreshTimeoutMs`
+        // applies live (config > env > 120s). A malformed
+        // config file falls back to env/default rather than
+        // failing the whole catalog list.
+        let catalog_timeout = resolve_catalog_refresh_timeout(
+            self.load_daemon_config()
+                .ok()
+                .and_then(|config| config.agents.catalog_refresh_timeout_ms),
+            std::env::var("PASEO_PROVIDER_REFRESH_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+        );
         let mut entries = Vec::with_capacity(listings.len());
         for listing in listings {
             let Listing {
@@ -871,9 +892,12 @@ impl AgentsCore {
                     error: diagnostic_error,
                 },
                 Some(client) => {
-                    let available = client.is_available().await;
-                    match client.fetch_catalog().await {
-                        Ok(catalog) => ProviderCatalogEntry {
+                    let probe = async {
+                        let available = client.is_available().await;
+                        (available, client.fetch_catalog().await)
+                    };
+                    match tokio::time::timeout(catalog_timeout, probe).await {
+                        Ok((available, Ok(catalog))) => ProviderCatalogEntry {
                             provider: id,
                             label: metadata.label,
                             description: metadata.description,
@@ -885,7 +909,7 @@ impl AgentsCore {
                             incomplete: catalog.incomplete,
                             error: diagnostic_error,
                         },
-                        Err(e) => ProviderCatalogEntry {
+                        Ok((available, Err(e))) => ProviderCatalogEntry {
                             provider: id,
                             label: metadata.label,
                             description: metadata.description,
@@ -900,6 +924,29 @@ impl AgentsCore {
                                 None => e.to_string(),
                             }),
                         },
+                        Err(_elapsed) => {
+                            let timeout_error = format!(
+                                "catalog refresh timed out after {}ms",
+                                catalog_timeout.as_millis()
+                            );
+                            ProviderCatalogEntry {
+                                provider: id,
+                                label: metadata.label,
+                                description: metadata.description,
+                                order: metadata.order,
+                                available: false,
+                                models: Vec::new(),
+                                modes: Vec::new(),
+                                default_mode_id: None,
+                                incomplete: Some(true),
+                                error: Some(match diagnostic_error {
+                                    Some(diagnostic) => {
+                                        format!("{diagnostic}; {timeout_error}")
+                                    }
+                                    None => timeout_error,
+                                }),
+                            }
+                        }
                     }
                 }
             };
@@ -7138,6 +7185,97 @@ mod idle_collection_tests {
             core.provider_catalogs(Some("disabled-or-unknown")).await,
             Err(AgentsError::ProviderUnavailable(_))
         ));
+    }
+
+    struct SlowCatalogClient;
+    #[async_trait::async_trait]
+    impl AgentClient for SlowCatalogClient {
+        fn provider(&self) -> &str {
+            "slow"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            static FLAGS: std::sync::OnceLock<crate::provider::AgentCapabilityFlags> =
+                std::sync::OnceLock::new();
+            FLAGS.get_or_init(Default::default)
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable("slow".into()))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable("slow".into()))
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            Ok(crate::provider::ProviderCatalog {
+                models: vec![crate::provider::AgentModelDefinition {
+                    provider: "slow".into(),
+                    id: "slow-1".into(),
+                    aliases: None,
+                    is_selectable: None,
+                    label: "Slow 1".into(),
+                    description: None,
+                    is_default: Some(true),
+                    context_window_max_tokens: None,
+                    thinking_options: None,
+                    default_thinking_option_id: None,
+                    legacy: None,
+                }],
+                ..Default::default()
+            })
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_catalogs_timeout_per_provider_and_reread_live() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"catalogRefreshTimeoutMs":50}}"#,
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient(Default::default())))
+            .await;
+        core.register_provider(Arc::new(SlowCatalogClient)).await;
+        let started = std::time::Instant::now();
+        let entries = core.provider_catalogs(None).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(350),
+            "slow provider must not stall the list: {:?}",
+            started.elapsed()
+        );
+        let slow = entries.iter().find(|e| e.provider == "slow").unwrap();
+        assert!(!slow.available);
+        assert_eq!(slow.incomplete, Some(true));
+        assert!(slow.models.is_empty() && slow.modes.is_empty());
+        assert!(
+            slow.error
+                .as_deref()
+                .unwrap()
+                .contains("catalog refresh timed out after 50ms"),
+            "{:?}",
+            slow.error
+        );
+        // The fast provider is unaffected by the slow one's limit.
+        let mock = entries.iter().find(|e| e.provider == "mock").unwrap();
+        assert!(mock.error.is_none() && mock.available);
+        // Live re-read: raising the limit in config.json lets
+        // the same slow probe complete on the next refresh.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"catalogRefreshTimeoutMs":5000}}"#,
+        )
+        .unwrap();
+        let entries = core.provider_catalogs(Some("slow")).await.unwrap();
+        assert_eq!(entries[0].models.len(), 1);
+        assert!(entries[0].error.is_none() && entries[0].available);
     }
 
     #[tokio::test]

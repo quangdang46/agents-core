@@ -279,6 +279,7 @@ round trip cannot overwrite a secret; omit unchanged env entries instead.
 Live fields are the ones a consumer re-reads per session or per operation:
 `daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`, `daemon.browserTools`,
 `daemon.relay.requireProtectedSecurity`, `agents.skills`, `agents.idleRuntimeCleanup`,
+`agents.catalogRefreshTimeoutMs`,
 `agents.providers.<id>.options`, `agents.providers.<id>.paseoTools`, and `worktrees.root`.
 Everything else — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
 provider registry fields (`command`, `env`, `enabled`, `models`, …),
