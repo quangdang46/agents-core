@@ -41,11 +41,11 @@ Requests keep their parameters at the top level:
 
 ```json
 {
-  type: "checkout.forge.set_auto_merge.request",
-  cwd: "/repo",
-  enabled: true,
-  mergeMethod: "squash",
-  requestId: "req_123"
+  "type": "checkout.forge.set_auto_merge.request",
+  "cwd": "/repo",
+  "enabled": true,
+  "mergeMethod": "squash",
+  "requestId": "req_123"
 }
 ```
 
@@ -53,13 +53,13 @@ Responses put correlated result data under `payload`:
 
 ```json
 {
-  type: "checkout.forge.set_auto_merge.response",
-  payload: {
-    cwd: "/repo",
-    enabled: true,
-    success: true,
-    error: null,
-    requestId: "req_123"
+  "type": "checkout.forge.set_auto_merge.response",
+  "payload": {
+    "cwd": "/repo",
+    "enabled": true,
+    "success": true,
+    "error": null,
+    "requestId": "req_123"
   }
 }
 ```

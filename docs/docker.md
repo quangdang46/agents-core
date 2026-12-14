@@ -5,6 +5,9 @@ and `agents-mcp` on a slim runtime, running as a non-root user. There
 is no UI in the image; UI consumers connect to the daemon over
 WebSocket or to the MCP server over stdio.
 
+Create `agents-core.env` first with a `PASEO_PASSWORD` entry
+(see below), then:
+
 ```bash
 docker build -t agents-core .
 docker run -d --name agents-core \

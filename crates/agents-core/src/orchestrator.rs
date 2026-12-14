@@ -1377,7 +1377,7 @@ impl AgentsCore {
                 return None;
             }
             let over = daemon.agents.providers.get(&current)?;
-            if let Some(options) = &over.options {
+            if let Some(options) = over.effective_options() {
                 let defaults: HashMap<String, serde_json::Value> = options
                     .iter()
                     .filter(|(key, _)| !CORE_OPTION_KEYS.contains(&key.as_str()))

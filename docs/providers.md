@@ -16,9 +16,9 @@ changing an adapter in code.
 | Adapter | Transport | Providers |
 | --- | --- | --- |
 | `mock.rs` | In-process fake | `mock` (tests, demos) |
-| `cli.rs` | Provider CLI subprocess | Claude Code, Codex, OpenCode, Pi, GitHub Copilot, Antigravity, Muse Code |
-| `claude.rs` | Claude Code stream-json parser + resume, used by `cli.rs` | Claude Code |
-| `acp.rs` | ACP over stdio JSON-RPC | Cursor, Kimi, Kiro, Trae, Copilot, Antigravity (`agy acp`) |
+| `cli.rs` | One-shot provider CLI subprocess specs | Copilot, Antigravity, Muse Code (catalog/library) |
+| `claude.rs` | Claude Code interactive stream-json driver | Claude Code |
+| `acp.rs` | ACP over stdio JSON-RPC | Cursor, Kimi, Kiro, Trae, Copilot, Antigravity (`agy acp`), OpenCode (`opencode-acp`, opt-in) |
 | `codex.rs` | Codex AppServer over stdio JSON-RPC | Codex (interactive) |
 | `opencode.rs` | `opencode serve` HTTP + SSE | OpenCode |
 | `pi.rs` | Pi JSONL RPC (`pi --mode rpc`) | Pi |
@@ -103,9 +103,12 @@ Rules that hold for every adapter:
 Plugin-contributed providers are part of the plugin contract in
 [plugins.md](plugins.md): a plugin declares providers at
 initialize and serves settled status/catalog objects over the
-daemon RPCs. Running agent sessions through a contributed
-provider is not integrated yet, so a provider that must run
-agents today still lands as an adapter in this crate.
+daemon RPCs, and a contributed provider session can be run
+through the operator surface (`plugin.provider.session.run`
+RPC / `agents plugin provider session-run`). Contributed
+providers are not in the built-in registry or agent lifecycle,
+so a provider that must run agents as a first-class profile
+today still lands as an adapter in this crate.
 
 ## Testing
 

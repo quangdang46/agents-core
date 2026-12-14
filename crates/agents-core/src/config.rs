@@ -252,6 +252,13 @@ pub struct ProviderOverride {
     /// Paseo-tool policy for this provider (see `tools` module).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paseo_tools: Option<ToolPolicyConfig>,
+    /// Tool names to disable for this provider (docs examples
+    /// write it top-level, e.g. `["WebSearch"]` for third-party
+    /// Claude endpoints). Folded into the provider option
+    /// defaults as `disallowedTools`; an explicit
+    /// `options.disallowedTools` wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
     /// Provider-specific options (`options.supportsMcpServers`,
     /// `options.clientCapabilities`, ...; docs/custom-providers.md).
     /// Preserved verbatim; known keys are read by the core.
@@ -413,6 +420,23 @@ impl ProviderOverride {
     /// `options.supportsMcpServers: false` opts this provider out
     /// of injected MCP servers (some ACP adapters cannot create
     /// sessions with a non-empty `mcpServers` list).
+    /// Effective provider options: `options` plus the top-level
+    /// `disallowedTools` folded in when `options` does not set it.
+    pub fn effective_options(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let mut options = self.options.clone().unwrap_or_default();
+        if !self.disallowed_tools.is_empty() && !options.contains_key("disallowedTools") {
+            options.insert(
+                "disallowedTools".to_string(),
+                serde_json::json!(self.disallowed_tools),
+            );
+        }
+        if options.is_empty() {
+            None
+        } else {
+            Some(options)
+        }
+    }
+
     pub fn supports_mcp_servers(&self) -> bool {
         self.options
             .as_ref()
@@ -1086,5 +1110,29 @@ mod tests {
         .unwrap();
         assert_eq!(single.command.as_ref().unwrap().binary(), Some("/opt/pi"));
         assert!(single.supports_mcp_servers());
+    }
+
+    #[test]
+    fn top_level_disallowed_tools_fold_into_options() {
+        // The docs examples write disallowedTools top-level; it
+        // must reach the provider, not sit in `extra` as a no-op.
+        let over: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "extends": "claude",
+            "disallowedTools": ["WebSearch"]
+        }))
+        .unwrap();
+        assert!(over.extra.is_empty());
+        let options = over.effective_options().unwrap();
+        assert_eq!(options["disallowedTools"], serde_json::json!(["WebSearch"]));
+        // Explicit options.disallowedTools wins over top-level.
+        let over: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "disallowedTools": ["WebSearch"],
+            "options": { "disallowedTools": ["Bash"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            over.effective_options().unwrap()["disallowedTools"],
+            serde_json::json!(["Bash"])
+        );
     }
 }
