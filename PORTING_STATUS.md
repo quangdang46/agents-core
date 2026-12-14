@@ -215,6 +215,18 @@ this file keeps only facts that are still load-bearing.
   Dependabot: rusqlite 0.44 + checkout 7 merge if CI
   exact-head green; rust-toolchain 1.120 standalone close
   (pin invariant), coordinated bump instead.
+- Loop 20: plugin hook payloads enriched additively
+  (`status/title/cwd/workspaceId/provider/archived` beside
+  `agentId`; `agent.removed` stays minimal); `agents plugin
+  validate|init` CLI (no config gate, no process start;
+  scaffold dogfooded init->validate->ls->call). Toolchain:
+  1.120 does not exist yet — dtolnay/rust-toolchain
+  pre-generates future-version branches, so Dependabot's
+  proposal was a false positive; it is now ignored in
+  dependabot.yml and bumps stay manual/coordinated
+  (workflow + `.tool-versions` + Dockerfile + docs) once a
+  release and its `rust:<version>-slim-bookworm` image exist.
+  Current pin 1.100.1 is the latest stable.
 
 ## Open issues
 
