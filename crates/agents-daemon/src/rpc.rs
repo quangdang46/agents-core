@@ -16,9 +16,10 @@
 //! (principal grants attenuated by `hello.sessionPermissions`); denial
 //! is `rpc_error` code `permission_denied`.
 //!
-//! Permission mapping: `agent.list/logs/subscribe` and
-//! `agent.timeline.set_subscription` need `workspace.read|hub.execute`;
-//! `agent.create/run/prompt/provider.switch/timeline.rewind/stop/archive`
+//! Permission mapping: `agent.list/logs/subscribe`,
+//! `agent.queue.list`, and `agent.timeline.set_subscription` need
+//! `workspace.read|hub.execute`;
+//! `agent.create/run/prompt/provider.switch/queue.withdraw/queue.promote/timeline.rewind/stop/archive`
 //! need `workspace.write|hub.execute`; `agent.delete` needs
 //! `workspace.write`;
 //! `agent.unsubscribe` needs none; `ping` and `server.info` need
@@ -37,8 +38,8 @@ use crate::auth::{
     PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
-    agent_json, rpc_error, rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage,
-    InboundMessage, ServerInfoAuth,
+    agent_json, queue_snapshot_json, queued_message_json, rpc_error, rpc_response,
+    server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage, ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
 use agents_core::timeline::DEFAULT_FETCH_PAGE;
@@ -425,6 +426,44 @@ fn req_bool(body: &Value, field: &str, default: bool) -> bool {
 
 fn req_u64(body: &Value, field: &str, default: u64) -> u64 {
     body.get(field).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+/// Map a queue-track core error to its wire code; `fallback` is
+/// the per-operation failure code for anything unmapped.
+fn queue_rpc_error(
+    out: &Out,
+    request_id: Option<&str>,
+    fallback: &str,
+    error: &agents_core::AgentsError,
+) {
+    use agents_core::AgentsError;
+    match error {
+        AgentsError::AgentNotFound(id) => err(
+            out,
+            request_id,
+            "agent_not_found",
+            &format!("no agent '{id}'"),
+        ),
+        AgentsError::QueuedMessageNotFound { .. } => err(
+            out,
+            request_id,
+            "queue_message_not_found",
+            &error.to_string(),
+        ),
+        AgentsError::QueuedMessageDispatching { .. } => err(
+            out,
+            request_id,
+            "queue_message_dispatching",
+            &error.to_string(),
+        ),
+        AgentsError::ProviderUnavailable(message) => {
+            err(out, request_id, "provider_unavailable", message)
+        }
+        AgentsError::InvalidConfig(_) => {
+            err(out, request_id, "invalid_request", &error.to_string())
+        }
+        _ => err(out, request_id, fallback, &error.to_string()),
+    }
 }
 
 fn err(out: &Out, request_id: Option<&str>, code: &str, message: &str) {
@@ -2595,6 +2634,181 @@ async fn dispatch_admitted(
                         request_id.as_deref(),
                         "agent_provider_switch_failed",
                         &e.to_string(),
+                    ),
+                }
+            });
+        }
+        "agent.queue.list.request" => {
+            // Queue track read (docs/agent-lifecycle.md): held
+            // state plus every row in dispatch order, dispatching
+            // rows included. Gate on
+            // `server_info.features.agentQueueTrack`. There is no
+            // cursor: subscribers refetch this snapshot on
+            // `agent.queue.changed`.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.list requires 'agentId'",
+                );
+                return;
+            };
+            match ctx.core.queue_snapshot(&agent_id).await {
+                Ok(snapshot) => send(
+                    out,
+                    rpc_response(
+                        "agent.queue.list",
+                        request_id,
+                        queue_snapshot_json(&snapshot),
+                    ),
+                ),
+                Err(e) => queue_rpc_error(out, request_id, "agent_queue_list_failed", &e),
+            }
+        }
+        "agent.queue.withdraw.request" => {
+            // Queue-track Cancel/Edit: remove one queued row and
+            // answer with it (an editor restores its text/switch).
+            // A dispatching row refuses
+            // (`queue_message_dispatching`); the prompt receipt
+            // stays spent, so the messageId cannot resubmit.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.withdraw requires 'agentId'",
+                );
+                return;
+            };
+            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.withdraw requires 'messageId'",
+                );
+                return;
+            };
+            match ctx.core.withdraw_queued(&agent_id, &message_id).await {
+                Ok(message) => send(
+                    out,
+                    rpc_response(
+                        "agent.queue.withdraw",
+                        request_id,
+                        json!({
+                            "agentId": agent_id,
+                            "messageId": message_id,
+                            "withdrawn": true,
+                            "message": queued_message_json(&message),
+                        }),
+                    ),
+                ),
+                Err(e) => queue_rpc_error(out, request_id, "agent_queue_withdraw_failed", &e),
+            }
+        }
+        "agent.queue.promote.request" => {
+            // Queue-track Send now: `activeTurnBehavior` is
+            // `steer` (default) or `interrupt`; a provider-switch
+            // row delegates to the switch promote (preflight,
+            // interrupt, dispatch in queue order). Interrupt and
+            // idle-steer dispatch synchronously in the core, so
+            // this runs spawned like agent.run and the response
+            // can wait for the dispatched turn to settle; a steer
+            // the provider cannot take answers `queued: true`.
+            if !require_any(
+                session,
+                out,
+                request_id,
+                &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
+            )
+            .await
+            {
+                return;
+            }
+            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.promote requires 'agentId'",
+                );
+                return;
+            };
+            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.promote requires 'messageId'",
+                );
+                return;
+            };
+            let behavior = match body.get("activeTurnBehavior") {
+                None | Some(Value::Null) => Some(agents_core::ActiveTurnBehavior::Steer),
+                Some(Value::String(value)) => match value.as_str() {
+                    "steer" => Some(agents_core::ActiveTurnBehavior::Steer),
+                    "interrupt" => Some(agents_core::ActiveTurnBehavior::Interrupt),
+                    _ => None,
+                },
+                Some(_) => None,
+            };
+            let Some(behavior) = behavior else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.queue.promote 'activeTurnBehavior' must be 'steer' or 'interrupt'",
+                );
+                return;
+            };
+            let core = ctx.core.clone();
+            let out = out.clone();
+            let request_id = request_id.map(str::to_string);
+            tokio::spawn(async move {
+                match core.promote_queued(&agent_id, &message_id, behavior).await {
+                    Ok(receipt) => send(
+                        &out,
+                        rpc_response(
+                            "agent.queue.promote",
+                            request_id.as_deref(),
+                            json!({
+                                "agentId": agent_id,
+                                "accepted": true,
+                                "messageId": receipt.message_id,
+                                "behavior": receipt.behavior.as_str(),
+                                "queued": receipt.queued,
+                                "status": receipt.status.as_str(),
+                            }),
+                        ),
+                    ),
+                    Err(e) => queue_rpc_error(
+                        &out,
+                        request_id.as_deref(),
+                        "agent_queue_promote_failed",
+                        &e,
                     ),
                 }
             });

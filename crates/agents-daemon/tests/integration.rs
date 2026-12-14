@@ -4069,3 +4069,218 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
             && std::fs::read(&credential_path).is_ok_and(|bytes| bytes != credential)
     });
 }
+
+// ---------------------------------------------------------------------------
+// Queue track (`agent.queue.list/withdraw/promote`, docs/agent-lifecycle.md)
+// ---------------------------------------------------------------------------
+
+/// Hold an agent's queue with Stop, then admit one queued prompt
+/// that stays queued behind the hold. Returns after the admission
+/// receipt; the queue entry exists because a first prompt ran.
+async fn seed_held_queue(owner: &mut Client, agent_id: &str, message_id: &str) {
+    let first = prompt_frame(
+        owner,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": format!("seed-first-{message_id}"),
+            "agentId": agent_id,
+            "prompt": "seed",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(first["type"], "agent.prompt.response", "{first}");
+    owner
+        .send(json!({
+            "type": "agent.stop.request",
+            "requestId": format!("seed-stop-{message_id}"),
+            "agentId": agent_id,
+        }))
+        .await;
+    owner.next_of_type("agent.stop.response").await;
+    let queued = prompt_frame(
+        owner,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": format!("seed-queue-{message_id}"),
+            "agentId": agent_id,
+            "prompt": format!("queued {message_id}"),
+            "activeTurnBehavior": "queue",
+            "messageId": message_id,
+        }),
+    )
+    .await;
+    assert_eq!(queued["payload"]["status"], "queued", "{queued}");
+}
+
+#[tokio::test]
+async fn queue_track_rpc_permissions_and_roundtrip() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut owner, &daemon.home).await;
+    assert_eq!(info["features"]["agentQueueTrack"], true);
+    let agent_id = create_mock_agent(&mut owner, &daemon.home).await;
+    seed_held_queue(&mut owner, &agent_id, "q1").await;
+
+    // Owner subscribes: queue mutations fan out as
+    // agent.queue.changed with the whole snapshot.
+    owner
+        .send(json!({
+            "type": "agent.subscribe.request",
+            "requestId": "q-sub",
+            "agentId": agent_id,
+        }))
+        .await;
+    owner.next_of_type("agent.subscribe.response").await;
+
+    // workspace.read may list but not mutate.
+    let (viewer_token, _, _) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+    let mut viewer = Client::connect(&daemon.url).await;
+    hello_credential(&mut viewer, &viewer_token).await;
+    viewer
+        .send(json!({
+            "type": "agent.queue.list.request",
+            "requestId": "q-list",
+            "agentId": agent_id,
+        }))
+        .await;
+    let list = viewer.next_of_type("agent.queue.list.response").await;
+    assert_eq!(list["payload"]["agentId"], agent_id);
+    assert_eq!(list["payload"]["held"], true, "{list}");
+    assert_eq!(list["payload"]["messages"][0]["messageId"], "q1");
+    assert_eq!(list["payload"]["messages"][0]["text"], "queued q1");
+    assert_eq!(list["payload"]["messages"][0]["dispatching"], false);
+    for (rpc, request_id) in [
+        ("agent.queue.withdraw.request", "q-withdraw-denied"),
+        ("agent.queue.promote.request", "q-promote-denied"),
+    ] {
+        viewer
+            .send(json!({
+                "type": rpc,
+                "requestId": request_id,
+                "agentId": agent_id,
+                "messageId": "q1",
+            }))
+            .await;
+        let err = viewer.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "permission_denied", "{rpc}: {err}");
+    }
+
+    // hub.execute alone may read and mutate: promote q1 (held,
+    // idle: steer dispatches in queue order) and the owner sees
+    // the queue.changed fan-out.
+    let (hub_token, _, _) = pair_via_rpc(&mut owner, &daemon.url, json!(["hub.execute"])).await;
+    let mut hub = Client::connect(&daemon.url).await;
+    hello_credential(&mut hub, &hub_token).await;
+    hub.send(json!({
+        "type": "agent.queue.list.request",
+        "requestId": "q-hub-list",
+        "agentId": agent_id,
+    }))
+    .await;
+    let list = hub.next_of_type("agent.queue.list.response").await;
+    assert_eq!(list["payload"]["messages"][0]["messageId"], "q1");
+    hub.send(json!({
+        "type": "agent.queue.promote.request",
+        "requestId": "q-hub-promote",
+        "agentId": agent_id,
+        "messageId": "q1",
+        "activeTurnBehavior": "steer",
+    }))
+    .await;
+    let promoted = hub.next_of_type("agent.queue.promote.response").await;
+    assert_eq!(promoted["payload"]["accepted"], true, "{promoted}");
+    assert_eq!(promoted["payload"]["queued"], false, "{promoted}");
+    assert_eq!(promoted["payload"]["status"], "dispatched");
+    let changed = owner.next_of_type("agent.queue.changed").await;
+    assert_eq!(changed["payload"]["agentId"], agent_id);
+
+    // Owner withdraw roundtrip: seed another held row, withdraw
+    // it, list empty, and a second withdraw/promote answers
+    // queue_message_not_found. The withdrawn messageId stays
+    // spent: resubmitting it answers duplicate.
+    seed_held_queue(&mut owner, &agent_id, "q2").await;
+    owner
+        .send(json!({
+            "type": "agent.queue.withdraw.request",
+            "requestId": "q-withdraw",
+            "agentId": agent_id,
+            "messageId": "q2",
+        }))
+        .await;
+    let withdrawn = owner.next_of_type("agent.queue.withdraw.response").await;
+    assert_eq!(withdrawn["payload"]["withdrawn"], true, "{withdrawn}");
+    assert_eq!(withdrawn["payload"]["message"]["text"], "queued q2");
+    owner
+        .send(json!({
+            "type": "agent.queue.list.request",
+            "requestId": "q-list-empty",
+            "agentId": agent_id,
+        }))
+        .await;
+    let list = owner.next_of_type("agent.queue.list.response").await;
+    assert_eq!(list["payload"]["messages"], json!([]), "{list}");
+    for (rpc, request_id) in [
+        ("agent.queue.withdraw.request", "q-withdraw-again"),
+        ("agent.queue.promote.request", "q-promote-gone"),
+    ] {
+        owner
+            .send(json!({
+                "type": rpc,
+                "requestId": request_id,
+                "agentId": agent_id,
+                "messageId": "q2",
+            }))
+            .await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(
+            err["error"]["code"], "queue_message_not_found",
+            "{rpc}: {err}"
+        );
+    }
+    let retry = prompt_frame(
+        &mut owner,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "q-retry-q2",
+            "agentId": agent_id,
+            "prompt": "queued q2",
+            "activeTurnBehavior": "queue",
+            "messageId": "q2",
+        }),
+    )
+    .await;
+    assert_eq!(retry["payload"]["status"], "duplicate", "{retry}");
+
+    // Unknown agent and invalid promote behaviour are explicit.
+    owner
+        .send(json!({
+            "type": "agent.queue.list.request",
+            "requestId": "q-list-missing",
+            "agentId": "no-such-agent",
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "agent_not_found", "{err}");
+    owner
+        .send(json!({
+            "type": "agent.queue.promote.request",
+            "requestId": "q-promote-invalid",
+            "agentId": agent_id,
+            "messageId": "q2",
+            "activeTurnBehavior": "queue",
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+
+    viewer.close().await;
+    hub.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}

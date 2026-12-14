@@ -332,6 +332,12 @@ impl MessageQueue {
         }
         let mut batch = Vec::new();
         while let Some(msg) = self.queue.front() {
+            if msg.dispatching {
+                // A steer attempt owns this row right now; it must
+                // not also dispatch as a batch (and nothing behind
+                // it overtakes it).
+                break;
+            }
             if msg.provider_switch.is_some() && !batch.is_empty() {
                 break; // switch divides the queue: ahead goes to the current provider
             }
@@ -360,6 +366,41 @@ impl MessageQueue {
     pub fn withdraw(&mut self, message_id: &str) -> Option<QueuedMessage> {
         let pos = self.queue.iter().position(|m| m.message_id == message_id)?;
         self.queue.remove(pos)
+    }
+
+    /// Position of one message by id, for rollback reinsertion.
+    pub fn position(&self, message_id: &str) -> Option<usize> {
+        self.queue.iter().position(|m| m.message_id == message_id)
+    }
+
+    /// Reinsert a withdrawn message at its old position (persist
+    /// rollback). The position clamps to the current length.
+    pub fn insert_at(&mut self, pos: usize, message: QueuedMessage) {
+        let pos = pos.min(self.queue.len());
+        self.queue.insert(pos, message);
+    }
+
+    /// Mark/unmark one row as dispatching (a steer attempt in
+    /// flight). Returns false when the id is not queued.
+    pub fn set_dispatching(&mut self, message_id: &str, dispatching: bool) -> bool {
+        match self.queue.iter_mut().find(|m| m.message_id == message_id) {
+            Some(message) => {
+                message.dispatching = dispatching;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restamp one row's behaviour (promote as steer/interrupt).
+    /// Returns the previous behaviour, or `None` when not queued.
+    pub fn set_behavior(
+        &mut self,
+        message_id: &str,
+        behavior: ActiveTurnBehavior,
+    ) -> Option<ActiveTurnBehavior> {
+        let message = self.queue.iter_mut().find(|m| m.message_id == message_id)?;
+        Some(std::mem::replace(&mut message.behavior, behavior))
     }
 
     /// Restore a persisted queue (restart recovery): items in

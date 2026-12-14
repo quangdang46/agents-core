@@ -25,7 +25,7 @@
 //! turns are interrupted by the core's `stop()` closing live sessions.
 
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
-use crate::protocol::agent_json;
+use crate::protocol::{agent_json, queue_snapshot_json};
 use crate::rpc::{
     close_code, handle_inbound, ConnHandle, Out, Outbound, RpcContext, SessionRegistry,
     SessionState, MAX_OUTBOUND_QUEUED_BYTES,
@@ -475,6 +475,18 @@ async fn fanout_loop(
                 }
             }
         }
+        // Queue-track fan-out carries the whole snapshot (no
+        // cursor sync; docs/agent-lifecycle.md). A queue cleared
+        // by delete reads as empty rather than dropping the event.
+        let queue_payload = match &event {
+            CoreEvent::QueueChanged { agent_id } => {
+                Some(match core.queue_snapshot(agent_id).await {
+                    Ok(snapshot) => queue_snapshot_json(&snapshot),
+                    Err(_) => json!({ "agentId": agent_id, "held": false, "messages": [] }),
+                })
+            }
+            _ => None,
+        };
         let message: Value = match &event {
             CoreEvent::AgentStream { agent_id, event } => json!({
                 "type": "agent.stream.update",
@@ -515,6 +527,10 @@ async fn fanout_loop(
             CoreEvent::BackgroundWork { agent_id, items } => {
                 json!({ "type": "agent.background_work", "payload": { "agentId": agent_id, "items": items } })
             }
+            CoreEvent::QueueChanged { .. } => json!({
+                "type": "agent.queue.changed",
+                "payload": queue_payload.unwrap_or(Value::Null),
+            }),
             CoreEvent::WorkspaceGitStatus {
                 workspace_id,
                 status,

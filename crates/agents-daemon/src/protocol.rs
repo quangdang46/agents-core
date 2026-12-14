@@ -224,6 +224,12 @@ pub struct ServerFeatures {
     /// admission, receipts, restore; docs/agent-lifecycle.md).
     #[serde(default)]
     pub agent_message_queue: bool,
+    /// Queue track surface: `agent.queue.list/withdraw/promote`
+    /// RPCs plus `agent.queue.changed` snapshot fan-out
+    /// (docs/agent-lifecycle.md). No cursor sync: clients refetch
+    /// the whole snapshot.
+    #[serde(default)]
+    pub agent_queue_track: bool,
     /// Non-agent senders may queue (`activeTurnBehavior:"queue"`
     /// from app/CLI/Hub/MCP waits for the running turn).
     #[serde(default)]
@@ -296,6 +302,7 @@ impl Default for ServerFeatures {
             workspace_archive_lane: true,
             agent_fork: true,
             agent_message_queue: true,
+            agent_queue_track: true,
             non_agent_message_queue: true,
             agent_active_turn_behaviors: true,
             background_agents: true,
@@ -428,6 +435,34 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
     })
 }
 
+/// One queue-track row on the wire (`agent.queue.list` payload,
+/// `agent.queue.changed` fan-out). `hasReceipt` is core-internal
+/// and never leaves the daemon.
+pub fn queued_message_json(message: &agents_core::QueuedMessage) -> Value {
+    let mut row = json!({
+        "messageId": message.message_id,
+        "text": message.text,
+        "sender": message.sender.as_str(),
+        "behavior": message.behavior.as_str(),
+        "seq": message.seq,
+        "dispatching": message.dispatching,
+    });
+    if let Some(switch) = &message.provider_switch {
+        row["providerSwitch"] = serde_json::to_value(switch).unwrap_or(Value::Null);
+    }
+    row
+}
+
+/// Queue snapshot payload: held state plus rows in dispatch order,
+/// dispatching rows included.
+pub fn queue_snapshot_json(snapshot: &agents_core::QueueSnapshot) -> Value {
+    json!({
+        "agentId": snapshot.agent_id,
+        "held": snapshot.held,
+        "messages": snapshot.messages.iter().map(queued_message_json).collect::<Vec<_>>(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +478,7 @@ mod tests {
         assert_eq!(payload["features"]["timelineRewind"], true);
         for flag in [
             "agentMessageQueue",
+            "agentQueueTrack",
             "nonAgentMessageQueue",
             "agentActiveTurnBehaviors",
             "backgroundAgents",

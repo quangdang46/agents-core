@@ -316,6 +316,11 @@ impl CoreToolExecutor {
                         "provider": payload["provider"].as_str().unwrap_or_default(),
                         "serverId": server_id,
                     }),
+                    "list_agent_queue" | "withdraw_queued_message" | "promote_queued_message" => {
+                        let mut out = payload;
+                        out["serverId"] = json!(server_id);
+                        out
+                    }
                     "rewind_agent" => json!({
                         "agentId": payload["agentId"].as_str().unwrap_or_default(),
                         "retired": payload["retired"].as_u64().unwrap_or(0),
@@ -421,6 +426,31 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             }
             ("agent.provider.switch", params)
         }
+        // Remote queue track forwards agent.queue.* (list is
+        // workspace.read at the destination, withdraw/promote
+        // workspace.write; the host-link allowlist decides).
+        "list_agent_queue" => (
+            "agent.queue.list",
+            json!({ "agentId": required_arg(args, "agentId")? }),
+        ),
+        "withdraw_queued_message" => (
+            "agent.queue.withdraw",
+            json!({
+                "agentId": required_arg(args, "agentId")?,
+                "messageId": required_arg(args, "messageId")?,
+            }),
+        ),
+        "promote_queued_message" => {
+            let behavior = promote_behavior(args)?;
+            (
+                "agent.queue.promote",
+                json!({
+                    "agentId": required_arg(args, "agentId")?,
+                    "messageId": required_arg(args, "messageId")?,
+                    "activeTurnBehavior": behavior.as_str(),
+                }),
+            )
+        }
         // Remote rewind forwards agent.timeline.rewind;
         // the destination answers {agentId, retired}.
         "rewind_agent" => (
@@ -500,6 +530,43 @@ fn switch_behavior(
     }
 }
 
+/// Map the wire `activeTurnBehavior` for a queue promote, shared
+/// by the local executor and `serverId` routing: absent/`steer`
+/// enters the running turn, `interrupt` cuts it; anything else is
+/// refused before any frame is sent.
+fn promote_behavior(args: &Value) -> Result<agents_core::ActiveTurnBehavior, ToolCallError> {
+    match args.get("activeTurnBehavior") {
+        None => Ok(agents_core::ActiveTurnBehavior::Steer),
+        Some(Value::String(v)) => match v.as_str() {
+            "steer" => Ok(agents_core::ActiveTurnBehavior::Steer),
+            "interrupt" => Ok(agents_core::ActiveTurnBehavior::Interrupt),
+            _ => Err(ToolCallError(
+                "activeTurnBehavior must be 'steer' or 'interrupt'".to_string(),
+            )),
+        },
+        Some(_) => Err(ToolCallError(
+            "activeTurnBehavior must be 'steer' or 'interrupt'".to_string(),
+        )),
+    }
+}
+
+/// One queue-track row as MCP JSON (same shape as the daemon's
+/// `agent.queue.list` rows; `hasReceipt` stays core-internal).
+fn queued_message_json(message: &agents_core::QueuedMessage) -> Value {
+    let mut row = json!({
+        "messageId": message.message_id,
+        "text": message.text,
+        "sender": message.sender.as_str(),
+        "behavior": message.behavior.as_str(),
+        "seq": message.seq,
+        "dispatching": message.dispatching,
+    });
+    if let Some(switch) = &message.provider_switch {
+        row["providerSwitch"] = serde_json::to_value(switch).unwrap_or(Value::Null);
+    }
+    row
+}
+
 fn arg<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
     args.get(field).and_then(|v| v.as_str())
 }
@@ -521,6 +588,9 @@ const KNOWN_TOOLS: &[&str] = &[
     "cancel_agent",
     "archive_agent",
     "switch_provider",
+    "list_agent_queue",
+    "withdraw_queued_message",
+    "promote_queued_message",
     "rewind_agent",
     "fork_agent",
     "create_workspace",
@@ -808,6 +878,65 @@ impl ToolExecutor for CoreToolExecutor {
                     "queued": receipt.queued,
                     "messageId": receipt.message_id,
                     "provider": provider,
+                }))
+            }
+            "list_agent_queue" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                if agent_id.trim().is_empty() {
+                    return Err(ToolCallError("'agentId' must be non-empty".to_string()));
+                }
+                let snapshot = self
+                    .core
+                    .queue_snapshot(agent_id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({
+                    "agentId": snapshot.agent_id,
+                    "held": snapshot.held,
+                    "messages": snapshot.messages.iter().map(queued_message_json).collect::<Vec<_>>(),
+                }))
+            }
+            "withdraw_queued_message" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let message_id = required_arg(&args, "messageId")?;
+                if agent_id.trim().is_empty() || message_id.trim().is_empty() {
+                    return Err(ToolCallError(
+                        "'agentId' and 'messageId' must be non-empty".to_string(),
+                    ));
+                }
+                let message = self
+                    .core
+                    .withdraw_queued(agent_id, message_id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({
+                    "agentId": agent_id,
+                    "messageId": message_id,
+                    "withdrawn": true,
+                    "message": queued_message_json(&message),
+                }))
+            }
+            "promote_queued_message" => {
+                let agent_id = required_arg(&args, "agentId")?;
+                let message_id = required_arg(&args, "messageId")?;
+                if agent_id.trim().is_empty() || message_id.trim().is_empty() {
+                    return Err(ToolCallError(
+                        "'agentId' and 'messageId' must be non-empty".to_string(),
+                    ));
+                }
+                let behavior = promote_behavior(&args)?;
+                let receipt = self
+                    .core
+                    .promote_queued(agent_id, message_id, behavior)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                Ok(json!({
+                    "agentId": agent_id,
+                    "accepted": true,
+                    "messageId": receipt.message_id,
+                    "behavior": receipt.behavior.as_str(),
+                    "queued": receipt.queued,
+                    "status": receipt.status.as_str(),
                 }))
             }
             "rewind_agent" => {
@@ -1251,6 +1380,30 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId", "provider", "prompt"],
         ),
+        "list_agent_queue" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId"],
+        ),
+        "withdraw_queued_message" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "messageId": { "type": "string", "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId", "messageId"],
+        ),
+        "promote_queued_message" => object(
+            json!({
+                "agentId": { "type": "string" },
+                "messageId": { "type": "string", "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "activeTurnBehavior": { "type": "string", "enum": ["steer", "interrupt"], "description": "Absent/steer enters the running turn (stays queued when the provider cannot steer); interrupt cuts it and dispatches in queue order. Provider-switch rows always promote through the switch path" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId", "messageId"],
+        ),
         "rewind_agent" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -1583,6 +1736,9 @@ mod tests {
             "cancel_agent",
             "archive_agent",
             "switch_provider",
+            "list_agent_queue",
+            "withdraw_queued_message",
+            "promote_queued_message",
             "rewind_agent",
             "create_workspace",
             "list_workspaces",
@@ -1986,6 +2142,96 @@ mod tests {
         assert_eq!(
             schema["properties"]["activeTurnBehavior"]["enum"],
             json!(["queue", "direct", "interrupt"])
+        );
+        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn queue_tools_list_withdraw_promote() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let agent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Seed a held queue: one dispatched prompt creates the
+        // queue entry, Stop holds it, the next prompt stays queued.
+        core.send_message(
+            &agent.id,
+            "seed",
+            MessageSenderKind::Human,
+            Some(agents_core::ActiveTurnBehavior::Queue),
+            None,
+        )
+        .await
+        .unwrap();
+        core.interrupt_agent(&agent.id).await.unwrap();
+        for message_id in ["q1", "q2"] {
+            let receipt = core
+                .send_message(
+                    &agent.id,
+                    &format!("queued {message_id}"),
+                    MessageSenderKind::Human,
+                    Some(agents_core::ActiveTurnBehavior::Queue),
+                    Some(message_id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.status, agents_core::SendMessageStatus::Queued);
+        }
+        let executor = CoreToolExecutor::new(core.clone());
+        let out = executor
+            .call("list_agent_queue", json!({ "agentId": agent.id }))
+            .await
+            .unwrap();
+        assert_eq!(out["held"], true);
+        assert_eq!(out["messages"][0]["messageId"], "q1");
+        assert_eq!(out["messages"][1]["messageId"], "q2");
+        let out = executor
+            .call(
+                "withdraw_queued_message",
+                json!({ "agentId": agent.id, "messageId": "q1" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["withdrawn"], true);
+        assert_eq!(out["message"]["text"], "queued q1");
+        // A queue-behaviour promote is refused before dispatch.
+        let err = executor
+            .call(
+                "promote_queued_message",
+                json!({ "agentId": agent.id, "messageId": "q2", "activeTurnBehavior": "queue" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("steer"), "{}", err.0);
+        let out = executor
+            .call(
+                "promote_queued_message",
+                json!({ "agentId": agent.id, "messageId": "q2", "activeTurnBehavior": "interrupt" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["queued"], false);
+        assert_eq!(out["status"], "dispatched");
+        let out = executor
+            .call("list_agent_queue", json!({ "agentId": agent.id }))
+            .await
+            .unwrap();
+        assert_eq!(out["messages"], json!([]));
+        let schema = tool_input_schema("promote_queued_message");
+        assert_eq!(schema["required"], json!(["agentId", "messageId"]));
+        assert_eq!(
+            schema["properties"]["activeTurnBehavior"]["enum"],
+            json!(["steer", "interrupt"])
         );
         assert_eq!(schema["properties"]["serverId"]["type"], "string");
     }

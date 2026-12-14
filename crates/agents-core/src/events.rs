@@ -48,6 +48,11 @@ pub enum CoreEvent {
     },
     /// An agent's attention flag changed.
     Attention { agent_id: String, reason: String },
+    /// An agent's message queue changed (admission, hold/reopen,
+    /// dispatch start/settle, withdraw, promote, clear).
+    /// Subscribers refetch the queue snapshot; the event carries
+    /// no rows and no cursor (docs/agent-lifecycle.md).
+    QueueChanged { agent_id: String },
     /// A workspace's observed git snapshot changed
     /// (`docs/file-observation.md`); not agent-scoped.
     WorkspaceGitStatus {
@@ -66,7 +71,8 @@ impl CoreEvent {
             | CoreEvent::TimelineRetirement { agent_id, .. }
             | CoreEvent::ProviderSubagent { agent_id, .. }
             | CoreEvent::BackgroundWork { agent_id, .. }
-            | CoreEvent::Attention { agent_id, .. } => Some(agent_id),
+            | CoreEvent::Attention { agent_id, .. }
+            | CoreEvent::QueueChanged { agent_id } => Some(agent_id),
             CoreEvent::WorkspaceGitStatus { .. } => None,
         }
     }

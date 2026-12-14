@@ -138,6 +138,11 @@ enum Commands {
         #[arg(long, default_value = "direct", value_parser = ["queue", "direct", "interrupt"])]
         behavior: String,
     },
+    /// Queue-track commands against the running daemon (the
+    /// daemon owns the live queue; a secondary in-process core
+    /// would read its own empty one). Needs `agents daemon start`.
+    #[command(subcommand)]
+    Queue(QueueCommands),
     /// Rewind an agent's conversation to before a user message
     /// (its timeline message id; see `agents logs`). Providers
     /// without a wired rewind refuse.
@@ -196,6 +201,28 @@ enum Commands {
         forge: String,
         #[command(subcommand)]
         command: ForgeCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueCommands {
+    /// List an agent's queued messages (held state, dispatching
+    /// rows included).
+    List { agent_id: String },
+    /// Withdraw one queued message (its messageId stays spent).
+    Withdraw {
+        agent_id: String,
+        message_id: String,
+    },
+    /// Promote one queued message ("Send now").
+    Promote {
+        agent_id: String,
+        message_id: String,
+        /// steer enters the running turn; interrupt cuts it and
+        /// dispatches in queue order. A provider-switch row always
+        /// promotes through the switch path.
+        #[arg(long, default_value = "steer", value_parser = ["steer", "interrupt"])]
+        behavior: String,
     },
 }
 
@@ -1009,6 +1036,106 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if let Some(result) = &receipt.result {
                     if !result.final_text.is_empty() {
                         println!("{}", result.final_text);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Queue(command) => {
+            let (rpc, params, timeout_secs) = match &command {
+                QueueCommands::List { agent_id } => (
+                    "agent.queue.list",
+                    serde_json::json!({ "agentId": agent_id }),
+                    40,
+                ),
+                QueueCommands::Withdraw {
+                    agent_id,
+                    message_id,
+                } => (
+                    "agent.queue.withdraw",
+                    serde_json::json!({ "agentId": agent_id, "messageId": message_id }),
+                    40,
+                ),
+                QueueCommands::Promote {
+                    agent_id,
+                    message_id,
+                    behavior,
+                } => (
+                    "agent.queue.promote",
+                    serde_json::json!({
+                        "agentId": agent_id,
+                        "messageId": message_id,
+                        "activeTurnBehavior": behavior,
+                    }),
+                    // An interrupt/idle promote dispatches
+                    // synchronously and answers when the turn
+                    // settles.
+                    600,
+                ),
+            };
+            let payload = daemon_client::call_daemon_gated(
+                &home,
+                &daemon_url,
+                rpc,
+                params,
+                "agentQueueTrack",
+                timeout_secs,
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                match command {
+                    QueueCommands::List { agent_id } => {
+                        let held = payload["held"].as_bool().unwrap_or(false);
+                        let messages = payload["messages"].as_array().cloned().unwrap_or_default();
+                        println!(
+                            "agent {agent_id} queue: {} message(s){}",
+                            messages.len(),
+                            if held { " (held)" } else { "" }
+                        );
+                        for message in &messages {
+                            let switch = message["providerSwitch"]["targetProvider"]
+                                .as_str()
+                                .map(|target| format!(" switch->{target}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  #{} {} [{}/{}]{} {}",
+                                message["seq"].as_u64().unwrap_or(0),
+                                message["messageId"].as_str().unwrap_or_default(),
+                                message["sender"].as_str().unwrap_or_default(),
+                                message["behavior"].as_str().unwrap_or_default(),
+                                if message["dispatching"].as_bool() == Some(true) {
+                                    " dispatching"
+                                } else {
+                                    ""
+                                },
+                                switch,
+                            );
+                            println!(
+                                "      {}",
+                                message["text"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .replace('\n', " ")
+                            );
+                        }
+                    }
+                    QueueCommands::Withdraw { message_id, .. } => {
+                        println!("withdrew queued message {message_id}");
+                    }
+                    QueueCommands::Promote { message_id, .. } => {
+                        if payload["queued"].as_bool() == Some(true) {
+                            println!(
+                                "queued message {message_id} still queued ({} could not dispatch now)",
+                                payload["behavior"].as_str().unwrap_or_default()
+                            );
+                        } else {
+                            println!(
+                                "promoted queued message {message_id} ({})",
+                                payload["behavior"].as_str().unwrap_or_default()
+                            );
+                        }
                     }
                 }
             }

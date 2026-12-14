@@ -65,6 +65,25 @@ pub enum AgentsError {
     #[error("duplicate message id: {0}")]
     DuplicateMessage(String),
 
+    /// No queued message with this id for the agent (already
+    /// dispatched, withdrawn, or never admitted). Wire code
+    /// `queue_message_not_found`.
+    #[error("no queued message '{message_id}' for agent {agent_id}")]
+    QueuedMessageNotFound {
+        agent_id: String,
+        message_id: String,
+    },
+
+    /// The queued message is being dispatched to the provider, so
+    /// withdraw/promote refuse it (docs/agent-lifecycle.md: a
+    /// dispatching row takes no command). Wire code
+    /// `queue_message_dispatching`.
+    #[error("queued message '{message_id}' for agent {agent_id} is dispatching")]
+    QueuedMessageDispatching {
+        agent_id: String,
+        message_id: String,
+    },
+
     /// A client `messageId` was reused with a different request
     /// (the stored receipt hash does not match). Wire code
     /// `message_id_conflict`.

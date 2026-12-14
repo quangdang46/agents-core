@@ -231,6 +231,24 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             true,
         ),
         (
+            "list_agent_queue",
+            "List an agent's queued messages (held state, dispatching rows included)",
+            "orchestration",
+            false,
+        ),
+        (
+            "withdraw_queued_message",
+            "Withdraw one queued message by messageId (the id stays spent)",
+            "orchestration",
+            true,
+        ),
+        (
+            "promote_queued_message",
+            "Promote one queued message now (steer or interrupt; provider-switch rows delegate)",
+            "orchestration",
+            true,
+        ),
+        (
             "rewind_agent",
             "Rewind an agent's conversation to before a user message",
             "orchestration",
