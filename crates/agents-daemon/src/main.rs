@@ -57,6 +57,30 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(1);
         }
     };
+    // Read + scrub the password env BEFORE core start: primary
+    // start can spawn providers/workspace git, and a custom
+    // --password-env name is in no child strip list. Standard
+    // spellings are scrubbed too (from_env is skipped when a
+    // custom var is given). Unset var fails before side effects.
+    let password = match &cli.password_env {
+        Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {
+            Ok(value) if !value.is_empty() => Some(value),
+            _ => {
+                eprintln!("agents-daemon: --password-env {var}: variable is unset or empty");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    if cli.password_env.is_some() {
+        for key in [
+            "AGENTS_CORE_PASSWORD",
+            "PASEO_PASSWORD",
+            "AGENTS_DAEMON_PASSWORD",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
     let core = AgentsCore::new(CoreConfig::new(home));
     let daemon_config = core.load_daemon_config().unwrap_or_default();
     let (host, port) = match agents_core::resolve_listen(
@@ -88,16 +112,6 @@ async fn main() -> std::io::Result<()> {
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let password = match &cli.password_env {
-        Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => {
-                eprintln!("agents-daemon: --password-env {var}: variable is unset or empty");
-                std::process::exit(2);
-            }
-        },
-        None => None,
-    };
     if cli.unsafe_disable_auth {
         eprintln!(
             "agents-daemon: WARNING --unsafe-disable-auth: admission auth is OFF. \
