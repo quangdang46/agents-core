@@ -903,17 +903,26 @@ impl AgentSession for PiSession {
                     if self.cancelled.load(Ordering::SeqCst) {
                         // Esc semantics: clear queued steer/follow-up
                         // first, or abort lets them run afterwards.
-                        let _ = self
-                            .transport
-                            .request(
+                        // Drain incoming while awaiting: this
+                        // loop is the only consumer, so a flood
+                        // filling the bounded channel would
+                        // strand the ack behind it until timeout.
+                        // Events during abort belong to the turn
+                        // being torn down.
+                        let _ = crate::jsonrpc::drain_while(
+                            &mut incoming,
+                            self.transport.request(
                                 json!({ "type": "clear_queue" }),
                                 Some(Duration::from_secs(5)),
-                            )
-                            .await;
-                        let _ = self
-                            .transport
-                            .request(json!({ "type": "abort" }), Some(Duration::from_secs(30)))
-                            .await;
+                            ),
+                        )
+                        .await;
+                        let _ = crate::jsonrpc::drain_while(
+                            &mut incoming,
+                            self.transport
+                                .request(json!({ "type": "abort" }), Some(Duration::from_secs(30))),
+                        )
+                        .await;
                         turn_error = Some("turn interrupted".to_string());
                         break;
                     }
