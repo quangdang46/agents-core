@@ -378,8 +378,58 @@ impl TimelineStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        // Repair a torn tail (crash mid-append left no newline):
+        // a partial final line is truncated (it was never a complete
+        // record; keeping it would make it a corrupt middle line),
+        // a complete final line just gains its newline.
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 0 {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let mut existing = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)?;
+                existing.seek(SeekFrom::End(-1))?;
+                let mut byte = [0u8; 1];
+                existing.read_exact(&mut byte)?;
+                if byte[0] != b'\n' {
+                    // Scan backwards for the previous newline.
+                    let len = meta.len();
+                    let mut window_end = len;
+                    let mut tail_start = 0u64;
+                    loop {
+                        let window_start = window_end.saturating_sub(64 * 1024);
+                        let mut buf = vec![0u8; (window_end - window_start) as usize];
+                        existing.seek(SeekFrom::Start(window_start))?;
+                        existing.read_exact(&mut buf)?;
+                        // Exclude the final byte position search when
+                        // this window reaches EOF (it is not a newline).
+                        if let Some(pos) = buf.iter().rposition(|b| *b == b'\n') {
+                            tail_start = window_start + pos as u64 + 1;
+                            break;
+                        }
+                        if window_start == 0 {
+                            tail_start = 0;
+                            break;
+                        }
+                        window_end = window_start;
+                    }
+                    let mut tail = vec![0u8; (len - tail_start) as usize];
+                    existing.seek(SeekFrom::Start(tail_start))?;
+                    existing.read_exact(&mut tail)?;
+                    if serde_json::from_slice::<TimelineItem>(&tail).is_ok() {
+                        existing.seek(SeekFrom::End(0))?;
+                        existing.write_all(b"\n")?;
+                    } else {
+                        existing.set_len(tail_start)?;
+                    }
+                    existing.sync_data()?;
+                }
+            }
+        }
         let mut file = options.open(path)?;
-        file.write_all(line.as_bytes())
+        file.write_all(line.as_bytes())?;
+        file.sync_data()
     }
 
     pub fn load(&self, agent_id: &str) -> std::io::Result<Vec<TimelineItem>> {
@@ -392,6 +442,19 @@ impl TimelineStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
+        // A final line without a trailing newline may be a torn
+        // append from a crash; only that line may be skipped.
+        let torn_tail_possible = {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            // Separate open: try_clone would share the file offset and
+            // move the reader's start position.
+            let mut probe = std::fs::File::open(&path)?;
+            let len = probe.metadata()?.len();
+            len > 0 && probe.seek(SeekFrom::End(-1)).is_ok() && {
+                let mut byte = [0u8; 1];
+                probe.read_exact(&mut byte).is_ok() && byte[0] != b'\n'
+            }
+        };
         let mut reader = std::io::BufReader::new(file);
         let mut out: Vec<TimelineItem> = Vec::new();
         // The store is append-only, but the projection folds continuations
@@ -399,14 +462,24 @@ impl TimelineStore {
         // with the SAME seq. Loading keeps the last line per seq (the
         // folded version), mirroring the SQLite backend's fold behaviour.
         let mut by_seq: HashMap<u64, usize> = HashMap::new();
-        while let Some(line) =
-            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?
-        {
+        let mut pending =
+            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
+        while let Some(line) = pending.take() {
+            pending = read_line_capped_sync(
+                &mut reader,
+                crate::line_reader::MAX_STDIO_LINE_BYTES as u64,
+            )?;
             if line.trim().is_empty() {
                 continue;
             }
-            let item =
-                serde_json::from_str::<TimelineItem>(&line).map_err(std::io::Error::other)?;
+            let item = match serde_json::from_str::<TimelineItem>(&line) {
+                Ok(item) => item,
+                // Torn final append: keep every complete row instead
+                // of failing the whole history. A corrupt line with
+                // more lines after it is still an error.
+                Err(_) if pending.is_none() && torn_tail_possible => continue,
+                Err(error) => return Err(std::io::Error::other(error)),
+            };
             match by_seq.get(&item.seq) {
                 Some(&pos) => out[pos] = item,
                 None => {
@@ -492,6 +565,33 @@ mod tests {
         );
         let limited = limit_timeline_item(tool);
         assert!(serde_json::to_string(&limited).unwrap().len() <= 64 * 1024);
+    }
+
+    #[test]
+    fn jsonl_torn_tail_loads_and_append_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        let mut first = assistant("m1", "hello", "t1");
+        first.seq = 1;
+        store.append("a1", &first).unwrap();
+        // Simulate crash mid-append: partial line, no newline.
+        use std::io::Write as _;
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.path_for("a1"))
+            .unwrap();
+        raw.write_all(b"{\"seq\":2,\"kind\":").unwrap();
+        drop(raw);
+        let loaded = store.load("a1").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].assistant_text(), Some("hello"));
+        // Next append repairs the newline; history stays loadable.
+        let mut second = assistant("m2", "world", "t1");
+        second.seq = 3;
+        store.append("a1", &second).unwrap();
+        let loaded = store.load("a1").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].assistant_text(), Some("world"));
     }
 
     #[test]
