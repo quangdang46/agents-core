@@ -637,11 +637,7 @@ async fn build_core(
         .map(|c| c.agents.providers)
         .unwrap_or_default();
     let registry = registry_with_overrides(&overrides);
-    for id in registry.providers() {
-        if let Some(client) = registry.get(&id) {
-            core.register_provider(client).await;
-        }
-    }
+    core.register_provider_registry(registry).await;
     core.start_with_mode(mode).await?;
     Ok(core)
 }
@@ -1696,34 +1692,40 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .unwrap_or_default();
             let registry = registry_with_overrides(&overrides);
             let mut rows = Vec::new();
-            for id in registry.providers() {
-                let available = registry
-                    .get(&id)
-                    .map(|c| {
-                        let c = c.clone();
-                        async move { c.is_available().await }
-                    })
-                    .unwrap();
-                let available = available.await;
-                let _ = core;
+            // Listing ids include config entries that failed to
+            // register; they carry their diagnostic as `error`
+            // instead of vanishing (docs/custom-providers.md).
+            for id in registry.listing_ids() {
+                let available = match registry.get(&id) {
+                    Some(client) => client.is_available().await,
+                    None => false,
+                };
+                let metadata = registry.metadata(&id);
+                let diagnostic = registry.diagnostic(&id);
                 rows.push(serde_json::json!({
                     "provider": id,
+                    "label": metadata.and_then(|m| m.label.clone())
+                        .or_else(|| diagnostic.and_then(|d| d.label.clone())),
+                    "description": metadata.and_then(|m| m.description.clone())
+                        .or_else(|| diagnostic.and_then(|d| d.description.clone())),
+                    "order": metadata.and_then(|m| m.order)
+                        .or_else(|| diagnostic.and_then(|d| d.order)),
                     "available": available,
+                    "error": diagnostic.map(|d| d.error.clone()),
                 }));
             }
             if json_mode {
                 print_json(true, &rows);
             } else {
                 for row in rows {
-                    println!(
-                        "{:<12}  {}",
-                        row["provider"].as_str().unwrap_or(""),
-                        if row["available"].as_bool().unwrap_or(false) {
-                            "available"
-                        } else {
-                            "unavailable (binary not installed)"
-                        }
-                    );
+                    let status = if let Some(error) = row["error"].as_str() {
+                        format!("error: {error}")
+                    } else if row["available"].as_bool().unwrap_or(false) {
+                        "available".to_string()
+                    } else {
+                        "unavailable (binary not installed)".to_string()
+                    };
+                    println!("{:<12}  {}", row["provider"].as_str().unwrap_or(""), status);
                 }
             }
             Ok(())
@@ -1747,6 +1749,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "unavailable (binary not installed)"
                     }
                 );
+                if let Some(label) = &entry.label {
+                    println!("label  {label}");
+                }
+                if let Some(description) = &entry.description {
+                    println!("description  {description}");
+                }
                 if let Some(error) = &entry.error {
                     println!("catalog error: {error}");
                 }

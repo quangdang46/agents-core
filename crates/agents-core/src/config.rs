@@ -181,6 +181,15 @@ pub struct ProviderOverride {
     /// Display label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Short description shown in provider listings/catalogs
+    /// (docs/custom-providers.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Sort order in provider listings: providers with an
+    /// explicit order list first, ascending; unordered providers
+    /// follow alphabetically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
     /// Command used to launch the provider binary. Docs write
     /// it as an argv array (`["my-agent", "acp"]`); a bare
     /// string is also accepted. Normalized to binary + args.
@@ -221,33 +230,105 @@ pub struct ProviderOverride {
 #[serde(untagged)]
 pub enum ProviderModel {
     Id(String),
-    Detailed {
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        #[serde(default, rename = "isDefault", skip_serializing_if = "Option::is_none")]
-        is_default: Option<bool>,
-    },
+    Detailed(ProviderModelDetailed),
+}
+
+/// Object form of a configured model
+/// (docs/custom-providers.md "Model definition"). Unknown fields
+/// are preserved through load/save in `extra`, like
+/// [`ProviderOverride`], instead of being silently dropped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelDetailed {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_options: Vec<ProviderThinkingOption>,
+    /// Unknown fields preserved through load/save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One `thinkingOptions` entry on a configured model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderThinkingOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    /// Unknown fields preserved through load/save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ProviderModel {
     pub fn id(&self) -> &str {
         match self {
             ProviderModel::Id(id) => id,
-            ProviderModel::Detailed { id, .. } => id,
+            ProviderModel::Detailed(detailed) => &detailed.id,
         }
     }
     pub fn label(&self) -> &str {
         match self {
             ProviderModel::Id(id) => id,
-            ProviderModel::Detailed { id, label, .. } => label.as_deref().unwrap_or(id),
+            ProviderModel::Detailed(detailed) => detailed.label.as_deref().unwrap_or(&detailed.id),
+        }
+    }
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            ProviderModel::Id(_) => None,
+            ProviderModel::Detailed(detailed) => detailed.description.as_deref(),
         }
     }
     pub fn is_default(&self) -> Option<bool> {
         match self {
             ProviderModel::Id(_) => None,
-            ProviderModel::Detailed { is_default, .. } => *is_default,
+            ProviderModel::Detailed(detailed) => detailed.is_default,
         }
+    }
+    /// Catalog `thinkingOptions` for this model (`None` when the
+    /// config declares none); a missing option label falls back
+    /// to its id, like the model label.
+    pub fn thinking_options(&self) -> Option<Vec<crate::agent::AgentSelectOption>> {
+        let ProviderModel::Detailed(detailed) = self else {
+            return None;
+        };
+        if detailed.thinking_options.is_empty() {
+            return None;
+        }
+        Some(
+            detailed
+                .thinking_options
+                .iter()
+                .map(|option| crate::agent::AgentSelectOption {
+                    id: option.id.clone(),
+                    label: option.label.clone().unwrap_or_else(|| option.id.clone()),
+                    description: option.description.clone(),
+                    is_default: option.is_default.unwrap_or(false),
+                })
+                .collect(),
+        )
+    }
+    /// Catalog `defaultThinkingOptionId`: the first thinking
+    /// option marked `isDefault`.
+    pub fn default_thinking_option_id(&self) -> Option<String> {
+        let ProviderModel::Detailed(detailed) = self else {
+            return None;
+        };
+        detailed
+            .thinking_options
+            .iter()
+            .find(|option| option.is_default == Some(true))
+            .map(|option| option.id.clone())
     }
 }
 
@@ -266,11 +347,21 @@ pub enum ProviderCommand {
 }
 
 impl ProviderCommand {
+    /// The launch binary, or `None` for an empty command
+    /// (`""`, `[]`, `[""]`, whitespace only) — an empty command
+    /// is a config error the registry reports, never a binary
+    /// named "" that silently reads as unavailable.
     pub fn binary(&self) -> Option<&str> {
-        match self {
+        let binary = match self {
             ProviderCommand::Single(s) => Some(s.as_str()),
             ProviderCommand::Argv(argv) => argv.first().map(String::as_str),
-        }
+        };
+        binary.filter(|binary| !binary.trim().is_empty())
+    }
+
+    /// True when `command` was written but carries no binary.
+    pub fn is_empty(&self) -> bool {
+        self.binary().is_none()
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -597,6 +688,55 @@ mod tests {
         assert_eq!(over.models[0].label(), "X");
         assert_eq!(over.models[0].is_default(), Some(true));
         assert_eq!(over.models[1].id(), "yyy");
+    }
+
+    #[test]
+    fn provider_override_description_order_and_model_detail_round_trip() {
+        // description/order on the override and
+        // description/thinkingOptions (+ unknown fields) on a
+        // detailed model survive load/save and map to catalog
+        // thinking options (docs/custom-providers.md).
+        let json = r#"{"version":1,"agents":{"providers":{"x":{"extends":"claude","label":"X","description":"Custom X","order":2,"futureField":true,"models":[{"id":"xxx","label":"X Model","description":"The xxx model","isDefault":true,"contextWindow":123,"thinkingOptions":[{"id":"low","label":"Low"},{"id":"high","label":"High","description":"Think hard","isDefault":true,"future":1}]}]}}}}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        let over = &cfg.agents.providers["x"];
+        assert_eq!(over.description.as_deref(), Some("Custom X"));
+        assert_eq!(over.order, Some(2.0));
+        assert_eq!(over.extra["futureField"], serde_json::json!(true));
+        let model = &over.models[0];
+        assert_eq!(model.description(), Some("The xxx model"));
+        let thinking = model.thinking_options().unwrap();
+        assert_eq!(thinking.len(), 2);
+        assert_eq!(thinking[1].id, "high");
+        assert_eq!(thinking[1].description.as_deref(), Some("Think hard"));
+        assert!(thinking[1].is_default);
+        assert_eq!(model.default_thinking_option_id().as_deref(), Some("high"));
+        let back = serde_json::to_string(&cfg).unwrap();
+        for needle in [
+            "\"description\":\"Custom X\"",
+            "\"order\":2.0",
+            "futureField",
+            "\"description\":\"The xxx model\"",
+            "thinkingOptions",
+            "\"contextWindow\":123",
+            "\"future\":1",
+        ] {
+            assert!(back.contains(needle), "missing {needle} in {back}");
+        }
+        let cfg2: DaemonConfig = serde_json::from_str(&back).unwrap();
+        assert_eq!(cfg2.agents.providers["x"].order, Some(2.0));
+        assert_eq!(
+            cfg2.agents.providers["x"].models[0]
+                .default_thinking_option_id()
+                .as_deref(),
+            Some("high")
+        );
+        // Empty commands carry no binary.
+        for command in ["\"\"", "[]", "[\"\"]", "[\"  \"]"] {
+            let over: ProviderOverride =
+                serde_json::from_str(&format!("{{\"command\":{command}}}")).unwrap();
+            assert!(over.command.as_ref().unwrap().is_empty(), "{command}");
+            assert_eq!(over.command.as_ref().unwrap().binary(), None);
+        }
     }
 
     #[test]

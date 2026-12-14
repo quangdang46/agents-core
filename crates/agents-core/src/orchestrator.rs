@@ -71,12 +71,48 @@ pub fn find_agents_mcp_binary() -> Option<PathBuf> {
     None
 }
 
+/// Display metadata for one provider (`label`/`description`/
+/// `order` from `agents.providers.<id>`, docs/custom-providers.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Sort order in provider listings: explicit orders list
+    /// first, ascending; unordered providers follow
+    /// alphabetically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
+}
+
+/// A provider config entry that could not be registered as
+/// written (invalid id, unknown `extends`, ACP without a
+/// command, empty command, unwired `omp`, …). Collected instead
+/// of silently dropped: the daemon logs each one at startup and
+/// provider listings carry it as that provider's `error`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDiagnostic {
+    pub provider: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
+}
+
 /// Registry of provider clients, keyed by provider id.
 /// The core never depends on a concrete provider; adapters register here
 /// (see the `agents-providers` crate).
 #[derive(Default)]
 pub struct ProviderRegistry {
     clients: HashMap<String, Arc<dyn AgentClient>>,
+    metadata: HashMap<String, ProviderMetadata>,
+    diagnostics: Vec<ProviderDiagnostic>,
 }
 
 impl ProviderRegistry {
@@ -88,18 +124,112 @@ impl ProviderRegistry {
         self.clients.insert(client.provider().to_string(), client);
     }
 
+    pub fn register_with_metadata(
+        &mut self,
+        client: Arc<dyn AgentClient>,
+        metadata: ProviderMetadata,
+    ) {
+        self.metadata
+            .insert(client.provider().to_string(), metadata);
+        self.register(client);
+    }
+
+    /// Set/replace display metadata for a registered (or
+    /// about-to-be-registered) provider id.
+    pub fn set_metadata(&mut self, provider: &str, metadata: ProviderMetadata) {
+        self.metadata.insert(provider.to_string(), metadata);
+    }
+
+    pub fn metadata(&self, provider: &str) -> Option<&ProviderMetadata> {
+        self.metadata.get(provider)
+    }
+
+    /// Record a config entry that was not registered as written.
+    /// One diagnostic per provider id: a later diagnostic for the
+    /// same id replaces the earlier one.
+    pub fn add_diagnostic(&mut self, diagnostic: ProviderDiagnostic) {
+        self.diagnostics
+            .retain(|existing| existing.provider != diagnostic.provider);
+        self.diagnostics.push(diagnostic);
+    }
+
+    pub fn diagnostics(&self) -> &[ProviderDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn diagnostic(&self, provider: &str) -> Option<&ProviderDiagnostic> {
+        self.diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.provider == provider)
+    }
+
     pub fn unregister(&mut self, provider: &str) {
         self.clients.remove(provider);
+        self.metadata.remove(provider);
     }
 
     pub fn get(&self, provider: &str) -> Option<Arc<dyn AgentClient>> {
         self.clients.get(provider).cloned()
     }
 
+    fn order_of(&self, provider: &str) -> Option<f64> {
+        self.metadata
+            .get(provider)
+            .and_then(|metadata| metadata.order)
+            .or_else(|| self.diagnostic(provider).and_then(|d| d.order))
+            .filter(|order| order.is_finite())
+    }
+
+    fn sort_ids(&self, ids: &mut [String]) {
+        ids.sort_by(|a, b| match (self.order_of(a), self.order_of(b)) {
+            (Some(left), Some(right)) => left
+                .partial_cmp(&right)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        });
+    }
+
+    /// Registered provider ids in listing order (`order`, then
+    /// alphabetical; see [`ProviderMetadata::order`]).
     pub fn providers(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.clients.keys().cloned().collect();
-        ids.sort();
+        self.sort_ids(&mut ids);
         ids
+    }
+
+    /// Listing ids: registered providers plus diagnostic-only
+    /// entries (config entries that failed to register), in
+    /// listing order. Provider listings use this so a broken
+    /// entry shows up with its `error` instead of vanishing.
+    pub fn listing_ids(&self) -> Vec<String> {
+        let mut ids = self.providers();
+        for diagnostic in &self.diagnostics {
+            if !ids.contains(&diagnostic.provider) {
+                ids.push(diagnostic.provider.clone());
+            }
+        }
+        self.sort_ids(&mut ids);
+        ids
+    }
+
+    /// Merge another registry into this one: clients (with
+    /// metadata) and diagnostics. Binaries build a registry
+    /// from config overrides and hand it to the core whole, so
+    /// metadata/diagnostics cannot be lost by a per-client
+    /// registration loop.
+    pub fn absorb(&mut self, other: ProviderRegistry) {
+        for (id, client) in other.clients {
+            self.clients.insert(id, client);
+        }
+        for (id, metadata) in other.metadata {
+            self.metadata.insert(id, metadata);
+        }
+        for diagnostic in other.diagnostics {
+            self.add_diagnostic(diagnostic);
+        }
     }
 }
 
@@ -110,6 +240,12 @@ impl ProviderRegistry {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderCatalogEntry {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
     pub available: bool,
     #[serde(default)]
     pub models: Vec<crate::provider::AgentModelDefinition>,
@@ -554,55 +690,130 @@ impl AgentsCore {
         self.inner.providers.write().await.register(client);
     }
 
+    /// Register a whole provider registry (clients, display
+    /// metadata, and config diagnostics) built from
+    /// `agents.providers` overrides.
+    pub async fn register_provider_registry(&self, registry: ProviderRegistry) {
+        self.inner.providers.write().await.absorb(registry);
+    }
+
     pub async fn providers(&self) -> Vec<String> {
         self.inner.providers.read().await.providers()
+    }
+
+    /// Config diagnostics collected while building the provider
+    /// registry (entries that could not register as written).
+    pub async fn provider_diagnostics(&self) -> Vec<ProviderDiagnostic> {
+        self.inner.providers.read().await.diagnostics().to_vec()
     }
 
     /// Catalog (models/modes/availability) for every registered
     /// provider, or one `provider_id`. A provider whose catalog
     /// fetch fails degrades to an entry with empty models/modes
-    /// and `error` set — it never fails the whole list. An
-    /// unknown/disabled single id is `ProviderUnavailable`.
+    /// and `error` set — it never fails the whole list. Config
+    /// entries that failed to register (invalid id, unknown
+    /// `extends`, …) list as unavailable entries carrying the
+    /// diagnostic as `error`; a diagnostic on a provider that
+    /// did register (e.g. an empty `command` override on a
+    /// built-in, which keeps the built-in) rides on its entry.
+    /// Entries sort by configured `order`, then provider id. An
+    /// unknown/disabled single id with no diagnostic is
+    /// `ProviderUnavailable`.
     pub async fn provider_catalogs(
         &self,
         provider_id: Option<&str>,
     ) -> Result<Vec<ProviderCatalogEntry>> {
-        let clients: Vec<(String, Arc<dyn AgentClient>)> = {
+        struct Listing {
+            id: String,
+            client: Option<Arc<dyn AgentClient>>,
+            metadata: ProviderMetadata,
+            diagnostic: Option<ProviderDiagnostic>,
+        }
+        let listings: Vec<Listing> = {
             let registry = self.inner.providers.read().await;
-            match provider_id {
-                Some(id) => match registry.get(id) {
-                    Some(client) => vec![(id.to_string(), client)],
-                    None => return Err(AgentsError::ProviderUnavailable(id.to_string())),
-                },
-                None => registry
-                    .providers()
-                    .into_iter()
-                    .filter_map(|id| registry.get(&id).map(|c| (id, c)))
-                    .collect(),
-            }
+            let ids = match provider_id {
+                Some(id) => {
+                    if registry.get(id).is_none() && registry.diagnostic(id).is_none() {
+                        return Err(AgentsError::ProviderUnavailable(id.to_string()));
+                    }
+                    vec![id.to_string()]
+                }
+                None => registry.listing_ids(),
+            };
+            ids.into_iter()
+                .map(|id| {
+                    let diagnostic = registry.diagnostic(&id).cloned();
+                    let mut metadata = registry.metadata(&id).cloned().unwrap_or_default();
+                    if let Some(diagnostic) = &diagnostic {
+                        metadata.label = metadata.label.or_else(|| diagnostic.label.clone());
+                        metadata.description = metadata
+                            .description
+                            .or_else(|| diagnostic.description.clone());
+                        metadata.order = metadata.order.or(diagnostic.order);
+                    }
+                    Listing {
+                        client: registry.get(&id),
+                        id,
+                        metadata,
+                        diagnostic,
+                    }
+                })
+                .collect()
         };
-        let mut entries = Vec::with_capacity(clients.len());
-        for (id, client) in clients {
-            let available = client.is_available().await;
-            let entry = match client.fetch_catalog().await {
-                Ok(catalog) => ProviderCatalogEntry {
+        let mut entries = Vec::with_capacity(listings.len());
+        for listing in listings {
+            let Listing {
+                id,
+                client,
+                metadata,
+                diagnostic,
+            } = listing;
+            let diagnostic_error = diagnostic.map(|d| d.error);
+            let entry = match client {
+                None => ProviderCatalogEntry {
                     provider: id,
-                    available,
-                    models: catalog.models,
-                    modes: catalog.modes,
-                    default_mode_id: catalog.default_mode_id,
-                    incomplete: catalog.incomplete,
-                    error: None,
-                },
-                Err(e) => ProviderCatalogEntry {
-                    provider: id,
-                    available,
+                    label: metadata.label,
+                    description: metadata.description,
+                    order: metadata.order,
+                    available: false,
                     models: Vec::new(),
                     modes: Vec::new(),
                     default_mode_id: None,
                     incomplete: Some(true),
-                    error: Some(e.to_string()),
+                    error: diagnostic_error,
                 },
+                Some(client) => {
+                    let available = client.is_available().await;
+                    match client.fetch_catalog().await {
+                        Ok(catalog) => ProviderCatalogEntry {
+                            provider: id,
+                            label: metadata.label,
+                            description: metadata.description,
+                            order: metadata.order,
+                            available,
+                            models: catalog.models,
+                            modes: catalog.modes,
+                            default_mode_id: catalog.default_mode_id,
+                            incomplete: catalog.incomplete,
+                            error: diagnostic_error,
+                        },
+                        Err(e) => ProviderCatalogEntry {
+                            provider: id,
+                            label: metadata.label,
+                            description: metadata.description,
+                            order: metadata.order,
+                            available,
+                            models: Vec::new(),
+                            modes: Vec::new(),
+                            default_mode_id: None,
+                            incomplete: Some(true),
+                            error: Some(match diagnostic_error {
+                                Some(diagnostic) => format!("{diagnostic}; {e}"),
+                                None => e.to_string(),
+                            }),
+                        },
+                    }
+                }
             };
             entries.push(entry);
         }
