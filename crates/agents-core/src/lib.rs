@@ -100,7 +100,10 @@ pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 
-pub use hosts::{load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView};
+pub use hosts::{
+    load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView,
+    MAX_HOST_REGISTRATIONS,
+};
 
 /// Environment keys carrying daemon/operator secrets that child
 /// processes (providers, plugins, workspace scripts) must not

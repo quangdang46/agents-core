@@ -4117,10 +4117,15 @@ async fn dispatch_admitted(
                 target,
                 req_bool(body, "update", false),
             ) {
-                Ok(host) => send(
-                    out,
-                    rpc_response("host.add", request_id, json!({ "host": host })),
-                ),
+                Ok(host) => {
+                    // An update may have retargeted the
+                    // registration: never ride the old link.
+                    ctx.host_links.invalidate(&host.registration_id).await;
+                    send(
+                        out,
+                        rpc_response("host.add", request_id, json!({ "host": host })),
+                    )
+                }
                 Err(e) => err(out, request_id, "host_error", &e.to_string()),
             }
         }
@@ -4140,10 +4145,16 @@ async fn dispatch_admitted(
             let label = body.get("label").map(|v| v.as_str().map(str::to_string));
             let enabled = body.get("enabled").and_then(|v| v.as_bool());
             match ctx.hosts.update(&registration_id, label, enabled) {
-                Ok(host) => send(
-                    out,
-                    rpc_response("host.update", request_id, json!({ "host": host })),
-                ),
+                Ok(host) => {
+                    // Update/disable invalidates the cached link;
+                    // the next call reconnects (or refuses when
+                    // disabled) from the saved registration.
+                    ctx.host_links.invalidate(&registration_id).await;
+                    send(
+                        out,
+                        rpc_response("host.update", request_id, json!({ "host": host })),
+                    )
+                }
                 Err(e) => err(out, request_id, "host_error", &e.to_string()),
             }
         }
@@ -4161,14 +4172,17 @@ async fn dispatch_admitted(
                 return;
             };
             match ctx.hosts.remove(&registration_id) {
-                Ok(removed) => send(
-                    out,
-                    rpc_response(
-                        "host.remove",
-                        request_id,
-                        json!({ "registrationId": registration_id, "removed": removed }),
-                    ),
-                ),
+                Ok(removed) => {
+                    ctx.host_links.invalidate(&registration_id).await;
+                    send(
+                        out,
+                        rpc_response(
+                            "host.remove",
+                            request_id,
+                            json!({ "registrationId": registration_id, "removed": removed }),
+                        ),
+                    )
+                }
                 Err(e) => err(out, request_id, "host_error", &e.to_string()),
             }
         }
