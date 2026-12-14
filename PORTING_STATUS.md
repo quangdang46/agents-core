@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **819 passed / 0 failed / 2 ignored** measured loop 13
-  (787 loop 12 + 32 loop 13 tests). Kernel
+- Tests: **908 passed / 0 failed / 2 ignored** measured loop 14
+  (819 loop 13 + 89 loop 14 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -334,6 +334,32 @@ this file keeps only facts that are still load-bearing.
   cached link is only reused while the saved registration is
   enabled and unchanged, connect gates only for existing
   registrations and bounded by the registration cap).
+  Loop 14 (audit remainder): secondary/read-only core start
+  (CLI reads + injected MCP no longer run daemon recovery:
+  no repair/resume/queue dispatch/ticker, read-only creates
+  nothing and refuses mutations); daemon `paseo.pid` home
+  flock before recovery + locked JSON RMW for auth/hosts;
+  providerOptions persisted, defaults deep-merged at launch,
+  consumed/validated by Codex/Claude/OpenCode with
+  key-specific unknown-key creation errors; custom-provider
+  diagnostics surfaced (no silent drops), ACP models and
+  built-in ACP overrides routed to the ACP client, Codex
+  `OPENAI_BASE_URL` endpoint mapping; bounded provider
+  transport channels, turn event budget, permission cap;
+  queue track surface (snapshot incl. dispatching rows,
+  withdraw/promote RPC+CLI+MCP+host-link, queue-changed
+  event; cursor sync deferred); schedule mutations require
+  `automation.manage|hub.execute`, documented nested target
+  shape with full config pass-through; `forgeWeb` published
+  on workspace descriptor + git status with reference
+  repository lookup/cache/retry; workspace record
+  preservation + explicit nulls, pin RPC, labels catalog
+  with compound-transaction rename/delete (icon upload
+  still owner design); daemon config store + redacted
+  config get/update RPC with live/restart classification
+  (relay flag stored, no relay consumer yet); plugin hooks
+  decoupled from client fan-out, group-kill shutdown,
+  hook declaration validation + workspace.read grant.
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
