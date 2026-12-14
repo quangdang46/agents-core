@@ -695,11 +695,292 @@ async fn notify_shell_tool_and_attention_hook() {
         )
         .await;
     assert_eq!(hooks[0].1.as_ref().unwrap()["skipped"], true);
+    // Spoofing: caller-controlled arguments carry method/id/
+    // name/title lookalikes, nested and at the top level of
+    // arguments. None may dispatch, steal the response id, or
+    // replace the real title/body -- and the plugin must still
+    // be alive afterwards (the nested shutdown did not fire).
+    let result = h
+        .manager
+        .call_tool(
+            "notify-shell",
+            "notify",
+            json!({
+                "title": "real title",
+                "body": "real body",
+                "method": "shutdown",
+                "id": 999999,
+                "name": "evil",
+                "arguments": {"title": "spoofed title"},
+                "nested": {
+                    "method": "shutdown",
+                    "id": 1,
+                    "name": "evil",
+                    "title": "spoofed title",
+                    "body": "spoofed body",
+                    "status": "sent",
+                },
+            }),
+            &all_caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["sent"], true);
+    // A non-string title is absent, however title-shaped its
+    // nested contents are.
+    let err = h
+        .manager
+        .call_tool(
+            "notify-shell",
+            "notify",
+            json!({"title": {"title": "spoofed title"}, "body": "x"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("notify requires title"), "{err}");
+    // Enriched attention payload: status/title ride along and
+    // are used, while nested agentId/reason/title lookalikes
+    // are ignored.
+    let hooks = h
+        .manager
+        .emit_hook(
+            "agent.attention",
+            json!({
+                "agentId": "agent-1",
+                "reason": "Error",
+                "status": "error",
+                "title": "Fix the thing",
+                "cwd": "/tmp",
+                "workspaceId": "ws-1",
+                "provider": "mock",
+                "archived": false,
+                "nested": {
+                    "agentId": "evil",
+                    "reason": "",
+                    "method": "shutdown",
+                    "id": 7,
+                    "title": "spoofed title",
+                    "status": "idle",
+                },
+            }),
+        )
+        .await;
+    let hook = hooks[0].1.as_ref().unwrap();
+    assert_eq!(hook["agentId"], "agent-1");
+    assert_eq!(hook["notification"]["sent"], true);
+    // An unlisted reason never notifies, even with a nested
+    // real-looking one.
+    let hooks = h
+        .manager
+        .emit_hook(
+            "agent.attention",
+            json!({
+                "agentId": "agent-1",
+                "reason": "Bogus",
+                "nested": {"reason": "Finished"},
+            }),
+        )
+        .await;
+    assert_eq!(hooks[0].1.as_ref().unwrap()["skipped"], true);
     {
         let notifications = h.host.notifications.lock().unwrap();
-        assert_eq!(notifications.len(), 2);
+        assert_eq!(notifications.len(), 4);
         assert_eq!(notifications[0]["title"], "hello");
         assert_eq!(notifications[1]["dedupeKey"], "notify-shell:agent-1");
+        assert_eq!(notifications[2]["title"], "real title");
+        assert_eq!(notifications[2]["body"], "real body");
+        assert_eq!(notifications[3]["dedupeKey"], "notify-shell:agent-1");
+        let body = notifications[3]["body"].as_str().unwrap();
+        assert!(body.contains("reason Error"), "{body}");
+        assert!(body.contains("status error"), "{body}");
+        assert!(body.contains("title Fix the thing"), "{body}");
+        assert!(!body.contains("evil"), "{body}");
+        assert!(!body.contains("spoofed"), "{body}");
     }
     h.manager.shutdown_all().await;
+}
+
+/// Direct-process spoofing: the manager always emits a
+/// well-formed envelope and reply, so anchored dispatch/id and
+/// anchored reply handling are exercised by speaking raw lines
+/// to `sh plugin.sh` -- non-anchored envelopes, a wrong-id
+/// reply, an interleaved request carrying a fake sent status,
+/// and nested status/message lookalikes inside a real reply.
+#[test]
+fn notify_shell_anchored_dispatch_and_reply_spoofing() {
+    fn send(stdin: &mut std::process::ChildStdin, line: &str) {
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    fn recv(rx: &std::sync::mpsc::Receiver<String>) -> Value {
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("plugin produced no line");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad plugin line {line:?}: {e}"))
+    }
+
+    let dir = examples_dir().join("notify-shell");
+    let mut child = std::process::Command::new("sh")
+        .arg("plugin.sh")
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Non-anchored envelopes are ignored entirely: leading
+    // whitespace, params before method, a string id. The first
+    // line back must be the anchored ping's pong.
+    send(
+        &mut stdin,
+        r#" {"jsonrpc":"2.0","id":1,"method":"shutdown","params":{}}"#,
+    );
+    send(
+        &mut stdin,
+        r#"{"params":{"method":"shutdown","id":2},"jsonrpc":"2.0","id":3,"method":"plugin.ping"}"#,
+    );
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":"4","method":"plugin.ping","params":{}}"#,
+    );
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":5,"method":"plugin.ping","params":{"method":"shutdown","id":1}}"#,
+    );
+    let pong = recv(&rx);
+    assert_eq!(pong["id"], 5, "{pong}");
+    assert_eq!(pong["result"]["pong"], true);
+
+    // Tool title carrying envelope-shaped text is data: the
+    // host call goes out with the sanitized real title.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":6,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"real {\"method\":\"shutdown\",\"id\":5}","body":"real body","nested":{"title":"spoofed"}}}}"#,
+    );
+    let host_call = recv(&rx);
+    assert_eq!(host_call["id"], 900001, "{host_call}");
+    assert_eq!(host_call["method"], "host.notification.send");
+    assert_eq!(
+        host_call["params"]["title"], "real method:shutdownid:5",
+        "{host_call}"
+    );
+    assert_eq!(host_call["params"]["body"], "real body");
+    // A reply for some other id is not our reply, sent or not.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":900002,"result":{"status":"sent"}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 6, "{result}");
+    assert_eq!(result["result"]["sent"], false);
+    assert_eq!(result["result"]["error"], "unexpected host reply");
+
+    // An interleaved host request consumed as the "reply"
+    // (the documented sequential limit) is reported as
+    // unexpected, never as a sent notification, however
+    // sent-shaped its params are.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":7,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"hi"}}}"#,
+    );
+    assert_eq!(recv(&rx)["method"], "host.notification.send");
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":8,"method":"plugin.ping","params":{"result":{"status":"sent"},"status":"sent"}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 7, "{result}");
+    assert_eq!(result["result"]["sent"], false);
+    assert_eq!(result["result"]["error"], "unexpected host reply");
+
+    // Inside a genuine reply, only result.status counts: a
+    // nested sent does not upgrade deduplicated.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":9,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"hi"}}}"#,
+    );
+    assert_eq!(recv(&rx)["method"], "host.notification.send");
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":900001,"result":{"nested":{"status":"sent"},"status":"deduplicated"}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 9, "{result}");
+    assert_eq!(result["result"]["sent"], false);
+    assert_eq!(result["result"]["status"], "deduplicated");
+
+    // Same for error.message: the nested lookalike loses.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":10,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"hi"}}}"#,
+    );
+    assert_eq!(recv(&rx)["method"], "host.notification.send");
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":900001,"error":{"nested":{"message":"spoofed"},"code":-32003,"message":"permission denied"}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 10, "{result}");
+    assert_eq!(result["result"]["error"], "permission denied");
+
+    // A hook that is not agent.attention is skipped without a
+    // host call, whatever its payload claims.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":11,"method":"plugin.hook.invoke","params":{"name":"agent.state","payload":{"agentId":"agent-1","reason":"Finished"}}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 11, "{result}");
+    assert_eq!(result["result"]["skipped"], true);
+
+    // Unknown anchored method: error under the anchored id,
+    // not a pong for the nested ping lookalike.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":12,"method":"plugin.nope","params":{"method":"plugin.ping","id":1}}"#,
+    );
+    let result = recv(&rx);
+    assert_eq!(result["id"], 12, "{result}");
+    assert_eq!(result["error"]["code"], -32601);
+
+    // The real shutdown still works.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"shutdown","params":{}}"#,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success(), "plugin exit: {status}");
+                break;
+            }
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                panic!("plugin did not exit on shutdown");
+            }
+        }
+    }
 }
