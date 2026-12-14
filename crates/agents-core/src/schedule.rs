@@ -457,7 +457,19 @@ impl Schedule {
 impl ScheduleCadence {
     pub fn validate(&self) -> Result<()> {
         match self {
-            ScheduleCadence::Cron { expression, .. } => {
+            ScheduleCadence::Cron {
+                expression,
+                timezone,
+            } => {
+                // Next-run computes UTC only; a named timezone
+                // would silently fire at the wrong wall time.
+                if let Some(tz) = timezone {
+                    if !matches!(tz.as_str(), "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT") {
+                        return Err(AgentsError::InvalidConfig(format!(
+                            "timezone '{tz}' is not supported yet; cron schedules run in UTC"
+                        )));
+                    }
+                }
                 // Kernel validation is the contract: month/day names
                 // and day-of-week 7 are invalid, matching the TS
                 // cron-expression parser.
