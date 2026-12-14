@@ -2,7 +2,7 @@
 """Webhook notify: POST agent lifecycle hooks to an HTTP endpoint.
 
 Protocol: docs/plugins.md. Python standard library only.
-Hooks carry only {agentId} (plus reason for agent.attention), so
+Hooks carry {agentId, status, title, cwd, ...} (plus reason), so
 the payload is enriched through host.agent.list before posting.
 """
 import json
@@ -14,6 +14,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 class PluginError(Exception):
     def __init__(self, code, message):
@@ -191,7 +196,7 @@ class WebhookNotify(Plugin):
         # agent.removed: the agent is already gone, enrichment
         # would find nothing. There is no finish payload and no
         # diff in any hook; status/title/cwd come from the list.
-        if settings.get("includeAgent", True) and agent_id \
+        if settings.get("includeAgent", False) and agent_id \
                 and name != "agent.removed":
             try:
                 agent = self.find_agent(agent_id)
@@ -217,6 +222,11 @@ class WebhookNotify(Plugin):
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise PluginError(-32602,
                               "settings.webhookUrl must be http(s)")
+        if parsed.scheme == "http" \
+                and settings.get("allowInsecureHttp") is not True:
+            raise PluginError(
+                -32602, "settings.webhookUrl is http; use https or "
+                        "set allowInsecureHttp: true for a local sink")
         timeout = settings.get("timeoutSeconds", 5)
         if not isinstance(timeout, (int, float)) \
                 or isinstance(timeout, bool):
@@ -240,8 +250,11 @@ class WebhookNotify(Plugin):
         # Never log the URL: webhook URLs commonly carry a secret
         # path or query token. Log the host only.
         try:
-            with urllib.request.urlopen(request,
-                                        timeout=timeout) as response:
+            # No redirects: urllib would resend settings.headers
+            # (often Authorization) to the redirect target, even
+            # on an https -> http downgrade.
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(request, timeout=timeout) as response:
                 status = response.status
                 response.read(4096)
         except urllib.error.HTTPError as e:

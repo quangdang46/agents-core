@@ -167,7 +167,9 @@ class WorktreeGit(Plugin):
     def git(self, cwd, argv, check=True):
         try:
             proc = subprocess.run(
-                ["git", "-C", cwd, *argv],
+                ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                 "-c", "core.pager=cat", "-c", "protocol.ext.allow=never",
+                 "-C", cwd, *argv],
                 capture_output=True, text=True, timeout=25)
         except OSError as e:
             raise PluginError(-32000, f"cannot run git: {e}")
