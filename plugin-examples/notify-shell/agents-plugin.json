@@ -1,0 +1,13 @@
+{
+  "id": "notify-shell",
+  "name": "Notify (Shell)",
+  "description": "POSIX sh plugin: agent.attention hook to host notification, no jq.",
+  "command": [
+    "sh",
+    "plugin.sh"
+  ],
+  "permissions": [
+    "workspace.read",
+    "daemon.manage"
+  ]
+}

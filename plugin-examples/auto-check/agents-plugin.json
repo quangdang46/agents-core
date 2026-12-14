@@ -1,0 +1,15 @@
+{
+  "id": "auto-check",
+  "name": "Auto Check",
+  "description": "Run an operator-configured check command when an agent goes idle.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "workspace.read",
+    "workspace.write",
+    "daemon.read",
+    "daemon.manage"
+  ]
+}

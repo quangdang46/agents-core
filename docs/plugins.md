@@ -17,6 +17,14 @@ permission model below limits what a plugin can ask the daemon to do;
 it does not sandbox the process. Only install plugins you would run
 yourself.
 
+Runnable examples live in
+[`plugin-examples/`](../plugin-examples/README.md): echo,
+an annotated Python reference (reader thread, host calls from
+tools and hooks, settings), webhook notify, auto-check,
+git tools, usage quota, provider template, worktree manager,
+and a POSIX sh plugin. Start from the reference example for a
+real plugin.
+
 ## Install a directory source
 
 Plugins are off until enabled. In `$AGENTS_CORE_HOME/config.json`:
@@ -80,6 +88,14 @@ agents plugin ls
 agents plugin call echo-python echo '{"hello":"world"}'
 ```
 
+The CLI commands `ls|call|settings|usage|provider|worktree`
+start the configured plugins in a local manager inside the CLI
+process. That manager serves `host.settings.get/set` but has no
+daemon host, so `host.agent.list`, `host.daemon.info`, and
+`host.notification.send` fail there with `-32601`; hooks only
+fire under the daemon. `agents plugin logs|restart|tunnel`
+talk to the running daemon.
+
 ## Manifest
 
 `agents-plugin.json` in the plugin directory:
@@ -119,7 +135,7 @@ Host → plugin:
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `protocolVersion`, `pluginId`, `pluginDirectory`, `capabilities`, `permissions` (granted) | see below |
+| `initialize` | `protocolVersion`, `pluginId`, `pluginDirectory`, `capabilities`, `permissions` (granted), `settings` | see below |
 | `plugin.tool.call` | `name`, `arguments` | tool result, any JSON |
 | `plugin.hook.invoke` | `name`, `payload` | any JSON |
 | `plugin.usage.check` | `sourceId` | one settled usage report object |
@@ -329,14 +345,29 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
   but left children behind. An oversize stdout line (over the
   100 MiB cap) group-kills the plugin the same way. Plugins run in
   their own process group so the kill cannot reach the daemon's.
-- Hooks fire from core events: `agent.state`, `agent.removed`,
-  `agent.attention`, only for plugins holding the `workspace.read`
-  grant. Delivery is decoupled from client event fan-out: events
-  queue on a bounded worker (64 jobs, `try_send`); a full queue
-  drops the hook event and logs it rather than blocking fan-out.
-  Plugins are invoked concurrently within one event, and one
-  plugin's hook failure or slowness does not affect other plugins
-  or client delivery.
+- Hooks fire from core events, only for plugins holding the
+  `workspace.read` grant. Payloads are minimal:
+
+  | Hook | Payload |
+  | --- | --- |
+  | `agent.state` | `{agentId}` |
+  | `agent.removed` | `{agentId}` |
+  | `agent.attention` | `{agentId, reason}` — `Finished`, `Error`, `Permission`, or `""` when attention is acknowledged |
+
+  There is no finish payload and no diff. Enrich through
+  `host.agent.list` (`workspace.read`) when a hook needs the
+  agent's status, title, or cwd; for `agent.removed` the agent
+  is already gone, so enrichment finds nothing. Calling back
+  into the host from a hook (or tool) while other host requests
+  arrive needs a reader thread plus pending-id correlation —
+  see `plugin-examples/reference-python`. Delivery is decoupled
+  from client event fan-out: events queue on a bounded worker
+  (64 jobs, `try_send`); a full queue drops the hook event and
+  logs it rather than blocking fan-out. Plugins are invoked
+  concurrently within one event, and one plugin's hook failure
+  or slowness does not affect other plugins or client delivery.
+- Plugin tools are operator-only: `plugin.tool.call.request`
+  or `agents plugin call`. Agents do not call plugin tools.
 
 ## Not implemented yet
 
