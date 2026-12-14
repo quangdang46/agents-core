@@ -493,6 +493,10 @@ impl HostLinkManager {
             "clientId": format!("host-link-{}", self.self_server_id),
             "clientType": "host-link",
             "protocolVersion": 1,
+            // The link forwards explicit behaviors and inclusive
+            // lists as sent; it is not an older client whose
+            // agent-sender steer means queue.
+            "capabilities": ["agent_active_turn_behaviors", "background_agents"],
             "auth": auth,
         });
         write

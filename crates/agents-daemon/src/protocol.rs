@@ -85,6 +85,26 @@ pub struct HelloMessage {
 impl HelloMessage {
     /// Did the client advertise a hello-rejection capability?
     /// Capabilities arrive either as a string array or an object map.
+    /// Capability names the client advertised, normalized from
+    /// either wire shape (string array or object map; a `false`
+    /// map value does not advertise). Stored on the session at
+    /// hello so feature gates read one set
+    /// (docs/protocol-compatibility.md).
+    pub fn capability_names(&self) -> std::collections::HashSet<String> {
+        match &self.capabilities {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .filter(|(_, v)| *v != &Value::Bool(false))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            _ => Default::default(),
+        }
+    }
+
     pub fn has_capability(&self, name: &str) -> bool {
         match &self.capabilities {
             Some(Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(name)),
@@ -281,6 +301,18 @@ pub struct ServerFeatures {
     /// `hasOlder`/`hasNewer`, …; docs/timeline-sync.md).
     #[serde(default)]
     pub whole_turn_timeline: bool,
+    /// Target contract only (docs/timeline-sync.md): child history
+    /// is not gated on a `projected_subagent_timeline` hello
+    /// capability and no distinct projected child fetch exists, so
+    /// this stays `false` until that guarantee holds.
+    #[serde(default)]
+    pub projected_subagent_timeline: bool,
+    /// Target contract only (docs/timeline-sync.md): a steered or
+    /// batch-joined prompt records no canonical `user_message`
+    /// row under the client message id, so the guarantee does not
+    /// hold and this stays `false`.
+    #[serde(default)]
+    pub canonical_submitted_prompts: bool,
 }
 
 impl Default for ServerFeatures {
@@ -333,6 +365,8 @@ impl Default for ServerFeatures {
             selective_agent_timeline: true,
             provider_catalog: true,
             whole_turn_timeline: true,
+            projected_subagent_timeline: false,
+            canonical_submitted_prompts: false,
         }
     }
 }
@@ -560,6 +594,10 @@ mod tests {
         assert_eq!(payload["status"], "server_info");
         assert_eq!(payload["protocolVersion"], 1);
         assert_eq!(payload["features"]["dottedRpc"], true);
+        // Target-contract flags are not advertised: their
+        // guarantees do not hold yet (docs/timeline-sync.md).
+        assert_eq!(payload["features"]["projectedSubagentTimeline"], false);
+        assert_eq!(payload["features"]["canonicalSubmittedPrompts"], false);
         // Direct sessions omit sourceId (routed-only field).
         assert!(payload.get("sourceId").is_none());
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);

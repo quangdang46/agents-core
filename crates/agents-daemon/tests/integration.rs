@@ -2847,6 +2847,129 @@ async fn routed_producer_qualification_avoids_source_key_collision() {
 }
 
 #[tokio::test]
+async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
+    // Stored hello capabilities (docs/agent-lifecycle.md): without
+    // `background_agents` an inclusive agent list still excludes
+    // agent-level background agents; without
+    // `agent_active_turn_behaviors` an agent sender's explicit
+    // steer reads as queue (older clients send it for every
+    // default agent send). A capable client gets both as sent.
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, _core) =
+        start_daemon_in_home_delayed(&home, Duration::from_millis(600)).await;
+    let mut old = Client::connect(&url).await;
+    let info = hello_local(&mut old, &home).await;
+    assert_eq!(info["features"]["projectedSubagentTimeline"], false);
+    assert_eq!(info["features"]["canonicalSubmittedPrompts"], false);
+    let agent_id = create_mock_agent(&mut old, &home).await;
+    old.send(json!({
+        "type": "agent.create.request",
+        "requestId": "bg-create",
+        "provider": "mock",
+        "cwd": home.path().to_string_lossy(),
+        "background": true,
+    }))
+    .await;
+    let bg = old.next_of_type("agent.create.response").await;
+    let bg_id = bg["payload"]["agent"]["id"].as_str().unwrap().to_string();
+    assert_eq!(bg["payload"]["agent"]["background"], true, "{bg}");
+
+    let list_ids = |frame: &Value| -> Vec<String> {
+        frame["payload"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    old.send(json!({
+        "type": "agent.list.request",
+        "requestId": "old-list",
+        "includeBackground": true,
+    }))
+    .await;
+    let listed = old.next_of_type("agent.list.response").await;
+    assert!(list_ids(&listed).contains(&agent_id), "{listed}");
+    assert!(
+        !list_ids(&listed).contains(&bg_id),
+        "old inclusive: {listed}"
+    );
+
+    let mut capable = Client::connect(&url).await;
+    capable
+        .send(json!({
+            "type": "hello",
+            "clientId": "capable-client",
+            "capabilities": ["agent_active_turn_behaviors", "background_agents"],
+            "auth": { "kind": "localCredential", "token": local_credential(&home) },
+        }))
+        .await;
+    let greeted = capable.next().await;
+    assert_eq!(greeted["message"]["payload"]["status"], "server_info");
+    capable
+        .send(json!({
+            "type": "agent.list.request",
+            "requestId": "cap-list",
+            "includeBackground": true,
+        }))
+        .await;
+    let listed = capable.next_of_type("agent.list.response").await;
+    assert!(
+        list_ids(&listed).contains(&bg_id),
+        "capable inclusive: {listed}"
+    );
+
+    // Running turn, then agent-sender steer from each client.
+    let first = prompt_frame(
+        &mut old,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "cap-run",
+            "agentId": agent_id,
+            "prompt": "slow turn",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    let old_steer = prompt_frame(
+        &mut old,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "old-steer",
+            "agentId": agent_id,
+            "prompt": "old default send",
+            "senderKind": "agent",
+            "activeTurnBehavior": "steer",
+        }),
+    )
+    .await;
+    assert_eq!(old_steer["payload"]["behavior"], "queue", "{old_steer}");
+    assert_eq!(old_steer["payload"]["status"], "queued", "{old_steer}");
+    let capable_steer = prompt_frame(
+        &mut capable,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "cap-steer",
+            "agentId": agent_id,
+            "prompt": "real steer",
+            "senderKind": "agent",
+            "activeTurnBehavior": "steer",
+        }),
+    )
+    .await;
+    assert_eq!(
+        capable_steer["payload"]["behavior"], "steer",
+        "{capable_steer}"
+    );
+
+    old.close().await;
+    capable.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn schedule_tick_fires_due_schedule_and_records_run() {
     use agents_core::{ScheduleCadence, ScheduleRunStatus, ScheduleTarget};
     let home = tempfile::tempdir().unwrap();

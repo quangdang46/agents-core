@@ -227,6 +227,10 @@ pub struct SessionState {
     pub client_id: Option<String>,
     pub client_type: Option<String>,
     pub protocol_version: Option<u32>,
+    /// Hello capabilities, stored at admission (and refreshed on
+    /// re-hello). Gates: `agent_active_turn_behaviors`,
+    /// `background_agents` (docs/agent-lifecycle.md).
+    pub capabilities: HashSet<String>,
     /// Subscribed agent ids; `None` means "all agents".
     pub subscriptions: HashSet<Option<String>>,
     pub conn_id: Option<Uuid>,
@@ -264,6 +268,10 @@ impl SessionState {
             || self.subscriptions.contains(&Some(agent_id.to_string()))
     }
 
+    pub fn has_capability(&self, name: &str) -> bool {
+        self.capabilities.contains(name)
+    }
+
     pub fn has_permission(&self, permission: &str) -> bool {
         self.permissions.contains(permission)
     }
@@ -274,10 +282,20 @@ impl SessionState {
 
     /// Fan-out eligibility: admitted, may read the workspace, subscribed.
     /// Unauthenticated sockets receive nothing, for every event type.
-    pub fn may_receive_events(&self, agent_id: &str) -> bool {
+    pub fn may_receive_events(&self, agent_id: &str, agent_background: bool) -> bool {
+        // Sources without the `background_agents` hello capability
+        // get workspace-only visibility: an all-agents subscription
+        // never surfaces an agent-level background agent (older
+        // apps auto-open a tab per root agent). An explicit
+        // per-agent subscription is an exact-ID open and still
+        // receives its stream (docs/agent-lifecycle.md).
+        let background_visible = !agent_background
+            || self.has_capability("background_agents")
+            || self.subscriptions.contains(&Some(agent_id.to_string()));
         self.authenticated
             && self.has_any_permission(&[PERM_WORKSPACE_READ, PERM_HUB_EXECUTE])
             && self.is_subscribed(agent_id)
+            && background_visible
     }
 
     /// Workspace-scoped events (observed git status) go only to
@@ -315,6 +333,7 @@ impl SessionState {
         self.closed = true;
         self.authenticated = false;
         self.source_id = None;
+        self.capabilities.clear();
         self.permissions.clear();
         self.subscriptions.clear();
         self.channels.clear();
@@ -1004,6 +1023,7 @@ async fn handle_channel_envelope(
                     .map(|id| format!("{id}#{channel_id}")),
                 client_type: physical.client_type.clone(),
                 protocol_version: physical.protocol_version,
+                capabilities: physical.capabilities.clone(),
                 conn_id: Some(registry_id),
                 authenticated: true,
                 principal_id: physical.principal_id.clone(),
@@ -1299,6 +1319,7 @@ async fn handle_hello(
         s.client_id = hello.client_id.clone();
         s.client_type = hello.client_type.clone();
         s.protocol_version = hello.protocol_version;
+        s.capabilities = hello.capability_names();
         if s.authenticated {
             // Re-hello on an admitted session: fresh server_info.
             let payload = session_server_info(ctx, &s);
@@ -2294,7 +2315,12 @@ async fn dispatch_admitted(
                 return;
             }
             let include_archived = req_bool(body, "includeArchived", false);
-            let include_background = req_bool(body, "includeBackground", false);
+            // Workspace-only visibility without the
+            // `background_agents` hello capability: an inclusive
+            // read still excludes agent-level background agents
+            // (agents in background workspaces stay visible).
+            let include_background = req_bool(body, "includeBackground", false)
+                && session.lock().await.has_capability("background_agents");
             let agents: Vec<Value> = ctx
                 .core
                 .list_snapshots(include_archived, include_background)
@@ -2633,6 +2659,24 @@ async fn dispatch_admitted(
                 Some("agent") => agents_core::tasks::MessageSenderKind::Agent,
                 Some("system") => agents_core::tasks::MessageSenderKind::System,
                 _ => agents_core::tasks::MessageSenderKind::Human,
+            };
+            // COMPAT(agentActiveTurnBehaviors): added in v0.1 (Rust
+            // daemon), remove after clients that send explicit
+            // `steer` for every default agent send are gone. Older
+            // CLIs/connected hosts mean queue by that steer; only a
+            // client advertising the capability gets a real steer
+            // from an agent sender (docs/agent-lifecycle.md).
+            // Non-agent senders are honored as sent.
+            let behavior = if sender == agents_core::tasks::MessageSenderKind::Agent
+                && behavior == Some(agents_core::tasks::ActiveTurnBehavior::Steer)
+                && !session
+                    .lock()
+                    .await
+                    .has_capability("agent_active_turn_behaviors")
+            {
+                Some(agents_core::tasks::ActiveTurnBehavior::Queue)
+            } else {
+                behavior
             };
             match ctx
                 .core
