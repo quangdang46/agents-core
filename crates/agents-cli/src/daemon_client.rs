@@ -13,6 +13,13 @@ use std::path::Path;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The daemon's settled WebSocket limits (100MiB message and
+/// frame). The CLI client must accept everything the daemon may
+/// legally send; tungstenite's defaults are smaller.
+fn daemon_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    agents_daemon::server::websocket_config()
+}
+
 fn err(message: impl Into<String>) -> agents_core::AgentsError {
     agents_core::AgentsError::Other(message.into())
 }
@@ -94,7 +101,11 @@ pub async fn call_daemon_gated(
     let token = read_local_credential(home)?;
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(url),
+        // Same 100MiB message/frame contract as the daemon and
+        // host-link: tungstenite's defaults (64MiB/16MiB) kill
+        // valid large responses (queue list, plugin logs)
+        // mid-frame even though the daemon sent them legally.
+        tokio_tungstenite::connect_async_with_config(url, Some(daemon_ws_config()), false),
     )
     .await
     .map_err(|_| err(format!("timed out connecting to daemon at {url}")))?
@@ -213,6 +224,13 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://[::1]@evil.example").is_err());
         // An `@` in the path is not userinfo.
         assert!(validate_loopback_ws_url("ws://127.0.0.1:6767/@x").is_ok());
+    }
+
+    #[test]
+    fn ws_config_matches_daemon_contract() {
+        let config = daemon_ws_config();
+        assert_eq!(config.max_message_size, Some(100 * 1024 * 1024));
+        assert_eq!(config.max_frame_size, Some(100 * 1024 * 1024));
     }
 
     #[test]
