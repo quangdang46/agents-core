@@ -32,7 +32,7 @@ pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// echoed back when known; otherwise the newest supported version is
 /// negotiated (MCP negotiation rule).
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-03-26";
+const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// A tool-call failure. `is_error` results are reported to the MCP
 /// client as a normal result with `isError: true` (the tool ran and
@@ -375,7 +375,13 @@ impl CoreToolExecutor {
 /// round-trip route today; anything else is an explicit error.
 fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), ToolCallError> {
     Ok(match name {
-        "list_agents" => ("agent.list", json!({})),
+        "list_agents" => (
+            "agent.list",
+            json!({
+                "includeArchived": args.get("includeArchived").and_then(|v| v.as_bool()).unwrap_or(false),
+                "includeBackground": args.get("includeBackground").and_then(|v| v.as_bool()).unwrap_or(false),
+            }),
+        ),
         "create_agent" => {
             let mut params = json!({
                 "provider": required_arg(args, "provider")?,
@@ -736,6 +742,18 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                 types.join(" or ")
             )));
         }
+        if let Some(allowed) = spec["enum"].as_array() {
+            if !allowed.contains(value) {
+                return Err(ToolCallError(format!(
+                    "tool '{name}' argument '{key}' value {value} must be one of {}",
+                    allowed
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -885,7 +903,14 @@ impl ToolExecutor for CoreToolExecutor {
             "list_agents" => {
                 let agents: Vec<Value> = self
                     .core
-                    .list_snapshots(false, false)
+                    .list_snapshots(
+                        args.get("includeArchived")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        args.get("includeBackground")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    )
                     .iter()
                     .map(|s| {
                         json!({
@@ -1496,7 +1521,9 @@ pub fn tool_input_schema(name: &str) -> Value {
         ),
         "list_agents" => object(
             json!({
-                "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" }
+                "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
+                "includeArchived": { "type": "boolean", "description": "Include archived agents (excluded by default)" },
+                "includeBackground": { "type": "boolean", "description": "Include background agents (excluded by default)" }
             }),
             &[],
         ),
@@ -2562,6 +2589,11 @@ mod tests {
             .unwrap()
             .contains("backgroud"));
         // Wrong-typed known argument is rejected too.
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({ "cwd": "/tmp", "kind": "worktre" })
+        )
+        .is_err());
         assert!(validate_tool_args(
             "create_agent",
             &json!({ "provider": "mock", "cwd": "/tmp", "background": "yes" })
