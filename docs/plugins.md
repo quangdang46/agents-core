@@ -346,18 +346,20 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
   100 MiB cap) group-kills the plugin the same way. Plugins run in
   their own process group so the kill cannot reach the daemon's.
 - Hooks fire from core events, only for plugins holding the
-  `workspace.read` grant. Payloads are minimal:
+  `workspace.read` grant. Payloads:
 
   | Hook | Payload |
   | --- | --- |
-  | `agent.state` | `{agentId}` |
-  | `agent.removed` | `{agentId}` |
-  | `agent.attention` | `{agentId, reason}` — `Finished`, `Error`, `Permission`, or `""` when attention is acknowledged |
+  | `agent.state` | `{agentId, status, title, cwd, workspaceId, provider, archived}` |
+  | `agent.removed` | `{agentId}` (agent already gone) |
+  | `agent.attention` | same enriched fields plus `reason` — `Finished`, `Error`, `Permission`, or `""` when attention is acknowledged |
 
-  There is no finish payload and no diff. Enrich through
-  `host.agent.list` (`workspace.read`) when a hook needs the
-  agent's status, title, or cwd; for `agent.removed` the agent
-  is already gone, so enrichment finds nothing. Calling back
+  Enrichment is additive: `agentId` (and `reason`) keep their
+  original meaning, `status` is the lowercase wire status
+  (`initializing|idle|running|error|closed`), and fields are
+  present only when a snapshot exists. There is still no diff
+  (no from/to transition); diff against your own stored state,
+  or enrich further through `host.agent.list`. Calling back
   into the host from a hook (or tool) while other host requests
   arrive needs a reader thread plus pending-id correlation —
   see `plugin-examples/reference-python`. Delivery is decoupled

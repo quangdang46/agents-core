@@ -505,6 +505,33 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
     })
 }
 
+/// Plugin hook payload for an agent event. Additive enrichment:
+/// `agentId` is always present (the original minimal payload);
+/// when a snapshot is available the current status/title/cwd/
+/// workspace/provider ride along so hooks need not call back
+/// through `host.agent.list` for the common fields. No labels or
+/// metadata: hooks are `workspace.read`, keep the surface small.
+pub fn plugin_hook_payload(
+    agent_id: &str,
+    snapshot: Option<&agents_core::AgentSnapshot>,
+    reason: Option<&str>,
+) -> Value {
+    let mut payload = json!({ "agentId": agent_id });
+    if let Some(reason) = reason {
+        payload["reason"] = json!(reason);
+    }
+    if let Some(snapshot) = snapshot {
+        let r = &snapshot.record;
+        payload["status"] = json!(status_wire(r.last_status));
+        payload["title"] = json!(r.title);
+        payload["cwd"] = json!(r.cwd);
+        payload["workspaceId"] = json!(r.workspace_id);
+        payload["provider"] = json!(r.provider);
+        payload["archived"] = json!(r.archived_at.is_some());
+    }
+    payload
+}
+
 /// One queue-track row on the wire (`agent.queue.list` payload,
 /// `agent.queue.changed` fan-out). `hasReceipt` is core-internal
 /// and never leaves the daemon.
@@ -694,5 +721,29 @@ mod tests {
         assert_eq!(payload["messages"], json!([]));
         assert_eq!(payload["cursor"], "e:1");
         assert_eq!(payload["unchanged"], false);
+    }
+    #[test]
+    fn plugin_hook_payload_enriches_additively() {
+        // No snapshot (agent.removed): original minimal payload.
+        let bare = plugin_hook_payload("a1", None, None);
+        assert_eq!(bare, json!({ "agentId": "a1" }));
+        let mut record = agents_core::AgentRecord::new("a1".into(), "mock".into(), "/work".into());
+        record.title = Some("Fix bug".into());
+        record.workspace_id = Some("w1".into());
+        let snapshot = agents_core::AgentSnapshot {
+            record,
+            runtime_info: None,
+            pending_permissions: 0,
+            children: 0,
+        };
+        let payload = plugin_hook_payload("a1", Some(&snapshot), Some("Finished"));
+        assert_eq!(payload["agentId"], "a1");
+        assert_eq!(payload["reason"], "Finished");
+        assert_eq!(payload["status"], "initializing");
+        assert_eq!(payload["title"], "Fix bug");
+        assert_eq!(payload["cwd"], "/work");
+        assert_eq!(payload["workspaceId"], "w1");
+        assert_eq!(payload["provider"], "mock");
+        assert_eq!(payload["archived"], false);
     }
 }
