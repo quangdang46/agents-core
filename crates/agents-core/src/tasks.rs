@@ -14,6 +14,17 @@ use std::collections::VecDeque;
 /// Max queued messages per recipient (see `docs/agent-lifecycle.md`).
 pub const MAX_QUEUE_DEPTH: usize = 100;
 
+/// Aggregate serialized-byte cap per recipient queue. Derived
+/// from the daemon's 64 MiB per-connection outbound budget: a
+/// whole-queue snapshot fan-out/list frame must fit that budget
+/// with headroom for the envelope and other queued frames, so
+/// admission stops at half of it (32 MiB). The depth cap alone
+/// allowed 100 arbitrarily large prompts. Restored queues over
+/// the cap are grandfathered (never dropped); only new admissions
+/// are refused until the queue drains below the cap, and an
+/// idempotent retry of an already-queued message still acks.
+pub const MAX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Message queue
 // ---------------------------------------------------------------------------
@@ -209,6 +220,12 @@ pub struct QueuedMessage {
     pub has_receipt: bool,
 }
 
+fn serialized_message_bytes(message: &QueuedMessage) -> usize {
+    serde_json::to_vec(message)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX / 2)
+}
+
 /// One recipient's ordered queue.
 #[derive(Debug, Default)]
 pub struct MessageQueue {
@@ -308,6 +325,18 @@ impl MessageQueue {
             return Err(AgentsError::QueueFull {
                 agent_id: String::new(),
                 max: MAX_QUEUE_DEPTH,
+            });
+        }
+        // Aggregate byte cap, after the idempotent-retry ack
+        // above: a retry of an already-queued message never
+        // re-charges, even in a grandfathered over-cap queue.
+        if self
+            .serialized_bytes()
+            .saturating_add(serialized_message_bytes(message))
+            > MAX_QUEUE_BYTES
+        {
+            return Err(AgentsError::QueueBytesExceeded {
+                max_bytes: MAX_QUEUE_BYTES,
             });
         }
         Ok(true)
@@ -417,6 +446,12 @@ impl MessageQueue {
 
     pub fn peek_all(&self) -> Vec<&QueuedMessage> {
         self.queue.iter().collect()
+    }
+
+    /// Aggregate serialized size of the queued rows, the unit
+    /// [`MAX_QUEUE_BYTES`] charges.
+    pub fn serialized_bytes(&self) -> usize {
+        self.queue.iter().map(serialized_message_bytes).sum()
     }
 }
 
@@ -603,5 +638,53 @@ mod tests {
             MessageSenderKind::Human.default_behavior(),
             ActiveTurnBehavior::Interrupt
         );
+    }
+
+    fn msg_of_serialized_len(id: &str, target: usize) -> QueuedMessage {
+        let overhead = serialized_message_bytes(&msg(id, "x")) - 1;
+        msg(id, &"x".repeat(target - overhead))
+    }
+
+    #[test]
+    fn aggregate_byte_cap_refuses_past_32mib() {
+        let mut q = MessageQueue::new();
+        // Two rows that together fit exactly at the cap admit.
+        q.admit(msg_of_serialized_len("a", MAX_QUEUE_BYTES / 2))
+            .unwrap();
+        q.admit(msg_of_serialized_len("b", MAX_QUEUE_BYTES / 2))
+            .unwrap();
+        assert_eq!(q.serialized_bytes(), MAX_QUEUE_BYTES);
+        // One more byte of queue is refused, queue unchanged.
+        let err = q.admit(msg("c", "x")).unwrap_err();
+        assert!(
+            matches!(err, AgentsError::QueueBytesExceeded { max_bytes } if max_bytes == MAX_QUEUE_BYTES),
+            "unexpected: {err}"
+        );
+        assert_eq!(q.len(), 2);
+        // A single message over the whole cap is refused too.
+        let mut q2 = MessageQueue::new();
+        assert!(q2
+            .admit(msg_of_serialized_len("big", MAX_QUEUE_BYTES + 1))
+            .is_err());
+        assert!(q2.is_empty());
+    }
+
+    #[test]
+    fn grandfathered_restore_acks_retry_but_refuses_new() {
+        // Persisted before the cap (or by another writer): restore
+        // keeps every row, an idempotent retry still acks, and
+        // only new admissions are refused until it drains.
+        let big = msg_of_serialized_len("a", MAX_QUEUE_BYTES + 1024);
+        let mut q = MessageQueue::restore(vec![big.clone()], false);
+        assert_eq!(q.len(), 1);
+        q.admit(big).unwrap(); // retry ack, no double-charge
+        assert_eq!(q.len(), 1);
+        assert!(matches!(
+            q.admit(msg("b", "x")).unwrap_err(),
+            AgentsError::QueueBytesExceeded { .. }
+        ));
+        // Draining below the cap reopens admission.
+        assert!(q.withdraw("a").is_some());
+        q.admit(msg("b", "x")).unwrap();
     }
 }

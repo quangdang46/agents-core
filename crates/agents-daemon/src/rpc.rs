@@ -48,7 +48,7 @@ use crate::auth::{
     PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
-    agent_json, queue_snapshot_json, queue_unchanged_json, queued_message_json, rpc_error,
+    agent_json, queue_snapshot_json_bounded, queue_unchanged_json, queued_message_json, rpc_error,
     rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage,
     ServerInfoAuth,
 };
@@ -171,6 +171,17 @@ impl Out {
             return Err(());
         }
         Ok(())
+    }
+}
+
+impl Out {
+    /// Bytes currently queued against this connection's budget.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget
     }
 }
 
@@ -472,6 +483,9 @@ fn queue_rpc_error(
         }
         AgentsError::InvalidConfig(_) => {
             err(out, request_id, "invalid_request", &error.to_string())
+        }
+        AgentsError::QueueBytesExceeded { .. } => {
+            err(out, request_id, "resource_limit", &error.to_string())
         }
         _ => err(out, request_id, fallback, &error.to_string()),
     }
@@ -2776,7 +2790,7 @@ async fn dispatch_admitted(
                         if since_cursor.as_deref() == Some(snapshot.cursor.as_str()) {
                             queue_unchanged_json(&snapshot)
                         } else {
-                            queue_snapshot_json(&snapshot)
+                            queue_snapshot_json_bounded(&snapshot)
                         },
                     ),
                 ),

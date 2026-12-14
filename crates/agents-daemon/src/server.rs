@@ -25,7 +25,7 @@
 //! turns are interrupted by the core's `stop()` closing live sessions.
 
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
-use crate::protocol::{agent_json, queue_snapshot_json};
+use crate::protocol::{agent_json, queue_snapshot_json_bounded};
 use crate::rpc::{
     close_code, handle_inbound, ConnHandle, Out, Outbound, RpcContext, SessionRegistry,
     SessionState, MAX_OUTBOUND_QUEUED_BYTES,
@@ -448,129 +448,206 @@ async fn fanout_loop(
 ) {
     let mut rx = core.subscribe();
     loop {
-        let event = match rx.recv().await {
+        let first = match rx.recv().await {
             Ok(ev) => ev,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
-        // Lifecycle hooks for plugins that declared them and hold
-        // the workspace.read grant. Queued on the plugin manager's
-        // bounded hook worker (try_send, drop + log when full):
-        // fan-out to clients never awaits a plugin hook.
-        let hook = match &event {
-            CoreEvent::AgentState { agent_id } => {
-                Some(("agent.state", json!({ "agentId": agent_id })))
+        // Coalesce QueueChanged bursts: drain what is already
+        // queued (no timer, no added latency) and keep only the
+        // last QueueChanged per agent in the batch. Each carries
+        // a whole snapshot built at fan-out time, so an earlier
+        // one in the same batch is strictly stale — building and
+        // sending it only burns the outbound budget. Other events
+        // keep their order; the surviving QueueChanged keeps its
+        // own position.
+        let mut batch = vec![first];
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => batch.push(ev),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
-            CoreEvent::AgentRemoved { agent_id } => {
-                Some(("agent.removed", json!({ "agentId": agent_id })))
-            }
-            CoreEvent::Attention { agent_id, reason } => Some((
-                "agent.attention",
-                json!({ "agentId": agent_id, "reason": reason }),
-            )),
-            _ => None,
-        };
-        if let Some((name, payload)) = hook {
-            plugins.dispatch_hook(name, payload);
         }
-        // Queue-track fan-out carries the whole snapshot plus
-        // its cursor (docs/agent-lifecycle.md). A queue cleared
-        // by delete reads as empty rather than dropping the event.
-        let queue_payload = match &event {
-            CoreEvent::QueueChanged { agent_id } => {
-                Some(match core.queue_snapshot(agent_id).await {
-                    Ok(snapshot) => queue_snapshot_json(&snapshot),
-                    Err(_) => {
-                        json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false })
-                    }
-                })
-            }
-            _ => None,
-        };
-        let message: Value = match &event {
-            CoreEvent::AgentStream { agent_id, event } => json!({
-                "type": "agent.stream.update",
-                "payload": { "agentId": agent_id, "event": event },
-            }),
-            CoreEvent::AgentState { agent_id } => {
-                let Some(snapshot) = core.snapshot(agent_id) else {
-                    continue;
-                };
-                json!({
-                    "type": "agent.update",
-                    "payload": { "agentId": agent_id, "agent": agent_json(&snapshot) },
-                })
-            }
-            CoreEvent::AgentRemoved { agent_id } => {
-                json!({ "type": "agent.removed", "payload": { "agentId": agent_id } })
-            }
-            CoreEvent::TimelineRetirement {
-                agent_id,
-                retire_from_seq,
-                seq,
-            } => {
-                json!({
-                    "type": "agent.timeline.rewind",
-                    "payload": {
-                        "agentId": agent_id,
-                        "retireFromSeq": retire_from_seq,
-                        "seq": seq,
-                    },
-                })
-            }
-            CoreEvent::Attention { agent_id, reason } => {
-                json!({ "type": "agent.attention", "payload": { "agentId": agent_id, "reason": reason } })
-            }
-            CoreEvent::ProviderSubagent { agent_id, event } => {
-                json!({ "type": "agent.provider_subagent", "payload": { "agentId": agent_id, "event": event } })
-            }
-            CoreEvent::BackgroundWork { agent_id, items } => {
-                json!({ "type": "agent.background_work", "payload": { "agentId": agent_id, "items": items } })
-            }
-            CoreEvent::QueueChanged { .. } => json!({
-                "type": "agent.queue.changed",
-                "payload": queue_payload.unwrap_or(Value::Null),
-            }),
-            CoreEvent::WorkspaceGitStatus {
-                workspace_id,
-                status,
-            } => {
-                json!({ "type": "workspace.git.status.update", "payload": { "workspaceId": workspace_id, "status": status } })
-            }
-        };
-        // COMPAT(timelineRewindOperations): added in v0.1 (Rust
-        // daemon); clients without the feature learn of a
-        // retirement through the range-less `agent.timeline.retired`
-        // and refetch, so it is sent beside the ranged
-        // `agent.timeline.rewind` until those clients are gone.
-        let mut texts = vec![serde_json::to_string(&message).unwrap_or_default()];
-        if let CoreEvent::TimelineRetirement { agent_id, .. } = &event {
-            texts.push(
-                serde_json::to_string(&json!({
-                    "type": "agent.timeline.retired",
-                    "payload": { "agentId": agent_id },
-                }))
-                .unwrap_or_default(),
-            );
-        }
-        let agent_id = event.agent_id().map(str::to_string);
-        let handles: Vec<ConnHandle> = {
-            let conns = registry.lock().await;
-            conns.values().cloned().collect()
-        };
-        for handle in handles {
-            let session = handle.session.lock().await;
-            let allowed = match &agent_id {
-                Some(agent_id) => session.may_receive_events(agent_id),
-                None => session.may_receive_workspace_events(),
+        for event in coalesce_queue_changed(batch) {
+            // Lifecycle hooks for plugins that declared them and hold
+            // the workspace.read grant. Queued on the plugin manager's
+            // bounded hook worker (try_send, drop + log when full):
+            // fan-out to clients never awaits a plugin hook.
+            let hook = match &event {
+                CoreEvent::AgentState { agent_id } => {
+                    Some(("agent.state", json!({ "agentId": agent_id })))
+                }
+                CoreEvent::AgentRemoved { agent_id } => {
+                    Some(("agent.removed", json!({ "agentId": agent_id })))
+                }
+                CoreEvent::Attention { agent_id, reason } => Some((
+                    "agent.attention",
+                    json!({ "agentId": agent_id, "reason": reason }),
+                )),
+                _ => None,
             };
-            if allowed {
-                for text in &texts {
-                    let _ = handle.tx.send(Outbound::Text(text.clone()));
+            if let Some((name, payload)) = hook {
+                plugins.dispatch_hook(name, payload);
+            }
+            // Queue-track fan-out carries the whole snapshot plus
+            // its cursor (docs/agent-lifecycle.md). A queue cleared
+            // by delete reads as empty rather than dropping the event.
+            let queue_payload = match &event {
+                CoreEvent::QueueChanged { agent_id } => {
+                    Some(match core.queue_snapshot(agent_id).await {
+                        // Oversize (grandfathered) snapshot becomes an
+                        // invalidation, never a frame that overflows
+                        // a connection's outbound budget and closes it.
+                        Ok(snapshot) => queue_snapshot_json_bounded(&snapshot),
+                        Err(_) => {
+                            json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false })
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let message: Value = match &event {
+                CoreEvent::AgentStream { agent_id, event } => json!({
+                    "type": "agent.stream.update",
+                    "payload": { "agentId": agent_id, "event": event },
+                }),
+                CoreEvent::AgentState { agent_id } => {
+                    let Some(snapshot) = core.snapshot(agent_id) else {
+                        continue;
+                    };
+                    json!({
+                        "type": "agent.update",
+                        "payload": { "agentId": agent_id, "agent": agent_json(&snapshot) },
+                    })
+                }
+                CoreEvent::AgentRemoved { agent_id } => {
+                    json!({ "type": "agent.removed", "payload": { "agentId": agent_id } })
+                }
+                CoreEvent::TimelineRetirement {
+                    agent_id,
+                    retire_from_seq,
+                    seq,
+                } => {
+                    json!({
+                        "type": "agent.timeline.rewind",
+                        "payload": {
+                            "agentId": agent_id,
+                            "retireFromSeq": retire_from_seq,
+                            "seq": seq,
+                        },
+                    })
+                }
+                CoreEvent::Attention { agent_id, reason } => {
+                    json!({ "type": "agent.attention", "payload": { "agentId": agent_id, "reason": reason } })
+                }
+                CoreEvent::ProviderSubagent { agent_id, event } => {
+                    json!({ "type": "agent.provider_subagent", "payload": { "agentId": agent_id, "event": event } })
+                }
+                CoreEvent::BackgroundWork { agent_id, items } => {
+                    json!({ "type": "agent.background_work", "payload": { "agentId": agent_id, "items": items } })
+                }
+                CoreEvent::QueueChanged { .. } => json!({
+                    "type": "agent.queue.changed",
+                    "payload": queue_payload.unwrap_or(Value::Null),
+                }),
+                CoreEvent::WorkspaceGitStatus {
+                    workspace_id,
+                    status,
+                } => {
+                    json!({ "type": "workspace.git.status.update", "payload": { "workspaceId": workspace_id, "status": status } })
+                }
+            };
+            // COMPAT(timelineRewindOperations): added in v0.1 (Rust
+            // daemon); clients without the feature learn of a
+            // retirement through the range-less `agent.timeline.retired`
+            // and refetch, so it is sent beside the ranged
+            // `agent.timeline.rewind` until those clients are gone.
+            let mut texts = vec![serde_json::to_string(&message).unwrap_or_default()];
+            if let CoreEvent::TimelineRetirement { agent_id, .. } = &event {
+                texts.push(
+                    serde_json::to_string(&json!({
+                        "type": "agent.timeline.retired",
+                        "payload": { "agentId": agent_id },
+                    }))
+                    .unwrap_or_default(),
+                );
+            }
+            // Per-connection guard: a snapshot that fits the global
+            // cap can still overflow one slow connection's remaining
+            // outbound budget; that connection gets the small
+            // invalidation instead of an overflow close.
+            let queue_fallback: Option<String> = match &event {
+                CoreEvent::QueueChanged { agent_id } => Some(
+                    serde_json::to_string(&json!({
+                        "type": "agent.queue.changed",
+                        "payload": {
+                            "agentId": agent_id,
+                            "held": false,
+                            "messages": [],
+                            "cursor": null,
+                            "unchanged": false,
+                            "invalidated": true,
+                        },
+                    }))
+                    .unwrap_or_default(),
+                ),
+                _ => None,
+            };
+            let agent_id = event.agent_id().map(str::to_string);
+            let handles: Vec<ConnHandle> = {
+                let conns = registry.lock().await;
+                conns.values().cloned().collect()
+            };
+            for handle in handles {
+                let session = handle.session.lock().await;
+                let allowed = match &agent_id {
+                    Some(agent_id) => session.may_receive_events(agent_id),
+                    None => session.may_receive_workspace_events(),
+                };
+                if allowed {
+                    for text in &texts {
+                        let text = match &queue_fallback {
+                            Some(fallback)
+                                if text.len()
+                                    > handle
+                                        .tx
+                                        .budget_bytes()
+                                        .saturating_sub(handle.tx.queued_bytes()) =>
+                            {
+                                fallback
+                            }
+                            _ => text,
+                        };
+                        let _ = handle.tx.send(Outbound::Text(text.clone()));
+                    }
                 }
             }
         }
     }
+}
+
+/// Keep only the last `QueueChanged` per agent in a drained
+/// batch (see `fanout_loop`); every other event passes through
+/// in order.
+fn coalesce_queue_changed(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
+    let mut last_queue: HashMap<String, usize> = HashMap::new();
+    for (index, event) in batch.iter().enumerate() {
+        if let CoreEvent::QueueChanged { agent_id } = event {
+            last_queue.insert(agent_id.clone(), index);
+        }
+    }
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(index, event)| match event {
+            CoreEvent::QueueChanged { agent_id } => {
+                last_queue.get(agent_id.as_str()) == Some(index)
+            }
+            _ => true,
+        })
+        .map(|(_, event)| event)
+        .collect()
 }
 
 /// Host/Origin gate for the WebSocket upgrade (SECURITY.md, DNS
@@ -1214,5 +1291,50 @@ mod bind_policy_tests {
         // Close frames still pass after overflow.
         assert!(out.send(Outbound::Close(1013, "slow".into())).is_ok());
         assert_eq!(channel.queued.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn queue(agent: &str) -> CoreEvent {
+        CoreEvent::QueueChanged {
+            agent_id: agent.into(),
+        }
+    }
+
+    #[test]
+    fn coalesce_keeps_last_queue_changed_per_agent() {
+        let batch = vec![
+            queue("a"),
+            CoreEvent::AgentState {
+                agent_id: "a".into(),
+            },
+            queue("b"),
+            queue("a"),
+            queue("a"),
+            CoreEvent::AgentRemoved {
+                agent_id: "b".into(),
+            },
+            queue("b"),
+        ];
+        let out = coalesce_queue_changed(batch);
+        let kinds: Vec<String> = out
+            .iter()
+            .map(|e| match e {
+                CoreEvent::QueueChanged { agent_id } => format!("queue:{agent_id}"),
+                CoreEvent::AgentState { agent_id } => format!("state:{agent_id}"),
+                CoreEvent::AgentRemoved { agent_id } => format!("removed:{agent_id}"),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["state:a", "queue:a", "removed:b", "queue:b"],
+            "only the last QueueChanged per agent survives, order kept"
+        );
+        assert!(coalesce_queue_changed(vec![]).is_empty());
+        assert_eq!(coalesce_queue_changed(vec![queue("a")]).len(), 1);
     }
 }

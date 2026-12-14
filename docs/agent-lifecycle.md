@@ -554,7 +554,20 @@ absent) answers the full snapshot. A client that missed events
 learns nothing changed or replaces its rows; snapshots with an older
 version than one already applied are stale and dropped. Row `seq` is
 dispatch order, never a cursor. True row deltas remain deferred until
-a client needs them; the snapshot is bounded by the 100-message cap.
+a client needs them. Admission bounds the snapshot: 100 messages and
+32 MiB aggregate serialized bytes per recipient (half the 64 MiB
+per-connection outbound budget, so a whole-queue frame fits with
+headroom); past either, admission refuses with `resource_limit` /
+queue-full. A queue restored over the byte cap is grandfathered —
+rows are never dropped, an idempotent retry still acks, and only new
+admissions refuse until it drains. `QueueChanged` bursts coalesce in
+daemon fan-out (only the last per agent in a drained batch is sent).
+A snapshot past 48 MiB (grandfathered queues only) is not sent whole:
+fan-out and `agent.queue.list` answer an additive
+`invalidated: true` payload with no rows and the current cursor
+instead of a frame that would overflow the outbound budget and close
+the connection; clients must not treat it as an empty queue, and
+refetch once the queue drains below the cap.
 
 Rows take these commands:
 
