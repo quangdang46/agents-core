@@ -396,7 +396,7 @@ impl TimelineStore {
                     // Scan backwards for the previous newline.
                     let len = meta.len();
                     let mut window_end = len;
-                    let mut tail_start = 0u64;
+                    let tail_start;
                     loop {
                         let window_start = window_end.saturating_sub(64 * 1024);
                         let mut buf = vec![0u8; (window_end - window_start) as usize];
