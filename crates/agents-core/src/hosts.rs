@@ -75,17 +75,35 @@ pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
     if let Some(id) = server_id_override(std::env::var("PASEO_SERVER_ID").ok().as_deref())? {
         return Ok(id);
     }
-    let path = home.join(SERVER_ID_FILENAME);
-    if let Ok(text) = crate::read_to_string_capped(&path, 4096) {
-        let id = text.trim().to_string();
-        if !id.is_empty() {
-            return Ok(id);
-        }
-    }
     crate::config::ensure_core_home(home)?;
-    let id = uuid::Uuid::new_v4().to_string();
-    write_private(&path, &format!("{id}\n"))?;
-    Ok(id)
+    let path = home.join(SERVER_ID_FILENAME);
+    // Serialize first-start across processes (daemon + MCP): without
+    // the lock each generated its own id and the file kept the last
+    // writer's, rotating identity on restart.
+    let _lock = agents_fs::file_lock::FileLock::acquire(
+        &agents_fs::file_lock::lock_path_for(&path),
+        std::time::Duration::from_secs(5),
+    )?;
+    match crate::read_to_string_capped(&path, 4096) {
+        Ok(text) => {
+            let id = text.trim().to_string();
+            if id.is_empty() || id.chars().any(char::is_whitespace) {
+                // An existing but unreadable identity is an error,
+                // never a silent rotation peers have pinned against.
+                return Err(crate::AgentsError::InvalidConfig(format!(
+                    "{} is corrupt; refusing to rotate server identity",
+                    path.display()
+                )));
+            }
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = uuid::Uuid::new_v4().to_string();
+            write_private(&path, &format!("{id}\n"))?;
+            Ok(id)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn write_private(path: &Path, text: &str) -> crate::Result<()> {
@@ -426,6 +444,26 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn server_id_concurrent_first_start_agrees_and_corrupt_refuses() {
+        if std::env::var_os("PASEO_SERVER_ID").is_some() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || load_or_create_server_id(&path).unwrap())
+            })
+            .collect();
+        let ids: std::collections::HashSet<_> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(ids.len(), 1);
+        std::fs::write(home.path().join(SERVER_ID_FILENAME), "  \n").unwrap();
+        assert!(load_or_create_server_id(home.path()).is_err());
     }
 
     #[test]
