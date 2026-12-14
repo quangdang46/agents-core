@@ -77,7 +77,7 @@ pub use config::{
 };
 pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 pub use error::{AgentsError, Result};
-pub use events::{CoreEvent, EventBus};
+pub use events::{CoreEvent, EventBus, EventReceiver};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use forge_web::ForgeWeb;
 pub use orchestrator::{

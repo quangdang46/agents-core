@@ -112,6 +112,30 @@ pub enum TimelineKind {
     },
 }
 
+/// Bound one item's content before storage or live delivery:
+/// 256 KiB per item, 64 KiB for tool calls, via the
+/// contract-tested kernel limiter (docs/timeline-sync.md).
+/// Items already within budget pass through untouched (no
+/// serialize/deserialize round-trip); an item the limiter
+/// somehow renders unparseable falls back to the original
+/// rather than losing the row.
+pub fn limit_timeline_item(item: TimelineItem) -> TimelineItem {
+    let budget = if matches!(item.kind, TimelineKind::ToolCall { .. }) {
+        64 * 1024
+    } else {
+        256 * 1024
+    };
+    let Ok(value) = serde_json::to_value(&item) else {
+        return item;
+    };
+    if value.to_string().len() <= budget {
+        return item;
+    }
+    let limited =
+        agents_activity::agent_timeline_content::limit_agent_timeline_item_content(&value);
+    serde_json::from_value(limited).unwrap_or(item)
+}
+
 impl TimelineItem {
     pub fn new(turn_id: Option<String>, kind: TimelineKind) -> Self {
         TimelineItem {
@@ -429,6 +453,45 @@ mod tests {
         p.append(assistant("m2", "New", "t1"));
         assert_eq!(p.rows().len(), 2);
         assert_eq!(p.rows()[1].seq, 2);
+    }
+
+    #[test]
+    fn limit_timeline_item_bounds_oversize_and_passes_small() {
+        let small = assistant("m1", "hello", "t1");
+        let limited = limit_timeline_item(small);
+        assert_eq!(limited.assistant_text(), Some("hello"));
+        // Oversize assistant item: bounded to the 256 KiB budget
+        // with the truncation marker, identity fields intact.
+        let big = assistant("m2", &"x".repeat(1024 * 1024), "t1");
+        let limited = limit_timeline_item(big);
+        let serialized = serde_json::to_string(&limited).unwrap();
+        assert!(
+            serialized.len() <= 256 * 1024,
+            "limited item {} bytes",
+            serialized.len()
+        );
+        assert!(serialized.contains("truncated"), "marker present");
+        assert!(serialized.contains("\"m2\""), "message id survives");
+        // Idempotent.
+        let again = limit_timeline_item(limited.clone());
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            serialized,
+            "limiting twice is stable"
+        );
+        // Tool calls get the tighter 64 KiB budget.
+        let tool = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::ToolCall {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                input: Some(serde_json::json!({ "command": "y".repeat(200 * 1024) })),
+                status: None,
+                error: None,
+            },
+        );
+        let limited = limit_timeline_item(tool);
+        assert!(serde_json::to_string(&limited).unwrap().len() <= 64 * 1024);
     }
 
     #[test]
