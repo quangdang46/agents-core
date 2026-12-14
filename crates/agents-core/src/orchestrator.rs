@@ -48,28 +48,21 @@ use tokio::sync::{Mutex, RwLock};
 /// a missing tools server must not break provider sessions.
 pub fn find_agents_mcp_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AGENTS_MCP_BIN") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
+        if let Some(path) = crate::subprocess::resolve_trusted_program(&path) {
             return Some(path);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("agents-mcp");
-            if sibling.is_file() {
+            if let Some(sibling) =
+                crate::subprocess::resolve_trusted_program(&sibling.to_string_lossy())
+            {
                 return Some(sibling);
             }
         }
     }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("agents-mcp");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crate::subprocess::resolve_trusted_program("agents-mcp")
 }
 
 /// Display metadata for one provider (`label`/`description`/

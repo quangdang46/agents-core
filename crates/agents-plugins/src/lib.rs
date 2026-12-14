@@ -1068,7 +1068,12 @@ impl PluginManager {
             #[cfg(unix)]
             cmd.process_group(0);
             for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
-                if let Ok(v) = std::env::var(key) {
+                let value = if key == "PATH" {
+                    Ok(agents_core::subprocess::sanitized_path())
+                } else {
+                    std::env::var(key)
+                };
+                if let Ok(v) = value {
                     if !agents_core::SECRET_ENV_KEYS.contains(&key) {
                         cmd.env(key, v);
                     }
@@ -3057,7 +3062,8 @@ fn resolve_program(directory: &Path, program: &str) -> PathBuf {
     } else if program.contains('/') {
         directory.join(path)
     } else {
-        path.to_path_buf()
+        agents_core::subprocess::resolve_trusted_program(program)
+            .unwrap_or_else(|| path.to_path_buf())
     }
 }
 
