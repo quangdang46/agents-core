@@ -4309,7 +4309,16 @@ async fn dispatch_admitted(
             let kind = match req_str(body, "kind").as_deref() {
                 Some("worktree") => agents_core::WorkspaceKind::Worktree,
                 Some("directory") => agents_core::WorkspaceKind::Directory,
-                _ => agents_core::WorkspaceKind::LocalCheckout,
+                None | Some("localCheckout") => agents_core::WorkspaceKind::LocalCheckout,
+                Some(other) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        &format!("unknown workspace kind '{other}'"),
+                    );
+                    return;
+                }
             };
             // Opt-in plugin worktree manager: naming
             // `worktreeManagerPluginId` routes creation through
