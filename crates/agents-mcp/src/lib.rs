@@ -206,8 +206,13 @@ impl CoreToolExecutor {
                         ));
                     }
                 }
-                let notify_agent_id =
-                    arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref());
+                let notify_agent_id = if args.get("notifyOnFinish").and_then(|v| v.as_bool())
+                    == Some(false)
+                {
+                    None
+                } else {
+                    arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref())
+                };
                 if notify_agent_id.is_some()
                     && !matches!(name, "create_agent" | "send_agent_message")
                 {
@@ -912,6 +917,7 @@ impl ToolExecutor for CoreToolExecutor {
                         .get("background")
                         .and_then(|v| v.as_bool())
                         .or_else(|| caller_record.as_ref().and_then(|r| r.background)),
+                    notify_on_finish: args.get("notifyOnFinish").and_then(|v| v.as_bool()),
                     ..Default::default()
                 };
                 let record = match arg(&args, "idempotencyKey") {
@@ -947,6 +953,12 @@ impl ToolExecutor for CoreToolExecutor {
                 } else {
                     MessageSenderKind::Human
                 };
+                if let Some(notify) = args.get("notifyOnFinish").and_then(|v| v.as_bool()) {
+                    self.core
+                        .set_notify_on_finish(agent_id, notify)
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?;
+                }
                 self.core
                     .send_message(agent_id, message, sender, None, None)
                     .await
@@ -1468,6 +1480,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
                 "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
@@ -1520,6 +1533,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "message": { "type": "string" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
@@ -2255,6 +2269,48 @@ mod tests {
         let child = core.snapshot(child_id).unwrap().record;
         assert_eq!(child.parent_agent_id(), Some(parent.id.as_str()));
         assert_eq!(child.workspace_id.as_deref(), Some("ws-parent"));
+        // notifyOnFinish:false stamps the opt-out label; the
+        // parent finish notice is suppressed for that child.
+        let out = executor
+            .call(
+                "create_agent",
+                json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                    "notifyOnFinish": false,
+                }),
+            )
+            .await
+            .unwrap();
+        let quiet_id = out["agentId"].as_str().unwrap().to_string();
+        let quiet = core.snapshot(&quiet_id).unwrap().record;
+        assert_eq!(
+            quiet
+                .labels
+                .get("paseo.notify-on-finish")
+                .map(String::as_str),
+            Some("false")
+        );
+        core.run_agent(&quiet_id, "work").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            core.queued_messages(&parent.id).await.is_empty(),
+            "no finish notice queued for opted-out child"
+        );
+        // Explicit true on a follow-up re-enables it.
+        executor
+            .call(
+                "send_agent_message",
+                json!({ "agentId": quiet_id, "message": "again", "notifyOnFinish": true }),
+            )
+            .await
+            .unwrap();
+        assert!(!core
+            .snapshot(&quiet_id)
+            .unwrap()
+            .record
+            .labels
+            .contains_key("paseo.notify-on-finish"));
     }
 
     #[tokio::test]
