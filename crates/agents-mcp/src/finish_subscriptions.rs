@@ -92,12 +92,24 @@ fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String>
 
 /// Register intent, coalescing an existing registration for the same
 /// caller/child/host into one watch. Returns the subscription.
+fn store_lock(home: &Path) -> Result<agents_fs::file_lock::FileLock, String> {
+    // Cross-process RMW lock: several MCP processes plus the daemon
+    // observer share this store; unlocked load->save lost intents.
+    std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    agents_fs::file_lock::FileLock::acquire(
+        &agents_fs::file_lock::lock_path_for(&store_path(home)),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| format!("lock finish-subscriptions store: {e}"))
+}
+
 pub fn register(
     home: &Path,
     caller_agent_id: &str,
     child_agent_id: &str,
     server_id: &str,
 ) -> Result<FinishSubscription, String> {
+    let _lock = store_lock(home)?;
     let mut subscriptions = load(home)?;
     if let Some(existing) = subscriptions.iter().find(|s| {
         s.caller_agent_id == caller_agent_id
@@ -107,13 +119,21 @@ pub fn register(
         return Ok(existing.clone());
     }
     let subscription = FinishSubscription {
-        id: format!(
-            "fin-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ),
+        id: {
+            // pid + nanos + process counter: nanos alone collided
+            // for registrations in the same tick across processes.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            format!(
+                "fin-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+        },
         caller_agent_id: caller_agent_id.to_string(),
         child_agent_id: child_agent_id.to_string(),
         server_id: server_id.to_string(),
@@ -126,6 +146,7 @@ pub fn register(
 /// Remove one intent by id (consumed after dispatch, or withdrawn
 /// after a definitely-unsent prompt).
 pub fn remove(home: &Path, id: &str) -> Result<(), String> {
+    let _lock = store_lock(home)?;
     let mut subscriptions = load(home)?;
     let before = subscriptions.len();
     subscriptions.retain(|s| s.id != id);
@@ -298,6 +319,25 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn concurrent_register_loses_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_path_buf();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    register(&path, "parent", &format!("child-{i}"), "dest").unwrap()
+                })
+            })
+            .collect();
+        let mut ids = std::collections::HashSet::new();
+        for handle in handles {
+            assert!(ids.insert(handle.join().unwrap().id));
+        }
+        assert_eq!(load(home.path()).unwrap().len(), 16);
     }
 
     #[test]
