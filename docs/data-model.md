@@ -36,6 +36,8 @@ checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot
 
 Most stores are JSON files; agent timelines and agent message queues live in the [daemon database](#daemon-database). JSON data is validated at runtime with serde types in `crates/agents-core`. JSON stores write atomically (write to temp file, then rename). There is no schema-versioning/migration framework for JSON stores — types rely on optional fields with defaults for forward compatibility.
 
+Environment variables use `AGENTS_CORE_*` names; legacy `PASEO_*` spellings remain a compat alias (new name wins).
+
 All core stores live under the core home (`$AGENTS_CORE_HOME`, defaults to `~/.agents-core`).
 
 ## Store Surface Rules
@@ -464,11 +466,11 @@ Environment variables override `config.json`:
 
 | Environment variable                 | Setting                  |
 | ------------------------------------ | ------------------------ |
-| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond`  |
-| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency`  |
-| `PASEO_GIT_CONCURRENCY`              | Legacy concurrency alias |
+| `AGENTS_CORE_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond`  |
+| `AGENTS_CORE_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency`  |
+| `AGENTS_CORE_GIT_CONCURRENCY`              | Legacy concurrency alias |
 
-`PASEO_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. The Rust
+`AGENTS_CORE_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. The Rust
 daemon resolves env over `config.json` once at core start (through the shared bounded subprocess
 runner, so workspace-git, observer, forge, and plugin git all count; watcher refreshes run in the
 background lane). There is no `paseo reload` yet: config and environment changes require a daemon
@@ -675,7 +677,7 @@ These small files are not validated as full schemas but are persisted under `$AG
 
 | Path                  | Format                                                         | Notes                                                                             |
 | --------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$AGENTS_CORE_HOME` daemon ID. Overridable via `PASEO_SERVER_ID` env.        |
+| `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$AGENTS_CORE_HOME` daemon ID. Overridable via `AGENTS_CORE_SERVER_ID` env.        |
 | `daemon-auth.json`    | Principals + credential hashes | Mode `0600`; see [permissions.md](./permissions.md). |
 | `hosts.json`          | Connected-host registrations | Mode `0600`, holds destination credentials; see [connected-hosts.md](./connected-hosts.md). |
 | `finish-subscriptions.json` | Routed finish-notification intent | Mode `0600`; see [connected-hosts.md](./connected-hosts.md). |

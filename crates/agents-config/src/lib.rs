@@ -5,6 +5,7 @@
 //! modules so contract tests keep compiling.
 
 pub mod config_environment;
+pub mod env_alias;
 pub mod hook_settings;
 pub mod launch_wrap;
 pub mod listen;

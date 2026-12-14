@@ -40,13 +40,13 @@ jobs:
       - name: Image refuses non-loopback bind without auth
         run: |
           if docker run --rm agents-core:ci; then
-            echo "daemon started without PASEO_PASSWORD on 0.0.0.0 — must fail closed"
+            echo "daemon started without AGENTS_CORE_PASSWORD on 0.0.0.0 — must fail closed"
             exit 1
           fi
           echo "fail-closed OK"
       - name: Image starts with password and answers TCP
         run: |
-          docker run -d --name agents-core-ci -p 16767:6767 -e PASEO_PASSWORD=ci-test-password agents-core:ci
+          docker run -d --name agents-core-ci -p 16767:6767 -e AGENTS_CORE_PASSWORD=ci-test-password agents-core:ci
           for i in $(seq 1 30); do
             if bash -c 'exec 3<>/dev/tcp/127.0.0.1/16767' 2>/dev/null; then echo "daemon up"; break; fi
             sleep 2

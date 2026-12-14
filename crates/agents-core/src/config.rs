@@ -83,7 +83,7 @@ impl CoreConfig {
     /// `AGENTS_CORE_HOME=/data`).
     pub fn default_home() -> PathBuf {
         home_from_env(
-            std::env::var("AGENTS_CORE_HOME").ok(),
+            agents_config::env_alias::var("HOME"),
             std::env::var("HOME").ok(),
         )
     }

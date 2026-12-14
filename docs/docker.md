@@ -5,7 +5,7 @@ and `agents-mcp` on a slim runtime, running as a non-root user. There
 is no UI in the image; UI consumers connect to the daemon over
 WebSocket or to the MCP server over stdio.
 
-Create `agents-core.env` first with a `PASEO_PASSWORD` entry
+Create `agents-core.env` first with a `AGENTS_CORE_PASSWORD` entry
 (see below), then:
 
 ```bash
@@ -17,7 +17,7 @@ docker run -d --name agents-core \
   agents-core
 ```
 
-Put the password in `agents-core.env` as a `PASEO_PASSWORD` entry
+Put the password in `agents-core.env` as a `AGENTS_CORE_PASSWORD` entry
 (keep it out of shell history and process listings). The port
 publish above binds host loopback only: direct WebSocket is
 plaintext, so reaching the daemon from another machine needs a
@@ -29,7 +29,7 @@ State lives in the `/data` volume (`AGENTS_CORE_HOME=/data`), including
 not the container.
 
 Auth is required. The daemon binds `0.0.0.0:6767` in the image and
-refuses a non-loopback bind without `PASEO_PASSWORD` or a paired
+refuses a non-loopback bind without `AGENTS_CORE_PASSWORD` or a paired
 credential already in the volume — a container started without a
 password exits instead of serving unauthenticated. Pair a client with
 `docker exec agents-core agents daemon pair` once it is running.
