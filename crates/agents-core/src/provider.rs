@@ -620,6 +620,82 @@ pub struct ProviderCatalog {
     pub incomplete: Option<bool>,
 }
 
+/// Key-specific `providerOptions` validation error. The message
+/// names the offending key (`providerOptions.<key>`) so a client
+/// can point at the exact field instead of a generic rejection.
+pub fn provider_option_error(key: &str, message: &str) -> AgentsError {
+    AgentsError::InvalidConfig(format!("providerOptions.{key}: {message}"))
+}
+
+/// Reject `providerOptions` keys outside `known` for a provider
+/// that owns option validation (Claude/Codex/OpenCode,
+/// docs/custom-providers.md). Keys are checked in sorted order so
+/// the reported key is deterministic when several are unknown.
+pub fn validate_known_provider_options(
+    provider: &str,
+    options: Option<&HashMap<String, Value>>,
+    known: &[&str],
+) -> Result<()> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let mut keys: Vec<&String> = options.keys().collect();
+    keys.sort();
+    for key in keys {
+        if !known.contains(&key.as_str()) {
+            return Err(provider_option_error(
+                key,
+                &format!("unknown option for provider '{provider}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Deep-merge `providerOptions`: the agent's options over the
+/// provider defaults (docs/custom-providers.md). Plain objects
+/// merge recursively; arrays, scalars, and `null` replace the
+/// base value. Mirrors the contract-tested kernel helper
+/// (`agents-provider-model::provider_options::merge_provider_options`);
+/// duplicated here because `agents-core` does not depend on the
+/// kernel crates. An empty result is `None`.
+pub fn merge_provider_options(
+    base: Option<&HashMap<String, Value>>,
+    over: Option<&HashMap<String, Value>>,
+) -> Option<HashMap<String, Value>> {
+    fn merge_value(base: &Value, over: &Value) -> Value {
+        match (base.as_object(), over.as_object()) {
+            (Some(base), Some(over)) => {
+                let mut merged = base.clone();
+                for (key, value) in over {
+                    let value = match merged.get(key) {
+                        Some(previous) => merge_value(previous, value),
+                        None => value.clone(),
+                    };
+                    merged.insert(key.clone(), value);
+                }
+                Value::Object(merged)
+            }
+            _ => over.clone(),
+        }
+    }
+    let mut merged: HashMap<String, Value> = base.cloned().unwrap_or_default();
+    if let Some(over) = over {
+        for (key, value) in over {
+            let value = match merged.get(key) {
+                Some(previous) => merge_value(previous, value),
+                None => value.clone(),
+            };
+            merged.insert(key.clone(), value);
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
 /// A provider client: creates and resumes sessions, discovers catalogs.
 ///
 /// Port of the `AgentClient` interface in `agent-sdk-types.ts`.
@@ -642,6 +718,18 @@ pub trait AgentClient: Send + Sync {
     async fn fetch_catalog(&self) -> Result<ProviderCatalog>;
 
     async fn is_available(&self) -> bool;
+
+    /// Validate merged `providerOptions` (provider defaults from
+    /// `agents.providers.<id>.options` deep-merged under the
+    /// agent's own options, core-owned keys already excluded) at
+    /// agent creation, before any record is persisted
+    /// (docs/custom-providers.md). The default accepts everything:
+    /// providers without option handling ignore the record.
+    /// Claude/Codex/OpenCode override this to reject unknown keys
+    /// (and ill-typed values) with a key-specific error.
+    fn validate_provider_options(&self, _options: Option<&HashMap<String, Value>>) -> Result<()> {
+        Ok(())
+    }
 
     async fn archive_native_session(&self, _handle: &PersistenceHandle) -> Result<()> {
         Ok(())
@@ -737,6 +825,38 @@ mod tests {
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["type"], "stdio");
         assert_eq!(json["command"], "npx");
+    }
+
+    #[test]
+    fn merge_provider_options_deep_merges_agent_over_defaults() {
+        let base: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "a": 1,
+            "nested": { "x": 1, "y": 2 },
+            "list": [1, 2],
+            "cleared": "default"
+        }))
+        .unwrap();
+        let over: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "nested": { "y": 20, "z": 30 },
+            "list": [3],
+            "cleared": null
+        }))
+        .unwrap();
+        let merged = merge_provider_options(Some(&base), Some(&over)).unwrap();
+        assert_eq!(merged["a"], 1);
+        assert_eq!(
+            merged["nested"],
+            serde_json::json!({ "x": 1, "y": 20, "z": 30 })
+        );
+        assert_eq!(merged["list"], serde_json::json!([3]), "arrays replace");
+        assert_eq!(merged["cleared"], Value::Null, "null replaces (unset)");
+        assert_eq!(merge_provider_options(None, None), None);
+        assert_eq!(merge_provider_options(Some(&HashMap::new()), None), None);
+        // Unknown-key error names the first unknown key in sorted order.
+        let unknown: HashMap<String, Value> =
+            serde_json::from_value(serde_json::json!({ "zeta": 1, "alpha": 2 })).unwrap();
+        let err = validate_known_provider_options("codex", Some(&unknown), &["known"]).unwrap_err();
+        assert!(err.to_string().contains("providerOptions.alpha"), "{err}");
     }
 
     #[test]

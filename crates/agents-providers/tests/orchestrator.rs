@@ -261,6 +261,7 @@ async fn workspace_and_schedule_round_trip() {
                 cwd: "/tmp/work".into(),
                 model: None,
                 mode_id: None,
+                provider_options: None,
             },
         )
         .await

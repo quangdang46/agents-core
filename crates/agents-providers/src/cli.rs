@@ -244,7 +244,17 @@ impl AgentClient for CliProviderClient {
         &self.capabilities
     }
 
+    fn validate_provider_options(
+        &self,
+        options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    ) -> Result<()> {
+        // The one-shot fallback owns the same option contract as
+        // the registered interactive driver for its base provider.
+        crate::common::validate_provider_options(self.spec.base_id, self.spec.id, options)
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(config.provider_options.as_ref())?;
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -263,6 +273,7 @@ impl AgentClient for CliProviderClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(overrides.provider_options.as_ref())?;
         // One-shot CLIs have no interactive resume in v1; a resume degrades
         // to a fresh session carrying the same config (the durable provider
         // history stays in the provider's own session files). Exception:
@@ -308,6 +319,26 @@ pub fn one_shot_extra_args(
     mode: &str,
     cwd: &str,
 ) -> Vec<String> {
+    one_shot_extra_args_with_options(provider, model, mode, cwd, None)
+}
+
+/// One-shot argv with `providerOptions` (docs/custom-providers.md):
+/// Codex `sandbox_mode` overrides the mode `--sandbox` and every
+/// other config key rides as `-c key=<toml>` (`fast_mode`
+/// converts to `service_tier`, `plan_mode` to
+/// `features.plan_mode`); OpenCode `agent` overrides the mode
+/// `--agent`, `variant`/`title` map to `--variant`/`--title`
+/// (`system`/`tools` have no one-shot argv and only apply on the
+/// registered serve driver). Claude options ride in
+/// `claude::print_args_with_options` instead.
+pub fn one_shot_extra_args_with_options(
+    provider: &str,
+    model: Option<&str>,
+    mode: &str,
+    cwd: &str,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<String> {
+    use crate::common::option_value;
     let mut args = Vec::new();
     match provider {
         "codex" => {
@@ -316,11 +347,45 @@ pub fn one_shot_extra_args(
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            match mode {
-                "plan" => args.extend(["--sandbox".into(), "read-only".into()]),
-                "full-access" => args.extend(["--sandbox".into(), "danger-full-access".into()]),
-                "auto" => args.extend(["--sandbox".into(), "workspace-write".into()]),
-                _ => {}
+            if let Some(sandbox) = option_value(options, "sandbox_mode").and_then(|v| v.as_str()) {
+                args.extend(["--sandbox".into(), sandbox.to_string()]);
+            } else {
+                match mode {
+                    "plan" => args.extend(["--sandbox".into(), "read-only".into()]),
+                    "full-access" => args.extend(["--sandbox".into(), "danger-full-access".into()]),
+                    "auto" => args.extend(["--sandbox".into(), "workspace-write".into()]),
+                    _ => {}
+                }
+            }
+            // Remaining config keys as `-c key=<toml value>` in
+            // sorted key order for deterministic argv.
+            let mut overrides: Vec<(String, serde_json::Value)> = Vec::new();
+            if let Some(options) = options {
+                for key in crate::common::CODEX_OPTION_KEYS {
+                    if matches!(
+                        *key,
+                        "fast_mode" | "plan_mode" | "sandbox_mode" | "service_tier"
+                    ) {
+                        continue;
+                    }
+                    if let Some(value) = option_value(Some(options), key) {
+                        overrides.push((key.to_string(), value.clone()));
+                    }
+                }
+                if let Some(tier) = crate::codex::codex_service_tier(Some(options)) {
+                    overrides.push(("service_tier".to_string(), serde_json::json!(tier)));
+                }
+                if let Some(plan) = option_value(Some(options), "plan_mode") {
+                    overrides.push(("features.plan_mode".to_string(), plan.clone()));
+                }
+            }
+            overrides.sort_by(|a, b| a.0.cmp(&b.0));
+            for (key, value) in overrides {
+                let rendered = match &value {
+                    serde_json::Value::String(text) => format!("{text:?}"),
+                    other => other.to_string(),
+                };
+                args.extend(["-c".to_string(), format!("{key}={rendered}")]);
             }
         }
         "opencode" => {
@@ -332,10 +397,23 @@ pub fn one_shot_extra_args(
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            match mode {
-                "plan" => args.extend(["--agent".into(), "plan".into()]),
-                "full-access" => args.push("--auto".to_string()),
-                _ => {}
+            if let Some(agent) = option_value(options, "agent").and_then(|v| v.as_str()) {
+                args.extend(["--agent".into(), agent.to_string()]);
+                if mode == "full-access" {
+                    args.push("--auto".to_string());
+                }
+            } else {
+                match mode {
+                    "plan" => args.extend(["--agent".into(), "plan".into()]),
+                    "full-access" => args.push("--auto".to_string()),
+                    _ => {}
+                }
+            }
+            if let Some(variant) = option_value(options, "variant").and_then(|v| v.as_str()) {
+                args.extend(["--variant".into(), variant.to_string()]);
+            }
+            if let Some(title) = option_value(options, "title").and_then(|v| v.as_str()) {
+                args.extend(["--title".into(), title.to_string()]);
             }
         }
         _ => {}
@@ -468,10 +546,11 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = crate::claude::print_args(
+        let mut argv = crate::claude::print_args_with_options(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
+            self.config.provider_options.as_ref(),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
         if let Some(servers) = &self.config.mcp_servers {
@@ -643,11 +722,12 @@ impl AgentSession for CliSession {
             }
         }
         argv.extend(self.spec.extra_args.iter().cloned());
-        argv.extend(one_shot_extra_args(
+        argv.extend(one_shot_extra_args_with_options(
             self.spec.base_id,
             self.model.lock().unwrap().as_deref(),
             &self.mode.lock().unwrap().clone(),
             &self.config.cwd,
+            self.config.provider_options.as_ref(),
         ));
         let stdin_prompt = if self.spec.base_id == "codex" {
             argv.push("-".to_string());
@@ -911,6 +991,45 @@ mod tests {
             parse_opencode_json_line("plain"),
             OpencodeLine::Raw
         ));
+    }
+
+    #[test]
+    fn one_shot_provider_options_map_to_argv() {
+        let codex_options: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "sandbox_mode": "read-only",
+                "approval_policy": "never",
+                "fast_mode": true,
+                "plan_mode": true
+            }))
+            .unwrap();
+        let args = one_shot_extra_args_with_options(
+            "codex",
+            None,
+            "full-access",
+            "/tmp",
+            Some(&codex_options),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--sandbox read-only"), "{joined}");
+        assert!(!joined.contains("danger-full-access"), "{joined}");
+        assert!(joined.contains(r#"-c approval_policy="never""#), "{joined}");
+        assert!(joined.contains(r#"-c service_tier="fast""#), "{joined}");
+        assert!(joined.contains("-c features.plan_mode=true"), "{joined}");
+
+        let oc_options: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "agent": "reviewer",
+                "variant": "high",
+                "title": "Review"
+            }))
+            .unwrap();
+        let args =
+            one_shot_extra_args_with_options("opencode", None, "plan", "/work", Some(&oc_options));
+        let joined = args.join(" ");
+        assert!(joined.contains("--agent reviewer"), "{joined}");
+        assert!(joined.contains("--variant high"), "{joined}");
+        assert!(joined.contains("--title Review"), "{joined}");
     }
 
     #[test]

@@ -2330,6 +2330,7 @@ async fn schedule_tick_fires_due_schedule_and_records_run() {
                 cwd: home.path().to_string_lossy().into_owned(),
                 model: None,
                 mode_id: None,
+                provider_options: None,
             },
         )
         .await
@@ -2382,6 +2383,7 @@ async fn schedule_pause_resume_update_delete() {
                 cwd: home.path().to_string_lossy().into_owned(),
                 model: None,
                 mode_id: None,
+                provider_options: None,
             },
         )
         .await
