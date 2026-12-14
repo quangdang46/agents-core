@@ -175,16 +175,36 @@ Host → plugin:
 }
 ```
 
-A `protocolVersion` above the host's fails startup. Duplicate or
-empty tool names fail startup. `hooks`, when present, must be an
-array of unique, non-empty strings; duplicates, empty names,
-non-string entries, or a non-array value fail startup.
+A `protocolVersion` above the host's fails startup. Declarations
+are parsed strictly: an absent collection means none, but a
+present-but-invalid one fails startup — nothing is dropped,
+defaulted, deduplicated, or truncated. That covers
+`capabilities`, `tools`, `hooks`, `usageSources`,
+`tunnelProviders`, `providers`, and `worktreeManager` (whose
+`null` stays the explicit "none"):
+
+- Collections must be arrays of objects (name lists for
+  `capabilities`/`hooks`); unknown fields on a declaration
+  object and explicit `null` field values fail — omit optional
+  fields instead.
+- Caps: 128 tools, 64 hooks, 64 capabilities, 32 usage sources,
+  32 tunnel providers, 32 providers, 1 MiB total serialized
+  declarations, 64 KiB per tool `inputSchema`.
+- Tool names, hook names, capabilities, and contribution ids
+  are unique within their collection, 1–128 chars of
+  `[A-Za-z0-9._-]` starting alphanumeric. `description` and
+  `label`/`name` display text cap at 1024 chars (labels must
+  not be empty). `docsUrl` must be an `https` URL with a host,
+  no embedded credentials, at most 2048 chars.
+- Every `requiredPermissions` entry must be a known daemon
+  permission, listed once, and a subset of the permissions the
+  manifest requested. The operator grant may still attenuate
+  below the manifest; calls then fail per the checks below.
 
 A plugin may also contribute usage sources in the `initialize`
 result: `"usageSources": [{"id": "quota", "name": "Quota",
-"requiredPermissions": ["daemon.read"]}]`. Duplicate or empty
-source ids fail startup. Checking a source sends
-`plugin.usage.check` with `{sourceId}`; the plugin returns one
+"requiredPermissions": ["daemon.read"]}]`. Checking a source
+sends `plugin.usage.check` with `{sourceId}`; the plugin returns one
 settled report object (any JSON object, e.g. `usedPercent`,
 `resetsAt`), and the host stamps `pluginId`/`sourceId` on it. The
 calling session and the plugin grant must both hold the source's
@@ -197,9 +217,9 @@ source yields an error entry and does not stop the others).
 A plugin may also contribute tunnel providers in the
 `initialize` result: `"tunnelProviders": [{"id": "edge",
 "label": "Edge", "requiredPermissions": ["daemon.read"]}]`.
-Duplicate or empty provider ids fail startup. Status sends
-`plugin.tunnel.status` with `{providerId}`. Opening sends
-`plugin.tunnel.open` with `{providerId, exposureId, target}`,
+Status sends `plugin.tunnel.status` with `{providerId}`.
+Opening sends `plugin.tunnel.open` with
+`{providerId, exposureId, target}`,
 where the host mints `exposureId` and validates `target` as
 `{id, host, port}` (non-empty strings, port 1..=65535, optional
 `label`/`slug` pass through); the plugin returns one settled
@@ -243,8 +263,7 @@ plain record path.
 A plugin may also contribute agent providers in the
 `initialize` result: `"providers": [{"id": "acme", "label":
 "Acme", "hasStatus": true, "hasCatalog": true, "hasSession": true,
-"requiredPermissions": ["daemon.read"]}]`. Duplicate or empty
-provider ids fail startup. Status sends
+"requiredPermissions": ["daemon.read"]}]`. Status sends
 `plugin.provider.status` with `{providerId}`; catalog sends
 `plugin.provider.catalog` and returns one settled object whose
 `models`/`modes`, when present, are arrays of provider-owned
