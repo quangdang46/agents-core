@@ -1,0 +1,1364 @@
+//! `DaemonConfigStore`: the single writer for `$HOME/config.json`
+//! (docs/data-model.md §2).
+//!
+//! The store patches the *raw* JSON document: only the fields a
+//! patch requests are written, resolved defaults and launch
+//! overrides never leak into the file, and unknown sections a
+//! newer binary wrote survive untouched. Patch semantics:
+//!
+//! * Objects merge recursively; a patch names only the leaves it
+//!   changes (sparse patch).
+//! * `null` removes the key (removal restores the field's
+//!   default semantics). Removing an absent key is a no-op.
+//! * Arrays replace whole — lists such as `terminalProfiles`,
+//!   `agentProfiles`, `daemon.cors.allowedOrigins`, and provider
+//!   `models`/`args` are never merged entry-wise.
+//! * Known fields are validated (type and shape) before anything
+//!   is written; a malformed patch — or a patch whose result no
+//!   longer parses as [`DaemonConfig`] — leaves the file
+//!   byte-for-byte unchanged. Unknown fields pass through raw
+//!   for forward compatibility.
+//! * `relay.requireProtectedSecurity` in a patch maps to the
+//!   stored `daemon.relay.requireProtectedSecurity`
+//!   (docs/relay-endpoint-security.md); the read view mirrors
+//!   the effective value at both paths. Legacy aliases
+//!   `daemon.allowedHosts` and `plugins_enabled` map to their
+//!   canonical keys the same way.
+//! * `daemon.auth` is not patchable: password changes
+//!   go through `daemon.auth.password.set` (`daemon.manage` +
+//!   `access.manage`), never through a config patch.
+//!
+//! Live vs restart: fields a consumer re-reads per session or
+//! per operation apply live; startup-only fields are compared
+//! against the launch snapshot taken when the store was created
+//! (daemon launch), so a mixed patch applies its live subset
+//! and still names every path that requires a restart —
+//! including paths an earlier patch changed, until a patch
+//! reverts them to the launch value.
+//!
+//! Reads redact secrets: `daemon.auth.password` and every
+//! `agents.providers.<id>.env` value come back as `[redacted]`
+//! (keys stay visible so clients see which variables are set).
+//! Patching an env value to the redaction sentinel is refused,
+//! so a get-modify-update round trip cannot overwrite a secret
+//! with the sentinel; omit unchanged env entries instead.
+//!
+//! Writes run under the cross-process flock in
+//! `agents-fs::file_lock` (reload → patch → atomic rename), so
+//! the daemon, CLI skills writer, and any other process sharing
+//! the home cannot lose each other's fields.
+
+use crate::config::{parse_listen, DaemonConfig};
+use crate::{AgentsError, Result};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Sentinel replacing secret values in the read view.
+pub const REDACTED: &str = "[redacted]";
+
+/// Redacted read view of the persisted config.
+#[derive(Debug, Clone)]
+pub struct ConfigView {
+    /// Raw stored config, secrets redacted, with the effective
+    /// `relay.requireProtectedSecurity` mirrored at both
+    /// `relay.*` and `daemon.relay.*`.
+    pub config: Value,
+    /// Startup-only paths whose stored value differs from the
+    /// launch snapshot: a restart is required for them to take
+    /// effect.
+    pub restart_required: Vec<String>,
+}
+
+/// Result of one applied patch.
+#[derive(Debug, Clone)]
+pub struct ConfigPatchResult {
+    /// Redacted config after the patch (same view as `get`).
+    pub config: Value,
+    /// Requested paths that changed and take effect live,
+    /// without a restart.
+    pub applied: Vec<String>,
+    /// Startup-only paths differing from the launch snapshot
+    /// after the patch (see [`ConfigView::restart_required`]).
+    pub restart_required: Vec<String>,
+}
+
+/// Single-writer owner for `config.json` in one core home.
+pub struct DaemonConfigStore {
+    path: PathBuf,
+    /// Raw config as read at store creation (daemon launch).
+    /// A missing or malformed file snapshots as `{}`: launch
+    /// consumers fall back to defaults in both cases, so the
+    /// effective launch config is the default one.
+    launch: Value,
+    /// Serializes this instance; the flock in
+    /// `update_json_atomic` serializes across processes (and
+    /// across store instances in one process, e.g. the core's
+    /// store vs the skills controller's).
+    lock: Mutex<()>,
+}
+
+impl DaemonConfigStore {
+    pub fn new(home: &Path) -> Self {
+        let path = home.join("config.json");
+        let launch = read_raw_file(&path).unwrap_or_else(|_| Value::Object(Map::new()));
+        DaemonConfigStore {
+            path,
+            launch,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Raw stored document (`{}` when absent). A malformed or
+    /// non-object file is an error, never a silent reset.
+    pub fn read_raw(&self) -> Result<Value> {
+        read_raw_file(&self.path)
+    }
+
+    /// Redacted read view plus pending restart paths.
+    pub fn get(&self) -> Result<ConfigView> {
+        let raw = self.read_raw()?;
+        Ok(ConfigView {
+            restart_required: restart_required_paths(&self.launch, &raw),
+            config: read_view(&raw),
+        })
+    }
+
+    /// Apply one sparse patch atomically. On any validation
+    /// error the file is unchanged.
+    pub fn apply_patch(&self, patch: &Value) -> Result<ConfigPatchResult> {
+        let patch = normalize_patch(patch)?;
+        validate_patch(&patch)?;
+        let _guard = self.lock.lock().unwrap();
+        let launch = self.launch.clone();
+        agents_fs::file_lock::update_json_atomic(
+            &self.path,
+            crate::MAX_STATE_FILE_BYTES,
+            Duration::from_secs(10),
+            Value::Object(Map::new()),
+            move |current| {
+                let Some(current_map) = current.as_object() else {
+                    return Err(AgentsError::InvalidConfig(
+                        "config.json is not a JSON object; refusing to overwrite it".into(),
+                    ));
+                };
+                let mut next = current_map.clone();
+                let mut changed: Vec<Vec<String>> = Vec::new();
+                merge_patch(&mut next, &patch, &mut Vec::new(), &mut changed);
+                // A canonical-key patch retires the legacy alias
+                // spelling in the file, so the two never coexist
+                // (the typed parse reads them as one field).
+                if patch
+                    .get("daemon")
+                    .and_then(Value::as_object)
+                    .is_some_and(|daemon| daemon.contains_key("hostnames"))
+                {
+                    if let Some(daemon) = next.get_mut("daemon").and_then(Value::as_object_mut) {
+                        daemon.remove("allowedHosts");
+                    }
+                }
+                if patch.contains_key("pluginsEnabled") {
+                    next.remove("plugins_enabled");
+                }
+                let next_value = Value::Object(next);
+                // The result must still parse as the typed
+                // config. This also refuses unrelated patches
+                // while a hand-edited known field is malformed:
+                // a patch that fixes the field parses and lands,
+                // anything else leaves the file untouched.
+                serde_json::from_value::<DaemonConfig>(next_value.clone()).map_err(|e| {
+                    AgentsError::InvalidConfig(format!(
+                        "config patch would leave config.json invalid: {e}"
+                    ))
+                })?;
+                let dirty = &next_value != current;
+                let mut applied: Vec<String> = changed
+                    .iter()
+                    .filter(|path| is_live_path(path))
+                    .map(|path| path.join("."))
+                    .collect();
+                applied.sort();
+                applied.dedup();
+                let result = ConfigPatchResult {
+                    config: read_view(&next_value),
+                    applied,
+                    restart_required: restart_required_paths(&launch, &next_value),
+                };
+                *current = next_value;
+                Ok((result, dirty))
+            },
+        )
+    }
+}
+
+fn read_raw_file(path: &Path) -> Result<Value> {
+    match crate::read_to_string_capped(path, crate::MAX_STATE_FILE_BYTES) {
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text).map_err(|e| {
+                AgentsError::InvalidConfig(format!("config.json is not valid JSON: {e}"))
+            })?;
+            if !value.is_object() {
+                return Err(AgentsError::InvalidConfig(
+                    "config.json is not a JSON object".into(),
+                ));
+            }
+            Ok(value)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Effective `daemon.relay.requireProtectedSecurity` from a raw
+/// document: `true` unless explicitly stored `false`
+/// (fail-closed, docs/relay-endpoint-security.md).
+fn effective_require_protected_security(raw: &Value) -> bool {
+    raw.get("daemon")
+        .and_then(|daemon| daemon.get("relay"))
+        .and_then(|relay| relay.get("requireProtectedSecurity"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Redacted view: raw document with secrets replaced and the
+/// effective relay enforcement flag mirrored at `relay.*` (the
+/// config-RPC path) and `daemon.relay.*` (the stored path), so
+/// clients see the default `true` even when nothing is stored.
+/// The file itself is never materialized this way.
+fn read_view(raw: &Value) -> Value {
+    let mut view = raw.clone();
+    let effective = effective_require_protected_security(raw);
+    if let Some(map) = view.as_object_mut() {
+        if let Some(password) = map
+            .get_mut("daemon")
+            .and_then(|daemon| daemon.get_mut("auth"))
+            .and_then(|auth| auth.get_mut("password"))
+        {
+            *password = Value::String(REDACTED.to_string());
+        }
+        if let Some(providers) = map
+            .get_mut("agents")
+            .and_then(|agents| agents.get_mut("providers"))
+            .and_then(Value::as_object_mut)
+        {
+            for provider in providers.values_mut() {
+                if let Some(env) = provider.get_mut("env").and_then(Value::as_object_mut) {
+                    for value in env.values_mut() {
+                        *value = Value::String(REDACTED.to_string());
+                    }
+                }
+            }
+        }
+        // Mirror into daemon.relay when the stored shape allows;
+        // a malformed stored relay value stays visible as-is and
+        // the top-level mirror still reports the effective flag.
+        let daemon = map
+            .entry("daemon".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(daemon) = daemon.as_object_mut() {
+            let relay = daemon
+                .entry("relay".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(relay) = relay.as_object_mut() {
+                relay.insert(
+                    "requireProtectedSecurity".to_string(),
+                    Value::Bool(effective),
+                );
+            }
+        }
+        let relay = map
+            .entry("relay".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(relay) = relay.as_object_mut() {
+            relay.insert(
+                "requireProtectedSecurity".to_string(),
+                Value::Bool(effective),
+            );
+        } else {
+            // Stored top-level `relay` is not an effective path
+            // (only the RPC patch shape); never let a malformed
+            // stored value shadow the effective flag.
+            map.insert(
+                "relay".to_string(),
+                serde_json::json!({ "requireProtectedSecurity": effective }),
+            );
+        }
+    }
+    view
+}
+
+/// Map RPC/legacy patch shapes onto stored paths:
+/// `relay.requireProtectedSecurity` → `daemon.relay.*`,
+/// `daemon.allowedHosts` → `daemon.hostnames`,
+/// `plugins_enabled` → `pluginsEnabled`. Conflicting spellings
+/// of one field in a single patch are an error.
+fn normalize_patch(patch: &Value) -> Result<Map<String, Value>> {
+    let Some(patch) = patch.as_object() else {
+        return Err(AgentsError::InvalidConfig(
+            "config patch must be a JSON object".into(),
+        ));
+    };
+    let mut patch = patch.clone();
+    if let Some(relay) = patch.remove("relay") {
+        // `relay: null` removes the mapped flag, restoring its
+        // fail-closed default, like any other null removal.
+        let relay = if relay.is_null() {
+            serde_json::json!({ "requireProtectedSecurity": null })
+        } else {
+            relay
+        };
+        let Some(relay) = relay.as_object() else {
+            return Err(AgentsError::InvalidConfig(
+                "relay patch must be an object or null".into(),
+            ));
+        };
+        for key in relay.keys() {
+            if key != "requireProtectedSecurity" {
+                return Err(AgentsError::InvalidConfig(format!(
+                    "relay.{key} is not a config-RPC path; use daemon.relay.{key}"
+                )));
+            }
+        }
+        if let Some(value) = relay.get("requireProtectedSecurity") {
+            insert_mapped(
+                &mut patch,
+                &["daemon", "relay", "requireProtectedSecurity"],
+                value.clone(),
+                "relay.requireProtectedSecurity",
+            )?;
+        }
+    }
+    if let Some(allowed) = patch
+        .get_mut("daemon")
+        .and_then(Value::as_object_mut)
+        .and_then(|daemon| daemon.remove("allowedHosts"))
+    {
+        insert_mapped(
+            &mut patch,
+            &["daemon", "hostnames"],
+            allowed,
+            "daemon.allowedHosts",
+        )?;
+    }
+    if let Some(enabled) = patch.remove("plugins_enabled") {
+        insert_mapped(&mut patch, &["pluginsEnabled"], enabled, "plugins_enabled")?;
+    }
+    Ok(patch)
+}
+
+fn insert_mapped(
+    patch: &mut Map<String, Value>,
+    path: &[&str],
+    value: Value,
+    spelling: &str,
+) -> Result<()> {
+    let mut cursor = patch;
+    for segment in &path[..path.len() - 1] {
+        let entry = cursor
+            .entry(segment.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(next) = entry.as_object_mut() else {
+            return Err(AgentsError::InvalidConfig(format!(
+                "config patch field '{}' must be an object",
+                path[..path.len() - 1].join(".")
+            )));
+        };
+        cursor = next;
+    }
+    let leaf = path[path.len() - 1];
+    match cursor.get(leaf) {
+        Some(existing) if existing != &value => Err(AgentsError::InvalidConfig(format!(
+            "config patch sets {} twice with different values ({spelling} and {})",
+            path.join("."),
+            path.join(".")
+        ))),
+        _ => {
+            cursor.insert(leaf.to_string(), value);
+            Ok(())
+        }
+    }
+}
+
+/// Recursive sparse merge. Objects merge, `null` removes,
+/// everything else (arrays included) replaces whole. Changed
+/// leaf paths are collected at patch granularity.
+fn merge_patch(
+    target: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+    path: &mut Vec<String>,
+    changed: &mut Vec<Vec<String>>,
+) {
+    for (key, value) in patch {
+        path.push(key.clone());
+        match value {
+            Value::Null => {
+                if target.remove(key).is_some() {
+                    changed.push(path.clone());
+                }
+            }
+            Value::Object(patch_obj) => match target.get_mut(key) {
+                Some(Value::Object(target_obj)) => {
+                    merge_patch(target_obj, patch_obj, path, changed);
+                }
+                _ => {
+                    // Absent (or non-object) target: build the
+                    // subtree first so a patch of pure removals
+                    // does not materialize empty objects.
+                    let mut subtree = Map::new();
+                    let before = changed.len();
+                    merge_patch(&mut subtree, patch_obj, path, changed);
+                    if !subtree.is_empty() || target.contains_key(key) {
+                        if changed.len() == before {
+                            changed.push(path.clone());
+                        }
+                        target.insert(key.clone(), Value::Object(subtree));
+                    }
+                }
+            },
+            _ => {
+                if target.get(key) != Some(value) {
+                    changed.push(path.clone());
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        path.pop();
+    }
+}
+
+/// Fields whose consumers re-read config per session/operation,
+/// so a patch applies without a restart. Everything else —
+/// including unknown fields, which have no live consumer — is
+/// startup-only. Provider `options`/`paseoTools` resolve per
+/// session, while the provider registry itself (command, env,
+/// enabled, models) is built at launch.
+fn is_live_path(path: &[String]) -> bool {
+    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        segments.as_slice(),
+        ["daemon", "appendSystemPrompt"]
+            | ["daemon", "tools", ..]
+            | ["daemon", "mcp", ..]
+            | ["daemon", "browserTools", ..]
+            | ["daemon", "relay", "requireProtectedSecurity"]
+            | ["agents", "skills", ..]
+            | ["agents", "idleRuntimeCleanup"]
+            | ["agents", "providers", _, "options", ..]
+            | ["agents", "providers", _, "paseoTools", ..]
+            | ["worktrees", "root"]
+    )
+}
+
+/// Startup-only leaf paths where `current` differs from the
+/// launch snapshot. Both sides are normalized through the typed
+/// config first, so spelling an explicit default (or a legacy
+/// alias) is not a change, and empty objects left by removals
+/// do not count.
+fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
+    let mut leaves = Vec::new();
+    diff_leaves(
+        &normalize_for_diff(launch),
+        &normalize_for_diff(current),
+        &mut Vec::new(),
+        &mut leaves,
+    );
+    let mut paths: Vec<String> = leaves
+        .iter()
+        .filter(|path| !is_live_path(path))
+        .map(|path| path.join("."))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn normalize_for_diff(raw: &Value) -> Value {
+    let normalized = serde_json::from_value::<DaemonConfig>(raw.clone())
+        .ok()
+        .and_then(|config| serde_json::to_value(config).ok())
+        .unwrap_or_else(|| raw.clone());
+    let mut normalized = prune_empty_objects(normalized);
+    // Top-level `relay` is an RPC patch shape, never an
+    // effective stored path; a hand-written one must not read
+    // as a pending restart change.
+    if let Some(map) = normalized.as_object_mut() {
+        map.remove("relay");
+    }
+    normalized
+}
+
+fn prune_empty_objects(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, prune_empty_objects(value)))
+                .filter(|(_, value)| !matches!(value, Value::Object(inner) if inner.is_empty()))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn diff_leaves(
+    launch: &Value,
+    current: &Value,
+    path: &mut Vec<String>,
+    leaves: &mut Vec<Vec<String>>,
+) {
+    match (launch, current) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut seen = std::collections::HashSet::new();
+            for key in a.keys().chain(b.keys()) {
+                if !seen.insert(key) {
+                    continue;
+                }
+                path.push(key.clone());
+                match (a.get(key), b.get(key)) {
+                    (Some(x), Some(y)) => diff_leaves(x, y, path, leaves),
+                    (Some(x), None) | (None, Some(x)) => collect_leaves(x, path, leaves),
+                    (None, None) => {}
+                }
+                path.pop();
+            }
+        }
+        _ => {
+            if launch != current {
+                leaves.push(path.clone());
+            }
+        }
+    }
+}
+
+fn collect_leaves(value: &Value, path: &mut Vec<String>, leaves: &mut Vec<Vec<String>>) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, inner) in map {
+                path.push(key.clone());
+                collect_leaves(inner, path, leaves);
+                path.pop();
+            }
+        }
+        _ => leaves.push(path.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Known-field validation. Only fields present in the patch are
+// checked here (null = removal, always allowed except the
+// password); the merged result additionally has to parse as
+// `DaemonConfig` in `apply_patch`.
+// ---------------------------------------------------------------------------
+
+fn invalid(path: &str, expected: &str) -> AgentsError {
+    AgentsError::InvalidConfig(format!("config patch field '{path}' must be {expected}"))
+}
+
+fn check_bool(value: &Value, path: &str) -> Result<()> {
+    if value.is_null() || value.is_boolean() {
+        Ok(())
+    } else {
+        Err(invalid(path, "a boolean or null"))
+    }
+}
+
+fn check_string(value: &Value, path: &str) -> Result<()> {
+    if value.is_null() || value.is_string() {
+        Ok(())
+    } else {
+        Err(invalid(path, "a string or null"))
+    }
+}
+
+fn check_string_list(value: &Value, path: &str) -> Result<()> {
+    if value.is_null()
+        || value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    {
+        Ok(())
+    } else {
+        Err(invalid(path, "an array of strings or null"))
+    }
+}
+
+fn check_bool_or_string_list(value: &Value, path: &str) -> Result<()> {
+    if value.is_boolean() {
+        Ok(())
+    } else {
+        check_string_list(value, path)
+    }
+}
+
+fn check_object<'a>(value: &'a Value, path: &str) -> Result<Option<&'a Map<String, Value>>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(invalid(path, "an object or null")),
+    }
+}
+
+fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
+    for (key, value) in patch {
+        match key.as_str() {
+            "version" => {
+                if !value.is_null() && value.as_u64() != Some(1) {
+                    return Err(invalid("version", "1 or null"));
+                }
+            }
+            "daemon" => validate_daemon_patch(value)?,
+            "agents" => validate_agents_patch(value)?,
+            "pluginsEnabled" => check_bool(value, "pluginsEnabled")?,
+            "plugins" => validate_plugins_patch(value)?,
+            "worktrees" => {
+                if let Some(worktrees) = check_object(value, "worktrees")? {
+                    if let Some(root) = worktrees.get("root") {
+                        check_string(root, "worktrees.root")?;
+                    }
+                    if let Some(ports) = worktrees.get("servicePorts") {
+                        if let Some(ports) = check_object(ports, "worktrees.servicePorts")? {
+                            if let Some(range) = ports.get("range") {
+                                check_string(range, "worktrees.servicePorts.range")?;
+                            }
+                            if let Some(script) = ports.get("portScript") {
+                                check_string(script, "worktrees.servicePorts.portScript")?;
+                            }
+                        }
+                    }
+                }
+            }
+            "app" => {
+                if let Some(app) = check_object(value, "app")? {
+                    if let Some(base_url) = app.get("baseUrl") {
+                        check_string(base_url, "app.baseUrl")?;
+                    }
+                }
+            }
+            "providers" => {
+                if let Some(providers) = check_object(value, "providers")? {
+                    if let Some(local) = providers.get("local") {
+                        if let Some(local) = check_object(local, "providers.local")? {
+                            if let Some(dir) = local.get("modelsDir") {
+                                check_string(dir, "providers.local.modelsDir")?;
+                            }
+                        }
+                    }
+                }
+            }
+            "features" => {
+                if let Some(features) = check_object(value, "features")? {
+                    for name in ["dictation", "voiceMode"] {
+                        if let Some(feature) = features.get(name) {
+                            check_object(feature, &format!("features.{name}"))?;
+                        }
+                    }
+                }
+            }
+            "log" => validate_log_patch(value)?,
+            // Unknown top-level sections pass through raw.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_daemon_patch(value: &Value) -> Result<()> {
+    if value.is_null() {
+        // Removing the whole section would also remove a stored
+        // `daemon.auth.password`, bypassing the password gate.
+        return Err(AgentsError::InvalidConfig(
+            "daemon section is not removable through config; patch its fields".into(),
+        ));
+    }
+    let Some(daemon) = check_object(value, "daemon")? else {
+        return Ok(());
+    };
+    for (key, value) in daemon {
+        match key.as_str() {
+            "listen" => {
+                check_string(value, "daemon.listen")?;
+                if let Some(listen) = value.as_str() {
+                    if parse_listen(listen).is_none() {
+                        return Err(AgentsError::InvalidConfig(format!(
+                            "config patch field 'daemon.listen' must be host:port, got {listen:?}"
+                        )));
+                    }
+                }
+            }
+            "hostnames" | "trustedProxies" => {
+                check_bool_or_string_list(value, &format!("daemon.{key}"))?;
+            }
+            "appendSystemPrompt" => check_string(value, "daemon.appendSystemPrompt")?,
+            "git" => {
+                if let Some(git) = check_object(value, "daemon.git")? {
+                    for name in ["maxProcessesPerSecond", "maxProcessConcurrency"] {
+                        if let Some(limit) = git.get(name) {
+                            if !limit.is_null()
+                                && !limit
+                                    .as_u64()
+                                    .is_some_and(|n| (1..=u32::MAX as u64).contains(&n))
+                            {
+                                return Err(invalid(
+                                    &format!("daemon.git.{name}"),
+                                    "a positive integer or null",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "cors" => {
+                if let Some(cors) = check_object(value, "daemon.cors")? {
+                    if let Some(origins) = cors.get("allowedOrigins") {
+                        check_string_list(origins, "daemon.cors.allowedOrigins")?;
+                    }
+                }
+            }
+            "tools" => {
+                if let Some(tools) = check_object(value, "daemon.tools")? {
+                    if let Some(enabled) = tools.get("enabled") {
+                        check_bool(enabled, "daemon.tools.enabled")?;
+                    }
+                    if let Some(groups) = tools.get("groups") {
+                        if let Some(groups) = check_object(groups, "daemon.tools.groups")? {
+                            for (name, group) in groups {
+                                check_bool(group, &format!("daemon.tools.groups.{name}"))?;
+                            }
+                        }
+                    }
+                }
+            }
+            "mcp" => {
+                if let Some(mcp) = check_object(value, "daemon.mcp")? {
+                    for name in ["enabled", "injectIntoAgents"] {
+                        if let Some(flag) = mcp.get(name) {
+                            check_bool(flag, &format!("daemon.mcp.{name}"))?;
+                        }
+                    }
+                }
+            }
+            "browserTools" => {
+                if let Some(browser) = check_object(value, "daemon.browserTools")? {
+                    if let Some(enabled) = browser.get("enabled") {
+                        check_bool(enabled, "daemon.browserTools.enabled")?;
+                    }
+                }
+            }
+            "relay" => {
+                if let Some(relay) = check_object(value, "daemon.relay")? {
+                    for name in [
+                        "enabled",
+                        "useTls",
+                        "publicUseTls",
+                        "requireProtectedSecurity",
+                    ] {
+                        if let Some(flag) = relay.get(name) {
+                            check_bool(flag, &format!("daemon.relay.{name}"))?;
+                        }
+                    }
+                    for name in ["endpoint", "publicEndpoint"] {
+                        if let Some(endpoint) = relay.get(name) {
+                            check_string(endpoint, &format!("daemon.relay.{name}"))?;
+                        }
+                    }
+                }
+            }
+            "auth" => {
+                // Any touch — set, replace, or null-remove —
+                // could create or delete the stored password
+                // hash under `daemon.manage` alone.
+                return Err(AgentsError::InvalidConfig(
+                    "daemon.auth is not patchable through config; \
+                     use daemon.auth.password.set"
+                        .into(),
+                ));
+            }
+            "terminalProfiles" | "agentProfiles" => {
+                // Whole-list fields: the patch replaces the list.
+                if !value.is_null()
+                    && !value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_object))
+                {
+                    return Err(invalid(
+                        &format!("daemon.{key}"),
+                        "an array of profile objects or null",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_agents_patch(value: &Value) -> Result<()> {
+    let Some(agents) = check_object(value, "agents")? else {
+        return Ok(());
+    };
+    for (key, value) in agents {
+        match key.as_str() {
+            "skills" => {
+                if let Some(skills) = check_object(value, "agents.skills")? {
+                    if let Some(selection) = skills.get("selection") {
+                        validate_skill_selection(selection)?;
+                    }
+                }
+            }
+            "providers" => {
+                if let Some(providers) = check_object(value, "agents.providers")? {
+                    for (id, provider) in providers {
+                        if id.trim().is_empty() {
+                            return Err(invalid("agents.providers", "keyed by non-empty ids"));
+                        }
+                        validate_provider_patch(id, provider)?;
+                    }
+                }
+            }
+            "resumeOnStartup" | "idleRuntimeCleanup" => {
+                check_bool(value, &format!("agents.{key}"))?;
+            }
+            "resumePrompt" => check_string(value, "agents.resumePrompt")?,
+            "metadataGeneration" => {
+                if let Some(generation) = check_object(value, "agents.metadataGeneration")? {
+                    if let Some(providers) = generation.get("providers") {
+                        if !providers.is_null() && !providers.is_array() {
+                            return Err(invalid(
+                                "agents.metadataGeneration.providers",
+                                "an array or null",
+                            ));
+                        }
+                    }
+                    if let Some(instructions) = generation.get("instructions") {
+                        check_string(instructions, "agents.metadataGeneration.instructions")?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_skill_selection(selection: &Value) -> Result<()> {
+    if selection.is_null() {
+        return Ok(());
+    }
+    let Some(selection) = selection.as_object() else {
+        return Err(invalid(
+            "agents.skills.selection",
+            "{mode:\"all\"} | {mode:\"custom\",skills:string[]} or null",
+        ));
+    };
+    match selection.get("mode").and_then(Value::as_str) {
+        Some("all") => Ok(()),
+        Some("custom") => match selection.get("skills") {
+            Some(skills) => check_string_list(skills, "agents.skills.selection.skills"),
+            None => Err(invalid(
+                "agents.skills.selection.skills",
+                "an array of strings",
+            )),
+        },
+        _ => Err(invalid(
+            "agents.skills.selection.mode",
+            "\"all\" or \"custom\"",
+        )),
+    }
+}
+
+fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
+    let base = format!("agents.providers.{id}");
+    let Some(provider) = check_object(value, &base)? else {
+        return Ok(());
+    };
+    for (key, value) in provider {
+        match key.as_str() {
+            "extends" | "label" | "description" => {
+                check_string(value, &format!("{base}.{key}"))?;
+            }
+            "order" => {
+                if !value.is_null() && !value.is_number() {
+                    return Err(invalid(&format!("{base}.order"), "a number or null"));
+                }
+            }
+            "command" => {
+                if !value.is_null() && !value.is_string() {
+                    check_string_list(value, &format!("{base}.command"))?;
+                }
+            }
+            "args" => check_string_list(value, &format!("{base}.args"))?,
+            "enabled" => check_bool(value, &format!("{base}.enabled"))?,
+            "env" => {
+                if let Some(env) = check_object(value, &format!("{base}.env"))? {
+                    for (name, entry) in env {
+                        check_string(entry, &format!("{base}.env.{name}"))?;
+                        if entry.as_str() == Some(REDACTED) {
+                            return Err(AgentsError::InvalidConfig(format!(
+                                "config patch field '{base}.env.{name}' carries the \
+                                 redaction sentinel; omit unchanged env entries \
+                                 instead of writing the redacted value back"
+                            )));
+                        }
+                    }
+                }
+            }
+            "models" => {
+                if !value.is_null() {
+                    let Some(models) = value.as_array() else {
+                        return Err(invalid(&format!("{base}.models"), "an array or null"));
+                    };
+                    for model in models {
+                        let valid = model.is_string()
+                            || model
+                                .as_object()
+                                .is_some_and(|m| m.get("id").is_some_and(Value::is_string));
+                        if !valid {
+                            return Err(invalid(
+                                &format!("{base}.models"),
+                                "entries that are model ids or {id, …} objects",
+                            ));
+                        }
+                    }
+                }
+            }
+            "paseoTools" => {
+                if let Some(tools) = check_object(value, &format!("{base}.paseoTools"))? {
+                    if let Some(enabled) = tools.get("enabled") {
+                        check_bool(enabled, &format!("{base}.paseoTools.enabled"))?;
+                    }
+                    if let Some(disabled) = tools.get("disabledTools") {
+                        check_string_list(disabled, &format!("{base}.paseoTools.disabledTools"))?;
+                    }
+                }
+            }
+            "options" => {
+                check_object(value, &format!("{base}.options"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_plugins_patch(value: &Value) -> Result<()> {
+    let Some(plugins) = check_object(value, "plugins")? else {
+        return Ok(());
+    };
+    for (id, plugin) in plugins {
+        if id.trim().is_empty() {
+            return Err(invalid("plugins", "keyed by non-empty ids"));
+        }
+        let base = format!("plugins.{id}");
+        let Some(plugin) = check_object(plugin, &base)? else {
+            continue;
+        };
+        for name in ["source", "path", "url", "ref", "revision", "subdir"] {
+            if let Some(field) = plugin.get(name) {
+                check_string(field, &format!("{base}.{name}"))?;
+            }
+        }
+        if let Some(enabled) = plugin.get("enabled") {
+            check_bool(enabled, &format!("{base}.enabled"))?;
+        }
+        if let Some(permissions) = plugin.get("permissions") {
+            check_string_list(permissions, &format!("{base}.permissions"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_log_patch(value: &Value) -> Result<()> {
+    let Some(log) = check_object(value, "log")? else {
+        return Ok(());
+    };
+    for name in ["level", "format"] {
+        if let Some(field) = log.get(name) {
+            check_string(field, &format!("log.{name}"))?;
+        }
+    }
+    for section in ["console", "file"] {
+        if let Some(section_value) = log.get(section) {
+            if let Some(section_map) = check_object(section_value, &format!("log.{section}"))? {
+                for name in ["level", "format", "path"] {
+                    if let Some(field) = section_map.get(name) {
+                        check_string(field, &format!("log.{section}.{name}"))?;
+                    }
+                }
+                if let Some(rotate) = section_map.get("rotate") {
+                    if let Some(rotate) = check_object(rotate, &format!("log.{section}.rotate"))? {
+                        for name in ["maxSize", "maxFiles"] {
+                            if let Some(field) = rotate.get(name) {
+                                if !field.is_null() && !field.is_number() && !field.is_string() {
+                                    return Err(invalid(
+                                        &format!("log.{section}.rotate.{name}"),
+                                        "a number, string, or null",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn store_with(home: &Path, config: Option<&str>) -> DaemonConfigStore {
+        if let Some(config) = config {
+            std::fs::write(home.join("config.json"), config).unwrap();
+        }
+        DaemonConfigStore::new(home)
+    }
+
+    fn stored(home: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn sparse_patch_writes_only_requested_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(r#"{"version":1,"futureSection":{"x":1},"daemon":{"listen":"127.0.0.1:7000"}}"#),
+        );
+        let result = store
+            .apply_patch(&json!({"daemon": {"appendSystemPrompt": "be terse"}}))
+            .unwrap();
+        assert_eq!(result.applied, ["daemon.appendSystemPrompt"]);
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+        // Only the requested leaf was added: unknown sections
+        // survive and no defaults (git limits, pluginsEnabled,
+        // providers, …) leak into the file.
+        assert_eq!(
+            stored(home.path()),
+            json!({
+                "version": 1,
+                "futureSection": {"x": 1},
+                "daemon": {"listen": "127.0.0.1:7000", "appendSystemPrompt": "be terse"},
+            })
+        );
+    }
+
+    #[test]
+    fn patch_on_missing_file_creates_only_requested_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), None);
+        store
+            .apply_patch(&json!({"agents": {"skills": {"selection": {"mode": "all"}}}}))
+            .unwrap();
+        assert_eq!(
+            stored(home.path()),
+            json!({"agents": {"skills": {"selection": {"mode": "all"}}}})
+        );
+        // A pure-removal patch on a missing file writes nothing.
+        let home2 = tempfile::tempdir().unwrap();
+        let store2 = store_with(home2.path(), None);
+        let result = store2
+            .apply_patch(&json!({"daemon": {"listen": null}}))
+            .unwrap();
+        assert!(result.applied.is_empty());
+        assert!(!home2.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn null_removes_and_arrays_replace_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(
+                r#"{"daemon":{"appendSystemPrompt":"old","cors":{"allowedOrigins":["https://a.example","https://b.example"]},"terminalProfiles":[{"id":"a"},{"id":"b"}]}}"#,
+            ),
+        );
+        let result = store
+            .apply_patch(&json!({
+                "daemon": {
+                    "appendSystemPrompt": null,
+                    "cors": {"allowedOrigins": ["https://c.example"]},
+                    "terminalProfiles": [{"id": "c"}],
+                }
+            }))
+            .unwrap();
+        assert_eq!(result.applied, ["daemon.appendSystemPrompt"]);
+        assert_eq!(
+            result.restart_required,
+            ["daemon.cors.allowedOrigins", "daemon.terminalProfiles"]
+        );
+        let file = stored(home.path());
+        assert!(file["daemon"].get("appendSystemPrompt").is_none());
+        assert_eq!(
+            file["daemon"]["cors"]["allowedOrigins"],
+            json!(["https://c.example"]),
+            "whole list replaced, never merged"
+        );
+        assert_eq!(file["daemon"]["terminalProfiles"], json!([{"id": "c"}]));
+        // Empty list is a real value, distinct from absent.
+        store
+            .apply_patch(&json!({"daemon": {"terminalProfiles": []}}))
+            .unwrap();
+        assert_eq!(stored(home.path())["daemon"]["terminalProfiles"], json!([]));
+    }
+
+    #[test]
+    fn live_and_restart_classification_against_launch_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(
+                r#"{"daemon":{"listen":"127.0.0.1:6767"},"agents":{"providers":{"claude":{"env":{"A":"1"}}}}}"#,
+            ),
+        );
+        // Mixed patch: live subset applies, startup-only paths
+        // are named. Provider env is launch-built (restart);
+        // provider options resolve per session (live).
+        let result = store
+            .apply_patch(&json!({
+                "daemon": {"listen": "127.0.0.1:7001", "appendSystemPrompt": "x"},
+                "agents": {"providers": {"claude": {
+                    "env": {"B": "2"},
+                    "options": {"supportsMcpServers": false},
+                }}},
+            }))
+            .unwrap();
+        assert_eq!(
+            result.applied,
+            [
+                "agents.providers.claude.options.supportsMcpServers",
+                "daemon.appendSystemPrompt",
+            ]
+        );
+        assert_eq!(
+            result.restart_required,
+            ["agents.providers.claude.env.B", "daemon.listen"]
+        );
+        // A later unrelated patch still reports the pending
+        // restart paths from the earlier patch.
+        let result = store
+            .apply_patch(&json!({"agents": {"idleRuntimeCleanup": false}}))
+            .unwrap();
+        assert_eq!(result.applied, ["agents.idleRuntimeCleanup"]);
+        assert_eq!(
+            result.restart_required,
+            ["agents.providers.claude.env.B", "daemon.listen"]
+        );
+        assert_eq!(
+            store.get().unwrap().restart_required,
+            result.restart_required
+        );
+        // Reverting to the launch value clears the pending path.
+        let result = store
+            .apply_patch(&json!({
+                "daemon": {"listen": "127.0.0.1:6767"},
+                "agents": {"providers": {"claude": {"env": {"B": null}}}},
+            }))
+            .unwrap();
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+        // Spelling an explicit default is not a change.
+        let home2 = tempfile::tempdir().unwrap();
+        let store2 = store_with(home2.path(), Some(r#"{"version":1}"#));
+        let result = store2
+            .apply_patch(&json!({"daemon": {"listen": "127.0.0.1:6767", "git": {"maxProcessesPerSecond": 64}}}))
+            .unwrap();
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+    }
+
+    #[test]
+    fn get_redacts_password_and_provider_env() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(
+                r#"{"daemon":{"auth":{"password":"$2b$hash"}},"agents":{"providers":{"claude":{"label":"C","env":{"ANTHROPIC_API_KEY":"sk-secret","PLAIN":"visible-too"}}}}}"#,
+            ),
+        );
+        let view = store.get().unwrap();
+        assert_eq!(view.config["daemon"]["auth"]["password"], REDACTED);
+        assert_eq!(
+            view.config["agents"]["providers"]["claude"]["env"]["ANTHROPIC_API_KEY"],
+            REDACTED
+        );
+        assert_eq!(
+            view.config["agents"]["providers"]["claude"]["env"]["PLAIN"], REDACTED,
+            "every env value is redacted, keys stay visible"
+        );
+        assert_eq!(view.config["agents"]["providers"]["claude"]["label"], "C");
+        let text = view.config.to_string();
+        assert!(
+            !text.contains("sk-secret") && !text.contains("$2b$hash"),
+            "{text}"
+        );
+        // The file still holds the real values.
+        assert!(std::fs::read_to_string(home.path().join("config.json"))
+            .unwrap()
+            .contains("sk-secret"));
+    }
+
+    #[test]
+    fn relay_patch_mapping_and_fail_closed_read() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        // Default true is mirrored in the view, not the file.
+        let view = store.get().unwrap();
+        assert_eq!(view.config["relay"]["requireProtectedSecurity"], true);
+        assert_eq!(
+            view.config["daemon"]["relay"]["requireProtectedSecurity"],
+            true
+        );
+        assert_eq!(stored(home.path()), json!({"version": 1}));
+        // RPC spelling maps to the stored path; live per the
+        // relay contract (read at each admission).
+        let result = store
+            .apply_patch(&json!({"relay": {"requireProtectedSecurity": false}}))
+            .unwrap();
+        assert_eq!(result.applied, ["daemon.relay.requireProtectedSecurity"]);
+        assert!(result.restart_required.is_empty());
+        assert_eq!(
+            stored(home.path()),
+            json!({"version": 1, "daemon": {"relay": {"requireProtectedSecurity": false}}})
+        );
+        assert_eq!(result.config["relay"]["requireProtectedSecurity"], false);
+        // Removal restores the default.
+        store
+            .apply_patch(&json!({"relay": {"requireProtectedSecurity": null}}))
+            .unwrap();
+        assert_eq!(
+            store.get().unwrap().config["relay"]["requireProtectedSecurity"],
+            true
+        );
+        store
+            .apply_patch(&json!({"relay": {"requireProtectedSecurity": false}}))
+            .unwrap();
+        store.apply_patch(&json!({"relay": null})).unwrap();
+        assert_eq!(
+            store.get().unwrap().config["relay"]["requireProtectedSecurity"],
+            true
+        );
+        // Conflicting spellings and unknown relay paths refuse.
+        assert!(store
+            .apply_patch(&json!({
+                "relay": {"requireProtectedSecurity": false},
+                "daemon": {"relay": {"requireProtectedSecurity": true}},
+            }))
+            .is_err());
+        assert!(store
+            .apply_patch(&json!({"relay": {"enabled": true}}))
+            .is_err());
+        // Malformed stored value reads fail-closed (true).
+        let home2 = tempfile::tempdir().unwrap();
+        let store2 = store_with(
+            home2.path(),
+            Some(r#"{"daemon":{"relay":{"requireProtectedSecurity":"false"}}}"#),
+        );
+        assert_eq!(
+            store2.get().unwrap().config["relay"]["requireProtectedSecurity"],
+            true
+        );
+        // …but a non-boolean patch value is rejected outright.
+        assert!(store2
+            .apply_patch(&json!({"relay": {"requireProtectedSecurity": "false"}}))
+            .is_err());
+    }
+
+    #[test]
+    fn malformed_patch_leaves_file_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let original = r#"{"version":1,"daemon":{"listen":"127.0.0.1:6767"}}"#;
+        let store = store_with(home.path(), Some(original));
+        for patch in [
+            json!({"daemon": {"listen": "not-a-listen"}}),
+            json!({"daemon": {"listen": 6767}}),
+            json!({"daemon": {"git": {"maxProcessesPerSecond": 0}}}),
+            json!({"daemon": {"git": {"maxProcessConcurrency": "8"}}}),
+            json!({"daemon": {"auth": {"password": "plaintext"}}}),
+            json!({"daemon": {"auth": {"password": null}}}),
+            json!({"daemon": {"auth": null}}),
+            json!({"daemon": null}),
+            json!({"agents": {"providers": {"claude": {"env": {"A": REDACTED}}}}}),
+            json!({"agents": {"skills": {"selection": {"mode": "some"}}}}),
+            json!({"pluginsEnabled": "yes"}),
+            json!({"version": 2}),
+            json!({"daemon": {"terminalProfiles": {"id": "a"}}}),
+            json!(["not", "an", "object"]),
+        ] {
+            assert!(store.apply_patch(&patch).is_err(), "{patch}");
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+                original,
+                "unchanged after {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_stored_file_is_never_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some("{not json"));
+        assert!(store.get().is_err());
+        assert!(store
+            .apply_patch(&json!({"daemon": {"appendSystemPrompt": "x"}}))
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            "{not json"
+        );
+        // A known field malformed in the file blocks unrelated
+        // patches but a patch fixing it lands.
+        let home2 = tempfile::tempdir().unwrap();
+        let store2 = store_with(
+            home2.path(),
+            Some(r#"{"daemon":{"git":{"maxProcessesPerSecond":"64"}}}"#),
+        );
+        assert!(store2
+            .apply_patch(&json!({"daemon": {"appendSystemPrompt": "x"}}))
+            .is_err());
+        store2
+            .apply_patch(&json!({"daemon": {"git": {"maxProcessesPerSecond": 32}}}))
+            .unwrap();
+        assert_eq!(
+            stored(home2.path())["daemon"]["git"]["maxProcessesPerSecond"],
+            32
+        );
+    }
+
+    #[test]
+    fn alias_spellings_map_to_canonical_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(r#"{"daemon":{"allowedHosts":[".example.com"]},"plugins_enabled":true}"#),
+        );
+        store
+            .apply_patch(&json!({"daemon": {"hostnames": [".other.example"]}}))
+            .unwrap();
+        let file = stored(home.path());
+        assert_eq!(file["daemon"]["hostnames"], json!([".other.example"]));
+        assert!(file["daemon"].get("allowedHosts").is_none(), "{file}");
+        store
+            .apply_patch(&json!({"plugins_enabled": false}))
+            .unwrap();
+        let file = stored(home.path());
+        assert_eq!(file["pluginsEnabled"], false);
+        assert!(file.get("plugins_enabled").is_none(), "{file}");
+    }
+}

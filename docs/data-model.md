@@ -260,6 +260,42 @@ result. Normal config patches persist only the requested fields, so launch overr
 defaults never leak into the file. Startup-only fields remain compared with the daemon's launch
 snapshot so a mixed edit can apply its live subset and still name the paths that require restart.
 
+The config RPCs are `daemon.config.get.request` (`daemon.read`) and
+`daemon.config.update.request` (`daemon.manage`), gated on
+`server_info.features.daemonConfig`; they are local-daemon only and are not forwarded over
+connected-host links. `get` returns `{config, restartRequired}`: the stored document with
+`daemon.auth.password` and every `agents.providers.<id>.env` value redacted to `[redacted]`
+(env keys stay visible), plus the startup-only paths whose stored value differs from the
+launch snapshot. `update` takes `{patch}` — a sparse object merged recursively into the raw
+document — and returns `{config, applied, restartRequired}` with the same redacted view.
+`null` removes a key and restores its default semantics; arrays replace whole, never merge
+(see [Profile lists](#profile-lists)); unknown fields pass through raw in both directions.
+Known fields are validated before writing, and a malformed patch (or one whose result no
+longer parses) leaves the file byte-for-byte unchanged. `daemon.auth` is not
+patchable — password changes go through `daemon.auth.password.set` — and writing the
+`[redacted]` sentinel back into a provider `env` value is refused, so a get-modify-update
+round trip cannot overwrite a secret; omit unchanged env entries instead.
+
+Live fields are the ones a consumer re-reads per session or per operation:
+`daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`, `daemon.browserTools`,
+`daemon.relay.requireProtectedSecurity`, `agents.skills`, `agents.idleRuntimeCleanup`,
+`agents.providers.<id>.options`, `agents.providers.<id>.paseoTools`, and `worktrees.root`.
+Everything else — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
+provider registry fields (`command`, `env`, `enabled`, `models`, …),
+`agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`/`plugins`, and any unknown field —
+is startup-only: it is written immediately but reported in `restartRequired` until a patch
+reverts it to its launch value (spelling an explicit default does not count as a change).
+`applied` names only the requested live paths that actually changed.
+
+`relay.requireProtectedSecurity` in a patch maps to the stored
+`daemon.relay.requireProtectedSecurity`; the read view mirrors the effective value at both
+paths. The flag defaults to `true`, only an explicit stored `false` opts out, and a malformed
+stored value parses as `true` (fail-closed) while a non-boolean patch value is rejected.
+No relay transport consumes the flag yet — it is stored and classified live per
+[relay-endpoint-security.md](./relay-endpoint-security.md), and enforcement arrives with the
+relay port. The skills writer persists `agents.skills.selection` through the same store
+patch, so a selection save writes only that field.
+
 ```
 {
   version: 1,
@@ -274,7 +310,7 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
     agentProfiles: AgentProfile[],        // named agent launch bundles; omitted means none
     cors: { allowedOrigins: string[] },
-    relay: { enabled: boolean, endpoint: string, publicEndpoint: string, useTls: boolean, publicUseTls: boolean }, // new homes materialize enabled: false
+    relay: { enabled: boolean, endpoint: string, publicEndpoint: string, useTls: boolean, publicUseTls: boolean, requireProtectedSecurity: boolean }, // requireProtectedSecurity defaults true, fail-closed; no relay consumer yet
     auth: { password: string }    // bcrypt hash, optional
   },
   app: {

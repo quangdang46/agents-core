@@ -30,9 +30,10 @@
 //! `workspace.pin.set` and label mutations
 //! (`workspace.labels.create/update/delete/set`) need
 //! `workspace.manage`, `workspace.labels.list` needs
-//! `workspace.read|hub.execute`; `ping` and
-//! `server.info` need
-//! `daemon.read`; `daemon.auth.pairing.create`, `credential.revoke`,
+//! `workspace.read|hub.execute`; `ping`, `server.info`, and
+//! `daemon.config.get` need `daemon.read` (config reads are
+//! redacted); `daemon.config.update` needs `daemon.manage`;
+//! `daemon.auth.pairing.create`, `credential.revoke`,
 //! `principal.list`, `principal.revoke` need `access.manage` (self-revoke
 //! of one's own credential excepted); `daemon.auth.password.set` needs
 //! both `daemon.manage` and `access.manage`.
@@ -2091,6 +2092,67 @@ async fn dispatch_admitted(
         }
         "daemon.auth.password.set.request" => {
             handle_password_set(ctx, session, out, request_id, body).await
+        }
+        "daemon.config.get.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+                return;
+            }
+            match ctx.core.daemon_config_view() {
+                Ok(view) => send(
+                    out,
+                    rpc_response(
+                        "daemon.config.get",
+                        request_id,
+                        json!({
+                            "config": view.config,
+                            "restartRequired": view.restart_required,
+                        }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "daemon_config_get_failed", &e.to_string()),
+            }
+        }
+        "daemon.config.update.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            // Sparse patch: only the requested fields are
+            // written, `null` removes, lists replace whole
+            // (docs/data-model.md §2). The store validates
+            // known fields and classifies live vs
+            // restart-required against the launch snapshot.
+            let Some(patch) = body.get("patch").filter(|patch| patch.is_object()) else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "daemon.config.update requires 'patch' as an object",
+                );
+                return;
+            };
+            match ctx.core.update_daemon_config(patch) {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "daemon.config.update",
+                        request_id,
+                        json!({
+                            "config": result.config,
+                            "applied": result.applied,
+                            "restartRequired": result.restart_required,
+                        }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::InvalidConfig(message)) => {
+                    err(out, request_id, "invalid_request", &message)
+                }
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "daemon_config_update_failed",
+                    &e.to_string(),
+                ),
+            }
         }
         "provider.list.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {

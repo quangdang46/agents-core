@@ -72,6 +72,13 @@ The client learns its own `4002` and `4003` from the relay E2EE transport, which
 
 `daemon.relay.requireProtectedSecurity` in `config.json` (also `relay.requireProtectedSecurity` through the config RPC) makes the daemon refuse legacy relay clients. Default `true` (since `v0.19.0`; set `false` to opt out for legacy clients). It is a local daemon setting with no relay-server counterpart.
 
+The flag is parsed, stored, and patchable today: the config store
+(`daemon.config.get`/`daemon.config.update`, feature `daemonConfig`) maps the RPC spelling
+onto the stored path, defaults it to `true`, treats a malformed stored value as `true`
+(fail-closed), and classifies it live. Nothing consumes it yet — there is no relay transport
+in the Rust core, so no admission is refused until the relay port lands; the stored value is
+already in place for that port. See [data-model.md](./data-model.md) §2.
+
 - It is read when each hello arrives, so toggling it affects the next admission without a restart. Sessions already admitted in legacy mode stay up until they disconnect; turning the flag on does not close them. To finish enforcement, restart the daemon or disconnect its relay sessions after enabling the flag: every reconnect is then a new admission and legacy clients are refused.
 - While it is on (the default), pairing offers carry `minimumSecurityMode: "protected"` and `relay://` URIs carry `security=protected`, so new clients pin before their first handshake.
 - Direct and local connections are outside the flag.

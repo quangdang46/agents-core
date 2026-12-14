@@ -121,6 +121,11 @@ pub struct ServerFeatures {
     /// `daemon.auth.credential.revoke`) is available.
     #[serde(default)]
     pub daemon_credentials: bool,
+    /// Daemon config read/patch (`daemon.config.get` needs
+    /// `daemon.read`, `daemon.config.update` needs
+    /// `daemon.manage`; docs/data-model.md §2).
+    #[serde(default)]
+    pub daemon_config: bool,
     /// Any-language process plugins (`plugin.*` RPCs) are available.
     #[serde(default)]
     pub plugin_runtime: bool,
@@ -284,6 +289,7 @@ impl Default for ServerFeatures {
             daemon_password_management: true,
             daemon_pairing: true,
             daemon_credentials: true,
+            daemon_config: true,
             plugin_runtime: true,
             skills: true,
             host_registry: true,
@@ -497,6 +503,7 @@ mod tests {
             "hubAgentRpc",
             "selectiveAgentTimeline",
             "wholeTurnTimeline",
+            "daemonConfig",
         ] {
             assert_eq!(payload["features"][flag], true, "{flag}");
         }

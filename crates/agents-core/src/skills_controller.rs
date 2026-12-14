@@ -15,7 +15,8 @@
 //! the snapshot). Roots are recorded as explicit paths, so backup
 //! indices never depend on install-root ordering across versions.
 
-use crate::config::{DaemonConfig, SkillsSettings};
+use crate::config::DaemonConfig;
+use crate::config_store::DaemonConfigStore;
 use crate::skills::{
     auto_update_installed_skills, coerce_skill_selection, get_skills_status, install_skills,
     list_managed_skill_names, resolve_skill_targets, uninstall_skills, SkillSelection,
@@ -231,6 +232,11 @@ impl Transaction {
 pub struct SkillsController {
     home: PathBuf,
     targets: SkillTargets,
+    /// Config writes go through the store's sparse patch, so
+    /// persisting a selection writes only
+    /// `agents.skills.selection` — never a typed whole-file
+    /// save that materializes defaults into `config.json`.
+    config_store: DaemonConfigStore,
     lock: Mutex<()>,
 }
 
@@ -241,6 +247,7 @@ impl SkillsController {
     pub fn new(home: PathBuf, user_home: &Path, source_dir: &Path) -> Self {
         SkillsController {
             targets: resolve_skill_targets(user_home, source_dir),
+            config_store: DaemonConfigStore::new(&home),
             home,
             lock: Mutex::new(()),
         }
@@ -255,12 +262,10 @@ impl SkillsController {
         }
     }
 
-    fn save_config(&self, config: &DaemonConfig) -> crate::Result<()> {
+    fn patch_config(&self, patch: Value) -> crate::Result<()> {
         std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
-        // Kernel atomic write (pid+counter temp name, Windows rename
-        // retry) instead of a fixed config.json.tmp that collides
-        // under concurrent writes.
-        crate::registry::write_json_atomic(&self.home.join("config.json"), config)
+        self.config_store.apply_patch(&patch)?;
+        Ok(())
     }
 
     pub fn selection(&self) -> crate::Result<SkillSelection> {
@@ -275,13 +280,9 @@ impl SkillsController {
     }
 
     fn store_selection(&self, selection: &SkillSelection) -> crate::Result<()> {
-        let mut config = self.load_config()?;
-        let skills = config
-            .agents
-            .skills
-            .get_or_insert_with(SkillsSettings::default);
-        skills.selection = Some(serde_json::to_value(selection)?);
-        self.save_config(&config)
+        self.patch_config(serde_json::json!({
+            "agents": { "skills": { "selection": serde_json::to_value(selection)? } }
+        }))
     }
 
     pub fn status(&self) -> crate::Result<SkillsSnapshot> {
@@ -384,23 +385,30 @@ impl SkillsController {
     /// `agents.skills.selection`. Returns whether anything was imported.
     pub fn import_legacy_selection(&self) -> crate::Result<bool> {
         let _guard = self.lock.lock().unwrap();
-        let mut config = self.load_config()?;
-        let Some(legacy) = config.extra.get("skills").cloned() else {
-            return Ok(false);
-        };
-        let Some(selection_value) = legacy.get("selection").cloned() else {
+        let raw = self.config_store.read_raw()?;
+        let Some(selection_value) = raw
+            .get("skills")
+            .and_then(|legacy| legacy.get("selection"))
+            .cloned()
+        else {
             return Ok(false);
         };
         let selection = coerce_skill_selection(&selection_value);
-        let skills = config
-            .agents
-            .skills
-            .get_or_insert_with(SkillsSettings::default);
-        if skills.selection.is_none() {
-            skills.selection = Some(serde_json::to_value(&selection)?);
+        let has_selection = raw
+            .get("agents")
+            .and_then(|agents| agents.get("skills"))
+            .and_then(|skills| skills.get("selection"))
+            .is_some();
+        // One sparse patch: drop the legacy section and, only
+        // when no current selection exists, seed it. Nothing
+        // else in the file is rewritten or defaulted.
+        let mut patch = serde_json::json!({ "skills": null });
+        if !has_selection {
+            patch["agents"] = serde_json::json!({
+                "skills": { "selection": serde_json::to_value(&selection)? }
+            });
         }
-        config.extra.remove("skills");
-        self.save_config(&config)?;
+        self.patch_config(patch)?;
         Ok(true)
     }
 }
@@ -439,6 +447,23 @@ mod tests {
         assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
         assert!(user.path().join(".claude/skills/beta/SKILL.md").exists());
         assert_eq!(controller.selection().unwrap(), SkillSelection::All);
+    }
+
+    #[test]
+    fn save_selection_writes_only_selection_no_defaults_leak() {
+        let (home, _u, _s, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let stored: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"agents": {"skills": {"selection": {"mode": "all"}}}}),
+            "sparse patch only: no version/daemon/pluginsEnabled defaults"
+        );
     }
 
     #[test]
@@ -528,6 +553,16 @@ mod tests {
         );
         let text = std::fs::read_to_string(home.path().join("config.json")).unwrap();
         assert!(text.contains("future"), "unknown fields preserved: {text}");
+        let stored: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "version": 1,
+                "future": true,
+                "agents": {"skills": {"selection": {"mode": "custom", "skills": ["beta"]}}},
+            }),
+            "legacy import patches sparsely, no defaults leak: {text}"
+        );
         assert!(!controller.import_legacy_selection().unwrap());
     }
 }
