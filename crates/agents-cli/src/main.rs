@@ -749,7 +749,9 @@ fn parse_mcp_servers_flag(
 /// it: a secondary core has no live session/queue, so e.g.
 /// `stop` would report success while the daemon turn runs on.
 fn daemon_holds_home(home: &std::path::Path) -> bool {
-    agents_fs::file_lock::is_exclusively_locked(&home.join("paseo.pid")).unwrap_or(false)
+    ["agents-core.pid", "paseo.pid"]
+        .iter()
+        .any(|name| agents_fs::file_lock::is_exclusively_locked(&home.join(name)).unwrap_or(false))
 }
 
 /// Resolve daemon URL: flag/env > `daemon.listen` config >

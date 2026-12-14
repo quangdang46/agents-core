@@ -80,7 +80,7 @@ whose layout is kept stable for contract diffs.
 
 - The daemon logs to stderr.
 - Agent records, registries, and `config.json` are JSON under the core
-  home; timelines and message queues are in `paseo.db` (SQLite).
+  home; timelines and message queues are in `agents-core.db` (SQLite).
   `agents logs <agent-id>` prints one agent's timeline.
 - `agents inspect <agent-id>` shows one agent in detail;
   `agents provider ls` shows provider availability.

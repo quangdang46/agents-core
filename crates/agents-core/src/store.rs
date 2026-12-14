@@ -72,7 +72,7 @@ pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
 /// (a missing home reads as empty and creates nothing), never
 /// creates or migrates the database.
 pub fn open_sqlite_store_read_only(home: &Path) -> Result<Option<SqliteStore>> {
-    let db_path = agents_db_path(home);
+    let db_path = agents_store::agents_db_path_read_only(home);
     if !db_path.is_file() {
         return Ok(None);
     }

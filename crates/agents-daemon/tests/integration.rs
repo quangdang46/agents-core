@@ -4045,7 +4045,7 @@ async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
     assert_eq!(user_rows(&core, &agent_id).await.len(), 1);
 
     // The receipt journal holds the hash and result, never the prompt.
-    let store = agents_store::SqliteStore::open(&home.path().join("paseo.db")).unwrap();
+    let store = agents_store::SqliteStore::open(&home.path().join("agents-core.db")).unwrap();
     let record = store
         .receipts()
         .get("agent.prompt", &agent_id, "client-msg-1")
@@ -4120,7 +4120,7 @@ async fn agent_prompt_receipt_restart_completed_and_dispatching_unknown() {
     // Seed a receipt a previous process left dispatching (crash
     // after handoff, before completion was recorded).
     {
-        let store = agents_store::SqliteStore::open(&home.path().join("paseo.db")).unwrap();
+        let store = agents_store::SqliteStore::open(&home.path().join("agents-core.db")).unwrap();
         let hash = agents_core::prompt_request_hash(
             &agent_id,
             "seeded prompt",

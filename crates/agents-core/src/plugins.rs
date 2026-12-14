@@ -22,7 +22,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Manifest file name inside a plugin package directory.
-pub const MANIFEST_FILENAME: &str = "paseo-plugin.json";
+pub const MANIFEST_FILENAME: &str = "agents-plugin.json";
+/// Legacy manifest name, still accepted (new name wins).
+pub const LEGACY_MANIFEST_FILENAME: &str = "paseo-plugin.json";
+
+/// Resolve a plugin dir's manifest path, new name first.
+pub fn manifest_path(directory: &std::path::Path) -> std::path::PathBuf {
+    let new = directory.join(MANIFEST_FILENAME);
+    if new.is_file() {
+        new
+    } else {
+        directory.join(LEGACY_MANIFEST_FILENAME)
+    }
+}
 
 /// A plugin id: lowercase, starts with a letter, letters/digits/dashes.
 /// TS `PluginIdSchema` (`packages/protocol/src/plugin-config.ts`).

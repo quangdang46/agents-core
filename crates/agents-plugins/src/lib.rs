@@ -37,7 +37,7 @@
 //! The old TypeScript plugin API is deliberately incompatible.
 
 use agents_core::plugins::{
-    is_valid_plugin_id, validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME,
+    is_valid_plugin_id, manifest_path, validate_plugin_manifest, PluginManifest, MANIFEST_FILENAME,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -555,7 +555,7 @@ fn install_git_plugin(
     )?;
 
     let directory = checkout.join(subdir);
-    if !directory.join(MANIFEST_FILENAME).is_file() {
+    if !manifest_path(&directory).is_file() {
         return Err(install_error(
             plugin_id,
             format!(
@@ -720,7 +720,7 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
-        let manifest_path = directory.join(MANIFEST_FILENAME);
+        let manifest_path = manifest_path(directory);
         let text =
             agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
                 .map_err(|e| PluginError::Io {

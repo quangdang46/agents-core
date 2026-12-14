@@ -82,7 +82,7 @@ agents plugin call echo-python echo '{"hello":"world"}'
 
 ## Manifest
 
-`paseo-plugin.json` in the plugin directory:
+`agents-plugin.json` in the plugin directory:
 
 ```json
 {

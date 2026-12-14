@@ -40,7 +40,7 @@ license terms.
   per-provider tool policy and permission requests/responses.
 - **Durable state, same shape as the TS daemon** — agent records are the
   same JSON files (`<core-home>/agents/{sanitized-cwd}/{id}.json`), timelines live in
-  SQLite (`paseo.db`, same schema the TS daemon wrote) with existing
+  SQLite (`agents-core.db`, same schema the TS daemon wrote) with existing
   JSONL timelines imported once on first start, so the Rust core reads
   state the TS daemon wrote (and vice versa for records).
 
@@ -156,7 +156,7 @@ daemon bind from `daemon.listen`/CLI flags).
 | `crates/agents-core` | Orchestration library: lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules, forge registry, plugin boundary types, skill selection |
 | `crates/agents-providers` | Provider adapters: mock, CLI one-shot, generic ACP; Claude interactive stream-json, Codex AppServer, OpenCode serve, and Pi RPC are the registered drivers; the Muse MSP client is library-only |
 | `crates/agents-cli` | Thin headless CLI (`agents` binary, incl. `agents daemon start`) |
-| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon) |
+| `crates/agents-store` | SQLite timeline + message-queue store (`agents-core.db`, byte-compatible with the old TS daemon) |
 | `crates/agents-daemon` | WebSocket daemon: session layer, dotted-namespace RPCs over the core |
 | `crates/agents-mcp` | MCP server over the tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
@@ -190,7 +190,7 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
   interactive, Codex AppServer, OpenCode serve, and Pi RPC
   are wired and proven. See [PORTING.md](PORTING.md) for the port layout and
   deliberate behaviour deltas.
-- Timeline storage is SQLite (`paseo.db`) for new and existing homes:
+- Timeline storage is SQLite (`agents-core.db`) for new and existing homes:
   JSONL timelines are imported once, and the orchestrator writes
   straight to SQLite; JSONL is only a fallback while the
   database cannot be opened.

@@ -210,7 +210,7 @@ response is `agent.timeline.rewind.response` with
 `agent.timeline.retired`. Semantics, provider support, and error codes are in
 [timeline-sync.md](timeline-sync.md#rewind-retires-rows).
 
-The queue is saved in `$AGENTS_CORE_HOME/paseo.db` ([data model](data-model.md#agent-message-queues)),
+The queue is saved in `$AGENTS_CORE_HOME/agents-core.db` ([data model](data-model.md#agent-message-queues)),
 and a message is saved before its receipt is sent. Inline images are first saved as uploads, so the
 queue holds references. Until attachment storage lands (owner design), this host refuses a
 non-empty `images`/`attachments` field on prompt-bearing requests with
@@ -243,7 +243,7 @@ where `status` is `queued` (waiting behind a running turn or a held queue), `dis
 to dispatch, or steered into the running turn), or `duplicate`. Without a `messageId` the daemon
 generates the queue id, writes no receipt, and otherwise behaves as before.
 
-With a `messageId`, the core claims a durable receipt in `paseo.db`
+With a `messageId`, the core claims a durable receipt in `agents-core.db`
 (`agent_request_receipts`, namespace `agent.prompt`, scope the agent id, key the `messageId`)
 atomically before dispatch. The row holds a SHA-256 hash of agent + text + sender + effective
 behaviour and the stored result, never the prompt. It moves `admitted -> dispatching -> completed`

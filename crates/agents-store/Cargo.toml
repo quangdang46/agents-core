@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SQLite timeline + message-queue store for the headless Rust core (byte-compatible with the TS paseo.db schema)"
+description = "SQLite timeline + message-queue store for the headless Rust core (byte-compatible with the TS legacy db schema)"
 
 [dependencies]
+agents-fs = { path = "../agents-fs" }
 agents-timeline = { path = "../agents-timeline" }
 agents-js = { path = "../agents-js" }
 rusqlite = { version = "0.43", features = ["bundled"] }

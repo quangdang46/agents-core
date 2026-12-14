@@ -364,6 +364,7 @@ dependencies = [
 name = "agents-store"
 version = "0.1.0"
 dependencies = [
+ "agents-fs",
  "agents-js",
  "agents-timeline",
  "rusqlite",

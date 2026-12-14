@@ -18,7 +18,7 @@ provider CLIs / servers          agents-providers          agents-core
                           ┌─────────────────────────────────────┤
                           ▼                                     ▼
                    agents-store                          agents-daemon (WS)
-                   SQLite paseo.db                       agents-mcp (stdio)
+                   SQLite agents-core.db                       agents-mcp (stdio)
                    + JSON records                        agents-cli (`agents`)
 ```
 
@@ -32,7 +32,7 @@ owns business logic.
 | --- | --- |
 | `crates/agents-core` | Orchestration library: agent lifecycle, provider registry, event bus, timeline model, workspaces/projects, tool catalog, schedules, tasks, skills, config, and the plugin/forge boundary types (`plugins.rs`, `forge.rs`) |
 | `crates/agents-providers` | Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP. Providers handle their own authentication; the core never manages API keys |
-| `crates/agents-store` | SQLite timeline + message-queue store (`paseo.db`). Owns the SQLite backends; pure projection/merge helpers live in `agents-timeline` |
+| `crates/agents-store` | SQLite timeline + message-queue store (`agents-core.db`). Owns the SQLite backends; pure projection/merge helpers live in `agents-timeline` |
 | `crates/agents-daemon` | WebSocket daemon: session layer and dotted-namespace RPCs over the core. Loopback by default (`127.0.0.1:6767`) |
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
@@ -62,7 +62,7 @@ migrates the home, repairs stale `running` records to `closed`, resumes
 interrupted agents, restores and dispatches persisted queues, observes
 workspaces, ticks schedules, and collects idle runtimes.
 
-The daemon binary enforces the one-primary rule with the `paseo.pid`
+The daemon binary enforces the one-primary rule with the `agents-core.pid`
 flock (see [data-model.md](data-model.md)): taken before primary start
 and held for the process lifetime, so a second daemon on the same home
 exits before recovery or local-credential rotation. The reload-per-op
@@ -74,7 +74,7 @@ Other processes sharing the home start secondary or read-only
 (`StartMode` in `crates/agents-core/src/orchestrator.rs`). Secondary loads
 the same state and runs explicit operations, but does none of the primary
 recovery above. Read-only additionally creates and migrates nothing — a
-missing home reads as empty, `paseo.db` opens read-only — and refuses
+missing home reads as empty, `agents-core.db` opens read-only — and refuses
 every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
 `wait`, `status`, `provider ls|catalog`, `workspace ls|inspect`,
 `schedule ls`) to read-only and mutating commands to secondary; `wait`
@@ -123,7 +123,7 @@ is stored and delivered.
 State lives in the core home (`~/.agents-core` by default, `--home` /
 `$AGENTS_CORE_HOME` to override): `config.json`, agent records, project and
 workspace registries, `schedules/`, `hosts.json`, `daemon-auth.json`, and
-`paseo.db` (SQLite timeline and message queues, with legacy JSONL timelines
+`agents-core.db` (SQLite timeline and message queues, with legacy JSONL timelines
 imported on migration). The daemon logs to stderr; there is no log file.
 See [data-model.md](data-model.md).
 
