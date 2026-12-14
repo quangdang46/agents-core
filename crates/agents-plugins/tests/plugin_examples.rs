@@ -304,7 +304,7 @@ async fn webhook_notify_test_tool_and_hook_post() {
     let (url, rx) = capture_server(2);
     let h = start(
         "webhook-notify",
-        Some(json!({"webhookUrl": url, "events": ["agent.attention"]})),
+        Some(json!({"allowInsecureHttp": true, "includeAgent": true, "webhookUrl": url, "events": ["agent.attention"]})),
     )
     .await;
     let result = h

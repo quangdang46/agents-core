@@ -59,9 +59,9 @@ on the next hook, no restart).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `webhookUrl` | string | — (required) | http(s) URL to POST to. |
+| `webhookUrl` | string | — (required) | https URL to POST to (http needs `allowInsecureHttp: true`). Redirects are not followed, so auth headers never leak to a redirect target. |
 | `events` | string[] | all three hooks | Only deliver these hook names. |
-| `includeAgent` | bool | `true` | Enrich via `host.agent.list`. Needs the `workspace.read` grant. |
+| `includeAgent` | bool | `false` | Enrich via `host.agent.list`. Needs the `workspace.read` grant. |
 | `timeoutSeconds` | number | `5` | Per-POST timeout, clamped to 0.5–10s. |
 | `headers` | object | `{}` | Extra request headers (string values). |
 

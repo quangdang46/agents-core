@@ -4,7 +4,7 @@
 Protocol: docs/plugins.md. Python standard library only.
 
 There is no "agent finished" hook and no diff payload. The signal
-available is agent.state {agentId}; this plugin enriches it via
+available is agent.state {agentId, status, cwd, ...}; enrich via
 host.agent.list and runs the configured command when the agent's
 status enters a trigger status (default: idle). Idle is not proof
 a turn finished cleanly -- it is the closest honest signal.

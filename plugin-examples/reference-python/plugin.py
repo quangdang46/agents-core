@@ -178,7 +178,7 @@ class Plugin:
         return self.settings
 
     def find_agent(self, agent_id, include_archived=False):
-        """Enrich a hook payload: hooks carry only {agentId}.
+        """Enrich a hook payload: hooks carry {agentId, status, title, cwd, ...}.
 
         host.agent.list (workspace.read) returns the same agent
         shape as the daemon's agent.list. Returns None when the
@@ -314,7 +314,8 @@ class Plugin:
         raise PluginError(-32601, f"unknown tool {name}")
 
     def invoke_hook(self, name, payload):
-        # Payloads: agent.state {agentId}, agent.removed {agentId},
+        # Payloads: agent.state {agentId, status, title, cwd, ...},
+        # agent.removed {agentId},
         # agent.attention {agentId, reason}. Nothing else is sent;
         # enrich through host.agent.list when you need more. For
         # agent.removed the agent is already gone, so enrichment
