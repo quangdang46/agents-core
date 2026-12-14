@@ -627,6 +627,23 @@ pub(crate) fn forge_web_republish_waiter(
     (waiter_id, callback)
 }
 
+/// Outcome of one idle-collection eligibility evaluation; see
+/// [`AgentsCore::idle_eligibility`].
+enum IdleEligibility {
+    /// Idle past the policy timeout, nothing blocking: collect.
+    Ready,
+    /// Idle past the timeout but protected/vetoed: retain and
+    /// start a fresh idle hour.
+    Blocked,
+    /// Nothing blocking, but the fresh idle hour after an
+    /// earlier block has not elapsed.
+    Waiting,
+    /// Not idle, or idle for less than the policy timeout.
+    NotYet,
+    /// No live record (gone or archived).
+    Gone,
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -676,6 +693,15 @@ struct Inner {
     /// while an archive runs aborts it at its next checkpoint.
     workspace_lanes: Mutex<HashMap<String, Arc<WorkspaceLane>>>,
     pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
+    /// Fresh-idle-hour clocks for idle collection
+    /// (docs/agent-lifecycle.md): when a sweep finds an
+    /// otherwise-collectible agent blocked by protected work or
+    /// a provider veto, collection is deferred until this
+    /// instant — protected work finishing starts a fresh idle
+    /// hour instead of collecting on the pre-block timestamp.
+    /// In-memory: a restart re-derives eligibility from the
+    /// record's activity timestamp.
+    idle_collect_not_before: Mutex<HashMap<String, DateTime<Utc>>>,
     workspaces: Mutex<WorkspaceRegistry>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
@@ -723,6 +749,7 @@ impl AgentsCore {
                 op_locks: Mutex::new(HashMap::new()),
                 workspace_lanes: Mutex::new(HashMap::new()),
                 pending_permissions: Mutex::new(HashMap::new()),
+                idle_collect_not_before: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
@@ -4751,14 +4778,183 @@ impl AgentsCore {
         }
     }
 
+    /// Whether `agents.idleRuntimeCleanup` currently allows
+    /// collection. Re-read from `config.json` on every check so
+    /// toggling it off mid-sweep stops further collection
+    /// (docs/agent-lifecycle.md); a malformed config keeps the
+    /// default (enabled), matching the launch behaviour.
+    fn idle_cleanup_enabled(&self) -> bool {
+        self.load_daemon_config()
+            .map(|c| c.agents.idle_runtime_cleanup.unwrap_or(true))
+            .unwrap_or(true)
+    }
+
+    /// All managed descendants of `id` (children, grandchildren,
+    /// …) via the parent label, with whether any of them is
+    /// working (running/initializing). A working descendant at
+    /// any depth vetoes collecting an ancestor: the ancestor's
+    /// runtime owns the relationship the descendant reports
+    /// through (docs/agent-lifecycle.md).
+    async fn descendant_veto(&self, id: &str) -> (Vec<String>, bool) {
+        let registry = self.inner.registry.read().await;
+        let records = registry.list(true, true);
+        let mut descendants: Vec<String> = Vec::new();
+        let mut frontier: Vec<String> = vec![id.to_string()];
+        while let Some(parent) = frontier.pop() {
+            for record in &records {
+                if record
+                    .labels
+                    .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
+                    .is_some_and(|label| label == &parent)
+                    && !descendants.contains(&record.id)
+                {
+                    descendants.push(record.id.clone());
+                    frontier.push(record.id.clone());
+                }
+            }
+        }
+        let working = records.iter().any(|record| {
+            descendants.contains(&record.id)
+                && record.archived_at.is_none()
+                && matches!(
+                    record.last_status,
+                    AgentStatus::Running | AgentStatus::Initializing
+                )
+        });
+        (descendants, working)
+    }
+
+    /// Protected work for `id` or any descendant: queued or
+    /// dispatching deliveries, pending permissions (core-side
+    /// or session-side), or a pending provider wakeup.
+    async fn has_idle_protected_work(&self, id: &str, descendants: &[String]) -> bool {
+        let mut ids: Vec<&str> = vec![id];
+        ids.extend(descendants.iter().map(String::as_str));
+        {
+            let queues = self.inner.queues.lock().await;
+            if ids
+                .iter()
+                .any(|agent| queues.get(*agent).is_some_and(|queue| !queue.is_empty()))
+            {
+                return true;
+            }
+        }
+        {
+            let dispatching = self.inner.dispatching.lock().await;
+            if ids.iter().any(|agent| {
+                dispatching
+                    .get(*agent)
+                    .is_some_and(|batch| !batch.is_empty())
+            }) {
+                return true;
+            }
+        }
+        {
+            let pending = self.inner.pending_permissions.lock().await;
+            if ids
+                .iter()
+                .any(|agent| pending.get(*agent).is_some_and(|list| !list.is_empty()))
+            {
+                return true;
+            }
+        }
+        let sessions: Vec<Arc<dyn AgentSession>> = {
+            let sessions = self.inner.sessions.lock().await;
+            ids.iter()
+                .filter_map(|agent| sessions.get(*agent).cloned())
+                .collect()
+        };
+        sessions.iter().any(|session| {
+            session.has_pending_wakeup() || !session.get_pending_permissions().is_empty()
+        })
+    }
+
+    /// One idle-eligibility evaluation for `id` at `now`.
+    /// `Blocked` means the agent is idle past the policy timeout
+    /// but protected work or a provider veto (false, error, or
+    /// timeout from `can_stop_runtime`) retains it — the caller
+    /// starts a fresh idle hour. `Waiting` is that fresh hour
+    /// still running with nothing currently blocking.
+    async fn idle_eligibility(
+        &self,
+        id: &str,
+        session: &Arc<dyn AgentSession>,
+        now: DateTime<Utc>,
+        can_stop_timeout: std::time::Duration,
+    ) -> IdleEligibility {
+        let policy = IdleCollectionPolicy::default();
+        let (status, idle_secs) = {
+            let registry = self.inner.registry.read().await;
+            let Some(record) = registry.get(id) else {
+                return IdleEligibility::Gone;
+            };
+            if record.archived_at.is_some() {
+                return IdleEligibility::Gone;
+            }
+            let last = record.last_activity_at.unwrap_or(record.updated_at);
+            let idle_secs = (now - last).num_seconds().max(0) as u64;
+            (record.last_status, idle_secs)
+        };
+        if status != AgentStatus::Idle || idle_secs < policy.idle_timeout_secs {
+            return IdleEligibility::NotYet;
+        }
+        let (descendants, descendant_working) = self.descendant_veto(id).await;
+        if descendant_working || self.has_idle_protected_work(id, &descendants).await {
+            return IdleEligibility::Blocked;
+        }
+        // Provider veto: false, an error, and a timeout all
+        // retain the runtime; there is no deadline that
+        // overrides a veto (docs/agent-lifecycle.md).
+        match tokio::time::timeout(can_stop_timeout, session.can_stop_runtime()).await {
+            Ok(Ok(true)) => {}
+            _ => return IdleEligibility::Blocked,
+        }
+        if self
+            .inner
+            .idle_collect_not_before
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|not_before| now < *not_before)
+        {
+            return IdleEligibility::Waiting;
+        }
+        IdleEligibility::Ready
+    }
+
+    /// Start the fresh idle hour after a blocked sweep.
+    async fn defer_idle_collection(&self, id: &str, now: DateTime<Utc>) {
+        let policy = IdleCollectionPolicy::default();
+        self.inner.idle_collect_not_before.lock().await.insert(
+            id.to_string(),
+            now + chrono::Duration::seconds(policy.idle_timeout_secs as i64),
+        );
+    }
+
     /// Collect idle runtimes (docs/agent-lifecycle.md): release the
     /// provider process of agents idle for at least the policy
     /// timeout, preserving record/conversation/session for resume.
-    /// Protected work — queued messages, pending permissions, a
-    /// running managed child, a pending wakeup, or a provider
-    /// `can_stop_runtime` veto/error — always wins. Returns the
-    /// collected agent ids.
+    /// Protected work — queued or dispatching messages, pending
+    /// permissions (core or session), a working managed
+    /// descendant at any depth, a pending wakeup, or a provider
+    /// `can_stop_runtime` veto/error/timeout — always wins, and
+    /// a blocked agent starts a fresh idle hour. Eligibility is
+    /// revalidated inside the per-agent operation lock (taken
+    /// without interrupting anything) before the session closes,
+    /// so a prompt admitted after the first probe prevents
+    /// collection instead of being interrupted by it. The
+    /// `agents.idleRuntimeCleanup` toggle is re-read per agent
+    /// and again inside the lock. Returns the collected ids.
     pub async fn collect_idle_runtimes(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.collect_idle_runtimes_with_can_stop_timeout(now, std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn collect_idle_runtimes_with_can_stop_timeout(
+        &self,
+        now: DateTime<Utc>,
+        can_stop_timeout: std::time::Duration,
+    ) -> Vec<String> {
         // Idle collection is primary-daemon work; a secondary or
         // read-only core never sweeps runtimes.
         if !self.is_started()
@@ -4769,56 +4965,92 @@ impl AgentsCore {
         {
             return Vec::new();
         }
-        let enabled = self
-            .load_daemon_config()
-            .map(|c| c.agents.idle_runtime_cleanup.unwrap_or(true))
-            .unwrap_or(true);
-        if !enabled {
-            return Vec::new();
-        }
-        let policy = IdleCollectionPolicy::default();
         let live: Vec<String> = self.inner.sessions.lock().await.keys().cloned().collect();
         let mut collected = Vec::new();
         for id in live {
-            let (status, idle_secs, running_child) = {
-                let registry = self.inner.registry.read().await;
-                let Some(record) = registry.get(&id) else {
-                    continue;
-                };
-                if record.archived_at.is_some() {
+            // Toggle re-read per agent: disabling mid-sweep
+            // stops the sweep and keeps existing idle
+            // timestamps/clocks (no fresh hour is started).
+            if !self.idle_cleanup_enabled() {
+                break;
+            }
+            let Some(session) = self.inner.sessions.lock().await.get(&id).cloned() else {
+                continue;
+            };
+            match self
+                .idle_eligibility(&id, &session, now, can_stop_timeout)
+                .await
+            {
+                IdleEligibility::Blocked => {
+                    self.defer_idle_collection(&id, now).await;
                     continue;
                 }
-                let last = record.last_activity_at.unwrap_or(record.updated_at);
-                let idle_secs = (now - last).num_seconds().max(0) as u64;
-                let running_child = registry.list(true, true).iter().any(|r| {
-                    r.last_status == AgentStatus::Running
-                        && r.labels
-                            .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
-                            .is_some_and(|parent| parent == &id)
-                });
-                (record.last_status, idle_secs, running_child)
-            };
-            let queued = !self.queued_messages(&id).await.is_empty();
-            let pending_permission = self
-                .inner
-                .pending_permissions
-                .lock()
-                .await
-                .get(&id)
-                .is_some_and(|list| !list.is_empty());
-            let session = self.inner.sessions.lock().await.get(&id).cloned();
-            let Some(session) = session else { continue };
-            let provider_veto = session.has_pending_wakeup()
-                || !matches!(session.can_stop_runtime().await, Ok(true));
-            if policy.is_collectible(
-                status,
-                idle_secs,
-                provider_veto,
-                queued || pending_permission || running_child,
-            ) && self.close_agent(&id).await.is_ok()
-            {
-                collected.push(id);
+                IdleEligibility::Ready => {}
+                IdleEligibility::Waiting | IdleEligibility::NotYet => continue,
+                IdleEligibility::Gone => {
+                    self.inner.idle_collect_not_before.lock().await.remove(&id);
+                    continue;
+                }
             }
+            // Revalidate inside the operation lock without
+            // interrupting: a contended lock means a turn,
+            // dispatch, switch, or lifecycle operation is in
+            // flight, which is itself protected work.
+            let lock = self.agent_op_lock(&id).await;
+            let Ok(_guard) = lock.try_lock() else {
+                self.defer_idle_collection(&id, now).await;
+                continue;
+            };
+            if !self.idle_cleanup_enabled() {
+                break;
+            }
+            // The session may have been swapped since the probe.
+            let current = self.inner.sessions.lock().await.get(&id).cloned();
+            let Some(current) = current.filter(|current| Arc::ptr_eq(current, &session)) else {
+                continue;
+            };
+            match self
+                .idle_eligibility(&id, &current, now, can_stop_timeout)
+                .await
+            {
+                IdleEligibility::Ready => {}
+                IdleEligibility::Blocked => {
+                    self.defer_idle_collection(&id, now).await;
+                    continue;
+                }
+                _ => continue,
+            }
+            // Close without interrupt: eligibility was just
+            // revalidated under the lock, so nothing is running
+            // to interrupt. A close failure retains the runtime
+            // for a later sweep.
+            let removed = {
+                let mut sessions = self.inner.sessions.lock().await;
+                match sessions.get(&id) {
+                    Some(existing) if Arc::ptr_eq(existing, &current) => sessions.remove(&id),
+                    _ => None,
+                }
+            };
+            let Some(session) = removed else { continue };
+            if session.close().await.is_err() {
+                self.inner
+                    .sessions
+                    .lock()
+                    .await
+                    .entry(id.clone())
+                    .or_insert(session);
+                self.defer_idle_collection(&id, now).await;
+                continue;
+            }
+            {
+                let mut machines = self.inner.machines.lock().await;
+                if let Some(machine) = machines.get_mut(&id) {
+                    let _ = machine.transition_to(AgentStatus::Closed);
+                }
+            }
+            let _ = self.set_status(&id, AgentStatus::Closed, None).await;
+            self.inner.idle_collect_not_before.lock().await.remove(&id);
+            collected.push(id);
         }
         collected
     }
@@ -6970,7 +7202,38 @@ fn map_worktree_error(e: AgentsError, branch: &str) -> AgentsError {
 mod idle_collection_tests {
     use super::*;
 
-    struct FakeSession(crate::provider::AgentCapabilityFlags);
+    #[derive(Clone, Copy, PartialEq)]
+    enum FakeCanStop {
+        Allow,
+        Veto,
+        Error,
+        Slow,
+    }
+
+    /// Shared, test-mutable session behaviour: `can_stop_runtime`
+    /// outcome (plus a hook run inside the probe, to race the
+    /// collector), session-side pending permission / wakeup, and
+    /// close/interrupt observation.
+    #[derive(Default)]
+    struct FakeBehavior {
+        can_stop: std::sync::Mutex<Option<FakeCanStop>>,
+        on_can_stop: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        pending_permission: AtomicBool,
+        wakeup: AtomicBool,
+        closed: AtomicBool,
+        interrupts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeBehavior {
+        fn set_can_stop(&self, outcome: FakeCanStop) {
+            *self.can_stop.lock().unwrap() = Some(outcome);
+        }
+    }
+
+    struct FakeSession {
+        flags: crate::provider::AgentCapabilityFlags,
+        behavior: Arc<FakeBehavior>,
+    }
     #[async_trait::async_trait]
     impl AgentSession for FakeSession {
         fn provider(&self) -> &str {
@@ -6980,7 +7243,7 @@ mod idle_collection_tests {
             Some("fake".into())
         }
         fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
-            &self.0
+            &self.flags
         }
         async fn run(
             &self,
@@ -7002,9 +7265,11 @@ mod idle_collection_tests {
             Ok(false)
         }
         async fn interrupt(&self) -> Result<()> {
+            self.behavior.interrupts.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn close(&self) -> Result<()> {
+            self.behavior.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
         async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
@@ -7040,7 +7305,43 @@ mod idle_collection_tests {
             Ok(())
         }
         fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
-            vec![]
+            if self.behavior.pending_permission.load(Ordering::SeqCst) {
+                vec![crate::provider::AgentPermissionRequest {
+                    id: "perm-1".into(),
+                    provider: "mock".into(),
+                    name: "Bash".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                }]
+            } else {
+                vec![]
+            }
+        }
+        fn has_pending_wakeup(&self) -> bool {
+            self.behavior.wakeup.load(Ordering::SeqCst)
+        }
+        async fn can_stop_runtime(&self) -> Result<bool> {
+            if let Some(hook) = self.behavior.on_can_stop.lock().unwrap().clone() {
+                hook();
+            }
+            let outcome = self
+                .behavior
+                .can_stop
+                .lock()
+                .unwrap()
+                .unwrap_or(FakeCanStop::Allow);
+            match outcome {
+                FakeCanStop::Allow => Ok(true),
+                FakeCanStop::Veto => Ok(false),
+                FakeCanStop::Error => Err(AgentsError::provider("mock", "can_stop probe failed")),
+                FakeCanStop::Slow => {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    Ok(true)
+                }
+            }
         }
         async fn respond_to_permission(
             &self,
@@ -7053,24 +7354,48 @@ mod idle_collection_tests {
             None
         }
     }
-    struct FakeClient(crate::provider::AgentCapabilityFlags);
+    struct FakeClient {
+        flags: crate::provider::AgentCapabilityFlags,
+        behavior: Arc<FakeBehavior>,
+    }
+
+    impl FakeClient {
+        fn new() -> Self {
+            FakeClient {
+                flags: Default::default(),
+                behavior: Arc::new(FakeBehavior::default()),
+            }
+        }
+        fn with_behavior(behavior: Arc<FakeBehavior>) -> Self {
+            FakeClient {
+                flags: Default::default(),
+                behavior,
+            }
+        }
+        fn session(&self) -> Arc<FakeSession> {
+            Arc::new(FakeSession {
+                flags: self.flags.clone(),
+                behavior: self.behavior.clone(),
+            })
+        }
+    }
     #[async_trait::async_trait]
     impl AgentClient for FakeClient {
         fn provider(&self) -> &str {
             "mock"
         }
         fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
-            &self.0
+            &self.flags
         }
         async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-            Ok(Arc::new(FakeSession(self.0.clone())))
+            Ok(self.session())
         }
         async fn resume_session(
             &self,
             _h: &crate::PersistenceHandle,
             _c: &AgentSessionConfig,
         ) -> Result<Arc<dyn AgentSession>> {
-            Ok(Arc::new(FakeSession(self.0.clone())))
+            Ok(self.session())
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
             Ok(crate::provider::ProviderCatalog {
@@ -7097,8 +7422,7 @@ mod idle_collection_tests {
     async fn idle_runtime_collected_after_timeout_and_toggle_disables() {
         let home = std::env::temp_dir().join(format!("agents-idle-{}", new_agent_id()));
         let core = AgentsCore::new(CoreConfig::new(home.clone()));
-        core.register_provider(Arc::new(FakeClient(Default::default())))
-            .await;
+        core.register_provider(Arc::new(FakeClient::new())).await;
         core.start().await.unwrap();
         let record = core
             .create_agent(AgentSessionConfig {
@@ -7135,6 +7459,293 @@ mod idle_collection_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Started core with one idle agent backdated past the 1h
+    /// policy, driven by `behavior`.
+    async fn idle_fixture(behavior: Arc<FakeBehavior>) -> (AgentsCore, String, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior)))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        backdate(&core, &record.id, 2).await;
+        (core, record.id, home)
+    }
+
+    async fn backdate(core: &AgentsCore, id: &str, hours: i64) {
+        let mut registry = core.inner.registry.write().await;
+        let record = registry.get_mut(id).unwrap();
+        record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(hours));
+        record.updated_at = Utc::now() - chrono::Duration::hours(hours);
+    }
+
+    #[tokio::test]
+    async fn idle_can_stop_veto_and_error_block_then_fresh_hour() {
+        for outcome in [FakeCanStop::Veto, FakeCanStop::Error] {
+            let behavior = Arc::new(FakeBehavior::default());
+            behavior.set_can_stop(outcome);
+            let (core, id, _home) = idle_fixture(behavior.clone()).await;
+            let now = Utc::now();
+            assert!(core.collect_idle_runtimes(now).await.is_empty());
+            assert!(!behavior.closed.load(Ordering::SeqCst));
+            // Veto lifted: a fresh idle hour still has to pass.
+            behavior.set_can_stop(FakeCanStop::Allow);
+            assert!(
+                core.collect_idle_runtimes(now + chrono::Duration::minutes(30))
+                    .await
+                    .is_empty(),
+                "fresh hour after blocked sweep"
+            );
+            assert_eq!(
+                core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                    .await,
+                vec![id.clone()]
+            );
+            assert!(behavior.closed.load(Ordering::SeqCst));
+            assert_eq!(behavior.interrupts.load(Ordering::SeqCst), 0);
+            core.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_can_stop_timeout_retains_runtime() {
+        let behavior = Arc::new(FakeBehavior::default());
+        behavior.set_can_stop(FakeCanStop::Slow);
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        let now = Utc::now();
+        let started = std::time::Instant::now();
+        let collected = core
+            .collect_idle_runtimes_with_can_stop_timeout(now, std::time::Duration::from_millis(50))
+            .await;
+        assert!(collected.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(350),
+            "can_stop probe must be bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        behavior.set_can_stop(FakeCanStop::Allow);
+        assert_eq!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                .await,
+            vec![id]
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_session_pending_permission_and_dispatching_block() {
+        // Session-side pending permission (nothing core-side).
+        let behavior = Arc::new(FakeBehavior::default());
+        behavior.pending_permission.store(true, Ordering::SeqCst);
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        behavior.pending_permission.store(false, Ordering::SeqCst);
+        assert!(core
+            .collect_idle_runtimes(now + chrono::Duration::minutes(30))
+            .await
+            .is_empty());
+        assert_eq!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                .await,
+            vec![id]
+        );
+        core.stop().await.unwrap();
+
+        // A dispatching batch (already left the queue) blocks.
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        core.inner.dispatching.lock().await.insert(
+            id.clone(),
+            vec![QueuedMessage {
+                message_id: "m1".into(),
+                text: "in flight".into(),
+                sender: MessageSenderKind::Human,
+                behavior: ActiveTurnBehavior::Queue,
+                seq: 1,
+                provider_switch: None,
+                dispatching: true,
+                has_receipt: false,
+            }],
+        );
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        core.inner.dispatching.lock().await.remove(&id);
+        assert_eq!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                .await,
+            vec![id]
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_recursive_descendant_veto() {
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, parent, home) = idle_fixture(behavior.clone()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let child = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                parent_agent_id: Some(parent.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&child.id, "hi").await.unwrap();
+        let grandchild = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd,
+                parent_agent_id: Some(child.id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&grandchild.id, "hi").await.unwrap();
+        // Child idle but fresh; grandchild working. Only the
+        // recursive descendant can block the parent.
+        {
+            let mut registry = core.inner.registry.write().await;
+            registry.get_mut(&grandchild.id).unwrap().last_status = AgentStatus::Running;
+        }
+        backdate(&core, &parent, 2).await;
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        {
+            let mut registry = core.inner.registry.write().await;
+            registry.get_mut(&grandchild.id).unwrap().last_status = AgentStatus::Idle;
+        }
+        assert!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(30))
+                .await
+                .is_empty(),
+            "fresh hour after descendant block"
+        );
+        let collected = core
+            .collect_idle_runtimes(now + chrono::Duration::minutes(61))
+            .await;
+        assert!(collected.contains(&parent), "{collected:?}");
+        core.stop().await.unwrap();
+    }
+
+    // Multi-thread: the can_stop hook blocks on the runtime to
+    // admit work mid-probe, like a concurrent admission would.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_revalidates_in_op_lock_without_interrupt() {
+        // Work admitted during the can_stop probe (after the
+        // first eligibility check) is caught by the in-lock
+        // revalidation: no close, no interrupt.
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        {
+            let core = core.clone();
+            let id = id.clone();
+            let once = Arc::new(AtomicBool::new(false));
+            *behavior.on_can_stop.lock().unwrap() = Some(Arc::new(move || {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                // Synchronous stand-in for a prompt admission
+                // racing the sweep: a dispatching batch appears.
+                let core = core.clone();
+                let id = id.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        core.inner.dispatching.lock().await.insert(
+                            id,
+                            vec![QueuedMessage {
+                                message_id: "race".into(),
+                                text: "admitted mid-probe".into(),
+                                sender: MessageSenderKind::Human,
+                                behavior: ActiveTurnBehavior::Queue,
+                                seq: 1,
+                                provider_switch: None,
+                                dispatching: true,
+                                has_receipt: false,
+                            }],
+                        );
+                    })
+                });
+            }));
+        }
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        assert_eq!(behavior.interrupts.load(Ordering::SeqCst), 0);
+        assert!(core.inner.sessions.lock().await.contains_key(&id));
+        core.inner.dispatching.lock().await.remove(&id);
+        *behavior.on_can_stop.lock().unwrap() = None;
+        assert_eq!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                .await,
+            vec![id]
+        );
+        assert_eq!(behavior.interrupts.load(Ordering::SeqCst), 0);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_op_lock_contention_blocks_without_interrupt() {
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        let lock = core.agent_op_lock(&id).await;
+        let guard = lock.lock().await;
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        assert_eq!(behavior.interrupts.load(Ordering::SeqCst), 0);
+        drop(guard);
+        // Contention was protected work: fresh hour applies.
+        assert!(core
+            .collect_idle_runtimes(now + chrono::Duration::minutes(30))
+            .await
+            .is_empty());
+        assert_eq!(
+            core.collect_idle_runtimes(now + chrono::Duration::minutes(61))
+                .await,
+            vec![id]
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_toggle_reread_mid_sweep_keeps_idle_clock() {
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, home) = idle_fixture(behavior.clone()).await;
+        {
+            let config_path = home.path().join("config.json");
+            let once = Arc::new(AtomicBool::new(false));
+            *behavior.on_can_stop.lock().unwrap() = Some(Arc::new(move || {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                std::fs::write(&config_path, r#"{"agents":{"idleRuntimeCleanup":false}}"#).unwrap();
+            }));
+        }
+        let now = Utc::now();
+        assert!(core.collect_idle_runtimes(now).await.is_empty());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+        // Re-enabling keeps the existing idle timestamp: no
+        // fresh hour was started by the disabled sweep.
+        std::fs::remove_file(home.path().join("config.json")).unwrap();
+        *behavior.on_can_stop.lock().unwrap() = None;
+        assert_eq!(core.collect_idle_runtimes(now).await, vec![id]);
+        core.stop().await.unwrap();
+    }
+
     struct FailingCatalogClient;
     #[async_trait::async_trait]
     impl AgentClient for FailingCatalogClient {
@@ -7169,8 +7780,7 @@ mod idle_collection_tests {
     async fn provider_catalogs_degrade_per_provider() {
         let home = tempfile::tempdir().unwrap();
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-        core.register_provider(Arc::new(FakeClient(Default::default())))
-            .await;
+        core.register_provider(Arc::new(FakeClient::new())).await;
         core.register_provider(Arc::new(FailingCatalogClient)).await;
         let entries = core.provider_catalogs(None).await.unwrap();
         assert_eq!(entries.len(), 2);
@@ -7241,8 +7851,7 @@ mod idle_collection_tests {
         )
         .unwrap();
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-        core.register_provider(Arc::new(FakeClient(Default::default())))
-            .await;
+        core.register_provider(Arc::new(FakeClient::new())).await;
         core.register_provider(Arc::new(SlowCatalogClient)).await;
         let started = std::time::Instant::now();
         let entries = core.provider_catalogs(None).await.unwrap();
@@ -7282,8 +7891,7 @@ mod idle_collection_tests {
     async fn model_and_mode_set_persist_across_restart_and_validate() {
         let home = tempfile::tempdir().unwrap();
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-        core.register_provider(Arc::new(FakeClient(Default::default())))
-            .await;
+        core.register_provider(Arc::new(FakeClient::new())).await;
         core.start().await.unwrap();
         let record = core
             .create_agent(AgentSessionConfig {
@@ -7314,9 +7922,7 @@ mod idle_collection_tests {
         core.stop().await.unwrap();
         // Restart on the same home: model + mode survive.
         let core2 = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-        core2
-            .register_provider(Arc::new(FakeClient(Default::default())))
-            .await;
+        core2.register_provider(Arc::new(FakeClient::new())).await;
         core2.start().await.unwrap();
         let snap = core2.snapshot(&record.id).unwrap();
         assert_eq!(

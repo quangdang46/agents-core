@@ -1150,6 +1150,16 @@ impl AgentSession for CodexSession {
             .collect()
     }
 
+    /// Idle-collection veto from the signals this session
+    /// already tracks (docs/agent-lifecycle.md): a foreground
+    /// turn in flight or a server approval request awaiting an
+    /// answer retains the runtime. Background terminals are
+    /// not ported yet (module docs), so they cannot veto here.
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(self.active_turn_id.lock().unwrap().is_none()
+            && self.pending_permissions.lock().unwrap().is_empty())
+    }
+
     async fn respond_to_permission(
         &self,
         request_id: &str,
@@ -1441,6 +1451,55 @@ pub fn resolve_rewind_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn can_stop_vetoes_active_turn_and_pending_permission() {
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "codex-test")
+                .await
+                .unwrap();
+        let session = CodexSession {
+            provider_id: "codex".into(),
+            label: "Codex".into(),
+            env: HashMap::new(),
+            modes: Vec::new(),
+            thread_id: Mutex::new("thread-1".into()),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_turn_id: Mutex::new(None),
+            native_turn_id: Mutex::new(None),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new("auto".into()),
+            cwd: "/tmp".into(),
+            pending_permissions: Mutex::new(HashMap::new()),
+            mcp_servers: None,
+            provider_options: None,
+        };
+        assert!(session.can_stop_runtime().await.unwrap());
+        *session.active_turn_id.lock().unwrap() = Some("turn-1".into());
+        assert!(!session.can_stop_runtime().await.unwrap());
+        *session.active_turn_id.lock().unwrap() = None;
+        session.pending_permissions.lock().unwrap().insert(
+            "perm-1".into(),
+            (
+                json!(1),
+                AgentPermissionRequest {
+                    id: "perm-1".into(),
+                    provider: "codex".into(),
+                    name: "Bash".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+            ),
+        );
+        assert!(!session.can_stop_runtime().await.unwrap());
+    }
 
     #[test]
     fn param_builders_match_ts_shapes() {
