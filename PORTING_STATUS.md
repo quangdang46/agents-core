@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **917 passed / 0 failed / 2 ignored** measured loop 15
-  (908 loop 14 + 9 loop 15 tests). Kernel
+- Tests: **954 passed / 0 failed / 2 ignored** measured loop 16
+  (917 loop 15 + 37 loop 16 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -382,6 +382,32 @@ this file keeps only facts that are still load-bearing.
   create/send (full finish-following contract still open);
   `host.update replaceIdentity` clears the pinned identity;
   custom-provider `additionalModels` merge/relabel/default.
+  Loop 16 (audit remainder): byte-weighted bounds end to end —
+  host-link 256 MiB transport budget wired (overflow is a
+  per-call `resource_limit`, link stays alive), provider
+  incoming transports 64 MiB queued bytes behind the 1024
+  count cap, queue admission 32 MiB aggregate serialized
+  bytes with grandfathered restore + coalesced fan-out +
+  oversize snapshot invalidation instead of connection
+  closes, event ring 1024 events / 64 MiB with `Lagged`
+  semantics, timeline item limiter wired on append + live
+  publish; `agents.catalogRefreshTimeoutMs` wired
+  (config > env > 120 s, live, per-provider incomplete entry
+  on timeout); built-in Claude model discovery from
+  `~/.claude/settings.json`; idle-collection vetoes hardened
+  (bounded `can_stop_runtime`, session-side permissions,
+  dispatching, recursive child veto, in-lock revalidation
+  without interrupt, fresh idle hour); `CoreConfig` dead
+  gates deprecated as no-ops (wiring/removal is owner
+  design); routed host producers qualified
+  `route:<principal>:<serverId>:<producer>` with
+  `server_info.sourceId` on virtual sessions; hello
+  capabilities stored and gating steer rewrite + background
+  visibility (`projectedSubagentTimeline` /
+  `canonicalSubmittedPrompts` reported false, target
+  contract); dead config (`log.*` and peers) classified
+  `storedNoConsumer` instead of restart-required; stale
+  docs swept (flat RPC names, Node/binary claims, layout).
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
