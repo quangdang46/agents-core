@@ -399,11 +399,13 @@ impl HostLinkManager {
                     command.args(&args);
                     // The ssh child (and any ProxyCommand it runs) must
                     // not inherit daemon/operator secrets.
-                    for key in agents_core::SECRET_ENV_KEYS {
-                        command.env_remove(key);
-                    }
-                    for key in agents_core::PROVIDER_API_KEY_ENV_KEYS {
-                        command.env_remove(key);
+                    for (key, _) in std::env::vars_os() {
+                        let key = key.to_string_lossy();
+                        if agents_core::is_secret_env_key(&key)
+                            || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&key.as_ref())
+                        {
+                            command.env_remove(key.as_ref());
+                        }
                     }
                     command
                         .stdin(std::process::Stdio::piped())
