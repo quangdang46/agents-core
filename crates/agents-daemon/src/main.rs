@@ -31,8 +31,9 @@ struct Cli {
     home: Option<PathBuf>,
     /// Name of an environment variable holding the daemon password
     /// (managed-by-env semantics; the password itself never appears on
-    /// the command line). Without this, PASEO_PASSWORD, then
-    /// AGENTS_DAEMON_PASSWORD, then the persisted hash are used.
+    /// the command line). Without this, AGENTS_CORE_PASSWORD, then legacy
+    /// PASEO_PASSWORD, then AGENTS_DAEMON_PASSWORD, then the
+    /// persisted hash are used.
     #[arg(long)]
     password_env: Option<String>,
     /// UNSAFE: disable admission auth entirely. Loopback binds only;

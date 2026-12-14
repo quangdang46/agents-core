@@ -33,15 +33,17 @@ agent state:
 ```
 
 Most read commands accept the global `--json` flag for machine-readable
-output. Exceptions: `stop`, `host add/remove`, and `daemon start` ignore
-it, and foreground `run` streams assistant text to stdout before the
-final JSON object, so its stdout is not pure JSON.
+output; foreground `run --json` suppresses the text stream so stdout
+is pure JSON. Exceptions that print plain text regardless: `stop`,
+`host add/remove`, `daemon start`, and `schedule pause|resume|delete`.
+`workspace inspect` always prints pretty JSON.
 
 The daemon binds loopback by default and authentication is required:
 same-user clients use the per-run `local-credential` file (0600) in the
 core home, remote clients use a paired credential or the daemon password
 (`--password-env <VAR>`, else `AGENTS_CORE_PASSWORD`, then
-`AGENTS_DAEMON_PASSWORD`, then the persisted bcrypt hash; env-supplied
+legacy `PASEO_PASSWORD`, then `AGENTS_DAEMON_PASSWORD`, then
+the persisted bcrypt hash; env-supplied
 passwords are not persisted). The daemon binary also takes
 `--host`/`--port`/`--home`/`--unsafe-disable-auth`, and `agents-mcp`
 takes `--home`; all three binaries answer `--help`/`--version`.

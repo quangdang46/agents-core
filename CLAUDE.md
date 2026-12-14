@@ -15,7 +15,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 - `crates/agents-core` — Orchestration library: agent lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules
 - `crates/agents-providers` — Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP
 - `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr|issue ...`
-- `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
+- `crates/agents-store` — SQLite timeline + message-queue store (`agents-core.db`, legacy `paseo.db` migrated on open)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
 - `crates/agents-host-link` — connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing (issue #3)
@@ -116,7 +116,7 @@ cargo clean            # Clean target/ regularly; never commit target/ (check `g
 ./target/debug/agents-mcp             # MCP server on stdio
 ```
 
-State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default: same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`PASEO_PASSWORD` env; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
+State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME` to override). Auth is required by default: same-user clients use the per-run `local-credential` file (0600) in the core home; remote clients use a paired credential or the daemon password (`AGENTS_CORE_PASSWORD` env, legacy `PASEO_PASSWORD` alias; persisted passwords are bcrypt-hashed, env-supplied ones are not persisted). The daemon binds `127.0.0.1:6767` by default; non-loopback binds fail closed unless a password or a live paired credential exists, and direct WebSocket is plaintext — prefer loopback or a tunnel/relay. `--unsafe-disable-auth` is loopback-only. Pair/revoke with `agents daemon pair|principals|revoke`.
 
 See [PORTING.md](PORTING.md) for the port layout and behaviour deltas and [docs/development.md](docs/development.md) for setup and debugging.
 
@@ -149,6 +149,6 @@ talk to this core over the WebSocket daemon or MCP server.
 
 The daemon logs to stderr. Agent state lives in the core home
 (`~/.agents-core` by default): records at
-`agents/<sanitized-cwd>/<id>.json`, timelines in `paseo.db` (SQLite;
+`agents/<sanitized-cwd>/<id>.json`, timelines in `agents-core.db` (SQLite;
 `timeline/<id>.jsonl` is legacy/fallback only).
 `./target/debug/agents logs <agent-id>` prints one agent's timeline.

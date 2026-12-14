@@ -96,8 +96,9 @@ pub struct DaemonConfig {
     /// unsafe opt-in (`--unsafe-disable-auth`) and loopback-only.
     pub auth_required: bool,
     /// Password supplied via `--password-env` (managed-by-env semantics).
-    /// `None` falls back to `PASEO_PASSWORD`, then
-    /// `AGENTS_DAEMON_PASSWORD`, then the persisted hash.
+    /// `None` falls back to `AGENTS_CORE_PASSWORD`, then
+    /// legacy `PASEO_PASSWORD`, then `AGENTS_DAEMON_PASSWORD`,
+    /// then the persisted hash.
     pub password: Option<String>,
     /// Skills source dir override (embedders/tests). Default:
     /// `$AGENTS_SKILLS_SOURCE` or `<core-home>/skills-source`.
@@ -239,7 +240,7 @@ impl Daemon {
                 format!(
                     "refusing non-loopback bind {label}: no password configured and no \
                      live credential principal exists, so no remote client could \
-                     authenticate. Set PASEO_PASSWORD or pair a device first \
+                     authenticate. Set AGENTS_CORE_PASSWORD or pair a device first \
                      (`agents daemon pair`)."
                 ),
             ));
