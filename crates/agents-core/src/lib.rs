@@ -86,9 +86,12 @@ pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
 };
 pub use provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog, RewindTarget,
+    agent_event_channel, agent_event_channel_with_limits, AgentCapabilityFlags, AgentClient,
+    AgentEventReceiver, AgentEventSendError, AgentEventSink, AgentModelDefinition,
+    AgentPermissionRequest, AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession,
+    AgentSessionConfig, AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog,
+    RewindTarget, MAX_PENDING_PERMISSIONS, TURN_EVENT_CHANNEL_CAPACITY,
+    TURN_EVENT_QUEUED_BYTES_BUDGET,
 };
 pub use schedule::{
     Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,

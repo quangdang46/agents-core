@@ -8,15 +8,14 @@
 //! provider implementation instead of a stub.
 
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog, RewindTarget,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
+    AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
+    AgentSessionConfig, AgentStreamEvent, ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc::UnboundedSender;
 
 /// What a mock client/session family observed, shared across the
 /// sessions one client creates so tests can assert which provider
@@ -319,11 +318,7 @@ impl AgentSession for MockSession {
         &self.capabilities
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.state.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
                 self.provider.clone(),
@@ -554,7 +549,6 @@ impl MockSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
 
     #[tokio::test]
     async fn mock_run_emits_ordered_events() {
@@ -565,7 +559,7 @@ mod tests {
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hello", &tx).await.unwrap();
         assert!(!result.canceled);
         assert!(result.final_text.contains("hello"));
@@ -603,7 +597,7 @@ mod tests {
         for prompt in ["stored-a", "alpha"] {
             // Fresh instance per turn = counter reset, as on resume.
             let session = MockSession::new(&config);
-            let (tx, mut rx) = unbounded_channel();
+            let (tx, mut rx) = agents_core::agent_event_channel();
             session.run(prompt, &tx).await.unwrap();
             drop(tx);
             let mut turn_id = None;

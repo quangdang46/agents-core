@@ -42,9 +42,9 @@ use crate::cli::ProviderSpec;
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use crate::process::find_binary;
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
-    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage,
-    McpServerConfig, ProviderCatalog, RewindTarget,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    AgentUsage, McpServerConfig, ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -426,20 +426,23 @@ impl CodexClient {
     async fn spawn_initialized(
         &self,
         config: &AgentSessionConfig,
-    ) -> Result<(
-        Arc<JsonRpcTransport>,
-        mpsc::UnboundedReceiver<JsonRpcIncoming>,
-    )> {
+    ) -> Result<(Arc<JsonRpcTransport>, mpsc::Receiver<JsonRpcIncoming>)> {
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
                 self.id, self.binary_name
             ))
         })?;
-        let (transport, incoming) =
+        let (transport, mut incoming) =
             JsonRpcTransport::spawn_with_env(&binary, &self.args, &config.cwd, &self.id, &self.env)
                 .await?;
-        transport.request("initialize", initialize_params()).await?;
+        // Drain setup-phase incoming so a flooding child cannot
+        // fill the bounded channel and strand the response.
+        crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request("initialize", initialize_params()),
+        )
+        .await?;
         // Real AppServer (verified codex-cli 0.164) expects the
         // `initialized` notification before thread/* requests.
         transport.notify("initialized", json!({})).await?;
@@ -451,7 +454,7 @@ impl CodexClient {
         config: &AgentSessionConfig,
         thread_id: String,
         transport: Arc<JsonRpcTransport>,
-        incoming: mpsc::UnboundedReceiver<JsonRpcIncoming>,
+        incoming: mpsc::Receiver<JsonRpcIncoming>,
     ) -> Arc<CodexSession> {
         Arc::new(CodexSession {
             provider_id: self.id.clone(),
@@ -486,7 +489,7 @@ impl CodexClient {
             &self.id,
             config.provider_options.as_ref(),
         )?;
-        let (transport, incoming) = self.spawn_initialized(config).await?;
+        let (transport, mut incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
             &config.cwd,
@@ -498,7 +501,9 @@ impl CodexClient {
             config.mcp_servers.as_ref(),
         );
         apply_codex_endpoint(&mut params, &self.id, &self.label, &self.env);
-        let started = transport.request("thread/start", params).await?;
+        let started =
+            crate::jsonrpc::drain_while(&mut incoming, transport.request("thread/start", params))
+                .await?;
         let thread_id = started
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -553,7 +558,7 @@ impl AgentClient for CodexClient {
             &self.id,
             overrides.provider_options.as_ref(),
         )?;
-        let (transport, incoming) = self.spawn_initialized(overrides).await?;
+        let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
         let mut resume_params = json!({ "threadId": handle.session_id });
         apply_codex_options(
             &mut resume_params,
@@ -561,14 +566,22 @@ impl AgentClient for CodexClient {
             overrides.mcp_servers.as_ref(),
         );
         apply_codex_endpoint(&mut resume_params, &self.id, &self.label, &self.env);
-        let resumed = transport
-            .request("thread/resume", resume_params.clone())
-            .await;
+        let resumed = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request("thread/resume", resume_params.clone()),
+        )
+        .await;
         if resumed.is_err() {
-            let _ = transport
-                .request("thread/unarchive", json!({ "threadId": handle.session_id }))
-                .await;
-            transport.request("thread/resume", resume_params).await?;
+            let _ = crate::jsonrpc::drain_while(
+                &mut incoming,
+                transport.request("thread/unarchive", json!({ "threadId": handle.session_id })),
+            )
+            .await;
+            crate::jsonrpc::drain_while(
+                &mut incoming,
+                transport.request("thread/resume", resume_params),
+            )
+            .await?;
         }
         Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
     }
@@ -597,7 +610,7 @@ pub struct CodexSession {
     modes: Vec<AgentMode>,
     thread_id: Mutex<String>,
     transport: Arc<JsonRpcTransport>,
-    incoming: Mutex<Option<mpsc::UnboundedReceiver<JsonRpcIncoming>>>,
+    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     active_turn_id: Mutex<Option<String>>,
@@ -622,6 +635,35 @@ impl CodexSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
+
+    /// Idle control-plane request with a deadline: drain and
+    /// discard queued incoming while awaiting, so an idle flood
+    /// filling the bounded channel cannot strand the response
+    /// behind it. The deadline runs inside the drain so the
+    /// receiver is restored even when it fires. During a turn
+    /// `run` holds the receiver and drains it, so go direct.
+    async fn request_draining(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> std::result::Result<Result<Value>, tokio::time::error::Elapsed> {
+        let mut incoming = self.incoming.lock().unwrap().take();
+        let result = match incoming.as_mut() {
+            Some(rx) => {
+                crate::jsonrpc::drain_while(
+                    rx,
+                    timeout(limit, self.transport.request(method, params)),
+                )
+                .await
+            }
+            None => timeout(limit, self.transport.request(method, params)).await,
+        };
+        if incoming.is_some() {
+            *self.incoming.lock().unwrap() = incoming;
+        }
+        result
+    }
 }
 
 #[async_trait]
@@ -643,11 +685,7 @@ impl AgentSession for CodexSession {
         })
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
                 &self.provider_id,
@@ -869,15 +907,35 @@ impl AgentSession for CodexSession {
                             input: None,
                             detail: None,
                         };
-                        self.pending_permissions
-                            .lock()
-                            .unwrap()
-                            .insert(request_id, (id, request.clone()));
-                        let _ = events.send(AgentStreamEvent::PermissionRequested {
-                            provider: self.provider_id.clone(),
-                            request,
-                            turn_id: Some(turn_id.clone()),
-                        });
+                        // Pending cap: past the cap (or a
+                        // duplicate id, which would overwrite the
+                        // stored answer target and strand the
+                        // first request) decline at once instead
+                        // of storing/surfacing — never auto-accept,
+                        // and the pending map stays bounded.
+                        let admitted = {
+                            let mut pending = self.pending_permissions.lock().unwrap();
+                            if pending.len() >= agents_core::MAX_PENDING_PERMISSIONS
+                                || pending.contains_key(&request_id)
+                            {
+                                false
+                            } else {
+                                pending.insert(request_id, (id.clone(), request.clone()));
+                                true
+                            }
+                        };
+                        if admitted {
+                            let _ = events.send(AgentStreamEvent::PermissionRequested {
+                                provider: self.provider_id.clone(),
+                                request,
+                                turn_id: Some(turn_id.clone()),
+                            });
+                        } else {
+                            let _ = self
+                                .transport
+                                .respond(&id, json!({ "decision": "decline" }))
+                                .await;
+                        }
                     } else {
                         let _ = self
                             .transport
@@ -1047,15 +1105,14 @@ impl AgentSession for CodexSession {
         // Resolve the target user message to its native turn.
         // `thread/read includeTurns` returns turns in order, each
         // with userMessage items whose text content is the prompt.
-        let read = timeout(
-            Duration::from_secs(30),
-            self.transport.request(
+        let read = self
+            .request_draining(
                 "thread/read",
                 json!({ "threadId": thread_id, "includeTurns": true }),
-            ),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
         let turns = thread_turn_user_texts(&read);
         let (cut_index, turn_id) = resolve_rewind_turn(&turns, target)?;
         // Fork before the target turn: the fork keeps every turn
@@ -1083,12 +1140,10 @@ impl AgentSession for CodexSession {
             self.mcp_servers.as_ref(),
         );
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
-        let forked = timeout(
-            Duration::from_secs(30),
-            self.transport.request("thread/fork", params),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+        let forked = self
+            .request_draining("thread/fork", params, Duration::from_secs(30))
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
         let new_thread_id = forked
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -1099,15 +1154,14 @@ impl AgentSession for CodexSession {
             .to_string();
         // Verify: the fork must hold exactly the turns before the
         // cut. The fork response may omit turns; read it back.
-        let verify = timeout(
-            Duration::from_secs(30),
-            self.transport.request(
+        let verify = self
+            .request_draining(
                 "thread/read",
                 json!({ "threadId": new_thread_id, "includeTurns": true }),
-            ),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
         let fork_turns = thread_turn_user_texts(&verify);
         let expected: Vec<&str> = turns[..cut_index]
             .iter()
@@ -1141,15 +1195,14 @@ impl AgentSession for CodexSession {
             ));
         }
         let thread_id = self.thread_id.lock().unwrap().clone();
-        let read = timeout(
-            Duration::from_secs(30),
-            self.transport.request(
+        let read = self
+            .request_draining(
                 "thread/read",
                 json!({ "threadId": thread_id, "includeTurns": true }),
-            ),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
         let turns = thread_turn_user_texts(&read);
         // No `beforeTurnId`: clone the whole thread. The parent
         // session keeps its thread; verify the fork history equals
@@ -1171,12 +1224,10 @@ impl AgentSession for CodexSession {
             self.mcp_servers.as_ref(),
         );
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
-        let forked = timeout(
-            Duration::from_secs(30),
-            self.transport.request("thread/fork", params),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+        let forked = self
+            .request_draining("thread/fork", params, Duration::from_secs(30))
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
         let new_thread_id = forked
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -1185,15 +1236,14 @@ impl AgentSession for CodexSession {
                 AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
             })?
             .to_string();
-        let verify = timeout(
-            Duration::from_secs(30),
-            self.transport.request(
+        let verify = self
+            .request_draining(
                 "thread/read",
                 json!({ "threadId": new_thread_id, "includeTurns": true }),
-            ),
-        )
-        .await
-        .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
         let fork_turns = thread_turn_user_texts(&verify);
         let texts = |turns: &[(String, Vec<String>)]| -> Vec<String> {
             turns
@@ -1591,7 +1641,7 @@ done
         };
         let client = CodexClient::with_command(script.clone(), vec![]);
         let session = client.create_session(&config).await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = agents_core::agent_event_channel();
         session.run("hi", &tx).await.unwrap();
         let handle = session.describe_persistence().unwrap();
         session.close().await.unwrap();
@@ -1773,7 +1823,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hello ");
         assert_eq!(result.session_id, "thread-1");

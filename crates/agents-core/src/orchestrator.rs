@@ -2601,7 +2601,14 @@ impl AgentsCore {
         self.record_user_message(id, record_text, user_message_id)
             .await;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentStreamEvent>();
+        // Bounded turn-event sink: a provider producing events
+        // faster than the core records them (or single huge
+        // events) hits the capacity/byte budget, the sink refuses
+        // further events, and the loop below aborts the provider
+        // task with a budget error instead of buffering a turn
+        // without bound in daemon memory.
+        let (tx, mut rx) = crate::provider::agent_event_channel();
+        let sink = tx.clone();
         let run_session = session.clone();
         let prompt_owned = prompt.to_string();
         let mut run_handle = tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await });
@@ -2621,7 +2628,12 @@ impl AgentsCore {
         // separately from the channel close: breaking on channel close
         // alone would discard the run's final text.
         let mut run_outcome: Option<Result<AgentRunResult>> = None;
+        let mut budget_aborted = false;
         loop {
+            if sink.overflowed() {
+                budget_aborted = true;
+                break;
+            }
             // Timer host for the coalescer trailing window: sleep until
             // the pending deadline (if any), then tick. The deadline is
             // absolute in host time, so recreating the sleep each loop
@@ -2679,21 +2691,42 @@ impl AgentsCore {
                 }
             }
         }
+        if budget_aborted {
+            // Stop the provider task: its event stream is already
+            // truncated by the sink, so letting it run to a
+            // "successful" completion would settle the turn on
+            // partial data. The session is evicted and closed
+            // below — aborting the run future drops whatever
+            // transport receiver it held, so the session cannot
+            // be reused; the next turn resumes/creates fresh.
+            run_handle.abort();
+            let _ = (&mut run_handle).await;
+            run_outcome = Some(Err(AgentsError::Other(format!(
+                "turn event budget exceeded ({} queued events / {} queued bytes); provider turn aborted",
+                crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
+                crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
+            ))));
+        }
         // Drain events the provider emitted just before returning, then
         // flush the coalescer: no buffered chunk outlives the turn, and
         // the flush lands before the turn settles / status changes.
-        while let Ok(event) = rx.try_recv() {
-            let outputs = coalescer.handle(id, event);
-            self.process_stream_outputs(
-                id,
-                outputs,
-                &mut final_text,
-                &mut final_message_id,
-                &mut usage,
-                &mut failed,
-                &mut canceled,
-            )
-            .await;
+        // On a budget abort the queued remainder is discarded
+        // instead of recorded: it is exactly the flood the budget
+        // refused to keep buffering.
+        if !budget_aborted {
+            while let Ok(event) = rx.try_recv() {
+                let outputs = coalescer.handle(id, event);
+                self.process_stream_outputs(
+                    id,
+                    outputs,
+                    &mut final_text,
+                    &mut final_message_id,
+                    &mut usage,
+                    &mut failed,
+                    &mut canceled,
+                )
+                .await;
+            }
         }
         let outputs = coalescer.flush(id);
         self.process_stream_outputs(
@@ -2714,6 +2747,18 @@ impl AgentsCore {
                 Err(e) => Err(AgentsError::Other(format!("provider task failed: {e}"))),
             });
         }
+        if !budget_aborted && sink.overflowed() {
+            // The provider finished, but the sink refused events
+            // on the way: the recorded stream is truncated, so
+            // the turn fails with the budget error rather than
+            // settling as a clean completion. The session itself
+            // finished its turn and stays reusable.
+            failed = Some(format!(
+                "turn event budget exceeded ({} queued events / {} queued bytes); event stream truncated",
+                crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
+                crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
+            ));
+        }
         match run_outcome {
             Some(Ok(r)) => {
                 if !r.final_text.is_empty() {
@@ -2731,6 +2776,33 @@ impl AgentsCore {
             None => {}
         }
 
+        if budget_aborted {
+            // Surface the failure on the bus (the provider's own
+            // terminal event may be among the refused events),
+            // then evict + close the session so the next turn
+            // starts from a fresh/resumed session. The core and
+            // daemon stay up; only this turn fails.
+            let error = failed
+                .clone()
+                .unwrap_or_else(|| "turn event budget exceeded".into());
+            self.process_stream_outputs(
+                id,
+                vec![AgentStreamEvent::TurnFailed {
+                    provider: session.provider().to_string(),
+                    error,
+                    code: Some("turn_event_budget_exceeded".into()),
+                    turn_id: None,
+                }],
+                &mut final_text,
+                &mut final_message_id,
+                &mut usage,
+                &mut failed,
+                &mut canceled,
+            )
+            .await;
+            self.inner.sessions.lock().await.remove(id);
+            let _ = session.close().await;
+        }
         let success = failed.is_none() && !canceled;
         {
             let mut machines = self.inner.machines.lock().await;
@@ -2855,13 +2927,19 @@ impl AgentsCore {
                 *usage = Some(u.clone());
             }
             AgentStreamEvent::PermissionRequested { request, .. } => {
-                self.inner
-                    .pending_permissions
-                    .lock()
-                    .await
-                    .entry(agent_id.to_string())
-                    .or_default()
-                    .push(request.clone());
+                let mut pending = self.inner.pending_permissions.lock().await;
+                let list = pending.entry(agent_id.to_string()).or_default();
+                if list.iter().any(|r| r.id == request.id) {
+                    // Duplicate id: keep the first, still publish.
+                } else if list.len() >= crate::provider::MAX_PENDING_PERMISSIONS {
+                    // Cap: excess requests are not stored and not
+                    // published — a published request nobody can
+                    // answer is worse than a dropped one, and the
+                    // provider side auto-denies past the same cap.
+                    return;
+                } else {
+                    list.push(request.clone());
+                }
             }
             AgentStreamEvent::PermissionResolved { request_id, .. } => {
                 if let Some(list) = self
@@ -5985,7 +6063,7 @@ mod idle_collection_tests {
         async fn run(
             &self,
             _p: &str,
-            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+            _e: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             Ok(AgentRunResult {
                 session_id: "fake".into(),
@@ -6394,7 +6472,7 @@ mod start_mode_tests {
         async fn run(
             &self,
             _p: &str,
-            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+            _e: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             self.turns.fetch_add(1, Ordering::SeqCst);
             Ok(AgentRunResult {
@@ -6883,7 +6961,7 @@ mod provider_options_tests {
         async fn run(
             &self,
             _p: &str,
-            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+            _e: &crate::provider::AgentEventSink,
         ) -> Result<crate::provider::AgentRunResult> {
             Ok(crate::provider::AgentRunResult {
                 session_id: "strict-session".into(),
@@ -7212,5 +7290,266 @@ mod provider_options_tests {
             "no record created"
         );
         core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod turn_event_budget_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// First session floods large timeline events then hangs;
+    /// later sessions answer normally. Proves the budget abort
+    /// evicts/closes the flooding session and the core stays up.
+    struct FloodingClient {
+        sessions: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    struct FloodingSession {
+        index: usize,
+        closed: Arc<AtomicUsize>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for FloodingSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some(format!("flood-{}", self.index))
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            if self.index == 1 {
+                // 80 MiB of timeline events with no await between
+                // sends: the consumer cannot drain concurrently,
+                // so the queued-byte budget must refuse the tail.
+                for _ in 0..80 {
+                    let _ = events.send(AgentStreamEvent::Timeline {
+                        item: TimelineItem::new(
+                            Some("t".into()),
+                            TimelineKind::AssistantMessage {
+                                message_id: "m".into(),
+                                text: "x".repeat(1024 * 1024),
+                            },
+                        ),
+                        provider: "mock".into(),
+                        turn_id: Some("t".into()),
+                        timestamp: None,
+                        turn_metrics: None,
+                    });
+                }
+                // Hang: only the orchestrator's budget abort can
+                // end this turn.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+            Ok(AgentRunResult {
+                session_id: format!("flood-{}", self.index),
+                final_text: "ok".into(),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for FloodingClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            let index = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Arc::new(FloodingSession {
+                index,
+                closed: self.closed.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn large_turn_events_budget_error_and_core_stays_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FloodingClient {
+            sessions: sessions.clone(),
+            closed: closed.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // The flooding turn fails with the budget error instead
+        // of hanging or buffering 80 MiB in the daemon.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            core.run_agent(&record.id, "flood"),
+        )
+        .await
+        .expect("budget abort must end the turn")
+        .unwrap();
+        assert_ne!(result.final_text, "ok");
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Error);
+        let last_error = snapshot.record.last_error.clone().unwrap_or_default();
+        assert!(
+            last_error.contains("turn event budget exceeded"),
+            "{last_error}"
+        );
+        // Flooding session evicted + closed.
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(!core.inner.sessions.lock().await.contains_key(&record.id));
+
+        // Core/daemon alive: the next turn creates a fresh
+        // session and completes normally.
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        assert_eq!(sessions.load(Ordering::SeqCst), 2);
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Idle);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_permissions_capped_per_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        for i in 0..(crate::provider::MAX_PENDING_PERMISSIONS + 10) {
+            core.handle_stream_event(
+                "agent-1",
+                &AgentStreamEvent::PermissionRequested {
+                    provider: "mock".into(),
+                    request: crate::provider::AgentPermissionRequest {
+                        id: format!("perm-{i}"),
+                        provider: "mock".into(),
+                        name: "tool".into(),
+                        kind: "tool".into(),
+                        title: None,
+                        description: None,
+                        input: None,
+                        detail: None,
+                    },
+                    turn_id: Some("t".into()),
+                },
+                &mut final_text,
+                &mut final_message_id,
+                &mut usage,
+            )
+            .await;
+        }
+        // Duplicate ids do not grow the list either.
+        core.handle_stream_event(
+            "agent-1",
+            &AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: crate::provider::AgentPermissionRequest {
+                    id: "perm-0".into(),
+                    provider: "mock".into(),
+                    name: "tool".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+                turn_id: Some("t".into()),
+            },
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+        )
+        .await;
+        let pending = core.inner.pending_permissions.lock().await;
+        assert_eq!(
+            pending["agent-1"].len(),
+            crate::provider::MAX_PENDING_PERMISSIONS
+        );
     }
 }

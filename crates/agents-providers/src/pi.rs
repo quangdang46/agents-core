@@ -47,9 +47,9 @@
 
 use crate::process::find_binary;
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog, RewindTarget,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
+    AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
+    AgentSessionConfig, AgentStreamEvent, ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -140,10 +140,10 @@ impl PiTransport {
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<PiEvent>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<PiEvent>)> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, env, "Pi process").await?;
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(crate::TRANSPORT_INCOMING_CAPACITY);
         let transport = Arc::new(PiTransport {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
@@ -170,7 +170,10 @@ impl PiTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_pi_line(&pending, &events_tx, &line);
+                        if !handle_pi_line(&pending, &events_tx, &line).await {
+                            kill_weak_child(&child_weak);
+                            break;
+                        }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         kill_weak_child(&child_weak);
@@ -204,9 +207,16 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     }
 }
 
-fn handle_pi_line(pending: &PiPending, events_tx: &mpsc::UnboundedSender<PiEvent>, line: &str) {
+/// Responses resolve their oneshot waiter directly; events await
+/// space in the bounded channel (idle backpressure). Returns
+/// false when the events receiver is gone.
+async fn handle_pi_line(
+    pending: &PiPending,
+    events_tx: &mpsc::Sender<PiEvent>,
+    line: &str,
+) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return;
+        return true;
     };
     if value.get("type").and_then(|t| t.as_str()) == Some("response") {
         if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
@@ -229,10 +239,10 @@ fn handle_pi_line(pending: &PiPending, events_tx: &mpsc::UnboundedSender<PiEvent
             }
             // Unknown-id response (timed out / canceled):
             // drop, never pollute the event queue.
-            return;
+            return true;
         }
     }
-    let _ = events_tx.send(value);
+    events_tx.send(value).await.is_ok()
 }
 
 impl PiTransport {
@@ -455,11 +465,15 @@ impl PiClient {
             session_arg.as_deref(),
             false,
         ));
-        let (transport, events) =
+        let (transport, mut events) =
             PiTransport::spawn(&binary, &args, &config.cwd, &self.env).await?;
-        let state = transport
-            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
-            .await?;
+        // Drain setup-phase events so a flooding child cannot
+        // fill the bounded channel and strand the response.
+        let state = crate::jsonrpc::drain_while(
+            &mut events,
+            transport.request(json!({ "type": "get_state" }), Some(self.rpc_timeout)),
+        )
+        .await?;
         // Proven shape (Pi 1.10.0): data.sessionId + data.sessionFile.
         let captured = persistence_from_state(&self.id, &state).or(resume);
         let session_id = captured.as_ref().map(|h| h.session_id.clone());
@@ -568,7 +582,7 @@ impl AgentClient for PiClient {
 pub struct PiSession {
     provider_id: String,
     transport: Arc<PiTransport>,
-    events: Mutex<Option<mpsc::UnboundedReceiver<PiEvent>>>,
+    events: Mutex<Option<mpsc::Receiver<PiEvent>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     turn_counter: AtomicU64,
@@ -607,12 +621,97 @@ impl PiSession {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 
+    /// Idle control-plane request: drain and discard queued
+    /// events while awaiting, so an idle flood filling the
+    /// bounded channel cannot strand the response behind it.
+    /// During a turn `run` holds the receiver and drains it, so
+    /// go direct.
+    async fn request_draining(
+        &self,
+        command: Value,
+        wait_timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let mut events = self.events.lock().unwrap().take();
+        let result = match events.as_mut() {
+            Some(rx) => {
+                crate::jsonrpc::drain_while(rx, self.transport.request(command, wait_timeout)).await
+            }
+            None => self.transport.request(command, wait_timeout).await,
+        };
+        if events.is_some() {
+            *self.events.lock().unwrap() = events;
+        }
+        result
+    }
+
+    /// Handle one turn event frame; returns true on
+    /// `agent_settled` (the turn is over). Shared by the prompt-ack
+    /// wait and the main turn loop so events arriving before the
+    /// ack are mapped, not queued behind a full bounded channel
+    /// stranding the ack response.
+    async fn handle_turn_event(
+        &self,
+        event: &Value,
+        turn_id: &str,
+        events: &AgentEventSink,
+        final_text: &mut String,
+        turn_error: &mut Option<String>,
+    ) -> bool {
+        match event.get("type").and_then(|t| t.as_str()) {
+            Some("agent_settled") => {
+                if event.get("aborted").and_then(|a| a.as_bool()) == Some(true)
+                    && turn_error.is_none()
+                {
+                    *turn_error = Some("turn aborted".to_string());
+                }
+                true
+            }
+            Some("message_end") => {
+                let message = event.get("message");
+                if message
+                    .and_then(|m| m.get("stopReason"))
+                    .and_then(|r| r.as_str())
+                    == Some("error")
+                {
+                    *turn_error = Some(
+                        message
+                            .and_then(|m| m.get("errorMessage"))
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("Pi turn failed")
+                            .to_string(),
+                    );
+                }
+                self.map_event(event, turn_id, events, final_text);
+                false
+            }
+            Some("extension_ui_request") => {
+                // No UI surface in the core: cancel the dialog
+                // instead of leaving Pi blocked.
+                if let Some(id) = event.get("id").and_then(|v| v.as_str()) {
+                    let _ = self
+                        .transport
+                        .send(json!({
+                            "type": "extension_ui_response",
+                            "id": id,
+                            "cancelled": true,
+                        }))
+                        .await;
+                }
+                false
+            }
+            _ => {
+                self.map_event(event, turn_id, events, final_text);
+                false
+            }
+        }
+    }
+
     /// Map one Pi event frame to core events, accumulating assistant text.
     fn map_event(
         &self,
         event: &Value,
         turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        events: &AgentEventSink,
         final_text: &mut String,
     ) {
         let Some(kind) = event.get("type").and_then(|t| t.as_str()) else {
@@ -724,11 +823,7 @@ impl AgentSession for PiSession {
         })
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider("pi", "session is closed"));
         }
@@ -748,22 +843,62 @@ impl AgentSession for PiSession {
         // retries/compaction/steering drain. A "handled"
         // disposition means an extension consumed the prompt and
         // no run started, so there is nothing to wait for.
-        let ack = self
-            .transport
-            .request(
-                json!({ "type": "prompt", "message": prompt }),
-                Some(self.rpc_timeout),
-            )
-            .await;
+        // Events can arrive before the ack (a fast turn settles
+        // first), so map them while awaiting it: with the bounded
+        // incoming channel, not draining here would let a flood
+        // fill the queue and strand the ack response behind it.
         let mut final_text = String::new();
         let mut turn_error: Option<String> = None;
+        let mut settled = false;
+        let ack_fut = self.transport.request(
+            json!({ "type": "prompt", "message": prompt }),
+            Some(self.rpc_timeout),
+        );
+        tokio::pin!(ack_fut);
+        let ack = loop {
+            tokio::select! {
+                ack = &mut ack_fut => break ack,
+                incoming_msg = incoming.recv() => {
+                    match incoming_msg {
+                        Some(event) => {
+                            if self
+                                .handle_turn_event(
+                                    &event,
+                                    &turn_id,
+                                    events,
+                                    &mut final_text,
+                                    &mut turn_error,
+                                )
+                                .await
+                            {
+                                settled = true;
+                            }
+                        }
+                        None => {
+                            break Err(AgentsError::provider(
+                                "pi",
+                                "Pi process ended mid-turn",
+                            ));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(RECV_TICK_MS)) => {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        // Enter the main loop, whose cancel path
+                        // clears the queue and aborts; the ack
+                        // waiter is dropped and a late response
+                        // resolves into the void.
+                        break Ok(json!({ "disposition": "started" }));
+                    }
+                }
+            }
+        };
         let outcome: Result<()> = match ack {
             Err(e) => Err(e),
             Ok(data) if data.get("disposition").and_then(|d| d.as_str()) == Some("handled") => {
                 Ok(())
             }
             Ok(_) => {
-                let mut settled = false;
                 while !settled {
                     if self.cancelled.load(Ordering::SeqCst) {
                         // Esc semantics: clear queued steer/follow-up
@@ -786,45 +921,17 @@ impl AgentSession for PiSession {
                         incoming_msg = incoming.recv() => {
                             match incoming_msg {
                                 Some(event) => {
-                                    match event.get("type").and_then(|t| t.as_str()) {
-                                        Some("agent_settled") => {
-                                            if event.get("aborted").and_then(|a| a.as_bool()) == Some(true)
-                                                && turn_error.is_none()
-                                            {
-                                                turn_error = Some("turn aborted".to_string());
-                                            }
-                                            settled = true;
-                                        }
-                                        Some("message_end") => {
-                                            let message = event.get("message");
-                                            if message
-                                                .and_then(|m| m.get("stopReason"))
-                                                .and_then(|r| r.as_str())
-                                                == Some("error")
-                                            {
-                                                turn_error = Some(
-                                                    message
-                                                        .and_then(|m| m.get("errorMessage"))
-                                                        .and_then(|e| e.as_str())
-                                                        .unwrap_or("Pi turn failed")
-                                                        .to_string(),
-                                                );
-                                            }
-                                            self.map_event(&event, &turn_id, events, &mut final_text);
-                                        }
-                                        Some("extension_ui_request") => {
-                                            // No UI surface in the core:
-                                            // cancel the dialog instead
-                                            // of leaving Pi blocked.
-                                            if let Some(id) = event.get("id").and_then(|v| v.as_str()) {
-                                                let _ = self.transport.send(json!({
-                                                    "type": "extension_ui_response",
-                                                    "id": id,
-                                                    "cancelled": true,
-                                                })).await;
-                                            }
-                                        }
-                                        _ => self.map_event(&event, &turn_id, events, &mut final_text),
+                                    if self
+                                        .handle_turn_event(
+                                            &event,
+                                            &turn_id,
+                                            events,
+                                            &mut final_text,
+                                            &mut turn_error,
+                                        )
+                                        .await
+                                    {
+                                        settled = true;
                                     }
                                 }
                                 None => {
@@ -849,14 +956,18 @@ impl AgentSession for PiSession {
                 }
             }
         };
-        *self.events.lock().unwrap() = Some(incoming);
         // Refresh the persistence handle: the session file is
-        // only guaranteed to exist after the first turn.
-        if let Ok(state) = self
-            .transport
-            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
-            .await
-        {
+        // only guaranteed to exist after the first turn. Drain
+        // queued events while awaiting so a post-turn flood
+        // cannot strand the response behind a full channel.
+        let state = crate::jsonrpc::drain_while(
+            &mut incoming,
+            self.transport
+                .request(json!({ "type": "get_state" }), Some(self.rpc_timeout)),
+        )
+        .await;
+        *self.events.lock().unwrap() = Some(incoming);
+        if let Ok(state) = state {
             if let Some(handle) = persistence_from_state(&self.provider_id, &state) {
                 *self.persistence.lock().unwrap() = Some(handle);
             }
@@ -967,12 +1078,11 @@ impl AgentSession for PiSession {
         // typed instead of reporting success while Pi keeps the
         // old model. The local model only moves after Pi acks.
         if let Some((provider, model)) = pi_set_model_target(model_id)? {
-            self.transport
-                .request(
-                    json!({ "type": "set_model", "provider": provider, "modelId": model }),
-                    Some(self.rpc_timeout),
-                )
-                .await?;
+            self.request_draining(
+                json!({ "type": "set_model", "provider": provider, "modelId": model }),
+                Some(self.rpc_timeout),
+            )
+            .await?;
         }
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
@@ -1007,8 +1117,7 @@ impl AgentSession for PiSession {
         // creates a new session forked before that user message
         // and answers data {text, cancelled}.
         let data = self
-            .transport
-            .request(
+            .request_draining(
                 json!({ "type": "get_fork_messages" }),
                 Some(self.rpc_timeout),
             )
@@ -1029,8 +1138,7 @@ impl AgentSession for PiSession {
             .unwrap_or_default();
         let entry_id = resolve_fork_entry(&messages, target)?;
         let forked = self
-            .transport
-            .request(
+            .request_draining(
                 json!({ "type": "fork", "entryId": entry_id }),
                 Some(self.rpc_timeout),
             )
@@ -1046,8 +1154,7 @@ impl AgentSession for PiSession {
         // turn's get_state refresh repairs the handle, so report
         // success with the stale handle left in place.
         match self
-            .transport
-            .request(json!({ "type": "get_state" }), Some(self.rpc_timeout))
+            .request_draining(json!({ "type": "get_state" }), Some(self.rpc_timeout))
             .await
         {
             Ok(state) => match persistence_from_state(&self.provider_id, &state) {
@@ -1169,7 +1276,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hello ");
         drop(tx);
