@@ -605,8 +605,8 @@ impl AuthManager {
     }
 
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
-    /// then `AGENTS_DAEMON_PASSWORD`, then legacy
-    /// `PASEO_PASSWORD`. All spellings scrubbed after read.
+    /// then legacy `PASEO_PASSWORD`, then
+    /// `AGENTS_DAEMON_PASSWORD`. All spellings scrubbed after read.
     pub fn from_env(home: PathBuf) -> Self {
         let password = agents_config::env_alias::var("PASSWORD")
             .filter(|p| !p.is_empty())

@@ -4,8 +4,10 @@
 /// Read `AGENTS_CORE_<suffix>`, falling back to
 /// `PASEO_<suffix>`.
 pub fn var(suffix: &str) -> Option<String> {
+    // Empty primary is unset, not a shadow over the legacy alias.
     std::env::var(format!("AGENTS_CORE_{suffix}"))
         .ok()
+        .filter(|v| !v.is_empty())
         .or_else(|| std::env::var(format!("PASEO_{suffix}")).ok())
 }
 
