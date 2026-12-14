@@ -159,9 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1017 passed / 0 failed / 2 ignored** measured loop 21
-  (`cargo test --workspace` on the stacked loop-21 units; 980 was
-  the loop-18 expected count). Kernel
+- Tests: **1019 passed / 0 failed / 2 ignored** measured loop 22
+  (`cargo test --workspace` on the stacked loop-22 units). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -255,6 +254,21 @@ this file keeps only facts that are still load-bearing.
   stale file-preview claim dropped from permissions doc (no
   file RPC exists), SECURITY env names given in primary
   `AGENTS_CORE_*` form with `PASEO_*` as legacy alias.
+
+- Loop 22 (stacked audit units): plugin validate checks script
+  args/exec bit, warns unknown manifest keys and dual manifests,
+  no false https-media warning; example honesty (webhook logs
+  hostname only, git-tools diff-stat counts staged+untracked,
+  echo rejects unknown tools, reference falls back to enriched
+  hook payload); MCP enum validation (workspace kind typo
+  rejected in MCP and daemon), protocol latest consistent,
+  `list_agents` includeArchived/includeBackground; CLI logs
+  agent-not-found, GitLab rebase rejected, bare `forge` prints
+  help; host URL userinfo/fragment rejected, plaintext-ws check
+  scheme case-insensitive, git `core.askPass` neutralized.
+  Residual audit items for later loops: relative PATH/binary
+  resolution, Claude MCP config secrets in argv, ambient secret
+  env inheritance, password-env scrub timing.
 
 ## Open issues
 
