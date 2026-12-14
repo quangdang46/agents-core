@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **954 passed / 0 failed / 2 ignored** measured loop 16
-  (917 loop 15 + 37 loop 16 tests). Kernel
+- Tests: **971 passed / 0 failed / 2 ignored** measured loop 17
+  (954 loop 16 + 17 loop 17 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -408,7 +408,30 @@ this file keeps only facts that are still load-bearing.
   contract); dead config (`log.*` and peers) classified
   `storedNoConsumer` instead of restart-required; stale
   docs swept (flat RPC names, Node/binary claims, layout).
-  Remaining: Muse live streaming
+  Loop 17 (fuzz/concurrency/crash/compat/CLI/docs/deps audit):
+  cron duplicate values dedupe into a bitset + expression size
+  cap on validate (persisted schedules still parse); plugin
+  in-memory logs byte-capped per line and total; overflow-safe
+  timeline cursors, diff run lengths, YAML nested arrays,
+  duration and JS-date parsers; SQLite migrations transactional
+  (IMMEDIATE check -> DDL -> stamp, min_reader refused before
+  mutation, partial-migration self-heal); queue replace is one
+  transaction and persist snapshots serialize; atomic writes
+  fsync file + parent dir, torn JSONL tail loads and append
+  repairs; finish-subscriptions and server-id RMW flocked
+  (corrupt identity refuses instead of rotating); CLI enumerated
+  flags validated by clap (kind/method/forge/color/pair),
+  bare/group commands print help exit 0, corrupt config errors
+  instead of defaulting; top-level `disallowedTools` wired into
+  provider options (docs examples were a no-op), unwired
+  OpenCode-v2/sessionDir marked at their sections; tokio/chrono
+  features trimmed, Docker toolchain pinned + LICENSE/NOTICE in
+  image. Remaining from that audit (not invented): secondary
+  CLI mutations vs running daemon lost-update, schedule
+  mutate/tick serialization, skills cross-process lock, JSONL
+  migration resume marker, exit-code/error-code taxonomy across
+  CLI/daemon/MCP, dependency version bumps (rusqlite/bcrypt/
+  tungstenite/sha2) and audit CI. Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
