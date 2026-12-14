@@ -109,7 +109,9 @@ pub fn js_date_parse(input: &str) -> Option<i64> {
         }
         p - pos
     };
-    if year_digits < 4 {
+    // JS Date years span at most 6 digits; more cannot be in range and
+    // accumulating them would overflow i128 on hostile input.
+    if !(4..=6).contains(&year_digits) {
         return None;
     }
     let mut year: i128 = 0;
@@ -243,4 +245,18 @@ fn ms_in_range(ms: i128) -> Option<i64> {
         return None;
     }
     Some(ms as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overlong_year_rejected() {
+        assert_eq!(
+            js_date_parse("340282366920938463463374607431768211456-01-01"),
+            None
+        );
+        assert_eq!(js_date_parse("9999999-01-01"), None);
+        assert!(js_date_parse("2026-01-01").is_some());
+    }
 }
