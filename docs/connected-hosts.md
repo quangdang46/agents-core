@@ -60,7 +60,7 @@
 > the intent. Relay below remains a later slice.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
-Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable
+Connect A to B with `agents host add` on A (or the `host.add.request` RPC; `agents host ls|remove` manage registrations). Consumers select B by its learned `serverId`; management uses the stable
 `registrationId` created before B is reachable.
 
 ## Ownership and authority
@@ -125,39 +125,32 @@ and duplicate-delivery semantics. Concurrent prompts gain no turn attribution.
 
 ## Connections and recovery
 
-The shared Node connector owns the target grammar and each connection attempt, including a fresh
-SSH process. SSH reaches an already running daemon. The shared client connection lifecycle owns
-physical reconnect and keepalive; the registry retains configuration, identity acceptance, and recovery
-status. Unreachable registrations remain saved. Identity is pinned when discovered. Self and duplicate
+The Rust host-link manager (`crates/agents-host-link`) owns each connection attempt, including a fresh
+SSH process; target grammar validation lives in the `agents-host` kernel helpers. SSH reaches an
+already running daemon. The link manager owns physical reconnect and keepalive; the registry
+retains configuration, identity acceptance, and recovery status. Unreachable registrations remain saved. Identity is pinned when discovered. Self and duplicate
 registrations remain inspectable; a changed destination requires explicit identity replacement.
 
-Both daemons advertise `connectedHosts`; the shared link additionally requires `hostMultiplexing`.
-A completes capability and pinned-identity checks on each physical recovery before admitting channels. There is no local fallback. An older daemon continues to serve existing local
-operations; requesting this feature gives update guidance. The registry retries an older destination
-with capped backoff, so it comes online once updated. Self, duplicate, changed-identity, and
+Both daemons advertise `connectedHosts`. The link requires `dottedRpc` from the destination;
+`hostMultiplexing` is not required — when the destination advertises it, forwarded calls ride
+virtual-session channels, and older destinations receive plain frames on the physical session
+(no per-producer qualification or grant attenuation beyond the link principal there).
+A completes capability and pinned-identity checks on each physical recovery before forwarding. There is no local fallback. An older daemon continues to serve existing local
+operations; a destination without `dottedRpc` is retried with capped backoff, so it comes online once updated. Self, duplicate, changed-identity, and
 authentication failures stay in `error` until an update changes the connection, `enabled`, or
 `replaceIdentity`, or A restarts.
 
-Disposing a routed API releases its observations and session. It does not remove the saved host or
-affect sibling API scopes. Disposing the origin cascades to its derived scopes. Observations restore
-through the usual owned-subscription contract. The ordinary client queues new requests while connecting
-within its existing deadline and rejects requests while disconnected. Connection loss clears old
-waiters and queued sends. Submitted requests with no response fail with `DaemonConnectionError`
-(`DAEMON_CONNECTION_LOST`), optional `outcome: "unknown"` and known `serverId`. Inspect the destination
-before retrying a mutation.
-Ordinary non-recoverable mutations are not automatically replayed. Existing acknowledged/idempotent
-creation recovery retains its request identity and resumes through the ordinary creation lifecycle. Multiplexing changes only the transport: ordinary permission
-RPC codes pass through unchanged, and connection/recovery behavior matches direct clients.
+There is no long-lived routed API object to dispose: each forwarded call is one allowlisted RPC
+over the shared physical link, scoped by its channel envelope. Connection loss fails in-flight
+calls with an outcome-unknown error naming the registration; inspect the destination before
+retrying a mutation. Mutations are not automatically replayed. Multiplexing changes only the
+transport: ordinary permission RPC codes pass through unchanged.
 
-Text session envelopes carry a channel identifier. Binary routing adds an opcode, a bounded UTF-8
-channel identifier, and the original terminal or file-transfer bytes. It never converts those bytes to
-base64 JSON. The existing direct binary opcodes and 100 MiB message limit remain unchanged; routed
-payloads reserve space for the routing header inside that limit. Relay encryption retains its own
-existing frame limit.
+Text session envelopes carry a channel identifier. There is no binary routing: the daemon
+ignores binary frames (no terminal or file-transfer surface in this core), and forwarded calls
+are text JSON under the 100 MiB message limit.
 
-Host links cap saved registrations, simultaneous channels, handshake lifetime, frames, physical
-output, and aggregate queued bytes. Capacity checks use the actual escaped outer JSON or binary
-frame size. Awaitable output completes when the physical send completes. An overflowing channel
-closes without closing siblings or the saved link. Routed sessions release resources on disconnect;
-subscription demand is rebuilt by its owning client on reconnect.
+Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
+and queued outbound frames/bytes. An overflowing channel closes without closing siblings or the
+saved link. Routed sessions release resources on disconnect.
 
