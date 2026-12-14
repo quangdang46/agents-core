@@ -1485,6 +1485,141 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn slow_plugin_hook_does_not_delay_client_fanout() {
+    // Plugin declares agent.state and sleeps 5s inside the hook.
+    // Client event fan-out must not await it: the agent.update /
+    // stream frames for a run arrive promptly while the hook is
+    // still sleeping on the bounded hook worker.
+    let home = tempfile::tempdir().expect("temp home");
+    let plugin_dir = home.path().join("slow-hook-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("paseo-plugin.json"),
+        json!({
+            "id": "slow-hook-plugin",
+            "command": ["python3", "plugin.py"],
+            "permissions": ["workspace.read"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"
+import json, sys, time
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "shutdown":
+        break
+    if msg.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[],"hooks":["agent.state"]}})
+    elif msg.get("method") == "plugin.hook.invoke":
+        open("hook-started", "w").write("1")
+        time.sleep(5)
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{}})
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "slow-hook-plugin": {
+                    "source": "directory",
+                    "path": plugin_dir.display().to_string(),
+                    "enabled": true,
+                    "permissions": ["workspace.read"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "r-create",
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+            "title": "slow hook agent",
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.subscribe.request",
+            "requestId": "r-sub",
+            "agentId": agent_id,
+        }))
+        .await;
+    client.next_of_type("agent.subscribe.response").await;
+
+    let started = Instant::now();
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "r-run",
+            "agentId": agent_id,
+            "prompt": "hello",
+        }))
+        .await;
+    // First fan-out frame for the run must arrive well before the
+    // 5s hook finishes.
+    loop {
+        let v = client.next().await;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("agent.update") | Some("agent.stream.update") => break,
+            _ => continue,
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "client fan-out awaited the slow hook: {:?}",
+        started.elapsed()
+    );
+    // And the hook really was invoked (not skipped).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !plugin_dir.join("hook-started").exists() {
+        assert!(Instant::now() < deadline, "hook never invoked");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn skills_rpc_status_save_and_permission_gate() {
     let home = tempfile::tempdir().expect("temp home");
     let user = tempfile::tempdir().expect("temp user home");

@@ -28,7 +28,11 @@
 //! persisted settings object. A plugin may only use permissions it requested in
 //! its manifest *and* the operator granted in config; a tool call also
 //! requires the calling session to hold the tool's required
-//! permissions. Permissions attenuate, never widen.
+//! permissions. Permissions attenuate, never widen. Lifecycle
+//! hook delivery requires the `workspace.read` grant: a plugin
+//! that declared hooks without that grant is never invoked.
+//! Hook fan-out is decoupled from event delivery through a
+//! bounded worker queue (see `PluginManager::dispatch_hook`).
 //!
 //! The old TypeScript plugin API is deliberately incompatible.
 
@@ -45,10 +49,18 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::task::JoinSet;
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 const MAX_LOG_LINES: usize = 200;
+/// Bounded lifecycle-hook queue. When full, new hook events are
+/// dropped and logged instead of blocking event fan-out.
+pub const HOOK_QUEUE_CAPACITY: usize = 64;
+/// Grant required before a declared lifecycle hook is invoked.
+/// Hook payloads name agents/workspaces, so delivery is a
+/// workspace read.
+pub const HOOK_REQUIRED_PERMISSION: &str = "workspace.read";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -560,6 +572,10 @@ struct Pending {
 
 struct ProcessInner {
     child: Option<Child>,
+    /// Spawned child pid; on Unix it is also the process-group id
+    /// (the child leads its own group), retained after the leader
+    /// exits so shutdown/oversize kills still reach grandchildren.
+    pid: Option<u32>,
     stdin: Option<ChildStdin>,
     pending: HashMap<u64, Pending>,
     next_id: u64,
@@ -629,7 +645,11 @@ impl PluginProcess {
 }
 
 pub struct PluginManager {
-    plugins: Mutex<BTreeMap<String, Arc<PluginProcess>>>,
+    plugins: Arc<Mutex<BTreeMap<String, Arc<PluginProcess>>>>,
+    /// Bounded hook worker queue, spawned lazily on first
+    /// dispatch so constructing a manager needs no runtime.
+    hook_tx: StdMutex<Option<mpsc::Sender<HookJob>>>,
+    hook_worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     host: Option<Arc<dyn PluginHost>>,
     core_home: Option<PathBuf>,
     settings: Option<PluginSettingsStore>,
@@ -647,7 +667,9 @@ impl PluginManager {
     pub fn new(host: Option<Arc<dyn PluginHost>>, core_home: Option<PathBuf>) -> Self {
         let settings = core_home.as_deref().map(PluginSettingsStore::new);
         PluginManager {
-            plugins: Mutex::new(BTreeMap::new()),
+            plugins: Arc::new(Mutex::new(BTreeMap::new())),
+            hook_tx: StdMutex::new(None),
+            hook_worker: StdMutex::new(None),
             host,
             core_home,
             settings,
@@ -717,6 +739,7 @@ impl PluginManager {
             granted,
             inner: Mutex::new(ProcessInner {
                 child: None,
+                pid: None,
                 stdin: None,
                 pending: HashMap::new(),
                 next_id: 1,
@@ -770,6 +793,11 @@ impl PluginManager {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .env_clear();
+            // Own process group: shutdown/oversize group-kill
+            // reaches grandchildren the plugin spawned instead
+            // of orphaning them in the workspace.
+            #[cfg(unix)]
+            cmd.process_group(0);
             for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
                 if let Ok(v) = std::env::var(key) {
                     if !agents_core::SECRET_ENV_KEYS.contains(&key) {
@@ -794,12 +822,14 @@ impl PluginManager {
             plugin: process.id.clone(),
             message: format!("spawn '{}': {e}", command[0]),
         })?;
+        let pid = child.id();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         {
             let mut inner = process.inner.lock().await;
             inner.child = Some(child);
+            inner.pid = pid;
             inner.stdin = Some(stdin);
             inner.pending.clear();
             inner.status = PluginStatus::Running;
@@ -860,17 +890,26 @@ impl PluginManager {
                 }
             }
             if too_long {
-                let mut inner = p.inner.lock().await;
-                if let Some(child) = inner.child.as_mut() {
-                    let _ = child.kill().await;
+                let (mut child, pid) = {
+                    let mut inner = p.inner.lock().await;
+                    inner.last_error =
+                        Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
+                    (inner.child.take(), inner.pid)
+                };
+                // Group-kill + reap outside the lock so status and
+                // shutdown are not wedged behind the wait.
+                kill_process_group(pid.or_else(|| child.as_ref().and_then(|c| c.id())));
+                if let Some(child) = child.as_mut() {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 }
-                inner.last_error =
-                    Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
             }
             let mut inner = p.inner.lock().await;
             if inner.status == PluginStatus::Running {
                 inner.status = PluginStatus::Crashed;
-                inner.last_error = Some("plugin stdout closed".to_string());
+                if inner.last_error.is_none() {
+                    inner.last_error = Some("plugin stdout closed".to_string());
+                }
             }
             for (_, pending) in inner.pending.drain() {
                 let _ = pending
@@ -923,11 +962,13 @@ impl PluginManager {
                         )));
                     }
                 }
-                let hooks: Vec<String> = value
-                    .get("hooks")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
+                let hooks = match parse_hook_declarations(&process.id, &value) {
+                    Ok(hooks) => hooks,
+                    Err(e) => {
+                        let _ = self.shutdown_process(process).await;
+                        return Err(e);
+                    }
+                };
                 let usage_sources: Vec<PluginUsageSource> = value
                     .get("usageSources")
                     .cloned()
@@ -1017,50 +1058,7 @@ impl PluginManager {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let (id, rx) = {
-            let mut inner = process.inner.lock().await;
-            if inner.status != PluginStatus::Running {
-                return Err(PluginError::NotRunning {
-                    plugin: process.id.clone(),
-                    message: inner
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| format!("status {:?}", inner.status)),
-                });
-            }
-            let id = inner.next_id;
-            inner.next_id += 1;
-            let (tx, rx) = oneshot::channel();
-            inner.pending.insert(id, Pending { tx });
-            (id, rx)
-        };
-        let line = serde_json::to_string(&json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": params
-        }))
-        .unwrap();
-        if let Err(e) = write_line(process, &line, self.write_timeout).await {
-            process.inner.lock().await.pending.remove(&id);
-            return Err(e);
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err((code, message)))) => Err(PluginError::Rpc {
-                plugin: process.id.clone(),
-                code,
-                message,
-            }),
-            Ok(Err(_)) => Err(PluginError::NotRunning {
-                plugin: process.id.clone(),
-                message: "plugin process exited".to_string(),
-            }),
-            Err(_) => {
-                process.inner.lock().await.pending.remove(&id);
-                Err(PluginError::Timeout {
-                    plugin: process.id.clone(),
-                    millis: timeout.as_millis() as u64,
-                })
-            }
-        }
+        request_process(process, method, params, timeout, self.write_timeout).await
     }
 
     async fn get(&self, id: &str) -> Result<Arc<PluginProcess>> {
@@ -1840,30 +1838,65 @@ impl PluginManager {
         .await
     }
 
-    /// Invoke a lifecycle hook on every running plugin that declared it.
-    /// Returns per-plugin results; one plugin failing does not stop others.
+    /// Invoke a lifecycle hook on every running plugin that
+    /// declared it and holds the `workspace.read` grant,
+    /// concurrently. Returns per-plugin results; one plugin
+    /// failing or running slow does not stop or delay others.
+    /// Callers on an event fan-out path must use
+    /// [`Self::dispatch_hook`] instead of awaiting this.
     pub async fn emit_hook(&self, hook: &str, payload: Value) -> Vec<(String, Result<Value>)> {
-        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
-        let mut out = Vec::new();
-        for process in processes {
-            let declared = {
-                let inner = process.inner.lock().await;
-                inner.status == PluginStatus::Running && inner.hooks.iter().any(|h| h == hook)
-            };
-            if !declared {
-                continue;
+        emit_hook_to_plugins(
+            &self.plugins,
+            hook,
+            payload,
+            self.request_timeout,
+            self.write_timeout,
+        )
+        .await
+    }
+
+    /// Queue a lifecycle hook on the bounded worker without
+    /// awaiting any plugin: event fan-out to clients is never
+    /// delayed by a slow hook. Returns `true` when queued.
+    /// When the queue is full (or no runtime is running) the
+    /// event is dropped and logged — hooks are notifications,
+    /// not a delivery guarantee.
+    pub fn dispatch_hook(&self, hook: &str, payload: Value) -> bool {
+        let tx = {
+            let mut slot = self.hook_tx.lock().unwrap();
+            if slot.is_none() {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    eprintln!("daemon: plugin hook '{hook}' dropped: no async runtime");
+                    return false;
+                }
+                let (tx, rx) = mpsc::channel(HOOK_QUEUE_CAPACITY);
+                let worker = tokio::spawn(hook_worker(self.plugins.clone(), rx));
+                *self.hook_worker.lock().unwrap() = Some(worker);
+                *slot = Some(tx);
             }
-            let result = self
-                .request(
-                    &process,
-                    "plugin.hook.invoke",
-                    json!({ "name": hook, "payload": payload }),
-                    self.request_timeout,
-                )
-                .await;
-            out.push((process.id.clone(), result));
+            slot.as_ref().expect("hook sender").clone()
+        };
+        let job = HookJob {
+            name: hook.to_string(),
+            payload,
+            request_timeout: self.request_timeout,
+            write_timeout: self.write_timeout,
+        };
+        match tx.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(job)) => {
+                eprintln!(
+                    "daemon: plugin hook '{}' dropped: queue full ({HOOK_QUEUE_CAPACITY})",
+                    job.name
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(job)) => {
+                eprintln!("daemon: plugin hook '{}' dropped: worker closed", job.name);
+                *self.hook_tx.lock().unwrap() = None;
+                false
+            }
         }
-        out
     }
 
     pub async fn restart(&self, id: &str) -> Result<PluginInfo> {
@@ -1875,36 +1908,269 @@ impl PluginManager {
     }
 
     async fn shutdown_process(&self, process: &Arc<PluginProcess>) -> Result<()> {
-        let (mut child, stdin) = {
-            let mut inner = process.inner.lock().await;
-            inner.status = PluginStatus::Stopped;
-            (inner.child.take(), inner.stdin.take())
-        };
-        if let Some(mut stdin) = stdin {
-            let _ = stdin
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"params\":{}}\n")
-                .await;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-        if let Some(child) = child.as_mut() {
-            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-                Ok(_) => {}
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                }
-            }
-        }
+        shutdown_process_inner(process.clone(), self.write_timeout).await;
         Ok(())
     }
 
+    /// Stop the hook worker and every plugin in parallel: one
+    /// plugin ignoring `shutdown` (2s grace, then group-kill)
+    /// does not serialize the rest.
     pub async fn shutdown_all(&self) {
+        // Close + abort the hook worker first so no new hook
+        // starts against stopping plugins; queued hooks drop.
+        *self.hook_tx.lock().unwrap() = None;
+        if let Some(worker) = self.hook_worker.lock().unwrap().take() {
+            worker.abort();
+        }
         let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        let mut set = JoinSet::new();
         for process in processes {
-            let _ = self.shutdown_process(&process).await;
+            let write_timeout = self.write_timeout;
+            set.spawn(async move {
+                shutdown_process_inner(process, write_timeout).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+}
+
+async fn request_process(
+    process: &Arc<PluginProcess>,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    write_timeout: Duration,
+) -> Result<Value> {
+    let (id, rx) = {
+        let mut inner = process.inner.lock().await;
+        if inner.status != PluginStatus::Running {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: inner
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| format!("status {:?}", inner.status)),
+            });
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        inner.pending.insert(id, Pending { tx });
+        (id, rx)
+    };
+    let line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0", "id": id, "method": method, "params": params
+    }))
+    .unwrap();
+    if let Err(e) = write_line(process, &line, write_timeout).await {
+        process.inner.lock().await.pending.remove(&id);
+        return Err(e);
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(Ok(value))) => Ok(value),
+        Ok(Ok(Err((code, message)))) => Err(PluginError::Rpc {
+            plugin: process.id.clone(),
+            code,
+            message,
+        }),
+        Ok(Err(_)) => Err(PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: "plugin process exited".to_string(),
+        }),
+        Err(_) => {
+            process.inner.lock().await.pending.remove(&id);
+            Err(PluginError::Timeout {
+                plugin: process.id.clone(),
+                millis: timeout.as_millis() as u64,
+            })
         }
     }
+}
+
+/// Kill a plugin's whole process group (Unix: `kill -pgid`).
+/// The child leads its own group (spawn sets `process_group(0)`),
+/// so this reaches grandchildren. Elsewhere there is no group;
+/// callers also `start_kill` the leader.
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        if pid > 1 {
+            // SAFETY: pid is our spawned child and group leader;
+            // negative pid targets its process group.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Validate the `initialize` result `hooks` declaration. Absent
+/// means no hooks; present must be an array of unique, non-empty
+/// strings. Anything else fails startup — a silently dropped or
+/// deduplicated declaration would hide a plugin bug.
+fn parse_hook_declarations(plugin_id: &str, value: &Value) -> Result<Vec<String>> {
+    let Some(declared) = value.get("hooks") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = declared.as_array() else {
+        return Err(PluginError::Manifest(format!(
+            "plugin '{plugin_id}' declared invalid hooks: expected an array of hook names"
+        )));
+    };
+    let mut seen = HashSet::new();
+    let mut hooks = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{plugin_id}' declared non-string hook {item}"
+            )));
+        };
+        if name.trim().is_empty() {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{plugin_id}' declared empty hook name"
+            )));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{plugin_id}' declared duplicate hook '{name}'"
+            )));
+        }
+        hooks.push(name.to_string());
+    }
+    Ok(hooks)
+}
+
+struct HookJob {
+    name: String,
+    payload: Value,
+    request_timeout: Duration,
+    write_timeout: Duration,
+}
+
+/// Invoke `hook` on every running plugin that declared it and
+/// holds the `workspace.read` grant, concurrently: one slow
+/// plugin does not delay the others. Results are sorted by
+/// plugin id. Ungranted plugins are skipped, not errored.
+async fn emit_hook_to_plugins(
+    plugins: &Mutex<BTreeMap<String, Arc<PluginProcess>>>,
+    hook: &str,
+    payload: Value,
+    request_timeout: Duration,
+    write_timeout: Duration,
+) -> Vec<(String, Result<Value>)> {
+    let processes: Vec<_> = plugins.lock().await.values().cloned().collect();
+    let mut targets = Vec::new();
+    for process in processes {
+        if !process.granted.contains(HOOK_REQUIRED_PERMISSION) {
+            continue;
+        }
+        let declared = {
+            let inner = process.inner.lock().await;
+            inner.status == PluginStatus::Running && inner.hooks.iter().any(|h| h == hook)
+        };
+        if declared {
+            targets.push(process);
+        }
+    }
+    let mut set = JoinSet::new();
+    for process in targets {
+        let hook = hook.to_string();
+        let payload = payload.clone();
+        set.spawn(async move {
+            let result = request_process(
+                &process,
+                "plugin.hook.invoke",
+                json!({ "name": hook, "payload": payload }),
+                request_timeout,
+                write_timeout,
+            )
+            .await;
+            (process.id.clone(), result)
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(entry) = joined {
+            out.push(entry);
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Bounded hook worker: jobs run one at a time (hook order is
+/// preserved), plugins within a job run concurrently. Failures
+/// are logged, never fatal.
+async fn hook_worker(
+    plugins: Arc<Mutex<BTreeMap<String, Arc<PluginProcess>>>>,
+    mut rx: mpsc::Receiver<HookJob>,
+) {
+    while let Some(job) = rx.recv().await {
+        for (plugin_id, result) in emit_hook_to_plugins(
+            &plugins,
+            &job.name,
+            job.payload,
+            job.request_timeout,
+            job.write_timeout,
+        )
+        .await
+        {
+            if let Err(e) = result {
+                eprintln!(
+                    "daemon: plugin '{plugin_id}' hook '{}' failed: {e}",
+                    job.name
+                );
+            }
+        }
+    }
+}
+
+/// Stop one plugin: fail pending requests at once, write the
+/// `shutdown` notification with a bounded deadline, wait a short
+/// grace, then group-kill. The group is killed even when the
+/// leader exits on `shutdown`, so grandchildren it spawned do
+/// not outlive it.
+async fn shutdown_process_inner(process: Arc<PluginProcess>, write_timeout: Duration) {
+    let (mut child, stdin, pid, pending) = {
+        let mut inner = process.inner.lock().await;
+        inner.status = PluginStatus::Stopped;
+        let pending: Vec<Pending> = inner.pending.drain().map(|(_, p)| p).collect();
+        (inner.child.take(), inner.stdin.take(), inner.pid, pending)
+    };
+    for pending in pending {
+        let _ = pending
+            .tx
+            .send(Err((-32000, "plugin shutting down".to_string())));
+    }
+    if let Some(mut stdin) = stdin {
+        // Bounded: a plugin that stopped reading stdin (pipe full)
+        // must not wedge shutdown behind this write.
+        let deadline = write_timeout.min(Duration::from_secs(1));
+        let write = async {
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"params\":{}}\n")
+                .await?;
+            stdin.flush().await
+        };
+        let _ = tokio::time::timeout(deadline, write).await;
+        drop(stdin);
+    }
+    if let Some(child) = child.as_mut() {
+        if tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .is_err()
+        {
+            kill_process_group(pid.or_else(|| child.id()));
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+    // Leader gone (or never spawned): still kill the group so
+    // grandchildren are reaped with the plugin.
+    kill_process_group(pid);
+    process.inner.lock().await.pid = None;
 }
 
 fn resolve_program(directory: &Path, program: &str) -> PathBuf {
@@ -2050,7 +2316,7 @@ mod tests {
     use super::*;
 
     const PLUGIN_PY: &str = r#"
-import json, os, sys, time
+import json, os, subprocess, sys, time
 mode = os.environ.get("PLUGIN_MODE", "echo")
 init_settings = {}
 def send(obj):
@@ -2059,6 +2325,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
     if method == "shutdown":
+        if mode == "ignore-shutdown":
+            time.sleep(30)
         break
     if method == "initialize":
         init_settings = msg["params"].get("settings", {})
@@ -2071,6 +2339,18 @@ for line in sys.stdin:
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         if mode == "provider":
             result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"hasSession":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
+        if mode == "slow-hook":
+            result["hooks"] = ["agent.state"]
+        if mode == "bad-hooks-dup":
+            result["hooks"] = ["agent.state", "agent.state"]
+        if mode == "bad-hooks-empty":
+            result["hooks"] = [""]
+        if mode == "bad-hooks-nonstring":
+            result["hooks"] = [42]
+        if mode == "bad-hooks-nonarray":
+            result["hooks"] = "agent.state"
+        if mode == "grandchild":
+            subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
         if mode == "worktree":
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
@@ -2082,6 +2362,8 @@ for line in sys.stdin:
             os._exit(3)
         if mode == "slow":
             time.sleep(2)
+        if mode == "slow-tool":
+            time.sleep(10)
         if name == "hostcall" and mode == "settings":
             send({"jsonrpc":"2.0","id":900,"method":"host.settings.get","params":{}})
             got = json.loads(sys.stdin.readline())
@@ -2097,6 +2379,10 @@ for line in sys.stdin:
         else:
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
     elif method == "plugin.hook.invoke":
+        if mode == "slow-hook":
+            open("hook-started", "w").write("1")
+            time.sleep(1)
+            open("hook-done", "w").write("1")
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
     elif method == "plugin.tunnel.status":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
@@ -2128,12 +2414,16 @@ for line in sys.stdin:
     }
 
     fn write_plugin(mode: &str, permissions: &[&str]) -> tempfile::TempDir {
+        write_plugin_with_id(mode, permissions, "test-plugin")
+    }
+
+    fn write_plugin_with_id(mode: &str, permissions: &[&str], id: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("plugin.py"), PLUGIN_PY).unwrap();
         std::fs::write(
             dir.path().join(MANIFEST_FILENAME),
             json!({
-                "id": "test-plugin",
+                "id": id,
                 "name": "Test Plugin",
                 "command": ["python3", "plugin.py"],
                 "permissions": permissions,
@@ -2709,6 +2999,176 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_hook_does_not_await_slow_plugin() {
+        let dir = write_plugin("slow-hook", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let started = std::time::Instant::now();
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dispatch awaited the slow hook: {:?}",
+            started.elapsed()
+        );
+        // The queued hook still runs to completion on the worker.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("hook-done").exists() {
+            assert!(std::time::Instant::now() < deadline, "hook never ran");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_hook_queue_is_bounded_and_drops() {
+        let dir = write_plugin("slow-hook", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut queued = 0;
+        let mut dropped = 0;
+        for _ in 0..(HOOK_QUEUE_CAPACITY + 36) {
+            if manager.dispatch_hook("agent.state", json!({"agentId": "a1"})) {
+                queued += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // One running on the worker + a full queue at most; the
+        // rest drop instead of blocking or growing unboundedly.
+        assert!(queued <= HOOK_QUEUE_CAPACITY + 1, "queued {queued}");
+        assert!(dropped > 0, "nothing dropped: queued {queued}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn emit_hook_runs_plugins_concurrently() {
+        let dir_a = write_plugin_with_id("slow-hook", &["workspace.read"], "slow-a");
+        let dir_b = write_plugin_with_id("slow-hook", &["workspace.read"], "slow-b");
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir_a.path(), None).await.unwrap();
+        manager.start_plugin(dir_b.path(), None).await.unwrap();
+        let started = std::time::Instant::now();
+        let results = manager
+            .emit_hook("agent.state", json!({"agentId": "a1"}))
+            .await;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        // Each hook sleeps 1s; sequential fan-out would take 2s+.
+        assert!(
+            started.elapsed() < Duration::from_millis(1700),
+            "hooks ran sequentially: {:?}",
+            started.elapsed()
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn ungranted_plugin_receives_no_hook() {
+        // Declares agent.created and requests workspace.read, but
+        // the operator grants nothing: hook delivery requires the
+        // workspace.read grant, so it is never invoked.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        let info = manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        assert_eq!(info.hooks, vec!["agent.created".to_string()]);
+        assert!(info.granted_permissions.is_empty());
+        let results = manager
+            .emit_hook("agent.created", json!({"id": "a1"}))
+            .await;
+        assert!(results.is_empty(), "{results:?}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_hook_declarations_fail_startup() {
+        for mode in [
+            "bad-hooks-dup",
+            "bad-hooks-empty",
+            "bad-hooks-nonstring",
+            "bad-hooks-nonarray",
+        ] {
+            let dir = write_plugin(mode, &["workspace.read"]);
+            let manager = PluginManager::new(None, None);
+            let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+            assert!(matches!(err, PluginError::Manifest(_)), "{mode}: {err}");
+            assert!(manager.list().await.is_empty(), "{mode} stayed registered");
+            manager.shutdown_all().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_group_kills_grandchild() {
+        // The plugin spawns a background grandchild that touches a
+        // marker after 1s, then exits promptly on shutdown. The
+        // group kill must reap the grandchild with the leader.
+        let dir = write_plugin("grandchild", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        manager.shutdown_all().await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(
+            !dir.path().join("grandchild-marker").exists(),
+            "grandchild survived shutdown group kill"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_is_parallel() {
+        let dir_a = write_plugin_with_id("ignore-shutdown", &["workspace.read"], "stubborn-a");
+        let dir_b = write_plugin_with_id("ignore-shutdown", &["workspace.read"], "stubborn-b");
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir_a.path(), None).await.unwrap();
+        manager.start_plugin(dir_b.path(), None).await.unwrap();
+        let started = std::time::Instant::now();
+        manager.shutdown_all().await;
+        // Each plugin burns the full 2s shutdown grace; sequential
+        // shutdown would take 4s+.
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "shutdown was sequential: {:?}",
+            started.elapsed()
+        );
+        assert!(manager
+            .list()
+            .await
+            .iter()
+            .all(|p| p.status == PluginStatus::Stopped));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_pending_requests() {
+        // An in-flight tool call must fail at shutdown, not ride
+        // out the 30s request timeout.
+        let dir = write_plugin("slow-tool", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let caller = manager.clone();
+        let call = tokio::spawn(async move {
+            caller
+                .call_tool(
+                    "test-plugin",
+                    "echo",
+                    json!({}),
+                    &perms(&["workspace.read"]),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        manager.shutdown_all().await;
+        let result = call.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        // 2s shutdown grace + group kill, far under the timeout.
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "pending request not drained: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

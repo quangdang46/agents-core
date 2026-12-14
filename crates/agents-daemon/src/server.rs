@@ -453,8 +453,10 @@ async fn fanout_loop(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
-        // Lifecycle hooks for plugins that declared them. Hook failures
-        // are logged, never fatal to fan-out.
+        // Lifecycle hooks for plugins that declared them and hold
+        // the workspace.read grant. Queued on the plugin manager's
+        // bounded hook worker (try_send, drop + log when full):
+        // fan-out to clients never awaits a plugin hook.
         let hook = match &event {
             CoreEvent::AgentState { agent_id } => {
                 Some(("agent.state", json!({ "agentId": agent_id })))
@@ -469,11 +471,7 @@ async fn fanout_loop(
             _ => None,
         };
         if let Some((name, payload)) = hook {
-            for (plugin_id, result) in plugins.emit_hook(name, payload).await {
-                if let Err(e) = result {
-                    eprintln!("daemon: plugin '{plugin_id}' hook '{name}' failed: {e}");
-                }
-            }
+            plugins.dispatch_hook(name, payload);
         }
         // Queue-track fan-out carries the whole snapshot (no
         // cursor sync; docs/agent-lifecycle.md). A queue cleared

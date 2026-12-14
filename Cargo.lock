@@ -275,6 +275,7 @@ dependencies = [
  "agents-core",
  "agents-fs",
  "async-trait",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
