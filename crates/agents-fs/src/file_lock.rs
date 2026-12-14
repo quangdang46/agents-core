@@ -208,6 +208,19 @@ where
     if dirty {
         let text = serde_json::to_string_pretty(&value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Never write a document the capped reader would refuse:
+        // an oversize config/auth/hosts file bricks every later
+        // read (and restart falls back to defaults).
+        if text.len() as u64 > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} would exceed the {max_bytes}-byte state cap",
+                    path.display()
+                ),
+            )
+            .into());
+        }
         crate::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
     }
     Ok(result)
@@ -347,6 +360,26 @@ mod tests {
         assert_eq!(done.load(Ordering::SeqCst), 16);
         let store: Store = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(store.entries.len(), 16, "{:?}", store.entries);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_json_atomic_refuses_oversize_write() {
+        let dir = temp_dir("oversize");
+        let path = dir.join("store.json");
+        let err = update_json_atomic::<Store, (), io::Error, _>(
+            &path,
+            64,
+            Duration::from_secs(5),
+            Store::default(),
+            |store| {
+                store.entries.push("x".repeat(200));
+                Ok(((), true))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("state cap"), "{err}");
+        assert!(!path.exists(), "oversize document must not be written");
         let _ = fs::remove_dir_all(dir);
     }
 }
