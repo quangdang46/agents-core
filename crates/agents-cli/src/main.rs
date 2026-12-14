@@ -196,9 +196,9 @@ enum Commands {
     Forge {
         /// github | gitlab | gitea
         #[arg(value_parser = ["github", "gitlab", "gitea"])]
-        forge: String,
+        forge: Option<String>,
         #[command(subcommand)]
-        command: ForgeCommands,
+        command: Option<ForgeCommands>,
     },
 }
 
@@ -1438,6 +1438,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Logs { agent_id, limit } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
+            if core.snapshot(&agent_id).is_none() {
+                return Err(agents_core::AgentsError::AgentNotFound(agent_id));
+            }
             let rows = core.fetch_timeline(&agent_id, 0, limit).await;
             if json_mode {
                 print_json(true, &rows);
@@ -2981,7 +2984,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             println!("{id}  deleted");
             Ok(())
         }
-        Commands::Forge { forge, command } => run_forge(forge, command, json_mode).await,
+        Commands::Forge { forge, command } => match (forge, command) {
+            (Some(forge), Some(command)) => run_forge(forge, command, json_mode).await,
+            _ => {
+                use clap::CommandFactory;
+                let mut cmd = Cli::command();
+                let _ = cmd.find_subcommand_mut("forge").map(|c| c.print_help());
+                println!();
+                Ok(())
+            }
+        },
         Commands::Skills(command) => {
             let source = std::env::var("AGENTS_SKILLS_SOURCE")
                 .map(PathBuf::from)
@@ -3181,6 +3193,11 @@ async fn run_forge(
                 delete_branch,
             }) => {
                 gate(&repo, Some(number), &host)?;
+                if forge == "gitlab" && method == "rebase" {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "gitlab merge does not support --method rebase (merge|squash)".into(),
+                    ));
+                }
                 match forge.as_str() {
                     "github" => match &host {
                         Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
