@@ -88,6 +88,12 @@ pub enum AgentsError {
     #[error("duplicate message id: {0}")]
     DuplicateMessage(String),
 
+    /// Aggregate serialized queue bytes would pass the admission
+    /// cap (see `tasks::MAX_QUEUE_BYTES`). Wire code
+    /// `resource_limit`.
+    #[error("message queue byte limit reached (max {max_bytes} serialized bytes)")]
+    QueueBytesExceeded { max_bytes: usize },
+
     /// No queued message with this id for the agent (already
     /// dispatched, withdrawn, or never admitted). Wire code
     /// `queue_message_not_found`.

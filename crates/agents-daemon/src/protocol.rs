@@ -487,6 +487,48 @@ pub fn queue_snapshot_json(snapshot: &agents_core::QueueSnapshot) -> Value {
     })
 }
 
+/// Largest queue snapshot payload sent whole. Admission caps a
+/// queue at 32 MiB serialized (core `MAX_QUEUE_BYTES`), so a
+/// normally-admitted snapshot always fits; 48 MiB leaves envelope
+/// headroom inside the 64 MiB per-connection outbound budget. A
+/// grandfathered restored queue can exceed it — that snapshot is
+/// replaced by an invalidation (below) instead of a frame that
+/// would overflow the outbound budget and close the connection.
+pub const MAX_QUEUE_SNAPSHOT_BYTES: usize = 48 * 1024 * 1024;
+
+/// Additive invalidation payload for an oversize snapshot: no
+/// rows, current cursor/held, `invalidated: true` (old clients
+/// ignore the unknown field and see an empty queue; new clients
+/// know the rows were withheld for size and refetch once the
+/// queue drains). Never replace held rows with this as if it
+/// were a real empty snapshot when `invalidated` is set.
+pub fn queue_invalidated_json(snapshot: &agents_core::QueueSnapshot) -> Value {
+    json!({
+        "agentId": snapshot.agent_id,
+        "held": snapshot.held,
+        "messages": [],
+        "cursor": snapshot.cursor,
+        "unchanged": false,
+        "invalidated": true,
+    })
+}
+
+/// [`queue_snapshot_json`] with the oversize guard: a payload
+/// past [`MAX_QUEUE_SNAPSHOT_BYTES`] becomes
+/// [`queue_invalidated_json`].
+pub fn queue_snapshot_json_bounded(snapshot: &agents_core::QueueSnapshot) -> Value {
+    let payload = queue_snapshot_json(snapshot);
+    if serde_json::to_string(&payload)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        > MAX_QUEUE_SNAPSHOT_BYTES
+    {
+        queue_invalidated_json(snapshot)
+    } else {
+        payload
+    }
+}
+
 /// `sinceCursor` answer when the client's cursor is current:
 /// keep the rows it already has (`messages` empty by design).
 pub fn queue_unchanged_json(snapshot: &agents_core::QueueSnapshot) -> Value {
@@ -564,5 +606,39 @@ mod tests {
         assert_eq!(msg["type"], "agent.list.response");
         assert_eq!(msg["payload"]["requestId"], "req-1");
         assert_eq!(msg["requestId"], "req-1");
+    }
+
+    #[test]
+    fn oversize_queue_snapshot_becomes_invalidation() {
+        let row = |text: String| agents_core::QueuedMessage {
+            message_id: "m1".into(),
+            text,
+            sender: agents_core::tasks::MessageSenderKind::Human,
+            behavior: agents_core::tasks::ActiveTurnBehavior::Queue,
+            seq: 1,
+            provider_switch: None,
+            dispatching: false,
+            has_receipt: false,
+        };
+        let small = agents_core::QueueSnapshot {
+            agent_id: "a1".into(),
+            held: false,
+            messages: vec![row("hi".into())],
+            cursor: "e:1".into(),
+        };
+        let payload = queue_snapshot_json_bounded(&small);
+        assert_eq!(payload["messages"][0]["text"], "hi");
+        assert!(payload.get("invalidated").is_none());
+        // Grandfathered oversize queue: rows withheld, additive
+        // invalidation flag, cursor/held preserved.
+        let big = agents_core::QueueSnapshot {
+            messages: vec![row("x".repeat(MAX_QUEUE_SNAPSHOT_BYTES + 1))],
+            ..small
+        };
+        let payload = queue_snapshot_json_bounded(&big);
+        assert_eq!(payload["invalidated"], true);
+        assert_eq!(payload["messages"], json!([]));
+        assert_eq!(payload["cursor"], "e:1");
+        assert_eq!(payload["unchanged"], false);
     }
 }
