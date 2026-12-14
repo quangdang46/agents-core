@@ -4,8 +4,11 @@
 //! pure move, no behavior change. `paseo-core-protocol` re-exports
 //! these modules so contract tests keep compiling, and `agents-core`
 //! depends on this leaf crate directly (no bundled SQLite) for the
-//! single atomic-write implementation.
+//! single atomic-write implementation. [`file_lock`] adds the
+//! advisory-flock primitive (daemon home lock, locked JSON store
+//! updates) on the same leaf.
 
 pub mod atomic_file;
+pub mod file_lock;
 pub mod path_utils;
 pub mod project_dir_name;

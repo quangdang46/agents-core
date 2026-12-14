@@ -2,6 +2,11 @@
 //! identity plus the `hosts.json` registration store.
 //!
 //! Credentials live in `hosts.json`, written atomically with mode 0600.
+//! Mutations reload under an exclusive flock on the sibling
+//! `hosts.json.lock` (`agents_fs::file_lock::update_json_atomic`),
+//! so daemon and CLI writers sharing a home cannot lose each
+//! other's registrations; reads take no lock because the atomic
+//! rename always exposes a complete old or new file.
 //! Read APIs return a safe view that never includes the credential.
 //! The authenticated producer owns its source key: repeating an
 //! unchanged add returns the saved entry (including a user's disabled
@@ -183,11 +188,22 @@ impl HostRegistry {
         }
     }
 
-    fn save(&self, file: &HostsFile) -> crate::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_private(&self.path, &serde_json::to_string_pretty(file)?)
+    /// Reload-mutate-rename under the cross-process flock (plus
+    /// this instance's mutex, the non-Unix fallback). The closure
+    /// reports whether it changed anything; clean results and
+    /// errors write nothing.
+    fn update_file<T>(
+        &self,
+        mutate: impl FnOnce(&mut HostsFile) -> crate::Result<(T, bool)>,
+    ) -> crate::Result<T> {
+        let _guard = self.lock.lock().unwrap();
+        agents_fs::file_lock::update_json_atomic(
+            &self.path,
+            crate::MAX_STATE_FILE_BYTES,
+            std::time::Duration::from_secs(10),
+            HostsFile::default(),
+            mutate,
+        )
     }
 
     pub fn list(&self) -> crate::Result<Vec<HostView>> {
@@ -248,47 +264,44 @@ impl HostRegistry {
                 )));
             }
         }
-        let _guard = self.lock.lock().unwrap();
-        let mut file = self.load()?;
-        if let Some(existing) = file
-            .registrations
-            .iter_mut()
-            .find(|r| r.producer == producer && r.source_key == source_key)
-        {
-            if existing.target == target && existing.label == label {
-                return Ok(HostView::from(&*existing));
+        self.update_file(|file| {
+            if let Some(existing) = file
+                .registrations
+                .iter_mut()
+                .find(|r| r.producer == producer && r.source_key == source_key)
+            {
+                if existing.target == target && existing.label == label {
+                    return Ok((HostView::from(&*existing), false));
+                }
+                if !update {
+                    return Err(crate::AgentsError::Other(format!(
+                        "host '{source_key}' already registered by this producer with different input; pass update to replace it"
+                    )));
+                }
+                existing.label = label;
+                existing.target = target;
+                // Connection changed: identity must be re-learned.
+                existing.server_id = None;
+                return Ok((HostView::from(&*existing), true));
             }
-            if !update {
+            if file.registrations.len() >= MAX_HOST_REGISTRATIONS {
                 return Err(crate::AgentsError::Other(format!(
-                    "host '{source_key}' already registered by this producer with different input; pass update to replace it"
+                    "host registration limit ({MAX_HOST_REGISTRATIONS}) reached"
                 )));
             }
-            existing.label = label;
-            existing.target = target;
-            // Connection changed: identity must be re-learned.
-            existing.server_id = None;
-            let view = HostView::from(&*existing);
-            self.save(&file)?;
-            return Ok(view);
-        }
-        if file.registrations.len() >= MAX_HOST_REGISTRATIONS {
-            return Err(crate::AgentsError::Other(format!(
-                "host registration limit ({MAX_HOST_REGISTRATIONS}) reached"
-            )));
-        }
-        let registration = HostRegistration {
-            registration_id: uuid::Uuid::new_v4().to_string(),
-            producer: producer.to_string(),
-            source_key: source_key.to_string(),
-            label,
-            target,
-            enabled: true,
-            server_id: None,
-        };
-        let view = HostView::from(&registration);
-        file.registrations.push(registration);
-        self.save(&file)?;
-        Ok(view)
+            let registration = HostRegistration {
+                registration_id: uuid::Uuid::new_v4().to_string(),
+                producer: producer.to_string(),
+                source_key: source_key.to_string(),
+                label,
+                target,
+                enabled: true,
+                server_id: None,
+            };
+            let view = HostView::from(&registration);
+            file.registrations.push(registration);
+            Ok((view, true))
+        })
     }
 
     /// Internal view including credential, for the link layer only.
@@ -312,38 +325,33 @@ impl HostRegistry {
         if let Some(label) = &label {
             check_host_label(label)?;
         }
-        let _guard = self.lock.lock().unwrap();
-        let mut file = self.load()?;
-        let existing = file
-            .registrations
-            .iter_mut()
-            .find(|r| r.registration_id == registration_id)
-            .ok_or_else(|| {
-                crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
-            })?;
-        if let Some(label) = label {
-            existing.label = label;
-        }
-        if let Some(enabled) = enabled {
-            existing.enabled = enabled;
-        }
-        let view = HostView::from(&*existing);
-        self.save(&file)?;
-        Ok(view)
+        self.update_file(|file| {
+            let existing = file
+                .registrations
+                .iter_mut()
+                .find(|r| r.registration_id == registration_id)
+                .ok_or_else(|| {
+                    crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
+                })?;
+            if let Some(label) = label {
+                existing.label = label;
+            }
+            if let Some(enabled) = enabled {
+                existing.enabled = enabled;
+            }
+            Ok((HostView::from(&*existing), true))
+        })
     }
 
     pub fn remove(&self, registration_id: &str) -> crate::Result<bool> {
         check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
-        let _guard = self.lock.lock().unwrap();
-        let mut file = self.load()?;
-        let before = file.registrations.len();
-        file.registrations
-            .retain(|r| r.registration_id != registration_id);
-        if file.registrations.len() == before {
-            return Ok(false);
-        }
-        self.save(&file)?;
-        Ok(true)
+        self.update_file(|file| {
+            let before = file.registrations.len();
+            file.registrations
+                .retain(|r| r.registration_id != registration_id);
+            let removed = file.registrations.len() != before;
+            Ok((removed, removed))
+        })
     }
 
     /// Pin the learned destination identity. A different identity than
@@ -355,26 +363,26 @@ impl HostRegistry {
         replace: bool,
     ) -> crate::Result<HostView> {
         check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
-        let _guard = self.lock.lock().unwrap();
-        let mut file = self.load()?;
-        let existing = file
-            .registrations
-            .iter_mut()
-            .find(|r| r.registration_id == registration_id)
-            .ok_or_else(|| {
-                crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
-            })?;
-        match &existing.server_id {
-            Some(pinned) if pinned != server_id && !replace => {
-                return Err(crate::AgentsError::Other(format!(
-                    "host identity changed: pinned '{pinned}', destination reports '{server_id}'; explicit replacement required"
-                )));
+        self.update_file(|file| {
+            let existing = file
+                .registrations
+                .iter_mut()
+                .find(|r| r.registration_id == registration_id)
+                .ok_or_else(|| {
+                    crate::AgentsError::Other(format!(
+                        "no host registration '{registration_id}'"
+                    ))
+                })?;
+            match &existing.server_id {
+                Some(pinned) if pinned != server_id && !replace => {
+                    return Err(crate::AgentsError::Other(format!(
+                        "host identity changed: pinned '{pinned}', destination reports '{server_id}'; explicit replacement required"
+                    )));
+                }
+                _ => existing.server_id = Some(server_id.to_string()),
             }
-            _ => existing.server_id = Some(server_id.to_string()),
-        }
-        let view = HostView::from(&*existing);
-        self.save(&file)?;
-        Ok(view)
+            Ok((HostView::from(&*existing), true))
+        })
     }
 }
 
@@ -630,5 +638,37 @@ mod tests {
             .pin_server_id(&view.registration_id, "server-2", true)
             .unwrap();
         assert_eq!(replaced.server_id.as_deref(), Some("server-2"));
+    }
+
+    #[test]
+    fn concurrent_registries_lose_no_registrations() {
+        // Separate registry instances (as daemon and CLI processes
+        // each construct): only the hosts.json.lock flock can
+        // serialize their reload-mutate-rename cycles.
+        let home = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let home = home.path();
+                scope.spawn(move || {
+                    let registry = HostRegistry::new(home);
+                    registry
+                        .add(
+                            "producer",
+                            &format!("key-{i}"),
+                            None,
+                            target("ws://127.0.0.1:6767"),
+                            false,
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        let registry = HostRegistry::new(home.path());
+        let listed = registry.list().unwrap();
+        assert_eq!(listed.len(), 16, "{listed:?}");
+        let mut keys: Vec<&str> = listed.iter().map(|v| v.source_key.as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 16);
     }
 }

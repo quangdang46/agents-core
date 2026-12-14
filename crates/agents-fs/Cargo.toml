@@ -14,3 +14,7 @@ path = "src/lib.rs"
 agents-js = { path = "../agents-js" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+# flock(2) for the daemon home lock and locked JSON store updates.
+libc = "0.2"

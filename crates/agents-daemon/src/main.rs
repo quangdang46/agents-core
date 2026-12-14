@@ -5,7 +5,7 @@
 //! `~/.agents-core`). Stops cleanly on SIGTERM / SIGINT.
 
 use agents_core::{AgentsCore, CoreConfig, StartMode};
-use agents_daemon::{Daemon, DaemonConfig};
+use agents_daemon::{Daemon, DaemonConfig, DaemonHomeLock};
 use agents_providers::registry_with_overrides;
 use clap::Parser;
 use std::path::PathBuf;
@@ -45,6 +45,17 @@ struct Cli {
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
+    // One daemon per home: take the paseo.pid flock before core
+    // start (primary recovery) and before bind rotates the local
+    // credential, and hold it for the process lifetime. A second
+    // daemon on this home exits here, naming the holder.
+    let _home_lock = match DaemonHomeLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("agents-daemon: {e}");
+            std::process::exit(1);
+        }
+    };
     let core = AgentsCore::new(CoreConfig::new(home));
     let daemon_config = core.load_daemon_config().unwrap_or_default();
     let (host, port) = match agents_core::resolve_listen(

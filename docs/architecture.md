@@ -54,6 +54,14 @@ migrates the home, repairs stale `running` records to `closed`, resumes
 interrupted agents, restores and dispatches persisted queues, observes
 workspaces, ticks schedules, and collects idle runtimes.
 
+The daemon binary enforces the one-primary rule with the `paseo.pid`
+flock (see [data-model.md](data-model.md)): taken before primary start
+and held for the process lifetime, so a second daemon on the same home
+exits before recovery or local-credential rotation. The reload-per-op
+JSON stores shared with CLI processes (`daemon-auth.json`, `hosts.json`)
+take the same flock primitive on a sibling `.lock` file across
+reload → mutate → rename, so concurrent writers lose no entries.
+
 Other processes sharing the home start secondary or read-only
 (`StartMode` in `crates/agents-core/src/orchestrator.rs`). Secondary loads
 the same state and runs explicit operations, but does none of the primary
