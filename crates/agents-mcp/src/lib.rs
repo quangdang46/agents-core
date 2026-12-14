@@ -1193,7 +1193,9 @@ impl ToolExecutor for CoreToolExecutor {
                     )
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
-                Ok(json!({ "scheduleId": schedule.id, "schedule": schedule }))
+                Ok(
+                    json!({ "scheduleId": schedule.id, "schedule": agents_core::schedule_wire_json(&schedule) }),
+                )
             }
             "schedule_list" => {
                 let schedules: Vec<Value> = self
@@ -1212,12 +1214,12 @@ impl ToolExecutor for CoreToolExecutor {
                         .core
                         .pause_schedule(&id)
                         .await
-                        .map(|s| json!({ "schedule": s })),
+                        .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
                     "schedule_resume" => self
                         .core
                         .resume_schedule(&id)
                         .await
-                        .map(|s| json!({ "schedule": s })),
+                        .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
                     _ => self
                         .core
                         .delete_schedule(&id)
@@ -1272,7 +1274,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .update_schedule(&id, update)
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
-                Ok(json!({ "schedule": schedule }))
+                Ok(json!({ "schedule": agents_core::schedule_wire_json(&schedule) }))
             }
             "respond_to_permission" => {
                 let agent_id = required_arg(&args, "agentId")?.to_string();

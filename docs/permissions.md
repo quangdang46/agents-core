@@ -42,7 +42,10 @@ still lists). `hub.execute` stays an alternative for mutations
 because it already authorizes creating and running agents
 immediately; a schedule is the same execution deferred, so the
 alternative grants no execution authority the Hub session did not
-already hold, while `automation.manage` remains the dedicated grant
+already hold, while `automation.manage` remains the dedicated grant.
+Schedule responses never carry MCP secrets: target `mcpServers`
+`env`/`headers` values are redacted to `[redacted]` on the wire
+(keys visible), so a `workspace.read` list cannot leak them
 for non-Hub automation managers. Host-link forwarding is narrower:
 routed `schedule.*` calls require `automation.manage` in both the
 caller session and the link principal (see

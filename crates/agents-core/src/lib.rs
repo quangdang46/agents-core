@@ -98,8 +98,8 @@ pub use provider::{
     TURN_EVENT_QUEUED_BYTES_BUDGET,
 };
 pub use schedule::{
-    Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
-    ScheduleUpdate, MAX_EVERY_MS,
+    schedule_wire_json, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus,
+    ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS,
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
