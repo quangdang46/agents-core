@@ -470,6 +470,7 @@ fn is_live_path(path: &[String]) -> bool {
             | ["agents", "catalogRefreshTimeoutMs"]
             | ["agents", "providers", _, "options", ..]
             | ["agents", "providers", _, "paseoTools", ..]
+            | ["agents", "providers", _, "agentsTools", ..]
             | ["worktrees", "root"]
     )
 }
@@ -1001,7 +1002,7 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
                     }
                 }
             }
-            "paseoTools" => {
+            "paseoTools" | "agentsTools" => {
                 if let Some(tools) = check_object(value, &format!("{base}.paseoTools"))? {
                     if let Some(enabled) = tools.get("enabled") {
                         check_bool(enabled, &format!("{base}.paseoTools.enabled"))?;

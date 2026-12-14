@@ -190,7 +190,7 @@ pub fn apply_codex_options(
 /// (docs/custom-providers.md "Codex with a custom
 /// OpenAI-compatible endpoint"): `OPENAI_BASE_URL` maps into
 /// thread `config.model_provider` / `config.model_providers`
-/// under the generated key `paseo:<provider-id>`, because Codex
+/// under the generated key `agents-core:<provider-id>`, because Codex
 /// reads provider routing from config rather than from
 /// `OPENAI_BASE_URL` alone. `base_url` gains a trailing `/v1`
 /// when missing; `env_key`/`requires_openai_auth: false` are set
@@ -210,7 +210,7 @@ pub fn codex_endpoint_config(
     } else {
         format!("{base_url}/v1")
     };
-    let key = format!("paseo:{provider_id}");
+    let key = format!("agents-core:{provider_id}");
     let mut provider = serde_json::Map::new();
     provider.insert("name".to_string(), json!(label));
     provider.insert("base_url".to_string(), json!(base_url));
@@ -1566,7 +1566,7 @@ mod tests {
     #[test]
     fn openai_base_url_maps_to_model_providers_config() {
         // docs/custom-providers.md: OPENAI_BASE_URL (+ /v1 when
-        // missing) under model_providers."paseo:<id>".
+        // missing) under model_providers."agents-core:<id>".
         let env = HashMap::from([
             (
                 "OPENAI_BASE_URL".to_string(),
@@ -1575,8 +1575,8 @@ mod tests {
             ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
         ]);
         let config = codex_endpoint_config("my-codex", "My Codex", &env).unwrap();
-        assert_eq!(config["model_provider"], "paseo:my-codex");
-        let provider = &config["model_providers"]["paseo:my-codex"];
+        assert_eq!(config["model_provider"], "agents-core:my-codex");
+        let provider = &config["model_providers"]["agents-core:my-codex"];
         assert_eq!(provider["name"], "My Codex");
         assert_eq!(provider["base_url"], "https://custom-relay.example.com/v1");
         assert_eq!(provider["wire_api"], "responses");
@@ -1588,7 +1588,7 @@ mod tests {
             "http://127.0.0.1:11434/v1".to_string(),
         )]);
         let config = codex_endpoint_config("ollama", "Ollama", &env).unwrap();
-        let provider = &config["model_providers"]["paseo:ollama"];
+        let provider = &config["model_providers"]["agents-core:ollama"];
         assert_eq!(provider["base_url"], "http://127.0.0.1:11434/v1");
         assert!(provider.get("env_key").is_none());
         assert!(provider.get("requires_openai_auth").is_none());
@@ -1607,7 +1607,7 @@ mod tests {
         ]);
         apply_codex_endpoint(&mut params, "my-codex", "My Codex", &env);
         assert_eq!(params["config"]["sandbox_mode"], "read-only");
-        assert_eq!(params["config"]["model_provider"], "paseo:my-codex");
+        assert_eq!(params["config"]["model_provider"], "agents-core:my-codex");
     }
 
     /// Mock AppServer wire: a custom Codex provider's
@@ -1686,8 +1686,8 @@ done
                 .map(|msg| msg["params"].clone())
                 .unwrap_or_else(|| panic!("no {method} on wire: {wire:?}"));
             let config = &params["config"];
-            assert_eq!(config["model_provider"], "paseo:my-codex", "{method}");
-            let provider = &config["model_providers"]["paseo:my-codex"];
+            assert_eq!(config["model_provider"], "agents-core:my-codex", "{method}");
+            let provider = &config["model_providers"]["agents-core:my-codex"];
             assert_eq!(provider["name"], "My Codex", "{method}");
             assert_eq!(
                 provider["base_url"], "https://custom-relay.example.com/v1",

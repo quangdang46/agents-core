@@ -98,7 +98,7 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `lastActivityAt`     | `string?` (ISO 8601)                     | Last activity timestamp                                                                                                                                                                                                                                                                                                                                                             |
 | `lastUserMessageAt`  | `string?` (ISO 8601)                     | Last user message timestamp                                                                                                                                                                                                                                                                                                                                                         |
 | `title`              | `string?`                                | User-visible title                                                                                                                                                                                                                                                                                                                                                                  |
-| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `paseo.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
+| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `agents.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
 | `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). The core stores and forwards it and never reads a key. Persisted, default `{}`. Set by `agent.metadata.update.request` (`workspace.write|hub.execute`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap; exposed as `metadata` (with `labels`) on agent JSON                                                                                                                                                                                                   |
 | `lastStatus`         | `AgentStatus`                            | One of: `"initializing"`, `"idle"`, `"running"`, `"error"`, `"closed"`. `closed` means the record is resumable but has no live provider runtime; archive remains represented separately by `archivedAt`.                                                                                                                                                                            |
 | `lastModeId`         | `string?`                                | Last active mode ID                                                                                                                                                                                                                                                                                                                                                                 |
@@ -282,7 +282,7 @@ round trip cannot overwrite a secret; omit unchanged env entries instead.
 Live fields are the ones a consumer re-reads per session or per operation:
 `daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`, `daemon.browserTools`,
 `agents.skills`, `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
-`agents.providers.<id>.options`, `agents.providers.<id>.paseoTools`, and `worktrees.root`.
+`agents.providers.<id>.options`, `agents.providers.<id>.agentsTools`, and `worktrees.root`.
 Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
 provider registry fields (`command`, `env`, `enabled`, `models`, …),
 `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`/`plugins`, and any unknown field —
@@ -407,7 +407,7 @@ Each entry may include a core-tool policy:
       "my-claude": {
         "extends": "claude",
         "label": "My Claude",
-        "paseoTools": {
+        "agentsTools": {
           "enabled": true,
           "disabledTools": ["browser_evaluate"]
         }
@@ -417,7 +417,7 @@ Each entry may include a core-tool policy:
 }
 ```
 
-Absent `paseoTools`, or absent fields within it, means core tools are enabled and all tools are
+Absent `agentsTools`, or absent fields within it, means core tools are enabled and all tools are
 allowed. `enabled: false` disables the provider's core catalog; `disabledTools` lists exact tool
 IDs to omit. The policy covers the core tool catalog. The browser tool group and voice `speak` tool were removed in the paseo-core extraction; their config keys are still parsed and ignored.
 This policy controls the catalog presented to an agent. It is not an authorization boundary for
@@ -608,7 +608,7 @@ Array of workspace records. A workspace is a specific working directory within a
 | `branch`                       | `string \| null`                                             | The current Git branch for git-backed workspaces. Separate from `displayName`/`title`; a background branch refresh never rewrites the name.                                                   |
 | `worktreeRoot`                 | `string \| null`                                             | Backing checkout/worktree root. May differ from `cwd` for exact subprojects and remains persisted after the worktree is deleted so restore can reproduce the placement.                       |
 | `baseBranch`                   | `string \| null`                                             | Current base retained across archive and restore. Explicit selections and branch-off creation store exact refs; older records may store branch names. Null means no recorded base.            |
-| `isPaseoOwnedWorktree`         | `boolean`                                                    | Whether the core owns and may remove/recreate the backing `worktreeRoot`                                                                                                                         |
+| `isAgentsOwnedWorktree`         | `boolean`                                                    | Whether the core owns and may remove/recreate the backing `worktreeRoot`                                                                                                                         |
 | `mainRepoRoot`                 | `string \| null`                                             | Main repository root for worktree checkouts, independent of both exact `cwd` and backing `worktreeRoot`                                                                                       |
 | `createdAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `updatedAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |

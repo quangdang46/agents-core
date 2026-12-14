@@ -423,13 +423,13 @@ pub fn one_shot_extra_args_with_options(
 /// `-c` argv for the custom Codex endpoint (OPENAI_BASE_URL in
 /// the provider env, docs/custom-providers.md) on the one-shot
 /// `codex exec` path: the same `model_provider` /
-/// `model_providers."paseo:<id>"` mapping the AppServer driver
+/// `model_providers."agents-core:<id>"` mapping the AppServer driver
 /// puts in thread config. Empty when no endpoint is configured.
 pub fn codex_endpoint_args(spec: &ProviderSpec) -> Vec<String> {
     let Some(config) = crate::codex::codex_endpoint_config(spec.id, spec.label, &spec.env) else {
         return Vec::new();
     };
-    let key = format!("paseo:{}", spec.id);
+    let key = format!("agents-core:{}", spec.id);
     let provider = &config["model_providers"][&key];
     let mut overrides: Vec<(String, serde_json::Value)> = vec![(
         "model_provider".to_string(),
@@ -1095,25 +1095,27 @@ mod tests {
         ]);
         let joined = codex_endpoint_args(&spec).join(" ");
         assert!(
-            joined.contains(r#"-c model_provider="paseo:my-codex""#),
+            joined.contains(r#"-c model_provider="agents-core:my-codex""#),
             "{joined}"
         );
         assert!(
             joined.contains(
-                r#"-c model_providers."paseo:my-codex".base_url="https://custom-relay.example.com/v1""#
+                r#"-c model_providers."agents-core:my-codex".base_url="https://custom-relay.example.com/v1""#
             ),
             "{joined}"
         );
         assert!(
-            joined.contains(r#"-c model_providers."paseo:my-codex".wire_api="responses""#),
+            joined.contains(r#"-c model_providers."agents-core:my-codex".wire_api="responses""#),
             "{joined}"
         );
         assert!(
-            joined.contains(r#"-c model_providers."paseo:my-codex".env_key="OPENAI_API_KEY""#),
+            joined
+                .contains(r#"-c model_providers."agents-core:my-codex".env_key="OPENAI_API_KEY""#),
             "{joined}"
         );
         assert!(
-            joined.contains("-c model_providers.\"paseo:my-codex\".requires_openai_auth=false"),
+            joined
+                .contains("-c model_providers.\"agents-core:my-codex\".requires_openai_auth=false"),
             "{joined}"
         );
     }

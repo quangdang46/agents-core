@@ -763,7 +763,7 @@ async fn serve_connection(
                 .and_then(|v| v.to_str().ok())
             {
                 for offered in protocols.split(',').map(str::trim) {
-                    if let Some(token) = offered.strip_prefix("paseo.bearer.") {
+                    if let Some(token) = offered.strip_prefix("agents-core.bearer.").or_else(|| offered.strip_prefix("paseo.bearer.")) {
                         if bearer.is_none() {
                             bearer = Some(token.to_string());
                         }

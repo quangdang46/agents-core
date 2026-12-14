@@ -1731,7 +1731,7 @@ fn runtime_mcp_config_contract() {
             Some("http://127.0.0.1:6767/mcp/agents"),
             Some("cap-token")
         ),
-        json!({"provider": "claude", "cwd": "/tmp/agent", "mcpServers": {"paseo": {"type": "http", "url": "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1", "headers": {"Authorization": "Bearer cap-token"}}}})
+        json!({"provider": "claude", "cwd": "/tmp/agent", "mcpServers": {"agents-core": {"type": "http", "url": "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1", "headers": {"Authorization": "Bearer cap-token"}}}})
     );
     assert_eq!(
         with_runtime_agents_mcp_server(
@@ -1740,7 +1740,7 @@ fn runtime_mcp_config_contract() {
             Some("http://127.0.0.1:6767/mcp/agents"),
             None
         ),
-        json!({"provider": "claude", "cwd": "/tmp/agent", "mcpServers": {"paseo": {"type": "http", "url": "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1"}}})
+        json!({"provider": "claude", "cwd": "/tmp/agent", "mcpServers": {"agents-core": {"type": "http", "url": "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1"}}})
     );
     assert_eq!(
         with_runtime_agents_mcp_server(&base, "agent-1", None, Some("tok")),

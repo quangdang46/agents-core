@@ -91,7 +91,12 @@ fn is_https_url(value: &str) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginRequirements {
     // Wire key stays `paseo` until the alias unit; internal name only.
-    #[serde(default, rename = "paseo", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "agents-core",
+        alias = "paseo",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agents: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,

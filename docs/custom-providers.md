@@ -3,10 +3,10 @@
 > **Status:** `extends`/`label`/`description`/`order`/`command`/
 > `args`/`env`/`models` overrides are wired into the provider
 > registry (daemon, CLI, and MCP all load them from
-> `agents.providers`); `paseoTools` is enforced on the MCP
+> `agents.providers`); `agentsTools` is enforced on the MCP
 > catalog surface: launch `agents-mcp --provider <id>` and the
 > resolved policy (`daemon.tools` ∩ that provider's
-> `paseoTools`) filters both `tools/list` and `tools/call`.
+> `agentsTools`) filters both `tools/list` and `tools/call`.
 > Daemon-launched sessions receive an injected paseo MCP server
 > (`--provider <id> --caller-agent <id>`) unless policy or
 > `options.supportsMcpServers: false` opts out. Check
@@ -795,7 +795,7 @@ Every entry under `agents.providers` accepts these fields:
 | `description`      | `string`                  | No                | Short description shown in the UI                                  |
 | `command`          | `string[]` or `string`    | Yes (ACP only)    | Command to spawn the agent process                                 |
 | `args`             | `string[]`                | No                | Extra args appended to the provider command                        |
-| `paseoTools`       | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`)    |
+| `agentsTools`       | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`)    |
 | `env`              | `Record<string, string>`  | No                | Environment variables to set for the agent process                 |
 | `options`          | `Record<string, unknown>` | No                | Provider-specific options such as `supportsMcpServers: false`      |
 | `models`           | `ProviderProfileModel[]`  | No                | Static model list (overrides runtime discovery)                    |

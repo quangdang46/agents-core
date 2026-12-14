@@ -43,7 +43,7 @@ pub fn build_agent_deep_link_route(server_id: &str, agent_id: &str) -> Result<St
 /// `buildAgentDeepLink`.
 pub fn build_agent_deep_link(server_id: &str, agent_id: &str) -> Result<String, String> {
     Ok(format!(
-        "paseo:/{}",
+        "agents-core:/{}",
         build_agent_deep_link_route(server_id, agent_id)?
     ))
 }
@@ -87,7 +87,7 @@ pub fn parse_agent_deep_link(input: &str) -> Option<AgentDeepLinkTarget> {
     {
         return None;
     }
-    if !scheme.eq_ignore_ascii_case("paseo") {
+    if !scheme.eq_ignore_ascii_case("agents-core") && !scheme.eq_ignore_ascii_case("paseo") {
         return None;
     }
 

@@ -731,6 +731,29 @@ struct Inner {
     start_mode: std::sync::Mutex<Option<StartMode>>,
 }
 
+/// Dual label write: `agents.<name>` primary + `paseo.<name>`
+/// compat alias, so old and new readers both see it.
+fn label_insert_both(
+    labels: &mut std::collections::HashMap<String, String>,
+    name: &str,
+    value: String,
+) {
+    labels.insert(format!("agents.{name}"), value.clone());
+    labels.insert(format!("paseo.{name}"), value);
+}
+fn label_get<'a>(
+    labels: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<&'a String> {
+    labels
+        .get(&format!("agents.{name}"))
+        .or_else(|| labels.get(&format!("paseo.{name}")))
+}
+fn label_remove_both(labels: &mut std::collections::HashMap<String, String>, name: &str) {
+    labels.remove(&format!("agents.{name}"));
+    labels.remove(&format!("paseo.{name}"));
+}
+
 /// Headless agent orchestration core.
 #[derive(Clone)]
 pub struct AgentsCore {
@@ -1553,15 +1576,10 @@ impl AgentsCore {
             }),
         });
         if let Some(parent) = &config.parent_agent_id {
-            record.labels.insert(
-                agents_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
-                parent.clone(),
-            );
+            label_insert_both(&mut record.labels, "parent-agent-id", parent.clone());
         }
         if config.notify_on_finish == Some(false) {
-            record
-                .labels
-                .insert("paseo.notify-on-finish".to_string(), "false".to_string());
+            label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
         }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
@@ -1876,7 +1894,10 @@ impl AgentsCore {
                     .collect()
             })
             .unwrap_or_default();
-        if record.provider != "mock" && !servers.contains_key("paseo") {
+        if record.provider != "mock"
+            && !servers.contains_key("agents-core")
+            && !servers.contains_key("paseo")
+        {
             let daemon = self.load_daemon_config().unwrap_or_default();
             let provider_override = daemon.agents.providers.get(&record.provider);
             let policy = crate::tools::ToolPolicy::resolve_daemon(
@@ -1900,7 +1921,7 @@ impl AgentsCore {
             if policy.enabled && !opted_out {
                 if let Some(binary) = find_agents_mcp_binary() {
                     servers.insert(
-                        "paseo".to_string(),
+                        "agents-core".to_string(),
                         McpServerConfig::Stdio {
                             command: binary.to_string_lossy().to_string(),
                             args: Some(vec![
@@ -3688,7 +3709,8 @@ impl AgentsCore {
             let parent_id = {
                 let registry = core.inner.registry.read().await;
                 registry.get(&child_id).and_then(|r| {
-                    if r.labels.get("paseo.notify-on-finish").map(String::as_str) == Some("false") {
+                    if label_get(&r.labels, "notify-on-finish").map(String::as_str) == Some("false")
+                    {
                         None
                     } else {
                         r.parent_agent_id().map(str::to_string)
@@ -5299,9 +5321,10 @@ impl AgentsCore {
         let record = registry
             .get_mut(id)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        label_remove_both(&mut record.labels, "parent-agent-id");
         record
             .labels
-            .remove(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL);
+            .remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
         record
             .labels
             .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
@@ -6177,11 +6200,9 @@ impl AgentsCore {
             .get_mut(id)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         if notify {
-            record.labels.remove("paseo.notify-on-finish");
+            label_remove_both(&mut record.labels, "notify-on-finish");
         } else {
-            record
-                .labels
-                .insert("paseo.notify-on-finish".to_string(), "false".to_string());
+            label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
         }
         record.touch();
         let snapshot = record.clone();
@@ -6373,8 +6394,9 @@ impl AgentsCore {
             self.archive_agent(agent_id).await?;
             let mut registry = self.inner.registry.write().await;
             if let Some(record) = registry.get_mut(agent_id) {
-                record.labels.insert(
-                    "paseo.archived-by-workspace".to_string(),
+                label_insert_both(
+                    &mut record.labels,
+                    "archived-by-workspace",
                     workspace_id.to_string(),
                 );
                 record.touch();
@@ -6452,9 +6474,7 @@ impl AgentsCore {
                 .list(true, true)
                 .into_iter()
                 .filter(|r| {
-                    r.labels
-                        .get("paseo.archived-by-workspace")
-                        .map(|v| v.as_str())
+                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
                         == Some(workspace_id)
                 })
                 .map(|r| r.id.clone())
@@ -6536,9 +6556,7 @@ impl AgentsCore {
                 .list(true, true)
                 .into_iter()
                 .filter(|r| {
-                    r.labels
-                        .get("paseo.archived-by-workspace")
-                        .map(|v| v.as_str())
+                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
                         == Some(workspace_id)
                 })
                 .map(|r| r.id.clone())
@@ -6564,7 +6582,7 @@ impl AgentsCore {
             let mut registry = self.inner.registry.write().await;
             if let Some(record) = registry.get_mut(agent_id) {
                 record.archived_at = None;
-                record.labels.remove("paseo.archived-by-workspace");
+                label_remove_both(&mut record.labels, "archived-by-workspace");
                 record.touch();
                 let snapshot = record.clone();
                 registry.save(&snapshot)?;
@@ -6589,9 +6607,7 @@ impl AgentsCore {
                 .list(true, true)
                 .into_iter()
                 .filter(|r| {
-                    r.labels
-                        .get("paseo.archived-by-workspace")
-                        .map(|v| v.as_str())
+                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
                         == Some(workspace_id)
                 })
                 .map(|r| r.id.clone())
@@ -6601,7 +6617,7 @@ impl AgentsCore {
             let mut registry = self.inner.registry.write().await;
             if let Some(record) = registry.get_mut(agent_id) {
                 record.archived_at = None;
-                record.labels.remove("paseo.archived-by-workspace");
+                label_remove_both(&mut record.labels, "archived-by-workspace");
                 record.touch();
                 let snapshot = record.clone();
                 registry.save(&snapshot)?;

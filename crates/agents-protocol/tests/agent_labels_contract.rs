@@ -12,24 +12,24 @@ use serde_json::json;
 
 #[test]
 fn label_constants_match_ts() {
-    assert_eq!(PARENT_SERVER_ID_LABEL, "paseo.parent-server-id");
-    assert_eq!(PARENT_AGENT_ID_LABEL, "paseo.parent-agent-id");
+    assert_eq!(PARENT_SERVER_ID_LABEL, "agents.parent-server-id");
+    assert_eq!(PARENT_AGENT_ID_LABEL, "agents.parent-agent-id");
 }
 
 #[test]
 fn open_agent_tab_label_round_trips() {
     assert_eq!(
         get_open_agent_tab_label("client-a"),
-        "paseo.open-agent-tab.client-a"
+        "agents.open-agent-tab.client-a"
     );
-    assert_eq!(get_open_agent_tab_label(""), "paseo.open-agent-tab.");
+    assert_eq!(get_open_agent_tab_label(""), "agents.open-agent-tab.");
     assert!(is_open_agent_tab_label(&get_open_agent_tab_label(
         "client-a"
     )));
     // Empty client id still carries the prefix, like TS `startsWith`.
     assert!(is_open_agent_tab_label(&get_open_agent_tab_label("")));
     assert!(is_open_agent_tab_label(
-        "paseo.open-agent-tab.client-a.extra"
+        "agents.open-agent-tab.client-a.extra"
     ));
     // Bare prefix without the trailing dot separator, and wrong prefixes.
     assert!(!is_open_agent_tab_label("paseo.open-agent-tab"));
@@ -179,7 +179,7 @@ fn parent_address_labels_round_trip() {
     let labels = parent_address_labels(&parent);
     assert_eq!(
         labels,
-        json!({ PARENT_AGENT_ID_LABEL: "agt", PARENT_SERVER_ID_LABEL: "srv" })
+        json!({ PARENT_AGENT_ID_LABEL: "agt", "paseo.parent-agent-id": "agt", PARENT_SERVER_ID_LABEL: "srv", "paseo.parent-server-id": "srv" })
     );
     // Parent-agent-id inserted first, like the TS object literal.
     let keys: Vec<&str> = labels
@@ -188,7 +188,7 @@ fn parent_address_labels_round_trip() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, [PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL]);
+    assert_eq!(keys, [PARENT_AGENT_ID_LABEL, "paseo.parent-agent-id", PARENT_SERVER_ID_LABEL, "paseo.parent-server-id"]);
 
     assert_eq!(
         get_parent_address_from_labels(Some(&labels), "same-host"),

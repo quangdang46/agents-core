@@ -41,9 +41,14 @@ pub fn apply_parent_agent_label(
             agents_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
             serde_json::Value::String(id.to_string()),
         );
+        out.insert(
+            agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL.to_string(),
+            serde_json::Value::String(id.to_string()),
+        );
     }
     if legacy_detached {
         out.shift_remove(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL);
+        out.shift_remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
     }
     out
 }
