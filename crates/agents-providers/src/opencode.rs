@@ -52,9 +52,9 @@
 
 use crate::cli::ProviderSpec;
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
-    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage,
-    ProviderCatalog,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    AgentUsage, ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -1065,15 +1065,60 @@ impl OpenCodeSession {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 
+    /// Admit a permission request under the pending cap and
+    /// surface it. Past the cap (or a duplicate id) the request
+    /// is auto-rejected over HTTP instead of stored/surfaced, so
+    /// the pending list stays bounded and the asking session
+    /// gets a deny answer rather than hanging unseen.
+    async fn admit_permission(
+        &self,
+        request: AgentPermissionRequest,
+        turn_id: &str,
+        events: &AgentEventSink,
+    ) {
+        let admitted = {
+            let mut pending = self.pending_permissions.lock().unwrap();
+            if pending.len() >= agents_core::MAX_PENDING_PERMISSIONS
+                || pending.iter().any(|r| r.id == request.id)
+            {
+                false
+            } else {
+                pending.push(request.clone());
+                true
+            }
+        };
+        if admitted {
+            let _ = events.send(AgentStreamEvent::PermissionRequested {
+                provider: self.provider_id.clone(),
+                request,
+                turn_id: Some(turn_id.to_string()),
+            });
+        } else {
+            let path = format!(
+                "/permission/{}/reply",
+                agents_js::js_text::encode_uri_component(&request.id)
+            );
+            let _ = self
+                .http
+                .request(
+                    "POST",
+                    &path,
+                    Some(json!({ "reply": "reject" })),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+        }
+    }
+
     /// Map one bus event to core events, accumulating assistant text.
     /// Returns true when the turn is over (`session.idle` for this
     /// session).
-    fn map_child_event(
+    async fn map_child_event(
         &self,
         event: &OpenCodeEvent,
         child_id: &str,
         turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        events: &AgentEventSink,
     ) -> bool {
         let (parent_subagent, title) = self
             .children
@@ -1127,15 +1172,7 @@ impl OpenCodeSession {
                         input: None,
                         detail: None,
                     };
-                    self.pending_permissions
-                        .lock()
-                        .unwrap()
-                        .push(request.clone());
-                    let _ = events.send(AgentStreamEvent::PermissionRequested {
-                        provider: self.provider_id.clone(),
-                        request,
-                        turn_id: Some(turn_id.to_string()),
-                    });
+                    self.admit_permission(request, turn_id, events).await;
                 }
             }
             "message.part.updated" | "message.part.delta" => {
@@ -1174,11 +1211,11 @@ impl OpenCodeSession {
         false
     }
 
-    fn map_event(
+    async fn map_event(
         &self,
         event: &OpenCodeEvent,
         turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        events: &AgentEventSink,
         final_text: &mut String,
     ) -> bool {
         // Child-session admission (schema captured from serve
@@ -1238,7 +1275,9 @@ impl OpenCodeSession {
             }
         }
         if let Some(child_id) = child_id {
-            return self.map_child_event(event, &child_id, turn_id, events);
+            return self
+                .map_child_event(event, &child_id, turn_id, events)
+                .await;
         }
         match event.event_type.as_str() {
             "message.part.delta" | "message.part.updated" => {
@@ -1403,15 +1442,7 @@ impl OpenCodeSession {
                         input: None,
                         detail: None,
                     };
-                    self.pending_permissions
-                        .lock()
-                        .unwrap()
-                        .push(request.clone());
-                    let _ = events.send(AgentStreamEvent::PermissionRequested {
-                        provider: self.provider_id.clone(),
-                        request,
-                        turn_id: Some(turn_id.to_string()),
-                    });
+                    self.admit_permission(request, turn_id, events).await;
                 }
                 false
             }
@@ -1452,11 +1483,7 @@ impl AgentSession for OpenCodeSession {
         })
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
                 &self.provider_id,
@@ -1504,17 +1531,21 @@ impl AgentSession for OpenCodeSession {
                 return Err(e);
             }
         };
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Result<Option<OpenCodeEvent>>>();
+        // Bounded: awaiting space backpressures the SSE socket
+        // instead of accumulating events while the turn loop is
+        // busy mapping/recording the previous ones.
+        let (event_tx, mut event_rx) =
+            mpsc::channel::<Result<Option<OpenCodeEvent>>>(crate::TRANSPORT_INCOMING_CAPACITY);
         let reader = tokio::spawn(async move {
             loop {
                 match stream.next_event().await {
                     Ok(Some(event)) => {
-                        if event_tx.send(Ok(Some(event))).is_err() {
+                        if event_tx.send(Ok(Some(event))).await.is_err() {
                             break;
                         }
                     }
                     other => {
-                        let _ = event_tx.send(other);
+                        let _ = event_tx.send(other).await;
                         break;
                     }
                 }
@@ -1572,7 +1603,7 @@ impl AgentSession for OpenCodeSession {
                                 ));
                                 break;
                             }
-                            if self.map_event(&event, &turn_id, events, &mut final_text) {
+                            if self.map_event(&event, &turn_id, events, &mut final_text).await {
                                 break;
                             }
                         }
@@ -2056,7 +2087,7 @@ mod tests {
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hello ");
         assert_eq!(result.session_id, "ses_1");

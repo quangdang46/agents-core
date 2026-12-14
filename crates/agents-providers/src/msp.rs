@@ -49,8 +49,9 @@
 use crate::jsonrpc::{json_rpc_error_message, JsonRpcIncoming, JsonRpcTransport};
 use crate::process::find_binary;
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentPermissionRequest, AgentPermissionResponse,
-    AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent, ProviderCatalog,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentPermissionRequest,
+    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
+    ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -211,7 +212,7 @@ impl MspTransport {
         binary: &std::path::Path,
         args: &[String],
         cwd: &str,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
         let (inner, incoming) = JsonRpcTransport::spawn(binary, args, cwd, "muse").await?;
         Ok((
             Arc::new(MspTransport {
@@ -342,14 +343,19 @@ impl AgentClient for MspClient {
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
             )
         })?;
-        let (transport, incoming) = MspTransport::spawn(&binary, &self.args, &config.cwd).await?;
-        transport.initialize().await?;
-        let started = transport
-            .command(
+        let (transport, mut incoming) =
+            MspTransport::spawn(&binary, &self.args, &config.cwd).await?;
+        // Drain setup-phase incoming so a flooding child cannot
+        // fill the bounded channel and strand responses.
+        crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await?;
+        let started = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.command(
                 "session/start",
                 session_start_params(&config.cwd, config.model.as_deref()),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let native_id = started
             .get("session")
             .and_then(|s| s.get("sessionId"))
@@ -363,12 +369,14 @@ impl AgentClient for MspClient {
         // Subscribe to the live view stream; a failure here must not fail
         // session creation — the turn loop backfills via view/page instead.
         if let Some(cursor) = &view_cursor {
-            let _ = transport
-                .command(
+            let _ = crate::jsonrpc::drain_while(
+                &mut incoming,
+                transport.command(
                     "view/subscribe",
                     json!({ "sessionId": native_id, "cursor": cursor }),
-                )
-                .await;
+                ),
+            )
+            .await;
         }
         Ok(Arc::new(MspSession {
             native_id,
@@ -400,15 +408,17 @@ impl AgentClient for MspClient {
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
             )
         })?;
-        let (transport, incoming) =
+        let (transport, mut incoming) =
             MspTransport::spawn(&binary, &self.args, &overrides.cwd).await?;
-        transport.initialize().await?;
-        let resumed = transport
-            .command(
+        crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await?;
+        let resumed = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.command(
                 "session/resume",
                 json!({ "sessionId": handle.session_id, "config": { "mcpServers": [] } }),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let native_id = resumed
             .get("session")
             .and_then(|s| s.get("sessionId"))
@@ -493,7 +503,7 @@ pub struct MspSession {
     native_id: String,
     view_cursor: Mutex<Option<String>>,
     transport: Arc<MspTransport>,
-    incoming: Mutex<Option<mpsc::UnboundedReceiver<JsonRpcIncoming>>>,
+    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     active_turn_id: Mutex<Option<String>>,
@@ -555,7 +565,7 @@ impl MspSession {
         &self,
         event: &Value,
         turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        events: &AgentEventSink,
         final_text: &mut String,
     ) {
         if let Some(item) = event.get("item") {
@@ -636,11 +646,7 @@ impl AgentSession for MspSession {
         })
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider("muse", "session is closed"));
         }
@@ -1010,7 +1016,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.session_id, "muse-sess-1");
         drop(tx);

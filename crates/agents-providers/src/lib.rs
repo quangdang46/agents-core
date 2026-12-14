@@ -42,6 +42,20 @@ pub use opencode::OpenCodeClient;
 pub use pi::PiClient;
 pub use registry::{builtin_registry, registry_with_overrides};
 
+/// Capacity of every provider transport's incoming channel
+/// (JSON-RPC notifications/requests, Pi events, Claude lines,
+/// OpenCode SSE events). The reader task
+/// awaits channel space instead of accumulating without bound
+/// while no turn is draining (idle flood): backpressure reaches
+/// the child's stdout pipe, responses are dispatched by the
+/// reader into their oneshot waiters and are never queued behind
+/// the channel, and the next turn drains the backlog and
+/// completes. Control-plane requests made while idle drain and
+/// discard queued incoming first (see `jsonrpc::drain_while`),
+/// so a full idle queue cannot strand their response behind the
+/// flood.
+pub(crate) const TRANSPORT_INCOMING_CAPACITY: usize = 1024;
+
 /// Mint a turn id for a provider session.
 ///
 /// Turn ids (and the assistant `message_id`s derived as

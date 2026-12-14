@@ -11,6 +11,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::agent::{AgentMetric, AgentMode, AgentSelectOption, PersistenceHandle};
 use crate::error::{AgentsError, Result};
@@ -474,6 +476,152 @@ impl AgentStreamEvent {
     }
 }
 
+/// Queued turn events per running turn. The orchestrator drains
+/// concurrently (timeline append + publish per event), so a queue
+/// this deep only fills when a provider produces far faster than
+/// the core can record — the overflow path then aborts the turn
+/// instead of buffering without bound.
+pub const TURN_EVENT_CHANNEL_CAPACITY: usize = 4096;
+/// Byte budget for queued (not yet drained) turn events, measured
+/// on the serialized event. Same 64 MiB scale as the daemon's
+/// outbound socket budget: one turn may not pin more than that in
+/// the core while its consumer is behind.
+pub const TURN_EVENT_QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
+/// Pending permission requests kept per agent/session. A provider
+/// asking beyond this is auto-denied (where the protocol has a
+/// deny answer) instead of growing the pending list without bound;
+/// 64 concurrent approvals is far past any real parallel-tool turn.
+pub const MAX_PENDING_PERMISSIONS: usize = 64;
+
+struct TurnEventBudget {
+    queued_bytes: AtomicUsize,
+    budget_bytes: usize,
+    overflowed: AtomicBool,
+}
+
+/// Bounded sink for one turn's [`AgentStreamEvent`]s.
+///
+/// Drivers keep the old synchronous `events.send(event)` call
+/// shape: `send` never blocks. An event that would pass the
+/// channel capacity or the queued-byte budget is refused, the
+/// overflow flag flips, and the orchestrator aborts the turn with
+/// a budget error (later sends are refused too). Terminal and
+/// permission-requested events bypass the byte budget — losing
+/// them would hang or silently complete a turn — but not the
+/// channel capacity; permission volume is bounded separately by
+/// [`MAX_PENDING_PERMISSIONS`] at the provider and the core.
+#[derive(Clone)]
+pub struct AgentEventSink {
+    tx: tokio::sync::mpsc::Sender<(AgentStreamEvent, usize)>,
+    shared: Arc<TurnEventBudget>,
+}
+
+impl std::fmt::Debug for AgentEventSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentEventSink")
+            .field(
+                "queued_bytes",
+                &self.shared.queued_bytes.load(Ordering::SeqCst),
+            )
+            .field("overflowed", &self.overflowed())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The event a bounded sink refused (capacity, budget, or a
+/// closed receiver), handed back like `mpsc::SendError`.
+#[derive(Debug)]
+pub struct AgentEventSendError(pub Box<AgentStreamEvent>);
+
+impl AgentEventSink {
+    pub fn send(&self, event: AgentStreamEvent) -> std::result::Result<(), AgentEventSendError> {
+        let bypass_budget =
+            event.is_terminal() || matches!(event, AgentStreamEvent::PermissionRequested { .. });
+        if self.shared.overflowed.load(Ordering::SeqCst) && !bypass_budget {
+            return Err(AgentEventSendError(Box::new(event)));
+        }
+        // Serialized size is the accounting unit: it tracks the
+        // payload strings/values that dominate event memory.
+        let bytes = serde_json::to_vec(&event)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX / 2);
+        let prev = self.shared.queued_bytes.fetch_add(bytes, Ordering::SeqCst);
+        if !bypass_budget && prev.saturating_add(bytes) > self.shared.budget_bytes {
+            self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+            self.shared.overflowed.store(true, Ordering::SeqCst);
+            return Err(AgentEventSendError(Box::new(event)));
+        }
+        match self.tx.try_send((event, bytes)) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full((event, _))) => {
+                self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+                self.shared.overflowed.store(true, Ordering::SeqCst);
+                Err(AgentEventSendError(Box::new(event)))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed((event, _))) => {
+                self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+                Err(AgentEventSendError(Box::new(event)))
+            }
+        }
+    }
+
+    /// True once an event was refused for capacity/budget. The
+    /// orchestrator checks this while draining and aborts the
+    /// provider task; the turn then fails with a budget error
+    /// instead of completing on a truncated event stream.
+    pub fn overflowed(&self) -> bool {
+        self.shared.overflowed.load(Ordering::SeqCst)
+    }
+}
+
+/// Receiving half of [`agent_event_channel`]; releases queued
+/// bytes back to the sink budget as events are drained.
+pub struct AgentEventReceiver {
+    rx: tokio::sync::mpsc::Receiver<(AgentStreamEvent, usize)>,
+    shared: Arc<TurnEventBudget>,
+}
+
+impl AgentEventReceiver {
+    pub async fn recv(&mut self) -> Option<AgentStreamEvent> {
+        let (event, bytes) = self.rx.recv().await?;
+        self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        Some(event)
+    }
+
+    pub fn try_recv(
+        &mut self,
+    ) -> std::result::Result<AgentStreamEvent, tokio::sync::mpsc::error::TryRecvError> {
+        let (event, bytes) = self.rx.try_recv()?;
+        self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        Ok(event)
+    }
+}
+
+/// One turn's bounded event channel at the production limits.
+pub fn agent_event_channel() -> (AgentEventSink, AgentEventReceiver) {
+    agent_event_channel_with_limits(TURN_EVENT_CHANNEL_CAPACITY, TURN_EVENT_QUEUED_BYTES_BUDGET)
+}
+
+/// [`agent_event_channel`] with explicit limits (tests).
+pub fn agent_event_channel_with_limits(
+    capacity: usize,
+    budget_bytes: usize,
+) -> (AgentEventSink, AgentEventReceiver) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+    let shared = Arc::new(TurnEventBudget {
+        queued_bytes: AtomicUsize::new(0),
+        budget_bytes,
+        overflowed: AtomicBool::new(false),
+    });
+    (
+        AgentEventSink {
+            tx,
+            shared: shared.clone(),
+        },
+        AgentEventReceiver { rx, shared },
+    )
+}
+
 /// Result of running a full turn to completion.
 #[derive(Debug, Clone)]
 pub struct AgentRunResult {
@@ -515,11 +663,7 @@ pub trait AgentSession: Send + Sync {
     fn id(&self) -> Option<String>;
     fn capabilities(&self) -> &AgentCapabilityFlags;
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult>;
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult>;
 
     /// Start a turn and return its id. The turn runs in the background;
     /// events arrive through the session subscription.
@@ -871,5 +1015,78 @@ mod tests {
         );
         assert!(reject_nonempty_attachments(&serde_json::json!({"attachments": [{}]})).is_err());
         assert!(reject_nonempty_attachments(&serde_json::json!({"images": "x"})).is_err());
+    }
+
+    fn timeline_text(text: String) -> AgentStreamEvent {
+        AgentStreamEvent::Timeline {
+            item: crate::timeline::TimelineItem::new(
+                Some("t1".into()),
+                crate::timeline::TimelineKind::AssistantMessage {
+                    message_id: "m1".into(),
+                    text,
+                },
+            ),
+            provider: "mock".into(),
+            turn_id: Some("t1".into()),
+            timestamp: None,
+            turn_metrics: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn event_sink_capacity_overflow_refuses_and_flags() {
+        let (sink, mut rx) = agent_event_channel_with_limits(2, usize::MAX);
+        sink.send(timeline_text("a".into())).unwrap();
+        sink.send(timeline_text("b".into())).unwrap();
+        assert!(!sink.overflowed());
+        // Third queued event passes capacity: refused + flagged,
+        // and later non-terminal sends stay refused.
+        assert!(sink.send(timeline_text("c".into())).is_err());
+        assert!(sink.overflowed());
+        assert!(sink.send(timeline_text("d".into())).is_err());
+        // Queued events still drain in order.
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn event_sink_byte_budget_overflow_and_drain_releases() {
+        // Budget fits roughly two 1 KiB events, not three.
+        let (sink, _rx) = agent_event_channel_with_limits(16, 2600);
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        assert!(sink.send(timeline_text("x".repeat(1024))).is_err());
+        assert!(sink.overflowed());
+
+        // Without overflow, draining releases budget for more.
+        let (sink, mut rx) = agent_event_channel_with_limits(16, 2600);
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        assert!(rx.recv().await.is_some());
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        assert!(!sink.overflowed());
+    }
+
+    #[tokio::test]
+    async fn event_sink_terminal_bypasses_byte_budget() {
+        let (sink, mut rx) = agent_event_channel_with_limits(16, 2600);
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        sink.send(timeline_text("x".repeat(1024))).unwrap();
+        // A terminal event past the byte budget still lands: the
+        // turn's completion is not lost to accounting.
+        sink.send(AgentStreamEvent::TurnCompleted {
+            provider: "mock".into(),
+            usage: None,
+            turn_id: Some("t1".into()),
+            metrics: None,
+        })
+        .unwrap();
+        assert!(!sink.overflowed());
+        let mut saw_terminal = false;
+        while let Ok(event) = rx.try_recv() {
+            saw_terminal |= event.is_terminal();
+        }
+        assert!(saw_terminal);
     }
 }

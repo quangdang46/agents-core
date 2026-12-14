@@ -33,7 +33,7 @@
 //! `providers/claude/agent.ts` (resume via SDK `Options.resume`,
 //! `tool-call-mapper.ts` for the `assistant` message shapes).
 
-use agents_core::provider::{AgentStreamEvent, AgentUsage};
+use agents_core::provider::{AgentEventSink, AgentStreamEvent, AgentUsage};
 use agents_core::TimelineKind;
 use serde_json::Value;
 
@@ -1014,7 +1014,7 @@ pub struct ClaudeSession {
     provider_options: Option<HashMap<String, serde_json::Value>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
-    lines: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    lines: Mutex<Option<mpsc::Receiver<String>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     running: AtomicBool,
@@ -1086,7 +1086,11 @@ impl ClaudeSession {
         let stdout = child.stdout.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdout on Claude process")
         })?;
-        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        // Bounded: lines await channel space, so an idle Claude
+        // flooding stdout backpressures into its pipe instead of
+        // accumulating lines in daemon memory; the next turn
+        // drains the backlog and completes.
+        let (tx, rx) = mpsc::channel::<String>(crate::TRANSPORT_INCOMING_CAPACITY);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(agents_core::line_reader::BoundedLine::Line(line)) =
@@ -1096,7 +1100,7 @@ impl ClaudeSession {
                 )
                 .await
             {
-                if tx.send(line).is_err() {
+                if tx.send(line).await.is_err() {
                     break;
                 }
             }
@@ -1158,11 +1162,7 @@ impl AgentSession for ClaudeSession {
         Ok(!self.has_pending_wakeup())
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
                 self.provider_id.clone(),
@@ -1756,7 +1756,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "hello");
         assert_eq!(result.session_id, "sess-7");
@@ -1826,5 +1826,62 @@ done
             String::from_utf8_lossy(&explicit.unwrap().stdout).trim(),
             "paseo=absent gh=explicit"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_line_flood_bounded_then_next_turn_completes() {
+        // After the first turn the child floods stdout lines
+        // while idle — more than the bounded lines channel
+        // holds. The reader must backpressure instead of
+        // accumulating, and the next turn drains the backlog and
+        // completes with its own result.
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  if [ $n -eq 1 ]; then
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-flood"}'
+    i=0
+    while [ $i -lt 2000 ]; do
+      echo '{"type":"system","subtype":"tick"}'
+      i=$((i+1))
+    done
+  else
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello2"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"hello2","session_id":"sess-flood"}'
+  fi
+done
+"#,
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        // Idle flood fills the bounded channel and blocks.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.run("hi again", &tx),
+        )
+        .await
+        .expect("turn after idle flood must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

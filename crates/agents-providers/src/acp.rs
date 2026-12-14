@@ -13,9 +13,9 @@
 
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    AgentUsage, ProviderCatalog,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
+    AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
+    AgentSessionConfig, AgentStreamEvent, AgentUsage, ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -375,24 +375,14 @@ fn choose_permission_option(
         .map(|o| o.option_id.clone())
 }
 
-/// One incoming server-side message that is not a response to our request.
-#[derive(Debug, Clone)]
-pub enum AcpIncoming {
-    Notification {
-        method: String,
-        params: Value,
-    },
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-}
-
 /// Newline-delimited JSON-RPC transport over a child process's stdio.
 ///
-/// Thin wrapper over the shared [`JsonRpcTransport`] (`jsonrpc.rs`) that
-/// maps its incoming messages to [`AcpIncoming`].
+/// Thin wrapper over the shared [`JsonRpcTransport`] (`jsonrpc.rs`).
+/// Incoming messages are the transport's own bounded channel, with
+/// no forwarding task or second queue: a prompt response is only
+/// dispatched after every update that preceded it on the wire is
+/// already in that channel, so the turn loop's post-response
+/// drain cannot miss a backlog stranded in a forwarder.
 pub struct AcpTransport {
     inner: Arc<JsonRpcTransport>,
 }
@@ -404,25 +394,9 @@ impl AcpTransport {
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AcpIncoming>)> {
-        let (inner, mut rx) =
+    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
+        let (inner, incoming_rx) =
             JsonRpcTransport::spawn_with_env(binary, args, cwd, "acp", env).await?;
-        let (tx, incoming_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let mapped = match msg {
-                    JsonRpcIncoming::Notification { method, params } => {
-                        AcpIncoming::Notification { method, params }
-                    }
-                    JsonRpcIncoming::Request { id, method, params } => {
-                        AcpIncoming::Request { id, method, params }
-                    }
-                };
-                if tx.send(mapped).is_err() {
-                    break;
-                }
-            }
-        });
         Ok((Arc::new(AcpTransport { inner }), incoming_rx))
     }
 
@@ -497,7 +471,7 @@ impl AcpClient {
         config: &AgentSessionConfig,
     ) -> Result<(
         Arc<AcpTransport>,
-        mpsc::UnboundedReceiver<AcpIncoming>,
+        mpsc::Receiver<JsonRpcIncoming>,
         bool,
         bool,
     )> {
@@ -509,21 +483,26 @@ impl AcpClient {
         })?;
         let mut args: Vec<String> = self.spec.args.iter().map(|s| s.to_string()).collect();
         args.extend(self.spec.extra_args.iter().cloned());
-        let (transport, incoming) =
+        let (transport, mut incoming) =
             AcpTransport::spawn_with_env(&binary, &args, &config.cwd, &self.spec.env).await?;
         // fs/terminal are false: this client implements neither
         // `fs/read_text_file` nor `terminal/*` callbacks, so it must
         // not advertise them (the agent then uses its own tools).
-        let initialized = transport
-            .request(
+        // Drain while awaiting: setup-phase incoming is discarded
+        // so a flooding agent cannot fill the bounded channel and
+        // strand the initialize response behind it.
+        let initialized = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
                     "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
                     "clientInfo": { "name": "agents-core", "version": "0.1.0" },
                 }),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let session_caps = initialized
             .get("agentCapabilities")
             .or_else(|| initialized.get("capabilities"))
@@ -550,7 +529,7 @@ impl AcpClient {
         &self,
         session_id: String,
         transport: Arc<AcpTransport>,
-        incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+        incoming: mpsc::Receiver<JsonRpcIncoming>,
         supports_close: bool,
         supports_fork: bool,
         config_options: Vec<AcpConfigOption>,
@@ -592,10 +571,11 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let (transport, incoming, supports_close, supports_fork) =
+        let (transport, mut incoming, supports_close, supports_fork) =
             self.spawn_initialized(config).await?;
-        let new_session = transport
-            .request(
+        let new_session = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request(
                 "session/new",
                 json!({
                     "cwd": config.cwd,
@@ -605,8 +585,9 @@ impl AgentClient for AcpClient {
                         .map(agents_core::provider::mcp_servers_acp)
                         .unwrap_or_else(|| json!([])),
                 }),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let session_id = new_session
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -637,7 +618,12 @@ impl AgentClient for AcpClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        // ACP `session/load` replays the previous session. On failure
+        // ACP `session/load` replays the previous session as
+        // `session/update` notifications before responding; the
+        // drain below discards that replay (the owned timeline
+        // already holds the history) instead of letting it fill
+        // the bounded channel and strand the load response, or
+        // leak into the first turn as fresh text. On failure
         // the error propagates; the orchestrator falls back to a fresh
         // session (ensure_session), so a stale handle never wedges an
         // agent.
@@ -651,10 +637,11 @@ impl AgentClient for AcpClient {
                 "ACP resume handle has no session id",
             ));
         }
-        let (transport, incoming, supports_close, supports_fork) =
+        let (transport, mut incoming, supports_close, supports_fork) =
             self.spawn_initialized(overrides).await?;
-        let loaded = transport
-            .request(
+        let loaded = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request(
                 "session/load",
                 json!({
                     "sessionId": session_id,
@@ -665,8 +652,9 @@ impl AgentClient for AcpClient {
                         .map(agents_core::provider::mcp_servers_acp)
                         .unwrap_or_else(|| json!([])),
                 }),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let session = self.build_session(
             session_id,
             transport,
@@ -754,7 +742,7 @@ pub struct AcpSession {
     provider: String,
     session_id: String,
     transport: Arc<AcpTransport>,
-    incoming: Mutex<Option<mpsc::UnboundedReceiver<AcpIncoming>>>,
+    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     cancel_notified: AtomicBool,
     closed: AtomicBool,
@@ -779,6 +767,25 @@ impl AcpSession {
         }
     }
 
+    /// Control-plane request while idle: drain and discard queued
+    /// incoming so an idle flood filling the bounded channel
+    /// cannot strand the response behind it in the stdout pipe.
+    /// During a turn the receiver is held by `run` (which drains
+    /// it), so the request goes direct.
+    async fn request_draining(&self, method: &str, params: Value) -> Result<Value> {
+        let mut incoming = self.incoming.lock().unwrap().take();
+        let result = match incoming.as_mut() {
+            Some(rx) => {
+                crate::jsonrpc::drain_while(rx, self.transport.request(method, params)).await
+            }
+            None => self.transport.request(method, params).await,
+        };
+        if incoming.is_some() {
+            *self.incoming.lock().unwrap() = incoming;
+        }
+        result
+    }
+
     fn current_value(&self, kind: &str) -> Option<String> {
         find_option(&self.config_options.lock().unwrap(), kind).and_then(|o| o.current.clone())
     }
@@ -791,8 +798,7 @@ impl AcpSession {
             .map(|o| o.id.clone())
             .unwrap_or_else(|| kind.to_string());
         let result = self
-            .transport
-            .request(
+            .request_draining(
                 "session/set_config_option",
                 json!({
                     "sessionId": self.session_id,
@@ -851,15 +857,15 @@ impl AcpSession {
 impl AcpSession {
     /// Handle one incoming server message: accumulate assistant text into
     /// `final_text` and map updates / permission requests to stream events.
-    fn handle_incoming(
+    async fn handle_incoming(
         &self,
-        msg: AcpIncoming,
+        msg: JsonRpcIncoming,
         turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
+        events: &AgentEventSink,
         final_text: &mut String,
     ) {
         match msg {
-            AcpIncoming::Notification { method, params } => {
+            JsonRpcIncoming::Notification { method, params } => {
                 if method == "session/update" {
                     if let Some(update) = params.get("update") {
                         if update.get("sessionUpdate").and_then(|v| v.as_str())
@@ -887,7 +893,7 @@ impl AcpSession {
                     }
                 }
             }
-            AcpIncoming::Request { id, method, params } => {
+            JsonRpcIncoming::Request { id, method, params } => {
                 if method == "session/request_permission" {
                     // The request id is the JSON-RPC id; ACP params
                     // carry sessionId/toolCall/options, no requestId.
@@ -901,45 +907,56 @@ impl AcpSession {
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool")
                         .to_string();
-                    self.pending_permissions
-                        .lock()
-                        .unwrap()
-                        .push(AgentPermissionRequest {
-                            id: request_id.clone(),
-                            provider: self.provider.clone(),
-                            name,
-                            kind: "tool".into(),
-                            title: None,
-                            description: None,
-                            input: None,
-                            detail: None,
-                        });
-                    self.server_requests
-                        .lock()
-                        .unwrap()
-                        .insert(request_id, (id, parse_permission_options(&params)));
-                    let _ = events.send(AgentStreamEvent::PermissionRequested {
+                    let request = AgentPermissionRequest {
+                        id: request_id.clone(),
                         provider: self.provider.clone(),
-                        request: self
-                            .pending_permissions
+                        name,
+                        kind: "tool".into(),
+                        title: None,
+                        description: None,
+                        input: None,
+                        detail: None,
+                    };
+                    // Pending cap: past MAX_PENDING_PERMISSIONS
+                    // (or a duplicate id, which would overwrite
+                    // the stored answer target and strand the
+                    // first request) the request is answered
+                    // `cancelled` at once instead of being stored
+                    // and surfaced — the agent gets a deny-shaped
+                    // answer and the pending list stays bounded.
+                    let admitted = {
+                        let mut pending = self.pending_permissions.lock().unwrap();
+                        if pending.len() >= agents_core::MAX_PENDING_PERMISSIONS
+                            || pending.iter().any(|r| r.id == request_id)
+                        {
+                            false
+                        } else {
+                            pending.push(request.clone());
+                            true
+                        }
+                    };
+                    if admitted {
+                        self.server_requests
                             .lock()
                             .unwrap()
-                            .last()
-                            .cloned()
-                            .unwrap(),
-                        turn_id: Some(turn_id.to_string()),
-                    });
+                            .insert(request_id, (id, parse_permission_options(&params)));
+                        let _ = events.send(AgentStreamEvent::PermissionRequested {
+                            provider: self.provider.clone(),
+                            request,
+                            turn_id: Some(turn_id.to_string()),
+                        });
+                    } else {
+                        let _ = self
+                            .transport
+                            .respond(&id, json!({ "outcome": { "outcome": "cancelled" } }))
+                            .await;
+                    }
                 }
             }
         }
     }
 
-    fn map_update_to_event(
-        &self,
-        update: &Value,
-        turn_id: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) {
+    fn map_update_to_event(&self, update: &Value, turn_id: &str, events: &AgentEventSink) {
         let kind = update.get("sessionUpdate").and_then(|v| v.as_str());
         match kind {
             Some("agent_message_chunk") => {
@@ -1034,11 +1051,7 @@ impl AgentSession for AcpSession {
         &self.capabilities
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &mpsc::UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(&self.provider, "session is closed"));
         }
@@ -1067,7 +1080,7 @@ impl AgentSession for AcpSession {
             tokio::select! {
                 incoming_msg = incoming.recv() => {
                     match incoming_msg {
-                        Some(msg) => self.handle_incoming(msg, &turn_id, events, &mut final_text),
+                        Some(msg) => self.handle_incoming(msg, &turn_id, events, &mut final_text).await,
                         None => {
                             outcome = Some(Err(AgentsError::provider(&self.provider, "ACP process ended mid-turn")));
                             break;
@@ -1083,7 +1096,8 @@ impl AgentSession for AcpSession {
                     // arrived just before it are still queued; drain them
                     // so the run result keeps the assistant text.
                     while let Ok(msg) = incoming.try_recv() {
-                        self.handle_incoming(msg, &turn_id, events, &mut final_text);
+                        self.handle_incoming(msg, &turn_id, events, &mut final_text)
+                            .await;
                     }
                     break;
                 }
@@ -1209,8 +1223,7 @@ impl AgentSession for AcpSession {
         let mut result = Ok(());
         if self.supports_close {
             result = self
-                .transport
-                .request("session/close", json!({ "sessionId": self.session_id }))
+                .request_draining("session/close", json!({ "sessionId": self.session_id }))
                 .await
                 .map(|_| ());
         }
@@ -1327,8 +1340,7 @@ impl AgentSession for AcpSession {
         // `session/fork` clones at the current position; the new
         // session is resumed via `session/load` in its own process.
         let forked = self
-            .transport
-            .request("session/fork", json!({ "sessionId": self.session_id }))
+            .request_draining("session/fork", json!({ "sessionId": self.session_id }))
             .await?;
         let session_id = forked
             .get("sessionId")
@@ -1427,7 +1439,7 @@ done
         };
         let session = client.create_session(&config).await.unwrap();
         assert_eq!(session.id().as_deref(), Some("acp-sess-1"));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hello ");
         assert_eq!(result.session_id, "acp-sess-1");
@@ -1572,7 +1584,7 @@ done
 
         // Permission allow -> selected/once, id from the JSON-RPC id.
         for (approve, expected) in [(true, "once"), (false, "reject")] {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = agents_core::agent_event_channel();
             let run_session = session.clone();
             let run = tokio::spawn(async move { run_session.run("perm please", &tx).await });
             let mut request_id = None;
@@ -1612,7 +1624,7 @@ done
         }
 
         // Interrupt -> session/cancel notification, canceled outcome.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("slow please", &tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1734,6 +1746,191 @@ done
             ..handle
         };
         assert!(client.resume_session(&bad, &config).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_idle_flood_bounded_then_turn_completes() {
+        // After session/new the agent floods session/update
+        // notifications while idle — more than both bounded
+        // channels (JSON-RPC + ACP forwarder) can hold. The
+        // queues must backpressure instead of accumulating, and
+        // the next turn must drain the backlog and complete with
+        // its prompt response intact.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-flood-1\"}}"
+      i=0
+      while [ $i -lt 3000 ]; do
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-flood-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}'
+        i=$((i+1))
+      done
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-flood-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: "mock-acp",
+            label: "Mock ACP",
+            binary: "mock-acp",
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        // Idle: let the flood fill both bounded queues and block.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let collector = tokio::spawn(async move {
+            let mut timelines = 0usize;
+            let mut completed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::Timeline { .. } => timelines += 1,
+                    AgentStreamEvent::TurnCompleted { .. } => completed = true,
+                    _ => {}
+                }
+            }
+            (timelines, completed)
+        });
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(15), session.run("hi", &tx))
+                .await
+                .expect("turn after idle flood must not hang")
+                .unwrap();
+        assert!(!result.canceled);
+        assert!(
+            result.final_text.len() > 2000,
+            "{}",
+            result.final_text.len()
+        );
+        assert!(
+            result.final_text.ends_with("done"),
+            "{}",
+            &result.final_text[result.final_text.len() - 16..]
+        );
+        drop(tx);
+        let (timelines, completed) = collector.await.unwrap();
+        assert!(timelines > 2000, "{timelines}");
+        assert!(completed);
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_permission_requests_capped_and_excess_cancelled() {
+        // The agent asks for permission 70 times in one turn.
+        // Only MAX_PENDING_PERMISSIONS may be stored/surfaced;
+        // the excess are answered `cancelled` immediately (the
+        // script logs answers so the test can count them) and
+        // the turn still completes.
+        let dir = std::env::temp_dir().join(format!("agents-acp-permcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let answers = dir.join("answers.log");
+        let script_body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"acp-perm-1\"}}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      i=0
+      while [ $i -lt 70 ]; do
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$((1000+i)),\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-perm-1\",\"toolCall\":{{\"toolCallId\":\"tc$i\",\"title\":\"Edit\"}},\"options\":[{{\"optionId\":\"once\",\"kind\":\"allow_once\",\"name\":\"Allow once\"}}]}}}}"
+        i=$((i+1))
+      done
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      ;;
+    *'"outcome":"cancelled"'*)
+      echo cancelled >> '{}'
+      ;;
+  esac
+done
+"#,
+            answers.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", &script_body);
+        let spec = AcpSpec {
+            id: "mock-acp",
+            label: "Mock ACP",
+            binary: "mock-acp",
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(15), session.run("hi", &tx))
+                .await
+                .expect("turn must complete")
+                .unwrap();
+        assert!(!result.canceled);
+        drop(tx);
+        let mut requested = 0usize;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
+                requested += 1;
+            }
+        }
+        assert_eq!(requested, agents_core::MAX_PENDING_PERMISSIONS);
+        assert_eq!(
+            session.get_pending_permissions().len(),
+            agents_core::MAX_PENDING_PERMISSIONS
+        );
+        // Excess (70 - cap) were answered cancelled; poll briefly
+        // for the script to log them.
+        let excess = 70 - agents_core::MAX_PENDING_PERMISSIONS;
+        let mut cancelled = 0usize;
+        for _ in 0..50 {
+            cancelled = std::fs::read_to_string(&answers)
+                .map(|text| text.lines().count())
+                .unwrap_or(0);
+            if cancelled >= excess {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(cancelled, excess);
+        session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

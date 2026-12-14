@@ -187,9 +187,12 @@ pub async fn run_one_shot(
         // Reader task owns the bounded line reader: polling
         // cancellation by timing out the read future directly
         // would drop a partially buffered line.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+        // Bounded: the reader awaits space, so a child flooding
+        // stdout while `on_line` is slow backpressures into its
+        // pipe instead of queueing lines without bound.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<
             std::io::Result<agents_core::line_reader::BoundedLine>,
-        >();
+        >(crate::TRANSPORT_INCOMING_CAPACITY);
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout);
             loop {
@@ -199,7 +202,7 @@ pub async fn run_one_shot(
                 )
                 .await;
                 let done = !matches!(read, Ok(agents_core::line_reader::BoundedLine::Line(_)));
-                if tx.send(read).is_err() || done {
+                if tx.send(read).await.is_err() || done {
                     break;
                 }
             }

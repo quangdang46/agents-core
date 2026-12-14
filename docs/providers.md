@@ -52,6 +52,17 @@ Rules that hold for every adapter:
   flushes on the leading edge, the rest of a burst collapses into one
   trailing flush per window, and non-timeline or turn-terminal events
   flush buffered chunks first so order is preserved.
+- **Queues are bounded.** Transport incoming channels await space
+  instead of accumulating while idle, so a flooding child
+  backpressures into its stdout pipe and the next turn drains the
+  backlog; control-plane requests made while idle drain queued
+  incoming first so their response is not stranded behind a flood.
+  Turn events go through the bounded `AgentEventSink`: past its
+  capacity/queued-byte budget the core aborts the turn with a
+  budget error and closes the session rather than buffering a
+  turn in daemon memory. Pending permissions are capped per
+  session; excess requests are auto-denied where the protocol
+  has a deny answer.
 - **Interrupt means stop.** `interrupt` cancels the provider-side
   request, not just local waiting. A provider that keeps running after
   the core reports the turn stopped will corrupt the next turn.

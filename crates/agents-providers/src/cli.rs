@@ -28,9 +28,9 @@
 
 use crate::process::{find_binary, launch_env, run_one_shot};
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
-    AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
-    ProviderCatalog,
+    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
+    AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
+    AgentSessionConfig, AgentStreamEvent, ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -38,7 +38,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc::UnboundedSender;
 
 /// Static launch spec for one CLI provider.
 #[derive(Debug, Clone)]
@@ -565,11 +564,7 @@ impl CliSession {
     /// on stdin, mapping each
     /// stream-json line to core events (assistant text, tool calls, tool
     /// results). Captures the provider session id for resume.
-    async fn run_claude(
-        &self,
-        prompt: &str,
-        events: &UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run_claude(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id(self.spec.id, turn_no);
@@ -706,11 +701,7 @@ impl AgentSession for CliSession {
         })
     }
 
-    async fn run(
-        &self,
-        prompt: &str,
-        events: &UnboundedSender<AgentStreamEvent>,
-    ) -> Result<AgentRunResult> {
+    async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         // Claude runs in stream-json mode (see claude.rs): streaming text,
         // tool calls, and a resumable provider session id.
         if self.spec.base_id == "claude" {
@@ -1182,7 +1173,7 @@ mod tests {
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hello", &tx).await.unwrap();
         assert_eq!(result.final_text, "Hi there");
         assert_eq!(result.session_id, "sess-42");
@@ -1212,7 +1203,7 @@ mod tests {
         let handle = session.describe_persistence().unwrap();
         assert_eq!(handle.session_id, "sess-42");
         let resumed = client.resume_session(&handle, &config).await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = agents_core::agent_event_channel();
         let result = resumed.run("again", &tx).await.unwrap();
         assert_eq!(result.session_id, "sess-42");
         let logged = std::fs::read_to_string(&argv_log).unwrap();

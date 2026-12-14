@@ -53,7 +53,7 @@ impl JsonRpcTransport {
         args: &[String],
         cwd: &str,
         label: &str,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
         Self::spawn_with_env(binary, args, cwd, label, &std::collections::HashMap::new()).await
     }
 
@@ -63,10 +63,10 @@ impl JsonRpcTransport {
         cwd: &str,
         label: &str,
         extra_env: &std::collections::HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<JsonRpcIncoming>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, extra_env, "child process").await?;
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel(crate::TRANSPORT_INCOMING_CAPACITY);
         let transport = Arc::new(JsonRpcTransport {
             label: label.to_string(),
             stdin: tokio::sync::Mutex::new(stdin),
@@ -92,7 +92,14 @@ impl JsonRpcTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_jsonrpc_line(&pending, &incoming_tx, &line);
+                        if !handle_jsonrpc_line(&pending, &incoming_tx, &line).await {
+                            // Incoming receiver dropped: the
+                            // session is gone, kill the child
+                            // instead of reading its stdout into
+                            // a dead channel forever.
+                            kill_weak_child(&child_weak);
+                            break;
+                        }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         kill_weak_child(&child_weak);
@@ -131,13 +138,18 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     }
 }
 
-fn handle_jsonrpc_line(
+/// Handle one line. Responses resolve their oneshot waiter
+/// directly and never queue; notifications/requests await space
+/// in the bounded incoming channel (backpressure to the child's
+/// stdout when no turn is draining). Returns false when the
+/// incoming receiver is gone.
+async fn handle_jsonrpc_line(
     pending: &JsonRpcPending,
-    incoming_tx: &mpsc::UnboundedSender<JsonRpcIncoming>,
+    incoming_tx: &mpsc::Sender<JsonRpcIncoming>,
     line: &str,
-) {
+) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return;
+        return true;
     };
     // Response to one of our requests: has `id` and (`result`|`error`).
     if let Some(id) = value.get("id") {
@@ -151,7 +163,7 @@ fn handle_jsonrpc_line(
                     None => Err(value.get("error").cloned().unwrap_or(Value::Null)),
                 };
                 let _ = tx.send(out);
-                return;
+                return true;
             }
         }
     }
@@ -169,7 +181,35 @@ fn handle_jsonrpc_line(
                 params,
             },
         };
-        let _ = incoming_tx.send(incoming);
+        return incoming_tx.send(incoming).await.is_ok();
+    }
+    true
+}
+
+/// Run `fut` (a control-plane request) while draining and
+/// discarding queued incoming messages. With a bounded incoming
+/// channel, an idle flood fills the queue and the reader stops
+/// reading stdout, so a response sitting behind the flood in the
+/// pipe would never be dispatched to its waiter; draining while
+/// awaiting keeps the reader moving. Discarded messages are
+/// setup-phase/replay/idle traffic nobody is consuming — a live
+/// turn holds the receiver itself and never goes through here.
+/// If the channel closes, the future is awaited directly (the
+/// transport's pending-drain fails it fast).
+pub(crate) async fn drain_while<T, F>(rx: &mut mpsc::Receiver<T>, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                if msg.is_none() {
+                    return fut.await;
+                }
+            }
+            out = &mut fut => return out,
+        }
     }
 }
 
@@ -352,6 +392,56 @@ done
         .expect("request after death must not hang")
         .unwrap_err();
         assert!(err.to_string().contains("process ended"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_flood_is_bounded_and_response_not_lost() {
+        // The child floods notifications before reading any
+        // request. With nobody draining, the incoming queue must
+        // stop at capacity (reader backpressured, child blocked
+        // on its stdout pipe) instead of accumulating; once the
+        // consumer drains, every notification arrives and the
+        // request response behind the flood is not lost.
+        const FLOOD: usize = crate::TRANSPORT_INCOMING_CAPACITY + 500;
+        let script_body = format!(
+            "#!/bin/sh\ni=0\nwhile [ $i -lt {FLOOD} ]; do\n  printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"tick\",\"params\":{{}}}}'\n  i=$((i+1))\ndone\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | grep -o '\"id\":[0-9]*' | grep -o '[0-9]*')\n  printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"ok\\\":true}}}}\"\ndone\n"
+        );
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "flood.sh", &script_body);
+        let (transport, mut incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        // Let the flood fill the queue; it must stop at capacity.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(incoming.len(), crate::TRANSPORT_INCOMING_CAPACITY);
+        // Drain concurrently with the request: all flood
+        // notifications arrive (none dropped) and the response
+        // behind them resolves.
+        let drain = tokio::spawn(async move {
+            let mut count = 0usize;
+            while count < FLOOD {
+                match incoming.recv().await {
+                    Some(JsonRpcIncoming::Notification { method, .. }) => {
+                        assert_eq!(method, "tick");
+                        count += 1;
+                    }
+                    other => panic!("unexpected incoming: {other:?}"),
+                }
+            }
+            count
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.request("echo", json!({})),
+        )
+        .await
+        .expect("response behind flood must not hang")
+        .unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(drain.await.unwrap(), FLOOD);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
