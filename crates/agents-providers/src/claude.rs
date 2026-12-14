@@ -846,7 +846,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::mpsc;
 
 fn claude_caps() -> &'static AgentCapabilityFlags {
     static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
@@ -1014,7 +1013,7 @@ pub struct ClaudeSession {
     provider_options: Option<HashMap<String, serde_json::Value>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
-    lines: Mutex<Option<mpsc::Receiver<String>>>,
+    lines: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<String>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     running: AtomicBool,
@@ -1090,7 +1089,7 @@ impl ClaudeSession {
         // flooding stdout backpressures into its pipe instead of
         // accumulating lines in daemon memory; the next turn
         // drains the backlog and completes.
-        let (tx, rx) = mpsc::channel::<String>(crate::TRANSPORT_INCOMING_CAPACITY);
+        let (tx, rx) = crate::transport_channel::transport_incoming_channel::<String>();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(agents_core::line_reader::BoundedLine::Line(line)) =
@@ -1100,7 +1099,8 @@ impl ClaudeSession {
                 )
                 .await
             {
-                if tx.send(line).await.is_err() {
+                let bytes = line.len();
+                if tx.send(line, bytes).await.is_err() {
                     break;
                 }
             }

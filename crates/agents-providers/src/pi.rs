@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
 /// Default wall-clock timeout for control-plane RPCs (TS
@@ -140,10 +140,13 @@ impl PiTransport {
         args: &[String],
         cwd: &str,
         env: &HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<PiEvent>)> {
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<PiEvent>,
+    )> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, env, "Pi process").await?;
-        let (events_tx, events_rx) = mpsc::channel(crate::TRANSPORT_INCOMING_CAPACITY);
+        let (events_tx, events_rx) = crate::transport_channel::transport_incoming_channel();
         let transport = Arc::new(PiTransport {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
@@ -212,7 +215,7 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
 /// false when the events receiver is gone.
 async fn handle_pi_line(
     pending: &PiPending,
-    events_tx: &mpsc::Sender<PiEvent>,
+    events_tx: &crate::transport_channel::ByteBoundedSender<PiEvent>,
     line: &str,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -242,7 +245,7 @@ async fn handle_pi_line(
             return true;
         }
     }
-    events_tx.send(value).await.is_ok()
+    events_tx.send(value, line.len()).await.is_ok()
 }
 
 impl PiTransport {
@@ -582,7 +585,7 @@ impl AgentClient for PiClient {
 pub struct PiSession {
     provider_id: String,
     transport: Arc<PiTransport>,
-    events: Mutex<Option<mpsc::Receiver<PiEvent>>>,
+    events: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<PiEvent>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     turn_counter: AtomicU64,

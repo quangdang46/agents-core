@@ -61,7 +61,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 /// Schema fingerprint from the vendored MSP spec (`wire.ts`).
@@ -213,7 +212,10 @@ impl MspTransport {
         binary: &std::path::Path,
         args: &[String],
         cwd: &str,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         let (inner, incoming) = JsonRpcTransport::spawn(binary, args, cwd, "muse").await?;
         Ok((
             Arc::new(MspTransport {
@@ -533,7 +535,7 @@ pub struct MspSession {
     native_id: String,
     view_cursor: Mutex<Option<String>>,
     transport: Arc<MspTransport>,
-    incoming: Mutex<Option<mpsc::Receiver<JsonRpcIncoming>>>,
+    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     active_turn_id: Mutex<Option<String>>,
@@ -561,7 +563,7 @@ impl MspSession {
     async fn backfill(
         &self,
         after: Option<String>,
-        incoming: &mut mpsc::Receiver<JsonRpcIncoming>,
+        incoming: &mut crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
         pending: &mut VecDeque<JsonRpcIncoming>,
     ) -> Result<Vec<Value>> {
         const MAX_BACKFILL_PAGES: usize = 1000;

@@ -30,6 +30,7 @@ pub mod opencode;
 pub mod pi;
 pub mod process;
 pub mod registry;
+pub mod transport_channel;
 
 pub use acp::{AcpClient, AcpSession, AcpSpec, AcpTransport};
 pub use claude::{ClaudeClient, ClaudeLineMapper, ClaudeSession, ClaudeStreamEvent};
@@ -55,6 +56,15 @@ pub use registry::{builtin_registry, registry_with_overrides};
 /// so a full idle queue cannot strand their response behind the
 /// flood.
 pub(crate) const TRANSPORT_INCOMING_CAPACITY: usize = 1024;
+
+/// Queued-byte budget for the same incoming channels, charged on
+/// the raw line / serialized event size. 64 MiB is the scale the
+/// daemon outbound budget and the turn-event budget already use;
+/// the count cap alone allowed 1024 near-100 MiB lines to pin
+/// ~100 GiB. A single item over the budget passes alone (see
+/// `transport_channel`), so a valid max-size line never deadlocks
+/// a transport.
+pub(crate) const TRANSPORT_INCOMING_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Mint a turn id for a provider session.
 ///

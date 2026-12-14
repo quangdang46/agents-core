@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 /// One incoming server-side message that is not a response to our request.
 #[derive(Debug, Clone)]
@@ -53,7 +53,10 @@ impl JsonRpcTransport {
         args: &[String],
         cwd: &str,
         label: &str,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         Self::spawn_with_env(binary, args, cwd, label, &std::collections::HashMap::new()).await
     }
 
@@ -63,10 +66,13 @@ impl JsonRpcTransport {
         cwd: &str,
         label: &str,
         extra_env: &std::collections::HashMap<String, String>,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<JsonRpcIncoming>)> {
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, extra_env, "child process").await?;
-        let (incoming_tx, incoming_rx) = mpsc::channel(crate::TRANSPORT_INCOMING_CAPACITY);
+        let (incoming_tx, incoming_rx) = crate::transport_channel::transport_incoming_channel();
         let transport = Arc::new(JsonRpcTransport {
             label: label.to_string(),
             stdin: tokio::sync::Mutex::new(stdin),
@@ -145,7 +151,7 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
 /// incoming receiver is gone.
 async fn handle_jsonrpc_line(
     pending: &JsonRpcPending,
-    incoming_tx: &mpsc::Sender<JsonRpcIncoming>,
+    incoming_tx: &crate::transport_channel::ByteBoundedSender<JsonRpcIncoming>,
     line: &str,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -181,7 +187,8 @@ async fn handle_jsonrpc_line(
                 params,
             },
         };
-        return incoming_tx.send(incoming).await.is_ok();
+        // Charged on the raw line bytes: that is what the queue pins.
+        return incoming_tx.send(incoming, line.len()).await.is_ok();
     }
     true
 }
@@ -196,7 +203,10 @@ async fn handle_jsonrpc_line(
 /// turn holds the receiver itself and never goes through here.
 /// If the channel closes, the future is awaited directly (the
 /// transport's pending-drain fails it fast).
-pub(crate) async fn drain_while<T, F>(rx: &mut mpsc::Receiver<T>, fut: F) -> F::Output
+pub(crate) async fn drain_while<T, F>(
+    rx: &mut crate::transport_channel::ByteBoundedReceiver<T>,
+    fut: F,
+) -> F::Output
 where
     F: std::future::Future,
 {
