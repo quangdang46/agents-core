@@ -280,7 +280,7 @@ patchable — password changes go through `daemon.auth.password.set` — and wri
 round trip cannot overwrite a secret; omit unchanged env entries instead.
 
 Live fields are the ones a consumer re-reads per session or per operation:
-`daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`, `daemon.browserTools`,
+`daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`,
 `agents.skills`, `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
 `agents.providers.<id>.options`, `agents.providers.<id>.agentsTools`, and `worktrees.root`.
 Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
@@ -426,8 +426,8 @@ agents that can access the host through a shell.
 `daemon.tools` is the global override. When `enabled` is `false`, no provider receives core or
 plugin tools; otherwise each group in `daemon.tools.groups` and then the provider policy applies.
 `daemon.mcp.enabled: false` disables core-tool injection even when `daemon.tools` is present.
-When `daemon.tools` is absent, the daemon also reads the legacy `daemon.mcp.injectIntoAgents` and
-`daemon.browserTools.enabled` fields. `daemon.tools.groups.browser: false` filters the browser
+When `daemon.tools` is absent, the daemon also reads the legacy `daemon.mcp.injectIntoAgents`
+field. `daemon.browserTools` is parsed and ignored (stored-no-consumer); no browser tools ship. `daemon.tools.groups.browser: false` filters the browser
 group; the headless core ships no browser tools, so the group is empty today. Provider and global policy are resolved when a
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
