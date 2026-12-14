@@ -60,13 +60,12 @@ Each README's try-it says which surface it uses.
 
 ## Limits that apply to every example
 
-- Hook payloads are minimal: `agent.state` and `agent.removed`
-  carry `{agentId}`; `agent.attention` carries
-  `{agentId, reason}` (`Finished`, `Error`, `Permission`, or
-  `""` when attention is acknowledged). There is no finish
-  payload and no diff. Enrich through `host.agent.list`
-  (`workspace.read`) when you need status/title/cwd — for
-  `agent.removed` the agent is already gone.
+- Hook payloads: `agent.state`/`agent.attention` carry
+  `{agentId, status, title, cwd, workspaceId, provider,
+  archived}` (attention adds `reason`: `Finished`, `Error`,
+  `Permission`, or `""` when acknowledged); `agent.removed`
+  carries only `{agentId}`. There is no from/to diff — diff
+  against your own stored state.
 - Plugin tools are operator-only: the daemon RPC
   `plugin.tool.call.request` (`daemon.manage` plus the tool's
   permissions) or `agents plugin call`. Agents do not call

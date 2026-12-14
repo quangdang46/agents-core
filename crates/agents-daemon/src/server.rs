@@ -25,7 +25,7 @@
 //! turns are interrupted by the core's `stop()` closing live sessions.
 
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
-use crate::protocol::{agent_json, queue_snapshot_json_bounded};
+use crate::protocol::{agent_json, plugin_hook_payload, queue_snapshot_json_bounded};
 use crate::rpc::{
     close_code, handle_inbound, ConnHandle, Out, Outbound, RpcContext, SessionRegistry,
     SessionState, MAX_OUTBOUND_QUEUED_BYTES,
@@ -476,15 +476,16 @@ async fn fanout_loop(
             // bounded hook worker (try_send, drop + log when full):
             // fan-out to clients never awaits a plugin hook.
             let hook = match &event {
-                CoreEvent::AgentState { agent_id } => {
-                    Some(("agent.state", json!({ "agentId": agent_id })))
-                }
+                CoreEvent::AgentState { agent_id } => Some((
+                    "agent.state",
+                    plugin_hook_payload(agent_id, core.snapshot(agent_id).as_ref(), None),
+                )),
                 CoreEvent::AgentRemoved { agent_id } => {
-                    Some(("agent.removed", json!({ "agentId": agent_id })))
+                    Some(("agent.removed", plugin_hook_payload(agent_id, None, None)))
                 }
                 CoreEvent::Attention { agent_id, reason } => Some((
                     "agent.attention",
-                    json!({ "agentId": agent_id, "reason": reason }),
+                    plugin_hook_payload(agent_id, core.snapshot(agent_id).as_ref(), Some(reason)),
                 )),
                 _ => None,
             };
