@@ -1318,6 +1318,20 @@ impl AgentSession for AcpSession {
         self.pending_permissions.lock().unwrap().clone()
     }
 
+    /// Idle-collection veto from the signals this session
+    /// already tracks (docs/agent-lifecycle.md): the incoming
+    /// receiver is taken for the whole foreground turn (and
+    /// briefly by idle control-plane requests), and pending
+    /// permission/server requests await an answer — either
+    /// retains the runtime. This client advertises no
+    /// terminal capability, so there are no ACP terminals to
+    /// check.
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(self.incoming.lock().unwrap().is_some()
+            && self.pending_permissions.lock().unwrap().is_empty()
+            && self.server_requests.lock().unwrap().is_empty())
+    }
+
     async fn respond_to_permission(
         &self,
         request_id: &str,
@@ -1385,6 +1399,51 @@ impl AgentSession for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn can_stop_vetoes_running_turn_and_pending_permission() {
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "acp-test")
+                .await
+                .unwrap();
+        let session = AcpSession {
+            provider: "cursor".into(),
+            session_id: "ses_1".into(),
+            transport: Arc::new(AcpTransport { inner: transport }),
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            supports_close: false,
+            supports_fork: false,
+            config_options: Mutex::new(Vec::new()),
+            catalog_cache: Arc::new(Mutex::new(None)),
+            capabilities: acp_capabilities(),
+            pending_permissions: Mutex::new(Vec::new()),
+            server_requests: Mutex::new(HashMap::new()),
+            turn_counter: AtomicU64::new(0),
+        };
+        assert!(session.can_stop_runtime().await.unwrap());
+        // A running turn holds the incoming receiver.
+        let taken = session.incoming.lock().unwrap().take();
+        assert!(!session.can_stop_runtime().await.unwrap());
+        *session.incoming.lock().unwrap() = taken;
+        session
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .push(AgentPermissionRequest {
+                id: "perm-1".into(),
+                provider: "cursor".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            });
+        assert!(!session.can_stop_runtime().await.unwrap());
+    }
 
     #[test]
     fn acp_specs_are_known_binaries() {

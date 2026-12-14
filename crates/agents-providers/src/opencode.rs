@@ -1791,6 +1791,17 @@ impl AgentSession for OpenCodeSession {
         self.pending_permissions.lock().unwrap().clone()
     }
 
+    /// Idle-collection veto from the signals this session
+    /// already tracks (docs/agent-lifecycle.md): an active
+    /// execution (the turn loop runs until `session.idle`) or
+    /// a pending permission retains the runtime. Admitted
+    /// child sessions alone do not veto — they are history
+    /// once the execution settles.
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(!self.active.load(Ordering::SeqCst)
+            && self.pending_permissions.lock().unwrap().is_empty())
+    }
+
     async fn respond_to_permission(
         &self,
         request_id: &str,
@@ -1837,6 +1848,46 @@ impl AgentSession for OpenCodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn can_stop_vetoes_active_execution_and_pending_permission() {
+        let session = OpenCodeSession {
+            provider_id: "opencode".into(),
+            modes: Vec::new(),
+            session_id: "ses_1".into(),
+            http: OpenCodeHttp::new("127.0.0.1", 1),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new("build".into()),
+            provider_options: None,
+            pending_permissions: Mutex::new(Vec::new()),
+            assistant_messages: Mutex::new(std::collections::HashSet::new()),
+            part_seen: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
+        };
+        assert!(session.can_stop_runtime().await.unwrap());
+        session.active.store(true, Ordering::SeqCst);
+        assert!(!session.can_stop_runtime().await.unwrap());
+        session.active.store(false, Ordering::SeqCst);
+        session
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .push(AgentPermissionRequest {
+                id: "perm-1".into(),
+                provider: "opencode".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            });
+        assert!(!session.can_stop_runtime().await.unwrap());
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[test]

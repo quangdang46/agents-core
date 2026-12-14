@@ -49,8 +49,8 @@ replacement. Once closure succeeds, a failed resume leaves the durable agent clo
 Idle resumable runtimes are collected after one hour without activity, checked once a minute.
 Collection releases the process and preserves the agent record, conversation, relationships, and
 provider session. The next prompt resumes that session. Set `agents.idleRuntimeCleanup: false` in
-host config to disable automatic collection. The host setting applies immediately; config-file edits
-apply on reload. Disabling invalidates pending safety checks and close admission. A close already
+host config to disable automatic collection. The setting is re-read on every sweep and again
+before each close, so disabling it mid-sweep stops further collection. A close already
 started finishes. Re-enabling keeps the existing idle timestamps.
 
 Foreground runs, permissions and responses, queued deliveries, lifecycle operations, and working
@@ -63,26 +63,25 @@ errors and timeouts retain ownership, while true cannot override daemon blockers
 check, the baseline decides collection after the same one-hour idle period. Once protected work
 finishes, a fresh idle hour starts. There is no deadline that overrides a veto.
 
-The `idle-runtime-cleanup/` module owns the clocks, eligibility policy and sweep lifetime.
-AgentManager supplies captured runtime capabilities and owns atomic revalidation and shutdown.
-Finish subscriptions expose caller protection through their public capability; the collector never
-reads their watches or durable records.
+The orchestrator (`collect_idle_runtimes`) owns the clocks, eligibility policy, and sweep.
+The fresh-hour clock after a blocked sweep is in-memory; a restart re-derives eligibility from
+the record's activity timestamp.
 
-The collector rechecks daemon state after asynchronous probes and event draining, in the existing
-close/load lifecycle lane. A prompt admitted before closure prevents collection. A prompt arriving
-after closure starts waits for release and resumes the saved session.
+The collector rechecks daemon state after the asynchronous provider probe, inside the
+per-agent operation lock, and closes without interrupting anything. A prompt admitted before
+closure (queued, dispatching, or holding the operation lock) prevents collection. A prompt
+arriving after closure starts waits for release and resumes the saved session.
 
 Provider checks follow the signals their runtimes expose:
 
 - Claude uses its process-local background roster and pending completion notifications. A fresh
   process starts empty. CLI 2.1.292 or newer is known to support the roster; older binaries must
   demonstrate support by emitting one. Unknown versions stay resident until then.
-- Codex queries background terminals for loaded threads, including native children, and protects
-  pending provider requests. App servers without the terminal-list RPC stay resident.
-- OpenCode checks active executions and descendants. V1 checks PTYs; v2 also checks shell and
-  inbox inventories. The shared server remains leased while a session vetoes collection. V2 lets
-  another session's execution veto only when releasing the lease would stop the server; the shared
-  server stays up after its last lease goes.
+- Codex vetoes while a foreground turn is active or a server approval request is pending —
+  the signals the session already tracks. Background terminals are not ported yet, so they
+  cannot veto; a Codex runtime owning one can still be collected.
+- OpenCode vetoes while an execution is active (the turn loop runs until `session.idle`) or a
+  permission is pending. PTY/shell/inbox inventories are not checked.
 - Pi checks streaming, compaction, pending replies, and adapter-owned operations. Known native
   subagent signals also protect their parent through the daemon's subagent store.
 - OMP additionally requires `get_state.isSettled: true` and `hasPendingAsyncWork: false`.
@@ -90,9 +89,9 @@ Provider checks follow the signals their runtimes expose:
   injection, and admitted or scheduled continuations that can re-wake the session. Older OMP
   runtimes without either field stay resident. These signals are not an inventory of arbitrary
   processes.
-- ACP checks adapter-owned foreground turns, permissions, buffered user messages, and running
-  ACP terminals, including quiet terminals. Exited or failed-to-spawn terminal records do not
-  prevent collection. This does not inspect processes launched internally by the provider.
+- ACP vetoes while a foreground turn holds the session's incoming stream, or a permission /
+  server request is pending. This client advertises no terminal capability, so there are no
+  ACP terminals to check, and processes launched internally by the provider are not inspected.
 
 These checks do not discover arbitrary detached processes or work hidden by third-party
 extensions. A provider plugin adds its own veto through the runtime safety contract in [plugins.md](plugins.md).
