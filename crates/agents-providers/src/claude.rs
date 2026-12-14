@@ -267,6 +267,72 @@ pub fn print_args(
     model: Option<&str>,
     mode: Option<&str>,
 ) -> Vec<String> {
+    print_args_with_options(resume_session_id, model, mode, None)
+}
+
+/// Launch argv from `providerOptions` (docs/custom-providers.md):
+/// `effort` -> `--effort` (`ultracode: true` raises effort to
+/// `xhigh` when no explicit effort is set, matching the legacy
+/// thinking-option conversion), `permissionMode` ->
+/// `--permission-mode` (overrides the mode preset),
+/// `allowedTools`/`disallowedTools` -> comma-joined tool lists,
+/// `maxTurns` -> `--max-turns`, `appendSystemPrompt` ->
+/// `--append-system-prompt`, `settings` -> `--settings` (object
+/// serialized, string passed through). `null` means unset.
+/// Assumes validation already ran; ill-typed values are skipped
+/// here because creation rejects them first.
+pub fn claude_option_args(
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<String> {
+    use crate::common::option_value;
+    let mut args = Vec::new();
+    let effort = option_value(options, "effort")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            (option_value(options, "ultracode") == Some(&serde_json::Value::Bool(true)))
+                .then(|| "xhigh".to_string())
+        });
+    if let Some(effort) = effort {
+        args.extend(["--effort".to_string(), effort]);
+    }
+    for (key, flag) in [
+        ("allowedTools", "--allowedTools"),
+        ("disallowedTools", "--disallowedTools"),
+    ] {
+        if let Some(tools) = option_value(options, key).and_then(|v| v.as_array()) {
+            let joined = tools
+                .iter()
+                .filter_map(|tool| tool.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !joined.is_empty() {
+                args.extend([flag.to_string(), joined]);
+            }
+        }
+    }
+    if let Some(max_turns) = option_value(options, "maxTurns").and_then(|v| v.as_u64()) {
+        args.extend(["--max-turns".to_string(), max_turns.to_string()]);
+    }
+    if let Some(prompt) = option_value(options, "appendSystemPrompt").and_then(|v| v.as_str()) {
+        args.extend(["--append-system-prompt".to_string(), prompt.to_string()]);
+    }
+    if let Some(settings) = option_value(options, "settings") {
+        let text = match settings {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        args.extend(["--settings".to_string(), text]);
+    }
+    args
+}
+
+pub fn print_args_with_options(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
         "--output-format".to_string(),
@@ -277,14 +343,18 @@ pub fn print_args(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
-    match mode {
-        Some("plan") => args.extend(["--permission-mode".into(), "plan".into()]),
-        Some("acceptEdits") => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
-        Some("bypassPermissions") => {
-            args.extend(["--permission-mode".into(), "bypassPermissions".into()])
-        }
-        _ => {}
+    // An explicit permissionMode option overrides the mode preset.
+    let permission_mode = crate::common::option_value(options, "permissionMode")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| match mode {
+            Some(mode @ ("plan" | "acceptEdits" | "bypassPermissions")) => Some(mode.to_string()),
+            _ => None,
+        });
+    if let Some(permission_mode) = permission_mode {
+        args.extend(["--permission-mode".into(), permission_mode]);
     }
+    args.extend(claude_option_args(options));
     if let Some(id) = resume_session_id {
         args.push("--resume".to_string());
         args.push(id.to_string());
@@ -750,7 +820,16 @@ pub fn interactive_args(
     model: Option<&str>,
     mode: Option<&str>,
 ) -> Vec<String> {
-    let mut args = print_args(resume_session_id, model, mode);
+    interactive_args_with_options(resume_session_id, model, mode, None)
+}
+
+pub fn interactive_args_with_options(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<String> {
+    let mut args = print_args_with_options(resume_session_id, model, mode, options);
     args.extend(["--input-format".to_string(), "stream-json".to_string()]);
     args
 }
@@ -822,6 +901,11 @@ impl ClaudeClient {
         config: &AgentSessionConfig,
         resume: Option<String>,
     ) -> Result<Arc<dyn AgentSession>> {
+        crate::common::validate_provider_options(
+            "claude",
+            &self.id,
+            config.provider_options.as_ref(),
+        )?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -836,6 +920,7 @@ impl ClaudeClient {
             modes: self.modes.clone(),
             cwd: config.cwd.clone(),
             mcp_servers: config.mcp_servers.clone(),
+            provider_options: config.provider_options.clone(),
             stdin: tokio::sync::Mutex::new(None),
             child: Mutex::new(None),
             lines: Mutex::new(None),
@@ -870,6 +955,12 @@ impl AgentClient for ClaudeClient {
     }
     fn capabilities(&self) -> &AgentCapabilityFlags {
         claude_caps()
+    }
+    fn validate_provider_options(
+        &self,
+        options: Option<&HashMap<String, serde_json::Value>>,
+    ) -> Result<()> {
+        crate::common::validate_provider_options("claude", &self.id, options)
     }
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.make_session(config, None)
@@ -918,6 +1009,9 @@ pub struct ClaudeSession {
     modes: Vec<AgentMode>,
     cwd: String,
     mcp_servers: Option<HashMap<String, agents_core::provider::McpServerConfig>>,
+    /// Merged `providerOptions` from creation/resume, mapped to
+    /// launch argv on every (re)spawn.
+    provider_options: Option<HashMap<String, serde_json::Value>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
     lines: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
@@ -966,10 +1060,11 @@ impl ClaudeSession {
         }
         self.kill_child().await;
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = interactive_args(
+        let mut argv = interactive_args_with_options(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
+            self.provider_options.as_ref(),
         );
         argv.extend(self.extra_args.iter().cloned());
         if let Some(servers) = &self.mcp_servers {
@@ -1443,6 +1538,58 @@ mod tests {
             events,
             vec![ClaudeStreamEvent::PartialAssistantText { text: "Hel".into() }]
         );
+    }
+
+    #[test]
+    fn provider_options_map_to_argv_and_validate() {
+        let options: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "ultracode": true,
+                "permissionMode": "plan",
+                "disallowedTools": ["WebSearch", "WebFetch"],
+                "maxTurns": 5,
+                "appendSystemPrompt": "be terse",
+                "settings": { "theme": "dark" }
+            }))
+            .unwrap();
+        // Mode preset bypassPermissions is overridden by the option.
+        let args = print_args_with_options(None, None, Some("bypassPermissions"), Some(&options));
+        let joined = args.join(" ");
+        assert!(joined.contains("--permission-mode plan"), "{joined}");
+        assert!(!joined.contains("bypassPermissions"), "{joined}");
+        assert!(joined.contains("--effort xhigh"), "{joined}");
+        assert!(
+            joined.contains("--disallowedTools WebSearch,WebFetch"),
+            "{joined}"
+        );
+        assert!(joined.contains("--max-turns 5"), "{joined}");
+        assert!(
+            joined.contains("--append-system-prompt be terse"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(r#"--settings {"theme":"dark"}"#),
+            "{joined}"
+        );
+        // Explicit effort wins over ultracode.
+        let explicit: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "ultracode": true, "effort": "low" }))
+                .unwrap();
+        assert!(claude_option_args(Some(&explicit))
+            .join(" ")
+            .contains("--effort low"));
+
+        let client = ClaudeClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let unknown: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "bogus": 1 })).unwrap();
+        let err = client
+            .validate_provider_options(Some(&unknown))
+            .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.bogus"), "{err}");
+        let bad: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "effort": "turbo" })).unwrap();
+        let err = client.validate_provider_options(Some(&bad)).unwrap_err();
+        assert!(err.to_string().contains("providerOptions.effort"), "{err}");
     }
 
     #[test]

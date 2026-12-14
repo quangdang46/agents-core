@@ -14,7 +14,8 @@
 > `enabled: false` hides a provider; `models` accepts bare ids
 > or `{id, label, isDefault}` objects. The rest of this file is
 > partly the upstream target contract: `omp`, `options.*`
-> beyond `supportsMcpServers`/`rpcTimeoutMs`, catalog-refresh timeouts,
+> beyond `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities`
+> and the provider option keys below, catalog-refresh timeouts,
 > OpenCode v2 server reuse, `additionalModels`/
 > `disallowedTools`, and Claude settings model discovery are
 > NOT wired in the Rust build yet — unknown fields are
@@ -77,8 +78,26 @@ base provider's options unless it sets its own options record.
 }
 ```
 
-Provider-specific option keys are owned by each provider; see
-[providers.md](providers.md) for the adapter contract.
+A `null` value means "unset" for every key, so an agent can clear a
+provider default with `null`. The core-owned keys
+`supportsMcpServers`, `rpcTimeoutMs`, and `clientCapabilities` in
+`agents.providers.<id>.options` are consumed by the core and never
+reach the provider. Validation runs on the merged record at agent
+creation, before the agent record exists, so a bad key in provider
+defaults is also a creation error naming the key
+(`providerOptions.<key>: ...`). Schedule `new-agent` targets carry
+the same `providerOptions` object and pass it to each run's agent
+creation.
+
+Known keys per provider (anything else is rejected for these three):
+
+| Provider | Keys | Applied as |
+| --- | --- | --- |
+| Codex | `sandbox_mode` (`read-only`/`workspace-write`/`danger-full-access`), `approval_policy` (`untrusted`/`on-failure`/`on-request`/`never` or a granular object), `service_tier`, `fast_mode` (legacy boolean, converts to `service_tier` `fast`/`default`; explicit `service_tier` wins), `plan_mode` (boolean), `model_reasoning_effort`, `model_verbosity` (`low`/`medium`/`high`), `personality` (`none`/`friendly`/`pragmatic`), `web_search` (`disabled`/`cached`/`live` or boolean), `sandbox_workspace_write`, `features`, `shell_environment_policy` (objects) | AppServer thread `config` on `thread/start`, `thread/resume`, and `thread/fork`, merged with the session MCP servers (`config.mcp_servers`); `sandbox_mode`/`approval_policy` also override the mode preset's `sandbox`/`approvalPolicy`, `service_tier` sets the turn `serviceTier`, `plan_mode` folds into `features.plan_mode` |
+| Claude | `ultracode` (boolean), `effort` (`low`/`medium`/`high`/`xhigh`/`max`), `permissionMode`, `allowedTools`, `disallowedTools` (string arrays), `maxTurns` (positive integer), `appendSystemPrompt`, `settings` (object or string) | Launch argv: `--effort` (`ultracode: true` raises effort to `xhigh` when no explicit `effort`), `--permission-mode` (overrides the mode preset), `--allowedTools`/`--disallowedTools`, `--max-turns`, `--append-system-prompt`, `--settings` |
+| OpenCode | `agent`, `variant`, `system`, `tools` (object of booleans), `title` | Serve prompt body fields (`agent` overrides the mode's agent); `title` names the session at creation |
+
+See [providers.md](providers.md) for the adapter contract.
 
 ---
 

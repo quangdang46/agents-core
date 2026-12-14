@@ -962,6 +962,85 @@ impl AgentsCore {
         self.create_agent_with_id(config, new_agent_id()).await
     }
 
+    /// Provider option defaults for `provider` from
+    /// `agents.providers.<id>.options` in config.json
+    /// (docs/custom-providers.md). A profile (custom provider with
+    /// `extends`) inherits its base provider's options record
+    /// unless it sets its own; the chain is followed with a cycle
+    /// guard. Core-owned keys (`supportsMcpServers`,
+    /// `rpcTimeoutMs`, `clientCapabilities`) are consumed by the
+    /// core/registry, not the provider, so they never reach the
+    /// provider's option validation or session config.
+    fn provider_option_defaults(
+        &self,
+        provider: &str,
+    ) -> Option<HashMap<String, serde_json::Value>> {
+        const CORE_OPTION_KEYS: [&str; 3] =
+            ["supportsMcpServers", "rpcTimeoutMs", "clientCapabilities"];
+        let daemon = self.load_daemon_config().ok()?;
+        let mut current = provider.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            if !seen.insert(current.clone()) {
+                return None;
+            }
+            let over = daemon.agents.providers.get(&current)?;
+            if let Some(options) = &over.options {
+                let defaults: HashMap<String, serde_json::Value> = options
+                    .iter()
+                    .filter(|(key, _)| !CORE_OPTION_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                return if defaults.is_empty() {
+                    None
+                } else {
+                    Some(defaults)
+                };
+            }
+            current = over.extends.clone()?;
+        }
+    }
+
+    /// Effective `providerOptions` for a session: provider
+    /// defaults deep-merged under the agent's own options (agent
+    /// wins per key, plain objects merge recursively). Computed
+    /// fresh at each launch/resume so edits to provider defaults
+    /// apply on the next session; only the agent's own options
+    /// are persisted on the record.
+    fn merged_provider_options(
+        &self,
+        provider: &str,
+        agent_options: Option<&HashMap<String, serde_json::Value>>,
+    ) -> Option<HashMap<String, serde_json::Value>> {
+        crate::provider::merge_provider_options(
+            self.provider_option_defaults(provider).as_ref(),
+            agent_options,
+        )
+    }
+
+    /// Creation preflight shared by plain and idempotent create:
+    /// the provider must be registered and the merged
+    /// `providerOptions` must pass the provider client's
+    /// validation, so an unknown key is a creation error before
+    /// any record (or idempotency receipt) exists.
+    async fn validate_create_options(&self, config: &AgentSessionConfig) -> Result<()> {
+        let client = self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(&config.provider)
+            .ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "no provider client registered for '{}'",
+                    config.provider
+                ))
+            })?;
+        let merged =
+            self.merged_provider_options(&config.provider, config.provider_options.as_ref());
+        client.validate_provider_options(merged.as_ref())
+    }
+
     async fn create_agent_with_id(
         &self,
         config: AgentSessionConfig,
@@ -969,19 +1048,7 @@ impl AgentsCore {
     ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("create_agent")?;
-        if self
-            .inner
-            .providers
-            .read()
-            .await
-            .get(&config.provider)
-            .is_none()
-        {
-            return Err(AgentsError::ProviderUnavailable(format!(
-                "no provider client registered for '{}'",
-                config.provider
-            )));
-        }
+        self.validate_create_options(&config).await?;
         // Normalize the cwd to an absolute path: the on-disk layout keys
         // agent files by cwd (`agents/{sanitized-cwd}/{id}.json`), and a
         // relative cwd would collapse every project into one directory.
@@ -997,7 +1064,13 @@ impl AgentsCore {
             mode_id: config.mode_id.clone(),
             model: config.model.clone(),
             thinking_option_id: config.thinking_option_id.clone(),
-            feature_values: None,
+            // Only the agent's own providerOptions persist
+            // (docs/custom-providers.md); provider defaults are
+            // re-merged at each launch/resume.
+            feature_values: config
+                .provider_options
+                .clone()
+                .filter(|options| !options.is_empty()),
             extra: None,
             system_prompt: config.system_prompt.clone(),
             mcp_servers: config.mcp_servers.as_ref().map(|servers| {
@@ -1163,20 +1236,20 @@ impl AgentsCore {
         self.require_writable("create_agent")?;
         // Validate before claiming so a rejected creation leaves
         // no receipt and the key stays retryable.
-        if self
-            .inner
-            .providers
-            .read()
-            .await
-            .get(&config.provider)
-            .is_none()
-        {
-            return Err(AgentsError::ProviderUnavailable(format!(
-                "no provider client registered for '{}'",
-                config.provider
-            )));
-        }
+        self.validate_create_options(&config).await?;
         let _guard = self.inner.creation_lock.lock().await;
+        // Canonical (sorted-key) providerOptions so reusing the
+        // key with different options conflicts like any other
+        // argument change.
+        let options_json = config
+            .provider_options
+            .as_ref()
+            .map(|options| {
+                let sorted: std::collections::BTreeMap<&String, &serde_json::Value> =
+                    options.iter().collect();
+                serde_json::to_string(&sorted).unwrap_or_default()
+            })
+            .unwrap_or_default();
         let hash = creation_request_hash(&[
             &config.provider,
             &normalize_cwd(&config.cwd),
@@ -1195,6 +1268,7 @@ impl AgentsCore {
                 Some(false) => "no-auto-archive",
                 None => "",
             },
+            &options_json,
         ]);
         let (assigned_id, existing) = self
             .claim_creation(
@@ -1402,7 +1476,11 @@ impl AgentsCore {
             model: cfg.model,
             thinking_option_id: cfg.thinking_option_id,
             title: record.title.clone(),
-            provider_options: cfg.feature_values,
+            // Provider defaults deep-merged under the agent's
+            // persisted options at each launch/resume
+            // (docs/custom-providers.md).
+            provider_options: self
+                .merged_provider_options(&record.provider, cfg.feature_values.as_ref()),
             mcp_servers,
             internal: record.internal,
             parent_agent_id: record.parent_agent_id().map(str::to_string),
@@ -5441,6 +5519,7 @@ impl AgentsCore {
                             cwd,
                             model,
                             mode_id,
+                            provider_options,
                         } => {
                             let record = core
                                 .create_agent(AgentSessionConfig {
@@ -5448,6 +5527,7 @@ impl AgentsCore {
                                     cwd: cwd.clone(),
                                     model: model.clone(),
                                     mode_id: mode_id.clone(),
+                                    provider_options: provider_options.clone(),
                                     title: schedule
                                         .name
                                         .clone()
@@ -5967,6 +6047,7 @@ mod schedule_safety_tests {
             cwd: "/tmp".into(),
             model: None,
             mode_id: None,
+            provider_options: None,
         }
     }
 
@@ -6554,6 +6635,371 @@ mod start_mode_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(turns.load(Ordering::SeqCst) >= 1, "primary queue dispatch");
+        core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod provider_options_tests {
+    use super::*;
+    use crate::provider::{validate_known_provider_options, AgentCapabilityFlags};
+    use serde_json::json;
+
+    /// Client that owns a known option set (like Claude/Codex/
+    /// OpenCode) and records every session config it receives.
+    struct StrictClient {
+        id: String,
+        seen: Arc<std::sync::Mutex<Vec<AgentSessionConfig>>>,
+        flags: AgentCapabilityFlags,
+    }
+
+    struct StrictSession {
+        provider: String,
+        flags: AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for StrictSession {
+        fn provider(&self) -> &str {
+            &self.provider
+        }
+        fn id(&self) -> Option<String> {
+            Some("strict-session".into())
+        }
+        fn capabilities(&self) -> &AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+        ) -> Result<crate::provider::AgentRunResult> {
+            Ok(crate::provider::AgentRunResult {
+                session_id: "strict-session".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: self.provider.clone(),
+                session_id: Some("strict-session".into()),
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            Some(crate::PersistenceHandle {
+                provider: self.provider.clone(),
+                session_id: "strict-session".into(),
+                native_handle: None,
+                metadata: None,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for StrictClient {
+        fn provider(&self) -> &str {
+            &self.id
+        }
+        fn capabilities(&self) -> &AgentCapabilityFlags {
+            &self.flags
+        }
+        fn validate_provider_options(
+            &self,
+            options: Option<&HashMap<String, serde_json::Value>>,
+        ) -> Result<()> {
+            validate_known_provider_options(&self.id, options, &["known", "nested"])
+        }
+        async fn create_session(
+            &self,
+            config: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.seen.lock().unwrap().push(config.clone());
+            Ok(Arc::new(StrictSession {
+                provider: self.id.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            config: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(config).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    fn options(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn write_config(home: &std::path::Path, strict_options: serde_json::Value) {
+        let config = json!({
+            "version": 1,
+            "agents": { "providers": {
+                "strict": { "options": strict_options },
+                "strict-profile": { "extends": "strict", "label": "Profile" },
+                "strict-own": {
+                    "extends": "strict",
+                    "label": "Own",
+                    "options": { "known": "own-default" }
+                }
+            } }
+        });
+        std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    }
+
+    async fn started_core(
+        home: &std::path::Path,
+        seen: Arc<std::sync::Mutex<Vec<AgentSessionConfig>>>,
+    ) -> AgentsCore {
+        let core = AgentsCore::new(CoreConfig::new(home.to_path_buf()));
+        for id in ["strict", "strict-profile", "strict-own"] {
+            core.register_provider(Arc::new(StrictClient {
+                id: id.to_string(),
+                seen: seen.clone(),
+                flags: Default::default(),
+            }))
+            .await;
+        }
+        core.start().await.unwrap();
+        core
+    }
+
+    #[tokio::test]
+    async fn options_persist_merge_and_resume_with_edited_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        write_config(
+            home.path(),
+            json!({
+                "known": "default",
+                "nested": { "a": 1, "b": 2 },
+                "supportsMcpServers": false,
+                "rpcTimeoutMs": 5000,
+                "clientCapabilities": { "fs": true }
+            }),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen.clone()).await;
+        let agent_options = options(json!({ "known": "agent", "nested": { "b": 20, "c": 30 } }));
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "strict".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                provider_options: Some(agent_options.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Only the agent's own options persist.
+        assert_eq!(
+            record
+                .config
+                .as_ref()
+                .and_then(|c| c.feature_values.clone()),
+            Some(agent_options)
+        );
+        core.run_agent(&record.id, "hi").await.unwrap();
+        let launched = seen
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .provider_options
+            .clone();
+        assert_eq!(
+            launched,
+            Some(options(json!({
+                "known": "agent",
+                "nested": { "a": 1, "b": 20, "c": 30 }
+            }))),
+            "agent wins, objects deep-merge, core keys excluded"
+        );
+        core.stop().await.unwrap();
+
+        // Defaults edited while down apply on resume; the agent's
+        // own values still win.
+        write_config(
+            home.path(),
+            json!({ "known": "edited", "nested": { "a": 99, "b": 2 } }),
+        );
+        let core2 = started_core(home.path(), seen.clone()).await;
+        core2.run_agent(&record.id, "again").await.unwrap();
+        let resumed = seen
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .provider_options
+            .clone();
+        assert_eq!(
+            resumed,
+            Some(options(json!({
+                "known": "agent",
+                "nested": { "a": 99, "b": 20, "c": 30 }
+            })))
+        );
+        core2.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_inherits_base_options_unless_it_sets_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        write_config(home.path(), json!({ "known": "base-default" }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen.clone()).await;
+        for (provider, expected) in [
+            ("strict-profile", "base-default"),
+            ("strict-own", "own-default"),
+        ] {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            core.run_agent(&record.id, "hi").await.unwrap();
+            let launched = seen
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .provider_options
+                .clone();
+            assert_eq!(
+                launched,
+                Some(options(json!({ "known": expected }))),
+                "{provider}"
+            );
+        }
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_new_agent_passes_provider_options() {
+        let home = tempfile::tempdir().unwrap();
+        write_config(home.path(), json!({ "known": "default" }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen.clone()).await;
+        core.create_schedule(
+            "scheduled".into(),
+            ScheduleCadence::Every { every_ms: 1_000 },
+            ScheduleTarget::NewAgent {
+                provider: "strict".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                model: None,
+                mode_id: None,
+                provider_options: Some(options(json!({ "known": "scheduled" }))),
+            },
+        )
+        .await
+        .unwrap();
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        // The run spawns async; poll for the created agent.
+        let mut created = None;
+        for _ in 0..100 {
+            if let Some(snapshot) = core.list_snapshots(true, true).into_iter().next() {
+                created = Some(snapshot.record);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let record = created.expect("schedule run created an agent");
+        assert_eq!(
+            record
+                .config
+                .as_ref()
+                .and_then(|c| c.feature_values.clone()),
+            Some(options(json!({ "known": "scheduled" })))
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_option_key_rejected_before_record() {
+        let home = tempfile::tempdir().unwrap();
+        write_config(home.path(), json!({ "known": "default" }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen.clone()).await;
+        // Unknown agent option.
+        let err = core
+            .create_agent(AgentSessionConfig {
+                provider: "strict".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                provider_options: Some(options(json!({ "bogus": 1 }))),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.bogus"), "{err}");
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "no record created"
+        );
+        // Unknown key in provider defaults is also a creation error.
+        write_config(home.path(), json!({ "bogus": 1 }));
+        let err = core
+            .create_agent(AgentSessionConfig {
+                provider: "strict".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.bogus"), "{err}");
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "no record created"
+        );
         core.stop().await.unwrap();
     }
 }

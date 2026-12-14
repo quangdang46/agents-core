@@ -746,12 +746,34 @@ pub fn agent_for_mode(mode: Option<&str>) -> &'static str {
 }
 
 pub fn prompt_body(prompt: &str, model: Option<&str>, mode: Option<&str>) -> Value {
+    prompt_body_with_options(prompt, model, mode, None)
+}
+
+/// Prompt body with `providerOptions` (docs/custom-providers.md):
+/// `agent` overrides the mode's serve agent, `variant` / `system`
+/// / `tools` ride as the same-named body fields. `null` means
+/// unset. (`title` is consumed at session creation, not here.)
+pub fn prompt_body_with_options(
+    prompt: &str,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&HashMap<String, Value>>,
+) -> Value {
+    use crate::common::option_value;
+    let agent = option_value(options, "agent")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| agent_for_mode(mode));
     let mut body = json!({
         "parts": [{ "type": "text", "text": prompt }],
-        "agent": agent_for_mode(mode),
+        "agent": agent,
     });
     if let Some(model) = model_body(model) {
         body["model"] = model;
+    }
+    for key in ["variant", "system", "tools"] {
+        if let Some(value) = option_value(options, key) {
+            body[key] = value.clone();
+        }
     }
     body
 }
@@ -896,6 +918,7 @@ impl OpenCodeClient {
                     .clone()
                     .unwrap_or_else(|| "build".to_string()),
             ),
+            provider_options: config.provider_options.clone(),
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
@@ -923,10 +946,25 @@ impl AgentClient for OpenCodeClient {
         })
     }
 
+    fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
+        crate::common::validate_provider_options("opencode", &self.id, options)
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        crate::common::validate_provider_options(
+            "opencode",
+            &self.id,
+            config.provider_options.as_ref(),
+        )?;
         let http = self.ensure_http(&config.cwd).await?;
+        // `title` option names the serve session at creation.
+        let mut create_body = json!({});
+        if let Some(title) = crate::common::option_value(config.provider_options.as_ref(), "title")
+        {
+            create_body["title"] = title.clone();
+        }
         let (status, value) = http
-            .request("POST", "/session", Some(json!({})), Some(DEFAULT_TIMEOUT))
+            .request("POST", "/session", Some(create_body), Some(DEFAULT_TIMEOUT))
             .await?;
         if !(200..300).contains(&status) {
             return Err(AgentsError::provider(
@@ -947,6 +985,11 @@ impl AgentClient for OpenCodeClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        crate::common::validate_provider_options(
+            "opencode",
+            &self.id,
+            overrides.provider_options.as_ref(),
+        )?;
         let http = self.ensure_http(&overrides.cwd).await?;
         let (status, _value) = http
             .request(
@@ -1004,6 +1047,9 @@ pub struct OpenCodeSession {
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
+    /// Merged `providerOptions` from creation/resume, mapped
+    /// into every prompt body.
+    provider_options: Option<HashMap<String, Value>>,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     assistant_messages: Mutex<std::collections::HashSet<String>>,
     part_seen: Mutex<HashMap<String, usize>>,
@@ -1478,7 +1524,12 @@ impl AgentSession for OpenCodeSession {
         let http = self.http.clone();
         let model = self.model.lock().unwrap().clone();
         let mode = self.mode.lock().unwrap().clone();
-        let body = prompt_body(prompt, model.as_deref(), Some(&mode));
+        let body = prompt_body_with_options(
+            prompt,
+            model.as_deref(),
+            Some(&mode),
+            self.provider_options.as_ref(),
+        );
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
@@ -1636,7 +1687,12 @@ impl AgentSession for OpenCodeSession {
                 Some({
                     let model = self.model.lock().unwrap().clone();
                     let mode = self.mode.lock().unwrap().clone();
-                    prompt_body(prompt, model.as_deref(), Some(&mode))
+                    prompt_body_with_options(
+                        prompt,
+                        model.as_deref(),
+                        Some(&mode),
+                        self.provider_options.as_ref(),
+                    )
                 }),
                 Some(DEFAULT_TIMEOUT),
             )
@@ -1787,6 +1843,37 @@ mod tests {
         assert_eq!(usage.cached_input_tokens, Some(4));
         assert_eq!(generate_server_password().len(), 64);
         assert_ne!(generate_server_password(), generate_server_password());
+    }
+
+    #[test]
+    fn provider_options_map_to_prompt_body_and_validate() {
+        let options: HashMap<String, Value> = serde_json::from_value(json!({
+            "agent": "reviewer",
+            "variant": "high",
+            "system": "be terse",
+            "tools": { "bash": false },
+            "title": "Review"
+        }))
+        .unwrap();
+        // Mode plan would pick the plan agent; the option wins.
+        let body = prompt_body_with_options("hi", None, Some("plan"), Some(&options));
+        assert_eq!(body["agent"], "reviewer");
+        assert_eq!(body["variant"], "high");
+        assert_eq!(body["system"], "be terse");
+        assert_eq!(body["tools"]["bash"], false);
+        assert!(body.get("title").is_none(), "title is session-create only");
+
+        let client = OpenCodeClient::for_server("127.0.0.1", 1);
+        let unknown: HashMap<String, Value> =
+            serde_json::from_value(json!({ "bogus": 1 })).unwrap();
+        let err = client
+            .validate_provider_options(Some(&unknown))
+            .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.bogus"), "{err}");
+        let bad: HashMap<String, Value> =
+            serde_json::from_value(json!({ "tools": { "bash": "no" } })).unwrap();
+        let err = client.validate_provider_options(Some(&bad)).unwrap_err();
+        assert!(err.to_string().contains("providerOptions.tools"), "{err}");
     }
 
     #[test]

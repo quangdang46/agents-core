@@ -38,7 +38,7 @@ pub enum ScheduleCadence {
 }
 
 /// What a schedule run targets.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ScheduleTarget {
     /// Send to an existing agent.
@@ -51,7 +51,99 @@ pub enum ScheduleTarget {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode_id: Option<String>,
+        /// Opaque per-agent `providerOptions` passed to agent
+        /// creation on each run (docs/custom-providers.md).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "providerOptions"
+        )]
+        provider_options: Option<std::collections::HashMap<String, serde_json::Value>>,
     },
+}
+
+/// Deserialize accepts both the flattened persisted shape
+/// (`{type:"new-agent", provider, cwd, model?, mode_id?,
+/// providerOptions?}`) and the documented nested form
+/// (`{type:"new-agent", config:{provider, cwd, modeId?, model?,
+/// providerOptions?}}`, docs/data-model.md), plus `agentId` for
+/// the agent target. Serialization stays flattened.
+impl<'de> Deserialize<'de> for ScheduleTarget {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("schedule target must be an object"))?;
+        let kind = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| D::Error::custom("schedule target requires 'type'"))?;
+        let str_field =
+            |map: &serde_json::Map<String, serde_json::Value>, names: &[&str]| -> Option<String> {
+                names
+                    .iter()
+                    .find_map(|name| map.get(*name).and_then(|v| v.as_str()))
+                    .map(str::to_string)
+            };
+        match kind {
+            "agent" => {
+                let agent_id = str_field(obj, &["agentId", "agent_id"]).ok_or_else(|| {
+                    D::Error::custom("schedule target 'agent' requires 'agentId'")
+                })?;
+                Ok(ScheduleTarget::Agent { agent_id })
+            }
+            "new-agent" => {
+                // Nested `config` wins per-field over flattened
+                // siblings when both are present.
+                let config = obj.get("config").and_then(|v| v.as_object());
+                let field = |names: &[&str]| -> Option<String> {
+                    config
+                        .and_then(|c| str_field(c, names))
+                        .or_else(|| str_field(obj, names))
+                };
+                let provider = field(&["provider"]).ok_or_else(|| {
+                    D::Error::custom("schedule target 'new-agent' requires 'provider'")
+                })?;
+                let cwd = field(&["cwd"]).ok_or_else(|| {
+                    D::Error::custom("schedule target 'new-agent' requires 'cwd'")
+                })?;
+                let options_value = config
+                    .and_then(|c| {
+                        c.get("providerOptions")
+                            .or_else(|| c.get("provider_options"))
+                    })
+                    .or_else(|| {
+                        obj.get("providerOptions")
+                            .or_else(|| obj.get("provider_options"))
+                    });
+                let provider_options = match options_value {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => Some(
+                        serde_json::from_value::<
+                            std::collections::HashMap<String, serde_json::Value>,
+                        >(v.clone())
+                        .map_err(|_| {
+                            D::Error::custom("schedule target 'providerOptions' must be an object")
+                        })?,
+                    ),
+                };
+                Ok(ScheduleTarget::NewAgent {
+                    provider,
+                    cwd,
+                    model: field(&["model"]),
+                    mode_id: field(&["modeId", "mode_id"]),
+                    provider_options,
+                })
+            }
+            other => Err(D::Error::custom(format!(
+                "unknown schedule target type '{other}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +399,7 @@ mod tests {
                 cwd: "/tmp/work".into(),
                 model: None,
                 mode_id: None,
+                provider_options: None,
             },
         )
         .unwrap();
@@ -315,6 +408,72 @@ mod tests {
         assert!(s.next_run_after(from).is_some());
         s.status = ScheduleStatus::Paused;
         assert!(s.next_run_after(from).is_none());
+    }
+
+    #[test]
+    fn new_agent_target_parses_provider_options_flat_and_nested() {
+        // Documented nested form (docs/data-model.md).
+        let nested: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "new-agent",
+            "config": {
+                "provider": "codex",
+                "cwd": "/tmp/work",
+                "modeId": "plan",
+                "providerOptions": { "sandbox_mode": "read-only" }
+            }
+        }))
+        .unwrap();
+        let ScheduleTarget::NewAgent {
+            provider,
+            mode_id,
+            provider_options,
+            ..
+        } = &nested
+        else {
+            panic!("expected new-agent target");
+        };
+        assert_eq!(provider, "codex");
+        assert_eq!(mode_id.as_deref(), Some("plan"));
+        assert_eq!(
+            provider_options
+                .as_ref()
+                .and_then(|o| o.get("sandbox_mode"))
+                .and_then(|v| v.as_str()),
+            Some("read-only")
+        );
+        // Flattened persisted form round-trips providerOptions.
+        let flat: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "new-agent",
+            "provider": "claude",
+            "cwd": "/tmp/work",
+            "providerOptions": { "effort": "high" }
+        }))
+        .unwrap();
+        let rendered = serde_json::to_value(&flat).unwrap();
+        assert_eq!(rendered["providerOptions"]["effort"], "high");
+        let reparsed: ScheduleTarget = serde_json::from_value(rendered).unwrap();
+        assert!(matches!(
+            reparsed,
+            ScheduleTarget::NewAgent {
+                provider_options: Some(_),
+                ..
+            }
+        ));
+        // Non-object providerOptions is a parse error, not a drop.
+        assert!(serde_json::from_value::<ScheduleTarget>(serde_json::json!({
+            "type": "new-agent",
+            "provider": "codex",
+            "cwd": "/tmp/work",
+            "providerOptions": "read-only"
+        }))
+        .is_err());
+        // Agent target accepts the documented agentId spelling.
+        let agent: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "agent",
+            "agentId": "a1"
+        }))
+        .unwrap();
+        assert!(matches!(agent, ScheduleTarget::Agent { agent_id } if agent_id == "a1"));
     }
 
     #[test]

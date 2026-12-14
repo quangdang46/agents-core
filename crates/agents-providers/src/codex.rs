@@ -104,6 +104,89 @@ pub fn thread_start_params_for_mode(model: Option<&str>, cwd: &str, mode: Option
     params
 }
 
+/// Resolved `service_tier` option: explicit `service_tier` wins;
+/// legacy `fast_mode` converts (true -> "fast", false ->
+/// "default"); `null` either way means unset.
+pub fn codex_service_tier(options: Option<&HashMap<String, Value>>) -> Option<String> {
+    if let Some(tier) = crate::common::option_value(options, "service_tier") {
+        return tier.as_str().map(str::to_string);
+    }
+    match options.and_then(|o| o.get("fast_mode")) {
+        Some(Value::Bool(true)) => Some("fast".to_string()),
+        Some(Value::Bool(false)) => Some("default".to_string()),
+        _ => None,
+    }
+}
+
+/// AppServer thread `config` object from `providerOptions`
+/// (config.toml keys, docs/custom-providers.md) merged with the
+/// session MCP servers (`config.mcp_servers`). `fast_mode`
+/// converts to `service_tier`; `plan_mode` folds into
+/// `features.plan_mode` (an explicit `features.plan_mode` wins);
+/// `null` values are unset and omitted. `None` when empty.
+pub fn codex_thread_config(
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+) -> Option<Value> {
+    let mut config = serde_json::Map::new();
+    if let Some(options) = options {
+        for key in crate::common::CODEX_OPTION_KEYS {
+            if matches!(*key, "fast_mode" | "plan_mode" | "service_tier") {
+                continue;
+            }
+            if let Some(value) = crate::common::option_value(Some(options), key) {
+                config.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(tier) = codex_service_tier(Some(options)) {
+            config.insert("service_tier".to_string(), json!(tier));
+        }
+        if let Some(plan) = crate::common::option_value(Some(options), "plan_mode") {
+            let features = config
+                .entry("features".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(features) = features.as_object_mut() {
+                features
+                    .entry("plan_mode".to_string())
+                    .or_insert(plan.clone());
+            }
+        }
+    }
+    if let Some(servers) = mcp_servers {
+        if !servers.is_empty() {
+            config.insert(
+                "mcp_servers".to_string(),
+                agents_core::provider::mcp_servers_codex_config(servers),
+            );
+        }
+    }
+    if config.is_empty() {
+        None
+    } else {
+        Some(Value::Object(config))
+    }
+}
+
+/// Apply `providerOptions` to thread/start|resume|fork params:
+/// `approval_policy` / `sandbox_mode` override the mode preset's
+/// top-level `approvalPolicy` / `sandbox`, and the merged thread
+/// `config` (options + MCP servers) rides along.
+pub fn apply_codex_options(
+    params: &mut Value,
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+) {
+    if let Some(approval) = crate::common::option_value(options, "approval_policy") {
+        params["approvalPolicy"] = approval.clone();
+    }
+    if let Some(sandbox) = crate::common::option_value(options, "sandbox_mode") {
+        params["sandbox"] = sandbox.clone();
+    }
+    if let Some(config) = codex_thread_config(options, mcp_servers) {
+        params["config"] = config;
+    }
+}
+
 /// Approval-style server requests the client can surface as a
 /// pending permission instead of declining outright.
 pub fn is_approval_request(method: &str) -> bool {
@@ -155,10 +238,23 @@ pub fn turn_start_params(
     effort: Option<&str>,
     cwd: &str,
 ) -> Value {
+    turn_start_params_with_tier(thread_id, prompt, model, effort, cwd, None)
+}
+
+/// `turn/start` params with the resolved `service_tier` option
+/// (`serviceTier`); unset keeps the historical "default".
+pub fn turn_start_params_with_tier(
+    thread_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    cwd: &str,
+    service_tier: Option<&str>,
+) -> Value {
     let mut params = json!({
         "threadId": thread_id,
         "input": [{ "type": "text", "text": prompt }],
-        "serviceTier": "default",
+        "serviceTier": service_tier.unwrap_or("default"),
         "cwd": cwd,
     });
     if let Some(model) = model {
@@ -306,23 +402,27 @@ impl CodexClient {
             cwd: config.cwd.clone(),
             pending_permissions: Mutex::new(HashMap::new()),
             mcp_servers: config.mcp_servers.clone(),
+            provider_options: config.provider_options.clone(),
         })
     }
 
     async fn create_inner(&self, config: &AgentSessionConfig) -> Result<Arc<CodexSession>> {
+        crate::common::validate_provider_options(
+            "codex",
+            &self.id,
+            config.provider_options.as_ref(),
+        )?;
         let (transport, incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
             &config.cwd,
             config.mode_id.as_deref(),
         );
-        if let Some(servers) = &config.mcp_servers {
-            if !servers.is_empty() {
-                params["config"] = json!({
-                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
-                });
-            }
-        }
+        apply_codex_options(
+            &mut params,
+            config.provider_options.as_ref(),
+            config.mcp_servers.as_ref(),
+        );
         let started = transport.request("thread/start", params).await?;
         let thread_id = started
             .get("thread")
@@ -357,6 +457,10 @@ impl AgentClient for CodexClient {
         })
     }
 
+    fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
+        crate::common::validate_provider_options("codex", &self.id, options)
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         Ok(self.create_inner(config).await?)
     }
@@ -369,15 +473,18 @@ impl AgentClient for CodexClient {
         // Resume must not create an orphan thread first (drift found
         // against the real CLI): spawn + initialize, then thread/resume
         // the persisted thread directly, unarchiving first when needed.
+        crate::common::validate_provider_options(
+            "codex",
+            &self.id,
+            overrides.provider_options.as_ref(),
+        )?;
         let (transport, incoming) = self.spawn_initialized(overrides).await?;
         let mut resume_params = json!({ "threadId": handle.session_id });
-        if let Some(servers) = &overrides.mcp_servers {
-            if !servers.is_empty() {
-                resume_params["config"] = json!({
-                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
-                });
-            }
-        }
+        apply_codex_options(
+            &mut resume_params,
+            overrides.provider_options.as_ref(),
+            overrides.mcp_servers.as_ref(),
+        );
         let resumed = transport
             .request("thread/resume", resume_params.clone())
             .await;
@@ -426,6 +533,9 @@ pub struct CodexSession {
     /// forked thread on rewind (fork config inheritance is not
     /// documented, so pass them explicitly like thread/start).
     mcp_servers: Option<HashMap<String, McpServerConfig>>,
+    /// Merged `providerOptions` from creation/resume, re-applied
+    /// to forked threads and the turn `serviceTier`.
+    provider_options: Option<HashMap<String, Value>>,
 }
 
 impl CodexSession {
@@ -487,7 +597,14 @@ impl AgentSession for CodexSession {
             .transport
             .request(
                 "turn/start",
-                turn_start_params(&thread_id, prompt, model.as_deref(), None, &self.cwd),
+                turn_start_params_with_tier(
+                    &thread_id,
+                    prompt,
+                    model.as_deref(),
+                    None,
+                    &self.cwd,
+                    codex_service_tier(self.provider_options.as_ref()).as_deref(),
+                ),
             )
             .await?;
         if let Some(native) = native_turn_id(&started) {
@@ -880,13 +997,11 @@ impl AgentSession for CodexSession {
         if let Some(model) = self.model.lock().unwrap().clone() {
             params["model"] = json!(model);
         }
-        if let Some(servers) = &self.mcp_servers {
-            if !servers.is_empty() {
-                params["config"] = json!({
-                    "mcp_servers": agents_core::provider::mcp_servers_codex_config(servers),
-                });
-            }
-        }
+        apply_codex_options(
+            &mut params,
+            self.provider_options.as_ref(),
+            self.mcp_servers.as_ref(),
+        );
         let forked = timeout(
             Duration::from_secs(30),
             self.transport.request("thread/fork", params),
@@ -969,6 +1084,11 @@ impl AgentSession for CodexSession {
         if let Some(model) = self.model.lock().unwrap().clone() {
             params["model"] = json!(model);
         }
+        apply_codex_options(
+            &mut params,
+            self.provider_options.as_ref(),
+            self.mcp_servers.as_ref(),
+        );
         let forked = timeout(
             Duration::from_secs(30),
             self.transport.request("thread/fork", params),
@@ -1116,6 +1236,174 @@ mod tests {
         assert_eq!(turn["input"][0]["text"], "hi");
         assert_eq!(turn["effort"], "high");
         assert_eq!(turn["serviceTier"], "default");
+    }
+
+    #[test]
+    fn provider_options_reach_thread_config_and_turn_tier() {
+        let options: HashMap<String, Value> = serde_json::from_value(json!({
+            "sandbox_mode": "read-only",
+            "approval_policy": "on-request",
+            "fast_mode": true,
+            "plan_mode": true,
+            "model_reasoning_effort": "high",
+            "web_search": null
+        }))
+        .unwrap();
+        let servers = HashMap::from([(
+            "paseo".to_string(),
+            McpServerConfig::Stdio {
+                command: "/bin/agents-mcp".into(),
+                args: None,
+                env: None,
+                always_load: None,
+            },
+        )]);
+        // Mode preset is full-access; options override it.
+        let mut params = thread_start_params_for_mode(None, "/work", Some("full-access"));
+        apply_codex_options(&mut params, Some(&options), Some(&servers));
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(params["config"]["sandbox_mode"], "read-only");
+        assert_eq!(params["config"]["approval_policy"], "on-request");
+        assert_eq!(params["config"]["service_tier"], "fast");
+        assert_eq!(params["config"]["features"]["plan_mode"], true);
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        assert_eq!(
+            params["config"]["mcp_servers"]["paseo"]["command"],
+            "/bin/agents-mcp"
+        );
+        assert!(
+            params["config"].get("web_search").is_none(),
+            "null is unset"
+        );
+        assert!(params["config"].get("fast_mode").is_none());
+        // Explicit service_tier wins over fast_mode.
+        let explicit: HashMap<String, Value> =
+            serde_json::from_value(json!({ "service_tier": "flex", "fast_mode": true })).unwrap();
+        assert_eq!(codex_service_tier(Some(&explicit)).as_deref(), Some("flex"));
+        let turn = turn_start_params_with_tier("t", "hi", None, None, "/work", Some("fast"));
+        assert_eq!(turn["serviceTier"], "fast");
+    }
+
+    #[test]
+    fn provider_options_validation_is_key_specific() {
+        let client = CodexClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let unknown: HashMap<String, Value> =
+            serde_json::from_value(json!({ "bogus": 1 })).unwrap();
+        let err = client
+            .validate_provider_options(Some(&unknown))
+            .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.bogus"), "{err}");
+        let bad_enum: HashMap<String, Value> =
+            serde_json::from_value(json!({ "sandbox_mode": "yolo" })).unwrap();
+        let err = client
+            .validate_provider_options(Some(&bad_enum))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.sandbox_mode"),
+            "{err}"
+        );
+        let bad_fast: HashMap<String, Value> =
+            serde_json::from_value(json!({ "fast_mode": "yes" })).unwrap();
+        let err = client
+            .validate_provider_options(Some(&bad_fast))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.fast_mode"),
+            "{err}"
+        );
+    }
+
+    /// Mock AppServer captures wire params: thread/start and
+    /// thread/resume carry the option config, turn/start the tier.
+    #[tokio::test]
+    async fn provider_options_on_mock_wire_start_resume_and_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.log");
+        let script_text = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*|*'"method":"thread/resume"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"thread-9\"}}}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"itemId":"i1","delta":"ok","threadId":"thread-9"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9"}}}}'
+      ;;
+  esac
+done
+"#,
+            log.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "mock-codex.sh", &script_text);
+        let options: HashMap<String, Value> = serde_json::from_value(json!({
+            "sandbox_mode": "read-only",
+            "approval_policy": "never",
+            "service_tier": "fast"
+        }))
+        .unwrap();
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            provider_options: Some(options),
+            mcp_servers: Some(HashMap::from([(
+                "paseo".to_string(),
+                McpServerConfig::Stdio {
+                    command: "/bin/agents-mcp".into(),
+                    args: None,
+                    env: None,
+                    always_load: None,
+                },
+            )])),
+            ..Default::default()
+        };
+        let client = CodexClient::with_command(script.clone(), vec![]);
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        session.run("hi", &tx).await.unwrap();
+        let handle = session.describe_persistence().unwrap();
+        session.close().await.unwrap();
+        // Resume in a fresh client/process with the same options.
+        let client2 = CodexClient::with_command(script, vec![]);
+        let resumed = client2.resume_session(&handle, &config).await.unwrap();
+        resumed.close().await.unwrap();
+
+        let wire: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let params_for = |method: &str| {
+            wire.iter()
+                .find(|msg| msg["method"] == method)
+                .map(|msg| msg["params"].clone())
+                .unwrap_or_else(|| panic!("no {method} on wire: {wire:?}"))
+        };
+        let start = params_for("thread/start");
+        assert_eq!(start["sandbox"], "read-only");
+        assert_eq!(start["approvalPolicy"], "never");
+        assert_eq!(start["config"]["service_tier"], "fast");
+        assert_eq!(
+            start["config"]["mcp_servers"]["paseo"]["command"],
+            "/bin/agents-mcp"
+        );
+        let resume = params_for("thread/resume");
+        assert_eq!(resume["sandbox"], "read-only");
+        assert_eq!(resume["config"]["sandbox_mode"], "read-only");
+        assert_eq!(
+            resume["config"]["mcp_servers"]["paseo"]["command"],
+            "/bin/agents-mcp"
+        );
+        assert_eq!(params_for("turn/start")["serviceTier"], "fast");
     }
 
     #[test]

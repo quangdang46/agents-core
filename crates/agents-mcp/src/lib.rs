@@ -371,6 +371,9 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
                 params["background"] = json!(background);
             }
+            if let Some(options) = provider_options_arg(args)? {
+                params["providerOptions"] = json!(options);
+            }
             ("agent.create", params)
         }
         "cancel_agent" => (
@@ -598,6 +601,19 @@ fn opt_u64_arg(args: &Value, field: &str) -> Result<Option<u64>, ToolCallError> 
     }
 }
 
+/// `providerOptions` object argument (docs/custom-providers.md);
+/// a non-object value is an error, never silently dropped.
+fn provider_options_arg(
+    args: &Value,
+) -> Result<Option<std::collections::HashMap<String, Value>>, ToolCallError> {
+    match args.get("providerOptions") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|_| ToolCallError("'providerOptions' must be an object".to_string())),
+    }
+}
+
 fn opt_u32_arg(args: &Value, field: &str) -> Result<Option<u32>, ToolCallError> {
     match opt_u64_arg(args, field)? {
         None => Ok(None),
@@ -684,6 +700,7 @@ impl ToolExecutor for CoreToolExecutor {
                     workspace_id: arg(&args, "workspaceId")
                         .map(str::to_string)
                         .or(caller_workspace),
+                    provider_options: provider_options_arg(&args)?,
                     background: args
                         .get("background")
                         .and_then(|v| v.as_bool())
@@ -896,6 +913,7 @@ impl ToolExecutor for CoreToolExecutor {
                         cwd: required_arg(&args, "cwd")?.to_string(),
                         model: arg(&args, "model").map(str::to_string),
                         mode_id: arg(&args, "modeId").map(str::to_string),
+                        provider_options: provider_options_arg(&args)?,
                     },
                 };
                 let schedule = self
@@ -1160,6 +1178,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
                 "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
                 "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
+                "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
@@ -1285,6 +1304,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "cwd": { "type": "string" },
                 "model": { "type": "string" },
                 "modeId": { "type": "string" },
+                "providerOptions": { "type": "object", "description": "Opaque provider options for each run's new agent" },
                 "timezone": { "type": "string" }
             }),
             &["prompt"],

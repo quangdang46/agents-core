@@ -420,6 +420,9 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
             .or_else(|| snapshot.runtime_info.as_ref().and_then(|i| i.mode_id.clone()))
             .or_else(|| r.config.as_ref().and_then(|c| c.mode_id.clone())),
         "parentAgentId": r.parent_agent_id(),
+        // The agent's own persisted providerOptions (provider
+        // defaults are re-merged at launch, not stored here).
+        "providerOptions": r.config.as_ref().and_then(|c| c.feature_values.clone()),
         "pendingPermissions": snapshot.pending_permissions,
         "children": snapshot.children,
     })

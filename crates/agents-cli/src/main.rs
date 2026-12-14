@@ -70,6 +70,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        /// Provider options as a JSON object (docs/custom-providers.md).
+        #[arg(long)]
+        provider_options: Option<String>,
         /// Run in the background (detached worker process).
         #[arg(long)]
         detach: bool,
@@ -92,6 +95,9 @@ enum Commands {
         mode: Option<String>,
         #[arg(long)]
         title: Option<String>,
+        /// Provider options as a JSON object (docs/custom-providers.md).
+        #[arg(long)]
+        provider_options: Option<String>,
     },
     /// List agents.
     Ls {
@@ -568,6 +574,10 @@ enum ScheduleCommands {
         model: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        /// Provider options as a JSON object for each run's new
+        /// agent (docs/custom-providers.md).
+        #[arg(long)]
+        provider_options: Option<String>,
     },
     /// Update a schedule's prompt, cadence, name, or max runs.
     Update {
@@ -595,6 +605,21 @@ enum ScheduleCommands {
     Resume { id: String },
     /// Delete a schedule.
     Delete { id: String },
+}
+
+/// `--provider-options '<json object>'` (docs/custom-providers.md).
+fn parse_provider_options(
+    raw: Option<String>,
+) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, agents_core::AgentsError>
+{
+    match raw {
+        None => Ok(None),
+        Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+            agents_core::AgentsError::InvalidConfig(format!(
+                "--provider-options must be a JSON object: {e}"
+            ))
+        }),
+    }
 }
 
 /// Build a core for one CLI command. The CLI never owns the home
@@ -660,6 +685,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             cwd,
             model,
             mode,
+            provider_options,
             detach,
             agent_id,
             worker,
@@ -688,6 +714,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             cwd: cwd.clone(),
                             model,
                             mode_id: mode,
+                            provider_options: parse_provider_options(provider_options)?,
                             ..Default::default()
                         })
                         .await?;
@@ -800,6 +827,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             model,
             mode,
             title,
+            provider_options,
         } => {
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core
@@ -810,6 +838,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     model,
                     mode_id: mode,
                     title,
+                    provider_options: parse_provider_options(provider_options)?,
                     ..Default::default()
                 })
                 .await?;
@@ -1826,6 +1855,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             cwd,
             model,
             mode,
+            provider_options,
         }) => {
             let target = match agent_id {
                 Some(agent_id) => ScheduleTarget::Agent { agent_id },
@@ -1842,6 +1872,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     })?,
                     model,
                     mode_id: mode,
+                    provider_options: parse_provider_options(provider_options)?,
                 },
             };
             let core = build_core(home, StartMode::Secondary).await?;
