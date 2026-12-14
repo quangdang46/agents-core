@@ -9,7 +9,7 @@ description = "SQLite timeline + message-queue store for the headless Rust core 
 [dependencies]
 agents-timeline = { path = "../agents-timeline" }
 agents-js = { path = "../agents-js" }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 
 [dev-dependencies]
