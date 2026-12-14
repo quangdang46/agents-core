@@ -14,7 +14,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 
 - `crates/agents-core` — Orchestration library: agent lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules
 - `crates/agents-providers` — Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP
-- `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/rewind/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls`, `agents workspace ls/create`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call`
+- `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr|issue ...`
 - `crates/agents-store` — SQLite timeline + message-queue store (`paseo.db`, byte-compatible with the old TS daemon)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
