@@ -15,7 +15,9 @@
 //! prompt text or any other request payload.
 
 use crate::error::StoreError;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::path::Path;
 
 /// Schema module name stamped in `schema_versions`.
@@ -23,7 +25,7 @@ pub const RECEIPTS_MODULE: &str = "agent_request_receipts";
 
 /// Receipt journal schema v1.
 pub const RECEIPTS_SCHEMA_V1: &str = "
-CREATE TABLE agent_request_receipts (
+CREATE TABLE IF NOT EXISTS agent_request_receipts (
   namespace TEXT NOT NULL,
   scope_id TEXT NOT NULL,
   key TEXT NOT NULL,
@@ -149,12 +151,15 @@ impl ReceiptStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        conn.execute_batch(
+        // Check -> DDL -> stamp in one IMMEDIATE transaction (see
+        // timeline setup): crash-safe and first-open race-safe.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_versions (
                module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL
              )",
         )?;
-        let stored: Option<(i64, i64)> = conn
+        let stored: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT version, min_reader_version FROM schema_versions WHERE module = ?1",
                 params![RECEIPTS_MODULE],
@@ -168,14 +173,15 @@ impl ReceiptStore {
             )));
         }
         if version < 1 {
-            conn.execute_batch(RECEIPTS_SCHEMA_V1)?;
-            conn.execute(
+            tx.execute_batch(RECEIPTS_SCHEMA_V1)?;
+            tx.execute(
                 "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 1, 1) \
                  ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
                  min_reader_version = excluded.min_reader_version",
                 params![RECEIPTS_MODULE],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 

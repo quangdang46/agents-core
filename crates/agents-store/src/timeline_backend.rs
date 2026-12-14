@@ -6,7 +6,9 @@
 //! text chunks live in `timeline_text` as JSON strings (matching TS's NUL/surrogate
 //! safety). No napi binding: stateful IO exercised by Rust contract tests.
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -18,7 +20,7 @@ use agents_timeline::timeline_projection::{
 pub const DEFAULT_TIMELINE_FETCH_LIMIT: i64 = 200;
 
 const SCHEMA_V1: &str = "
-CREATE TABLE timeline_scopes (
+CREATE TABLE IF NOT EXISTS timeline_scopes (
   id INTEGER PRIMARY KEY,
   agent_id TEXT NOT NULL,
   subagent_id TEXT,
@@ -32,11 +34,11 @@ CREATE TABLE timeline_scopes (
   descriptor TEXT,
   child_retired INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX timeline_scopes_root ON timeline_scopes (agent_id) WHERE subagent_id IS NULL;
-CREATE UNIQUE INDEX timeline_scopes_child ON timeline_scopes (agent_id, subagent_id)
+CREATE UNIQUE INDEX IF NOT EXISTS timeline_scopes_root ON timeline_scopes (agent_id) WHERE subagent_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS timeline_scopes_child ON timeline_scopes (agent_id, subagent_id)
   WHERE subagent_id IS NOT NULL;
 
-CREATE TABLE timeline_rows (
+CREATE TABLE IF NOT EXISTS timeline_rows (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
   seq_start INTEGER NOT NULL,
   seq_end INTEGER NOT NULL,
@@ -51,20 +53,20 @@ CREATE TABLE timeline_rows (
   row TEXT NOT NULL,
   PRIMARY KEY (scope_id, seq_start)
 );
-CREATE INDEX timeline_rows_active ON timeline_rows (scope_id, seq_start) WHERE retired_by IS NULL;
-CREATE INDEX timeline_rows_span ON timeline_rows (scope_id, seq_start)
+CREATE INDEX IF NOT EXISTS timeline_rows_active ON timeline_rows (scope_id, seq_start) WHERE retired_by IS NULL;
+CREATE INDEX IF NOT EXISTS timeline_rows_span ON timeline_rows (scope_id, seq_start)
   WHERE retired_by IS NULL AND span_start = 1;
-CREATE INDEX timeline_rows_identity ON timeline_rows (scope_id, identity) WHERE identity_live = 1;
-CREATE INDEX timeline_rows_turn ON timeline_rows (scope_id, turn_id, seq_start)
+CREATE INDEX IF NOT EXISTS timeline_rows_identity ON timeline_rows (scope_id, identity) WHERE identity_live = 1;
+CREATE INDEX IF NOT EXISTS timeline_rows_turn ON timeline_rows (scope_id, turn_id, seq_start)
   WHERE retired_by IS NULL AND turn_id IS NOT NULL;
-CREATE INDEX timeline_rows_type ON timeline_rows (scope_id, item_type, seq_start)
+CREATE INDEX IF NOT EXISTS timeline_rows_type ON timeline_rows (scope_id, item_type, seq_start)
   WHERE retired_by IS NULL;
-CREATE INDEX timeline_rows_client_message ON timeline_rows (scope_id, client_message_id)
+CREATE INDEX IF NOT EXISTS timeline_rows_client_message ON timeline_rows (scope_id, client_message_id)
   WHERE client_message_id IS NOT NULL;
-CREATE INDEX timeline_rows_retired ON timeline_rows (scope_id, retired_by, seq_start)
+CREATE INDEX IF NOT EXISTS timeline_rows_retired ON timeline_rows (scope_id, retired_by, seq_start)
   WHERE retired_by IS NOT NULL;
 
-CREATE TABLE timeline_text (
+CREATE TABLE IF NOT EXISTS timeline_text (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
   seq_start INTEGER NOT NULL,
   seq INTEGER NOT NULL,
@@ -72,7 +74,7 @@ CREATE TABLE timeline_text (
   PRIMARY KEY (scope_id, seq_start, seq)
 );
 
-CREATE TABLE timeline_source_ranges (
+CREATE TABLE IF NOT EXISTS timeline_source_ranges (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
   start_seq INTEGER NOT NULL,
   end_seq INTEGER NOT NULL,
@@ -80,24 +82,19 @@ CREATE TABLE timeline_source_ranges (
   PRIMARY KEY (scope_id, start_seq)
 );
 
-CREATE TABLE timeline_retirements (
+CREATE TABLE IF NOT EXISTS timeline_retirements (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
   retire_from_seq INTEGER NOT NULL,
   PRIMARY KEY (scope_id, seq)
 );
 
-CREATE TABLE timeline_retired_keys (
+CREATE TABLE IF NOT EXISTS timeline_retired_keys (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
   kind TEXT NOT NULL,
   key TEXT NOT NULL,
   PRIMARY KEY (scope_id, kind, key)
 );
-";
-
-const SCHEMA_V2: &str = "
-ALTER TABLE timeline_scopes ADD COLUMN provider_switch TEXT;
-ALTER TABLE timeline_scopes ADD COLUMN active_segment_start_seq INTEGER NOT NULL DEFAULT 0;
 ";
 
 const SCOPE_COLUMNS: &str = "id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, rewind, provider_switch, active_segment_start_seq, descriptor, child_retired";
@@ -303,13 +300,17 @@ impl SqliteTimelineBackend {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        conn.execute_batch(
+        // One IMMEDIATE transaction for check -> DDL -> stamp: a crash
+        // mid-migration must not leave partial DDL with the old version
+        // stamp (the next open would re-run DDL and brick the DB), and
+        // two processes first-opening the same file serialize here.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_versions (
                module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL
              )",
         )?;
-
-        let stored: Option<(i64, i64)> = conn
+        let stored: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT version, min_reader_version FROM schema_versions WHERE module = ?1",
                 params!["timeline"],
@@ -317,26 +318,43 @@ impl SqliteTimelineBackend {
             )
             .optional()?;
         let (mut version, mut min_reader) = stored.unwrap_or((0, 0));
-        if version == 0 {
-            conn.execute_batch(SCHEMA_V1)?;
-            version = 1;
-            min_reader = 1;
-        }
-        if version == 1 {
-            conn.execute_batch(SCHEMA_V2)?;
-            version = 2;
-            min_reader = 2;
-        }
+        // Refuse a newer schema before mutating anything.
         if min_reader > 2 {
             return Err(TimelineError::Message(format!(
                 "timeline schema min_reader_version {min_reader} is newer than supported (2)"
             )));
         }
-        conn.execute(
+        if version == 0 {
+            tx.execute_batch(SCHEMA_V1)?;
+            version = 1;
+            min_reader = 1;
+        }
+        if version == 1 {
+            // Column-checked so a DB left partial by the old
+            // non-transactional migration self-heals instead of
+            // failing on duplicate column forever.
+            let mut stmt = tx.prepare("PRAGMA table_info(timeline_scopes)")?;
+            let columns: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            if !columns.iter().any(|c| c == "provider_switch") {
+                tx.execute_batch("ALTER TABLE timeline_scopes ADD COLUMN provider_switch TEXT")?;
+            }
+            if !columns.iter().any(|c| c == "active_segment_start_seq") {
+                tx.execute_batch(
+                    "ALTER TABLE timeline_scopes ADD COLUMN active_segment_start_seq INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
+            version = 2;
+            min_reader = 2;
+        }
+        tx.execute(
             "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, ?2, ?3)
              ON CONFLICT(module) DO UPDATE SET version = excluded.version, min_reader_version = excluded.min_reader_version",
             params!["timeline", version, min_reader],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

@@ -205,6 +205,66 @@ mod tests {
     }
 
     #[test]
+    fn partial_migration_self_heals_and_newer_schema_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        drop(SqliteStore::open(&path).unwrap());
+        // Simulate the old non-transactional crash: v2 column present,
+        // stamp still v1, second column missing.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE timeline_scopes DROP COLUMN active_segment_start_seq;
+                 UPDATE schema_versions SET version = 1, min_reader_version = 1
+                   WHERE module = 'timeline';",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert!(store
+            .schema_versions()
+            .unwrap()
+            .contains(&("timeline".to_string(), 2, 2)));
+        drop(store);
+        // A queue schema from a newer binary must refuse writable open
+        // before mutating (previously setup never checked min_reader).
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE schema_versions SET version = 2, min_reader_version = 2
+                 WHERE module = 'agent_message_queues'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(SqliteStore::open(&path).is_err());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_versions WHERE module = 'agent_message_queues'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2, "refused open must not rewrite the stamp");
+    }
+
+    #[test]
+    fn concurrent_first_open_serializes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || SqliteStore::open(&path).map(|_| ()))
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
     fn reopen_persists_across_instances() {
         use crate::timeline::TimelineStore as _;
         use crate::timeline_backend::{TimelineEntry, TimelineScope};
