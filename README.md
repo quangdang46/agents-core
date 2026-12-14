@@ -141,10 +141,13 @@ async fn main() -> agents_core::Result<()> {
 }
 ```
 
-`CoreConfig` fields: `home` (required), `listen` (kept for compatibility;
-embedded mode binds no public listener), `providers`, the feature gates
+`CoreConfig` fields: `home` (required) and `append_system_prompt` are the
+ones that take effect. `listen`, `providers`, and the former feature gates
 `connected_hosts_enabled`, `hub_enabled`, `tunnels_enabled`,
-`github_enabled`, `terminals_enabled`, and `append_system_prompt`.
+`github_enabled`, `terminals_enabled` are deprecated no-ops kept for source
+compatibility — nothing reads them, and setting them changes nothing
+(provider overrides come from `agents.providers` in `config.json`; the
+daemon bind from `daemon.listen`/CLI flags).
 
 ## Layout
 
