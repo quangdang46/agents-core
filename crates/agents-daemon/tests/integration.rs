@@ -992,8 +992,114 @@ async fn pairing_code_single_use_expiry_and_subset() {
         .await;
     let err = attenuated.next_of_type("rpc_error").await;
     assert_eq!(err["error"]["code"], "permission_denied");
+    // The subset error names what the issuer lacks.
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("workspace.write"), "{message}");
+    assert!(message.contains("subset"), "{message}");
 
     attenuated.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn pairing_create_defaults_and_strict_grant_parsing() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    // RPC default (neither preset nor permissions) is viewer — not
+    // the CLI's owner default (docs/permissions.md).
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-default",
+        }))
+        .await;
+    let created = owner
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    assert_eq!(
+        created["payload"]["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+
+    // A named preset expands to its explicit permissions.
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-operator",
+            "preset": "operator",
+            "label": "laptop",
+            "ttlSecs": 120,
+        }))
+        .await;
+    let created = owner
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    assert_eq!(
+        created["payload"]["permissions"],
+        json!([
+            "daemon.read",
+            "workspace.read",
+            "workspace.write",
+            "workspace.manage",
+            "automation.manage"
+        ])
+    );
+
+    // Strict parsing: present-but-wrong-typed fields (including
+    // null) reject instead of silently defaulting; preset and
+    // permissions together reject instead of one silently winning.
+    for (request_id, extra) in [
+        (
+            "r-both",
+            json!({ "preset": "viewer", "permissions": ["daemon.read"] }),
+        ),
+        ("r-preset-type", json!({ "preset": 123 })),
+        ("r-preset-null", json!({ "preset": null })),
+        ("r-preset-bogus", json!({ "preset": "superuser" })),
+        ("r-label-type", json!({ "label": 123 })),
+        ("r-label-null", json!({ "label": null })),
+        ("r-ttl-string", json!({ "ttlSecs": "600" })),
+        ("r-ttl-float", json!({ "ttlSecs": 600.5 })),
+        ("r-ttl-null", json!({ "ttlSecs": null })),
+        ("r-ttl-range", json!({ "ttlSecs": 3601 })),
+        ("r-perms-type", json!({ "permissions": "viewer" })),
+        ("r-perms-item", json!({ "permissions": [123] })),
+    ] {
+        let mut request = json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": request_id,
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        owner.send(request).await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "{request_id}: {err}"
+        );
+    }
+
+    // Explicitly empty permissions reject by decision (omission is
+    // the default; empty is a client bug, not a do-nothing grant).
+    owner
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-empty",
+            "permissions": [],
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_permission");
+    assert!(
+        err["error"]["message"].as_str().unwrap().contains("empty"),
+        "{err}"
+    );
+
     owner.close().await;
     let _ = daemon.shutdown.send(());
 }
