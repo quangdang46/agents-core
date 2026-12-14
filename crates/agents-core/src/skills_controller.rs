@@ -83,6 +83,11 @@ struct TransactionManifest {
     /// Every managed name scanned, so rollback also removes dirs the
     /// transaction created.
     managed: Vec<String>,
+    /// Pending selection for `save_selection`, recorded before
+    /// the config store so recovery can redo it (see
+    /// `storing-selection` phase). Absent in older manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<SkillSelection>,
 }
 
 fn io(context: &str, e: std::io::Error) -> crate::AgentsError {
@@ -119,11 +124,15 @@ impl Transaction {
         roots
     }
 
-    fn begin(home: &Path, targets: &SkillTargets) -> crate::Result<Transaction> {
+    fn begin(
+        home: &Path,
+        targets: &SkillTargets,
+        selection: Option<SkillSelection>,
+    ) -> crate::Result<Transaction> {
         let dir = home.join(TRANSACTION_DIR);
         if dir.exists() {
             // A previous transaction never finished: recover it first.
-            Self::recover(home)?;
+            Self::recover(home, &|_| Ok(()))?;
             if dir.exists() {
                 // Foreign or corrupt transaction dir: merging
                 // into its stale backup (or deleting it on
@@ -143,6 +152,7 @@ impl Transaction {
             roots: roots.clone(),
             entries: Vec::new(),
             managed: managed.clone(),
+            selection: selection.clone(),
         };
         std::fs::create_dir_all(dir.join("backup")).map_err(|e| io("create transaction", e))?;
         let txn = Transaction {
@@ -153,6 +163,7 @@ impl Transaction {
                 roots: roots.clone(),
                 entries: Vec::new(),
                 managed: managed.clone(),
+                selection,
             },
         };
         txn.write_manifest()?;
@@ -198,12 +209,36 @@ impl Transaction {
         std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
     }
 
-    fn rollback(self) -> crate::Result<()> {
+    /// Record that convergence finished and the selection
+    /// store is about to happen. Crash after this marker:
+    /// recovery redoes the store instead of rolling back, so
+    /// config and installed skills cannot diverge.
+    fn mark_storing_selection(&mut self) -> crate::Result<()> {
+        self.manifest.phase = "storing-selection".to_string();
+        self.write_manifest()
+    }
+
+    fn rollback(mut self) -> crate::Result<()> {
         Self::restore(&self.dir, &self.manifest)?;
+        // Marker before delete: crash mid-delete must not
+        // re-restore from a partial backup.
+        self.manifest.phase = "rolled-back".to_string();
+        self.write_manifest()?;
         std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
     }
 
     fn restore(dir: &Path, manifest: &TransactionManifest) -> crate::Result<()> {
+        // Preflight: every captured backup must still exist
+        // before anything installed is removed, or a partial
+        // backup would silently lose skills.
+        for (index, name) in &manifest.entries {
+            let backup = dir.join("backup").join(index.to_string()).join(name);
+            if !backup.is_dir() {
+                return Err(crate::AgentsError::Other(format!(
+                    "skills transaction backup for {name} is missing; refusing rollback"
+                )));
+            }
+        }
         for (index, root) in manifest.roots.iter().enumerate() {
             for name in &manifest.managed {
                 let skill_dir = Path::new(root).join(name);
@@ -225,29 +260,98 @@ impl Transaction {
         Ok(())
     }
 
-    /// Recover an interrupted transaction, if any. Foreign directories
-    /// (wrong owner) are left untouched.
-    pub fn recover(home: &Path) -> crate::Result<bool> {
+    /// Recover an interrupted transaction, if any. Foreign
+    /// directories (wrong owner) are left untouched;
+    /// `store_selection` redoes a pending selection store.
+    pub fn recover(
+        home: &Path,
+        store_selection: &dyn Fn(&SkillSelection) -> crate::Result<()>,
+    ) -> crate::Result<bool> {
         let dir = home.join(TRANSACTION_DIR);
+        if !dir.exists() {
+            return Ok(false);
+        }
         let manifest_path = dir.join("transaction.json");
-        let Ok(text) = crate::read_to_string_capped(&manifest_path, crate::MAX_STATE_FILE_BYTES)
-        else {
-            return Ok(false);
+        let text = match crate::read_to_string_capped(&manifest_path, crate::MAX_STATE_FILE_BYTES) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Orphan from a crash between creating the dir
+                // and writing the manifest: discard only our
+                // own shape (empty backup/ and/or atomic temp),
+                // anything else is foreign.
+                if Self::is_orphan_shape(&dir) {
+                    std::fs::remove_dir_all(&dir)
+                        .map_err(|e| io("remove orphan transaction", e))?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
         };
-        let Ok(manifest) = serde_json::from_str::<TransactionManifest>(&text) else {
-            return Ok(false);
-        };
+        let mut manifest: TransactionManifest = serde_json::from_str(&text).map_err(|e| {
+            crate::AgentsError::Other(format!(
+                "skills transaction manifest is corrupt ({e}); refusing recovery"
+            ))
+        })?;
         if manifest.owner != TRANSACTION_OWNER {
             return Ok(false);
         }
-        // `capturing` changed nothing and `committed` already
-        // converged: both just discard. Only `converging`
-        // rolls back.
-        if manifest.phase == "converging" {
-            Self::restore(&dir, &manifest)?;
+        match manifest.phase.as_str() {
+            // Nothing applied / already converged / already
+            // rolled back: discard only.
+            "capturing" | "committed" | "rolled-back" => {}
+            "converging" => {
+                Self::restore(&dir, &manifest)?;
+                manifest.phase = "rolled-back".to_string();
+                let txn = Transaction {
+                    dir: dir.clone(),
+                    manifest,
+                };
+                txn.write_manifest()?;
+            }
+            "storing-selection" => {
+                let Some(selection) = manifest.selection.clone() else {
+                    return Err(crate::AgentsError::Other(
+                        "skills transaction in storing-selection without a selection; refusing recovery"
+                            .to_string(),
+                    ));
+                };
+                store_selection(&selection)?;
+                manifest.phase = "committed".to_string();
+                let txn = Transaction {
+                    dir: dir.clone(),
+                    manifest,
+                };
+                txn.write_manifest()?;
+            }
+            other => {
+                return Err(crate::AgentsError::Other(format!(
+                    "skills transaction phase {other:?} is unknown; refusing recovery"
+                )));
+            }
         }
         std::fs::remove_dir_all(&dir).map_err(|e| io("remove recovered transaction", e))?;
         Ok(true)
+    }
+
+    fn is_orphan_shape(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "backup" {
+                let empty = std::fs::read_dir(entry.path())
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if !empty {
+                    return false;
+                }
+            } else if !(name.starts_with(".transaction.json.") && name.ends_with(".tmp")) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -320,6 +424,11 @@ impl SkillsController {
             .unwrap_or_default())
     }
 
+    fn recover_txn(&self) -> crate::Result<()> {
+        Transaction::recover(&self.home, &|selection| self.store_selection(selection))?;
+        Ok(())
+    }
+
     fn store_selection(&self, selection: &SkillSelection) -> crate::Result<()> {
         self.patch_config(serde_json::json!({
             "agents": { "skills": { "selection": serde_json::to_value(selection)? } }
@@ -329,7 +438,7 @@ impl SkillsController {
     pub fn status(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
-        Transaction::recover(&self.home)?;
+        self.recover_txn()?;
         let selection = self.selection()?;
         let status = get_skills_status(&self.targets, &selection)?;
         Ok(snapshot(&status, &selection, false))
@@ -353,20 +462,25 @@ impl SkillsController {
         selection: SkillSelection,
         confirm: bool,
     ) -> crate::Result<SkillsSnapshot> {
-        Transaction::recover(&self.home)?;
+        self.recover_txn()?;
+        // Normalize (sort/dedup) so the manifest pending
+        // selection, the stored config, and selection() reads
+        // all agree byte-for-byte.
+        let selection = coerce_skill_selection(&serde_json::to_value(&selection)?);
         let plan = get_skills_status(&self.targets, &selection)?;
         if plan.ops.iter().any(|op| op.is_delete()) && !confirm {
             return Ok(snapshot(&plan, &selection, true));
         }
         let mut last_error = None;
         for _ in 0..MAX_ATTEMPTS {
-            let txn = Transaction::begin(&self.home, &self.targets)?;
+            let mut txn = Transaction::begin(&self.home, &self.targets, Some(selection.clone()))?;
             match install_skills(&self.targets, &selection, Some(plan.clone())) {
                 Ok(status) if status.ops.is_empty() => {
-                    if let Err(e) = self.store_selection(&selection) {
-                        txn.rollback()?;
-                        return Err(e);
-                    }
+                    txn.mark_storing_selection()?;
+                    // Store may have landed before an error
+                    // (parent fsync): never roll back; recovery
+                    // redoes the store from storing-selection.
+                    self.store_selection(&selection)?;
                     txn.commit()?;
                     return Ok(snapshot(&status, &selection, false));
                 }
@@ -397,6 +511,7 @@ impl SkillsController {
         // another process just replaced.
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
+        self.recover_txn()?;
         let selection = self.selection()?;
         self.save_selection_locked(selection, confirm)
     }
@@ -405,9 +520,9 @@ impl SkillsController {
     pub fn auto_update(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
-        Transaction::recover(&self.home)?;
+        self.recover_txn()?;
         let selection = self.selection()?;
-        let txn = Transaction::begin(&self.home, &self.targets)?;
+        let txn = Transaction::begin(&self.home, &self.targets, None)?;
         match auto_update_installed_skills(&self.targets, &selection) {
             Ok(status) => {
                 txn.commit()?;
@@ -424,9 +539,9 @@ impl SkillsController {
     pub fn uninstall(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
-        Transaction::recover(&self.home)?;
+        self.recover_txn()?;
         let selection = self.selection()?;
-        let txn = Transaction::begin(&self.home, &self.targets)?;
+        let txn = Transaction::begin(&self.home, &self.targets, None)?;
         match uninstall_skills(&self.targets, &selection) {
             Ok(status) => {
                 txn.commit()?;
@@ -444,6 +559,7 @@ impl SkillsController {
     pub fn import_legacy_selection(&self) -> crate::Result<bool> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
+        self.recover_txn()?;
         let raw = self.config_store.read_raw()?;
         let Some(selection_value) = raw
             .get("skills")
@@ -603,7 +719,7 @@ mod tests {
         // Simulate a crash mid-convergence: begin a transaction, then
         // corrupt an installed file and delete another, without commit.
         let targets = resolve_skill_targets(user.path(), _s.path());
-        let txn = Transaction::begin(home.path(), &targets).unwrap();
+        let txn = Transaction::begin(home.path(), &targets, None).unwrap();
         std::fs::write(user.path().join(".agents/skills/alpha/SKILL.md"), "corrupt").unwrap();
         std::fs::remove_dir_all(user.path().join(".claude/skills/beta")).unwrap();
         std::mem::forget(txn);
@@ -664,6 +780,89 @@ mod tests {
         let status = controller.status().unwrap();
         assert_eq!(status.installed, vec!["alpha", "beta"]);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn storing_selection_recovery_redoes_store_without_rollback() {
+        let (home, _user, _s, controller) = fixture();
+        controller
+            .save_selection(
+                SkillSelection::Custom {
+                    skills: vec!["alpha".into()],
+                },
+                true,
+            )
+            .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"skills":{"selection":{"mode":"all"}}}}"#,
+        )
+        .unwrap();
+        let dir = home.path().join(TRANSACTION_DIR);
+        std::fs::create_dir_all(dir.join("backup")).unwrap();
+        std::fs::write(
+            dir.join("transaction.json"),
+            serde_json::json!({
+                "owner": TRANSACTION_OWNER, "phase": "storing-selection",
+                "roots": [], "entries": [], "managed": ["alpha","beta"],
+                "selection": {"mode":"custom","skills":["alpha"]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let status = controller.status().unwrap();
+        assert_eq!(status.installed, vec!["alpha"]);
+        assert_eq!(
+            controller.selection().unwrap(),
+            SkillSelection::Custom {
+                skills: vec!["alpha".into()]
+            }
+        );
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn rollback_refuses_when_backup_missing() {
+        let (home, user, _s, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let dir = home.path().join(TRANSACTION_DIR);
+        std::fs::create_dir_all(dir.join("backup")).unwrap();
+        std::fs::write(
+            dir.join("transaction.json"),
+            serde_json::json!({
+                "owner": TRANSACTION_OWNER, "phase": "converging",
+                "roots": [user.path().join(".agents/skills").to_string_lossy()],
+                "entries": [[0,"alpha"]], "managed": ["alpha","beta"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(controller.status().is_err());
+        assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
+        assert!(dir.exists(), "kept for operator repair");
+    }
+
+    #[test]
+    fn orphan_transaction_dir_discarded_unknown_phase_refused() {
+        let (home, _u, _s, controller) = fixture();
+        let dir = home.path().join(TRANSACTION_DIR);
+        std::fs::create_dir_all(dir.join("backup")).unwrap();
+        controller.status().unwrap();
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("transaction.json"),
+            serde_json::json!({
+                "owner": TRANSACTION_OWNER, "phase": "from-the-future",
+                "roots": [], "entries": [], "managed": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(controller.status().is_err());
+        assert!(dir.exists());
     }
 
     #[test]
