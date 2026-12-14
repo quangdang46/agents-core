@@ -221,7 +221,7 @@ class WebhookNotify(Plugin):
             raise PluginError(
                 -32602, "settings.webhookUrl is not configured")
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise PluginError(-32602,
                               "settings.webhookUrl must be http(s)")
         if parsed.scheme == "http" \
@@ -260,16 +260,16 @@ class WebhookNotify(Plugin):
                 status = response.status
                 response.read(4096)
         except urllib.error.HTTPError as e:
-            self.log(f"webhook {parsed.netloc} returned {e.code} "
+            self.log(f"webhook {parsed.hostname} returned {e.code} "
                      f"for {body.get('event')}")
             return {"ok": False, "delivered": False,
                     "status": e.code, "event": body.get("event")}
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            self.log(f"webhook {parsed.netloc} failed for "
+            self.log(f"webhook {parsed.hostname} failed for "
                      f"{body.get('event')}: {e}")
             return {"ok": False, "delivered": False,
                     "error": str(e), "event": body.get("event")}
-        self.log(f"webhook {parsed.netloc} {status} "
+        self.log(f"webhook {parsed.hostname} {status} "
                  f"for {body.get('event')}")
         return {"ok": True, "delivered": True, "status": status,
                 "event": body.get("event")}

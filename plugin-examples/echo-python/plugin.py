@@ -39,11 +39,16 @@ def main():
                 },
             })
         elif method == "plugin.tool.call":
-            send({
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": {"echo": msg["params"].get("arguments")},
-            })
+            if msg["params"].get("name") != "echo":
+                send({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                    "code": -32601,
+                    "message": f"unknown tool {msg['params'].get('name')}"}})
+            else:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"echo": msg["params"].get("arguments")},
+                })
         elif method == "plugin.hook.invoke":
             print(f"hook {msg['params']['name']}: {msg['params']['payload']}",
                   file=sys.stderr)
