@@ -75,6 +75,19 @@ impl SqliteStore {
         })
     }
 
+    /// Open an existing database read-only: every module opens
+    /// with `SQLITE_OPEN_READ_ONLY`, so nothing is created,
+    /// migrated, or chmodded. A missing file is an error (the
+    /// caller decides whether absence means "no timeline yet").
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            timeline: SqliteTimelineBackend::open_read_only(path)?,
+            queue: SqliteAgentMessageQueueStore::open_read_only(path)?,
+            receipts: ReceiptStore::open_read_only(path)?,
+        })
+    }
+
     /// In-memory store for tests. Note the two modules get separate
     /// in-memory databases here (two connections cannot share `:memory:`);
     /// anything that needs one file — reopen persistence, cross-module
@@ -145,6 +158,24 @@ impl std::fmt::Debug for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_read_only_creates_nothing_and_refuses_writes() {
+        use crate::timeline::TimelineStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paseo.db");
+        // Missing file: error, and still missing afterwards.
+        assert!(SqliteStore::open_read_only(&path).is_err());
+        assert!(!path.exists());
+
+        drop(SqliteStore::open(&path).unwrap());
+        let store = SqliteStore::open_read_only(&path).unwrap();
+        assert_eq!(store.schema_versions().unwrap().len(), 3);
+        // Writes are refused by SQLite itself, not by convention.
+        assert!(store
+            .create_timeline("agent-1", crate::TimelineSeed::default())
+            .is_err());
+    }
 
     #[test]
     fn open_stamps_all_schema_versions() {

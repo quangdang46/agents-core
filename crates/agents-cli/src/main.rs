@@ -4,14 +4,17 @@
 //! `packages/cli`: `paseo run/ls/logs/wait`). State lives in the core home
 //! (`--home`, `$AGENTS_CORE_HOME`, or `~/.agents-core`): agent records are
 //! JSON files, timelines are SQLite (`paseo.db`), so `ls`/`logs` work
-//! across processes.
+//! across processes. No command starts the core primary — a daemon may
+//! own the home — so reads load read-only and mutations load secondary
+//! (see `StartMode`); startup never repairs, resumes, or dispatches
+//! against the running daemon.
 //! `run --detach` spawns a worker process; `stop` signals that worker by
 //! its pid file. `agents daemon start` runs the WebSocket daemon
 //! (`agents-daemon`) against the same home.
 
 use agents_core::{
     AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent, ScheduleCadence, ScheduleTarget,
-    ScheduleUpdate, TimelineKind, WorkspaceKind,
+    ScheduleUpdate, StartMode, TimelineKind, WorkspaceKind,
 };
 use agents_providers::registry_with_overrides;
 
@@ -594,7 +597,15 @@ enum ScheduleCommands {
     Delete { id: String },
 }
 
-async fn build_core(home: PathBuf) -> Result<AgentsCore, agents_core::AgentsError> {
+/// Build a core for one CLI command. The CLI never owns the home
+/// (a daemon may be running against it), so no command starts
+/// primary: read commands load read-only (no home creation, no
+/// repair/resume/queue dispatch/ticker), mutating commands load
+/// secondary (explicit operation allowed, no recovery).
+async fn build_core(
+    home: PathBuf,
+    mode: StartMode,
+) -> Result<AgentsCore, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
     let overrides = core
         .load_daemon_config()
@@ -606,7 +617,7 @@ async fn build_core(home: PathBuf) -> Result<AgentsCore, agents_core::AgentsErro
             core.register_provider(client).await;
         }
     }
-    core.start().await?;
+    core.start_with_mode(mode).await?;
     Ok(core)
 }
 
@@ -666,7 +677,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 };
                 return run_worker(home, worker_id, prompt).await;
             }
-            let core = build_core(home.clone()).await?;
+            let core = build_core(home.clone(), StartMode::Secondary).await?;
             let agent_id = match agent_id {
                 Some(id) => id,
                 None => {
@@ -790,7 +801,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             mode,
             title,
         } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let record = core
                 .agents()
                 .create(AgentSessionConfig {
@@ -810,7 +821,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Ls { all } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let agents = core.list_snapshots(all, false);
             if json_mode {
                 let rows: Vec<_> = agents.iter().map(|s| &s.record).collect();
@@ -834,7 +845,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Logs { agent_id, limit } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let rows = core.fetch_timeline(&agent_id, 0, limit).await;
             if json_mode {
                 print_json(true, &rows);
@@ -898,7 +909,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Ok(());
             }
             // No worker: try the in-process interrupt path.
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let stopped = core.interrupt_agent(&agent_id).await?;
             if stopped {
                 println!("interrupted agent {agent_id}");
@@ -908,7 +919,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Archive { agent_id } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let record = core.archive_agent(&agent_id).await?;
             if json_mode {
                 print_json(true, &record);
@@ -931,7 +942,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "--prompt must be non-empty".to_string(),
                 ));
             }
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let (behavior, promote) = match behavior.as_str() {
                 "queue" => (agents_core::ProviderSwitchBehavior::Queue, false),
                 "interrupt" => (agents_core::ProviderSwitchBehavior::Direct, true),
@@ -982,7 +993,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             agent_id,
             message_id,
         } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let retired = core.rewind_agent(&agent_id, &message_id).await?;
             if json_mode {
                 print_json(
@@ -995,7 +1006,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Fork { agent_id, title } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let forked = core.fork_agent(&agent_id, title).await?;
             if json_mode {
                 print_json(
@@ -1012,7 +1023,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Delete { agent_id } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let record = core.delete_agent(&agent_id).await?;
             if json_mode {
                 print_json(true, &record);
@@ -1022,7 +1033,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Inspect { agent_id } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             match core.snapshot(&agent_id) {
                 Some(snap) => {
                     if json_mode {
@@ -1053,9 +1064,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             agent_id,
             timeout_secs,
         } => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
             loop {
+                // The turn runs in another process (daemon/worker):
+                // re-read the record each poll instead of watching
+                // the snapshot loaded at startup.
+                core.reload_state().await?;
                 let status = core.snapshot(&agent_id).map(|s| s.record.last_status);
                 match status {
                     None => return Err(agents_core::AgentsError::AgentNotFound(agent_id)),
@@ -1410,7 +1425,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             result
         }
         Commands::Status => {
-            let core = build_core(home.clone()).await?;
+            let core = build_core(home.clone(), StartMode::ReadOnly).await?;
             let agents = core.list_snapshots(true, true);
             let running = agents
                 .iter()
@@ -1645,7 +1660,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Provider(ProviderCommands::Ls) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let overrides = core
                 .load_daemon_config()
                 .map(|c| c.agents.providers)
@@ -1685,7 +1700,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Provider(ProviderCommands::Catalog { id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let entries = core.provider_catalogs(Some(&id)).await?;
             let entry = entries
                 .into_iter()
@@ -1725,7 +1740,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Archive { workspace_id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let ws = core.archive_workspace(&workspace_id).await?;
             if json_mode {
                 print_json(true, &ws);
@@ -1735,7 +1750,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Restore { workspace_id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let ws = core.restore_workspace(&workspace_id).await?;
             if json_mode {
                 print_json(true, &ws);
@@ -1745,13 +1760,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Inspect { workspace_id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let state = core.workspace_recovery_inspect(&workspace_id).await?;
             println!("{}", serde_json::to_string_pretty(&state).unwrap());
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Ls) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let workspaces = core.list_workspaces(false).await;
             if json_mode {
                 print_json(true, &workspaces);
@@ -1771,7 +1786,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             ref_name,
             action,
         }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let kind = match kind.as_str() {
                 "worktree" => WorkspaceKind::Worktree,
                 "local_checkout" => WorkspaceKind::LocalCheckout,
@@ -1829,7 +1844,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     mode_id: mode,
                 },
             };
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let cadence = match (cron, every_ms) {
                 (Some(expression), None) => ScheduleCadence::Cron {
                     expression,
@@ -1861,7 +1876,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             max_runs,
             clear_max_runs,
         }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let s = core
                 .update_schedule(
                     &id,
@@ -1896,19 +1911,19 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Pause { id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let s = core.pause_schedule(&id).await?;
             println!("{}  paused", s.id);
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Resume { id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             let s = core.resume_schedule(&id).await?;
             println!("{}  active", s.id);
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Delete { id }) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::Secondary).await?;
             core.delete_schedule(&id).await?;
             println!("{id}  deleted");
             Ok(())
@@ -2008,7 +2023,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
         }
         Commands::Schedule(ScheduleCommands::Ls) => {
-            let core = build_core(home).await?;
+            let core = build_core(home, StartMode::ReadOnly).await?;
             let schedules = core.list_schedules().await;
             if json_mode {
                 print_json(true, &schedules);
@@ -2282,7 +2297,7 @@ async fn run_worker(
     agent_id: String,
     prompt: String,
 ) -> Result<(), agents_core::AgentsError> {
-    let core = build_core(home.clone()).await?;
+    let core = build_core(home.clone(), StartMode::Secondary).await?;
     std::fs::create_dir_all(home.join("workers"))?;
     let pid_file = worker_pid_file(&home, &agent_id);
     if let Some(pid_file) = &pid_file {

@@ -47,6 +47,23 @@ Dependency direction is one way: surfaces depend on `agents-core`,
 depend only on sibling leaves. Nothing depends on the CLI, daemon, or
 MCP crates.
 
+## Core start modes
+
+One process per home is primary: the daemon. Primary start creates and
+migrates the home, repairs stale `running` records to `closed`, resumes
+interrupted agents, restores and dispatches persisted queues, observes
+workspaces, ticks schedules, and collects idle runtimes.
+
+Other processes sharing the home start secondary or read-only
+(`StartMode` in `crates/agents-core/src/orchestrator.rs`). Secondary loads
+the same state and runs explicit operations, but does none of the primary
+recovery above. Read-only additionally creates and migrates nothing — a
+missing home reads as empty, `paseo.db` opens read-only — and refuses
+every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
+`wait`, `status`, `provider ls|catalog`, `workspace ls|inspect`,
+`schedule ls`) to read-only and mutating commands to secondary; `wait`
+reloads state per poll. The injected MCP server starts secondary.
+
 ## WebSocket protocol
 
 The daemon speaks JSON text frames over one WebSocket connection. The hello

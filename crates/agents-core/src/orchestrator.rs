@@ -395,6 +395,42 @@ impl WorkspaceLane {
     }
 }
 
+/// How a core process owns the home it loads
+/// ([`AgentsCore::start_with_mode`]).
+///
+/// Exactly one process per home should be `Primary` (the daemon):
+/// it creates/migrates the home, repairs stale `running` records
+/// to `closed`, resumes interrupted agents, restores and
+/// dispatches persisted queues, observes workspaces, ticks
+/// schedules, and collects idle runtimes. Every other process
+/// sharing the home (CLI commands, the injected MCP server) must
+/// not repeat that recovery against the running daemon's state:
+///
+/// * `Secondary` loads the same state and may run explicit
+///   operations (create/run/archive/schedule edits/…), but does
+///   no repair, resume, queue restore/dispatch, workspace
+///   observation, schedule ticking, or idle collection.
+/// * `ReadOnly` additionally creates nothing (a missing home
+///   reads as empty), migrates nothing (legacy record files and
+///   `paseo.db` are opened read-only), and refuses every mutation
+///   with [`AgentsError::ReadOnly`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMode {
+    Primary,
+    Secondary,
+    ReadOnly,
+}
+
+impl StartMode {
+    pub fn is_primary(self) -> bool {
+        self == StartMode::Primary
+    }
+
+    pub fn is_read_only(self) -> bool {
+        self == StartMode::ReadOnly
+    }
+}
+
 struct Inner {
     config: CoreConfig,
     registry: RwLock<AgentRegistry>,
@@ -434,6 +470,9 @@ struct Inner {
     providers: RwLock<ProviderRegistry>,
     bus: EventBus,
     started: AtomicBool,
+    /// The mode this core was started in; retained after `stop`
+    /// so a read-only core can never be upgraded in-process.
+    start_mode: std::sync::Mutex<Option<StartMode>>,
 }
 
 /// Headless agent orchestration core.
@@ -467,6 +506,7 @@ impl AgentsCore {
                 providers: RwLock::new(ProviderRegistry::new()),
                 bus: EventBus::new(),
                 started: AtomicBool::new(false),
+                start_mode: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -481,6 +521,28 @@ impl AgentsCore {
 
     pub fn is_started(&self) -> bool {
         self.inner.started.load(Ordering::SeqCst)
+    }
+
+    /// The mode this core was started in, or `None` before the
+    /// first start. Retained after [`AgentsCore::stop`].
+    pub fn start_mode(&self) -> Option<StartMode> {
+        *self.inner.start_mode.lock().expect("start mode lock")
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.start_mode().is_some_and(StartMode::is_read_only)
+    }
+
+    /// Refuse a mutation on a read-only core. A core that has not
+    /// started yet is not read-only: schedule/config writes have
+    /// always worked pre-start (the CLI/MCP relied on it) and keep
+    /// working; only an explicit `ReadOnly` start locks writes.
+    fn require_writable(&self, operation: &str) -> Result<()> {
+        if self.is_read_only() {
+            Err(AgentsError::ReadOnly(operation.to_string()))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn agents(&self) -> AgentsHandle {
@@ -590,45 +652,84 @@ impl AgentsCore {
             .clone()
     }
 
-    /// Start the core: create the home layout, load registries and
-    /// schedules, repair stale `running` records to `closed` (same policy
-    /// as the TS daemon's bootstrap recovery).
+    /// Start the core as the home's primary owner (the daemon):
+    /// create the home layout, load registries and schedules,
+    /// repair stale `running` records to `closed`, resume
+    /// interrupted agents, dispatch restored queues, observe
+    /// workspaces, tick schedules, collect idle runtimes. See
+    /// [`StartMode`] for the secondary/read-only loads other
+    /// processes sharing the home must use instead.
     pub async fn start(&self) -> Result<()> {
-        if self.is_started() {
-            return Ok(());
+        self.start_with_mode(StartMode::Primary).await
+    }
+
+    /// Start the core in `mode` (see [`StartMode`]). Starting
+    /// again in the same mode is a no-op; a different mode is
+    /// [`AgentsError::AlreadyStarted`] — a read-only core is
+    /// never upgraded in-process.
+    pub async fn start_with_mode(&self, mode: StartMode) -> Result<()> {
+        if let Some(current) = self.start_mode() {
+            if current != mode {
+                return Err(AgentsError::AlreadyStarted);
+            }
+            if self.is_started() {
+                return Ok(());
+            }
         }
         let home = self.home().clone();
-        crate::config::ensure_core_home(&home)?;
-        // Daemon-global git process limits from persisted config
-        // (env overrides win inside the limiter resolution).
-        let git = self.load_daemon_config().unwrap_or_default().daemon.git;
-        crate::subprocess::configure_git_limits(
-            git.max_processes_per_second,
-            git.max_process_concurrency,
-        );
-        for dir in ["agents", "projects", "schedules", "timeline"] {
-            std::fs::create_dir_all(home.join(dir))?;
+        if !mode.is_read_only() {
+            crate::config::ensure_core_home(&home)?;
+            // Daemon-global git process limits from persisted config
+            // (env overrides win inside the limiter resolution).
+            let git = self.load_daemon_config().unwrap_or_default().daemon.git;
+            crate::subprocess::configure_git_limits(
+                git.max_processes_per_second,
+                git.max_process_concurrency,
+            );
+            for dir in ["agents", "projects", "schedules", "timeline"] {
+                std::fs::create_dir_all(home.join(dir))?;
+            }
         }
         #[cfg(feature = "sqlite")]
         {
-            // Open paseo.db (creating it and importing any JSONL timelines
-            // once, when new) and keep the handle: it is the durable
-            // write path from here on. Non-fatal: if the database cannot
-            // be opened, the core keeps running on the JSONL fallback
+            // Primary/secondary: open paseo.db (creating it and
+            // importing any JSONL timelines once, when new) and
+            // keep the handle: it is the durable write path from
+            // here on. Read-only: open the existing file read-only
+            // (absent reads as no timeline) and migrate nothing.
+            // Non-fatal either way: if the database cannot be
+            // opened, the core keeps running on the JSONL fallback
             // (see `append_timeline_item`) and the migration can be
-            // retried on the next start.
-            if let Ok(ensured) = crate::store::ensure_sqlite_store(&home) {
+            // retried on the next primary/secondary start.
+            let opened = if mode.is_read_only() {
+                crate::store::open_sqlite_store_read_only(&home)
+                    .ok()
+                    .flatten()
+            } else {
+                crate::store::ensure_sqlite_store(&home)
+                    .ok()
+                    .map(|ensured| ensured.store)
+            };
+            if let Some(store) = opened {
                 *self.inner.sqlite_timeline.lock().await =
-                    Some(crate::store::SqliteTimeline::from_store(ensured.store));
+                    Some(crate::store::SqliteTimeline::from_store(store));
             }
         }
-        let loaded = self.inner.registry.write().await.load_from_disk()?;
-        let _ = loaded;
-        self.inner.workspaces.lock().await.load()?;
-        // File observation: one observer per active workspace
-        // (docs/file-observation.md). Baseline snapshots are not
-        // published; changes fan out as WorkspaceGitStatus events.
+        // Only the primary migrates legacy record files; a
+        // secondary/read-only load is a pure read of the registry.
         {
+            let mut registry = self.inner.registry.write().await;
+            if mode.is_primary() {
+                registry.load_from_disk()?;
+            } else {
+                registry.load_from_disk_without_migration()?;
+            }
+        }
+        self.inner.workspaces.lock().await.load()?;
+        if mode.is_primary() {
+            // File observation: one observer per active workspace
+            // (docs/file-observation.md). Baseline snapshots are not
+            // published; changes fan out as WorkspaceGitStatus events.
             let active: Vec<Workspace> = self
                 .inner
                 .workspaces
@@ -643,10 +744,20 @@ impl AgentsCore {
             }
         }
         self.load_schedules().await?;
-        let restored_queues = self.restore_queues().await;
-        // Repair stale running records: a crash between saving intent and
-        // dispatching leaves them `running` with no live runtime.
-        let recovered_running: Vec<String>;
+        // Queue restore/dispatch is primary recovery: a secondary
+        // process must not dispatch (or re-sync/drop) queues the
+        // daemon owns.
+        let restored_queues = if mode.is_primary() {
+            self.restore_queues().await
+        } else {
+            Vec::new()
+        };
+        // Repair stale running records (primary only): a crash
+        // between saving intent and dispatching leaves them
+        // `running` with no live runtime. Secondary/read-only
+        // loads keep the recorded status exactly as the daemon
+        // left it.
+        let mut recovered_running: Vec<String> = Vec::new();
         {
             let mut registry = self.inner.registry.write().await;
             let mut machines = self.inner.machines.lock().await;
@@ -661,26 +772,36 @@ impl AgentsCore {
                     },
                 );
             }
-            let stale: Vec<String> = registry
-                .list(true, true)
-                .iter()
-                .filter(|r| r.last_status == AgentStatus::Running)
-                .map(|r| r.id.clone())
-                .collect();
-            recovered_running = stale.clone();
-            for id in stale {
-                if let Some(record) = registry.get_mut(&id) {
-                    record.last_status = AgentStatus::Closed;
-                    record.touch();
-                    let snapshot = record.clone();
-                    registry.save(&snapshot)?;
-                }
-                if let Some(m) = machines.get_mut(&id) {
-                    m.status = AgentStatus::Closed;
+            if mode.is_primary() {
+                let stale: Vec<String> = registry
+                    .list(true, true)
+                    .iter()
+                    .filter(|r| r.last_status == AgentStatus::Running)
+                    .map(|r| r.id.clone())
+                    .collect();
+                recovered_running = stale.clone();
+                for id in stale {
+                    if let Some(record) = registry.get_mut(&id) {
+                        record.last_status = AgentStatus::Closed;
+                        record.touch();
+                        let snapshot = record.clone();
+                        registry.save(&snapshot)?;
+                    }
+                    if let Some(m) = machines.get_mut(&id) {
+                        m.status = AgentStatus::Closed;
+                    }
                 }
             }
         }
+        *self.inner.start_mode.lock().expect("start mode lock") = Some(mode);
         self.inner.started.store(true, Ordering::SeqCst);
+        if !mode.is_primary() {
+            // No resume, no restored-queue dispatch, no schedule
+            // ticker, no idle collection: the primary daemon owns
+            // all of it. Explicit operations still work in
+            // secondary mode; read-only refuses them.
+            return Ok(());
+        }
         // Restart recovery: agents left `running` by a crash get the
         // resume prompt resent (config `agents.resumeOnStartup`,
         // default true; `agents.resumePrompt` overrides the text).
@@ -763,6 +884,53 @@ impl AgentsCore {
         Ok(())
     }
 
+    /// Re-read registry, workspaces, and schedules from disk
+    /// without migration or recovery, so a secondary/read-only
+    /// core observes what the primary daemon (or another process)
+    /// changed since it loaded — `agents wait` reloads per poll
+    /// instead of watching its stale snapshot. Primary cores
+    /// refuse: their in-memory state is the authority and a disk
+    /// reload could clobber live turns.
+    pub async fn reload_state(&self) -> Result<()> {
+        match self.start_mode() {
+            Some(StartMode::Secondary) | Some(StartMode::ReadOnly) => {}
+            Some(StartMode::Primary) => {
+                return Err(AgentsError::Other(
+                    "reload_state is only for secondary/read-only cores".into(),
+                ))
+            }
+            None => return Err(AgentsError::NotStarted),
+        }
+        self.inner
+            .registry
+            .write()
+            .await
+            .load_from_disk_without_migration()?;
+        self.inner.workspaces.lock().await.load()?;
+        self.load_schedules().await?;
+        // Seed machines for agents that appeared since load;
+        // existing machines may hold a live turn in this process
+        // and are left alone.
+        let records: Vec<(String, AgentStatus)> = {
+            let registry = self.inner.registry.read().await;
+            registry
+                .list(true, true)
+                .iter()
+                .map(|r| (r.id.clone(), r.last_status))
+                .collect()
+        };
+        let mut machines = self.inner.machines.lock().await;
+        for (id, status) in records {
+            machines.entry(id.clone()).or_insert(ManagedAgent {
+                id,
+                status,
+                active_turn_id: None,
+                run_generation: 0,
+            });
+        }
+        Ok(())
+    }
+
     /// Stop the core: close all live sessions, keep durable state.
     pub async fn stop(&self) -> Result<()> {
         if !self.is_started() {
@@ -800,6 +968,7 @@ impl AgentsCore {
         id: String,
     ) -> Result<AgentRecord> {
         self.require_started()?;
+        self.require_writable("create_agent")?;
         if self
             .inner
             .providers
@@ -991,6 +1160,7 @@ impl AgentsCore {
         key: &str,
     ) -> Result<(AgentRecord, bool)> {
         self.require_started()?;
+        self.require_writable("create_agent")?;
         // Validate before claiming so a rejected creation leaves
         // no receipt and the key stays retryable.
         if self
@@ -1298,6 +1468,7 @@ impl AgentsCore {
         user_message_id: Option<&str>,
     ) -> Result<AgentRunResult> {
         self.require_started()?;
+        self.require_writable("run_agent")?;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         let mut result = self
@@ -1598,6 +1769,7 @@ impl AgentsCore {
         behavior: ProviderSwitchBehavior,
     ) -> Result<ProviderSwitchReceipt> {
         self.require_started()?;
+        self.require_writable("queue_provider_switch")?;
         if target_provider.trim().is_empty() {
             return Err(AgentsError::ProviderUnavailable(
                 "provider switch target is empty".into(),
@@ -1700,6 +1872,7 @@ impl AgentsCore {
         message_id: &str,
     ) -> Result<ProviderSwitchReceipt> {
         self.require_started()?;
+        self.require_writable("promote_provider_switch")?;
         let switch = self
             .queued_messages(id)
             .await
@@ -2902,12 +3075,14 @@ impl AgentsCore {
 
     /// Acknowledge attention (deliberate focus / interaction with the chat).
     pub async fn acknowledge_attention(&self, id: &str) -> Result<()> {
+        self.require_writable("acknowledge_attention")?;
         self.set_attention(id, None).await
     }
 
     /// Interrupt the running turn. Idempotent.
     pub async fn interrupt_agent(&self, id: &str) -> Result<bool> {
         self.require_started()?;
+        self.require_writable("interrupt_agent")?;
         let session = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = session {
             session.interrupt().await?;
@@ -3178,6 +3353,7 @@ impl AgentsCore {
         message_id: Option<&str>,
     ) -> Result<MessageAdmission> {
         self.require_started()?;
+        self.require_writable("admit_message")?;
         if text.trim().is_empty() {
             return Err(AgentsError::Other("cannot queue an empty message".into()));
         }
@@ -3542,6 +3718,7 @@ impl AgentsCore {
         response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
         self.require_started()?;
+        self.require_writable("respond_to_permission")?;
         let session = self
             .inner
             .sessions
@@ -3610,7 +3787,14 @@ impl AgentsCore {
     /// `can_stop_runtime` veto/error — always wins. Returns the
     /// collected agent ids.
     pub async fn collect_idle_runtimes(&self, now: DateTime<Utc>) -> Vec<String> {
-        if !self.is_started() {
+        // Idle collection is primary-daemon work; a secondary or
+        // read-only core never sweeps runtimes.
+        if !self.is_started()
+            || matches!(
+                self.start_mode(),
+                Some(StartMode::Secondary) | Some(StartMode::ReadOnly)
+            )
+        {
             return Vec::new();
         }
         let enabled = self
@@ -3670,6 +3854,7 @@ impl AgentsCore {
     /// Close the live runtime, keeping the durable record (resumable).
     pub async fn close_agent(&self, id: &str) -> Result<()> {
         self.require_started()?;
+        self.require_writable("close_agent")?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
@@ -3739,6 +3924,7 @@ impl AgentsCore {
     /// by the operation lock (a running turn is interrupted first).
     pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
         self.require_started()?;
+        self.require_writable("archive_agent")?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
@@ -3805,6 +3991,7 @@ impl AgentsCore {
     /// Detach a subagent: remove the parent and open-tab labels. The agent
     /// keeps its cwd/workspace and behaves like a root agent.
     pub async fn detach_agent(&self, id: &str) -> Result<()> {
+        self.require_writable("detach_agent")?;
         let mut registry = self.inner.registry.write().await;
         let record = registry
             .get_mut(id)
@@ -3827,6 +4014,7 @@ impl AgentsCore {
     /// Delete an agent entirely (record + timeline + queue).
     pub async fn delete_agent(&self, id: &str) -> Result<AgentRecord> {
         self.require_started()?;
+        self.require_writable("delete_agent")?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
@@ -3858,6 +4046,7 @@ impl AgentsCore {
     /// successfully fetched provider catalog with modes), a mode
     /// outside it is refused instead of persisted as fiction.
     pub async fn set_mode(&self, id: &str, mode_id: &str) -> Result<()> {
+        self.require_writable("set_mode")?;
         if mode_id.trim().is_empty() {
             return Err(AgentsError::InvalidConfig(
                 "modeId must not be empty".into(),
@@ -3918,6 +4107,7 @@ impl AgentsCore {
     /// with the chosen model. Unknown agent is `AgentNotFound`
     /// (never a silent success); `None` clears the override.
     pub async fn set_model(&self, id: &str, model_id: Option<&str>) -> Result<()> {
+        self.require_writable("set_model")?;
         if let Some(model) = model_id {
             if model.trim().is_empty() {
                 return Err(AgentsError::InvalidConfig(
@@ -3958,6 +4148,7 @@ impl AgentsCore {
     /// rather than interrupting the parent turn.
     pub async fn fork_agent(&self, id: &str, title: Option<String>) -> Result<AgentRecord> {
         self.require_started()?;
+        self.require_writable("fork_agent")?;
         let record = self
             .inner
             .registry
@@ -4040,6 +4231,7 @@ impl AgentsCore {
     /// unless the queue was already held).
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
         self.require_started()?;
+        self.require_writable("rewind_agent")?;
         let record = self
             .inner
             .registry
@@ -4260,6 +4452,7 @@ impl AgentsCore {
     // -- workspaces ----------------------------------------------------------
 
     pub async fn create_project(&self, root_path: &str) -> Result<Project> {
+        self.require_writable("create_project")?;
         self.inner
             .workspaces
             .lock()
@@ -4273,6 +4466,7 @@ impl AgentsCore {
         cwd: String,
         kind: WorkspaceKind,
     ) -> Result<Workspace> {
+        self.require_writable("create_workspace")?;
         let workspace = self
             .inner
             .workspaces
@@ -4286,7 +4480,17 @@ impl AgentsCore {
     }
 
     /// Start (or replace) file observation for one workspace.
+    /// Primary only: secondary/read-only cores never observe (the
+    /// daemon owns the watcher and its event fan-out). During
+    /// primary start the mode is not stamped yet, hence `None`
+    /// still observes.
     async fn observe_workspace(&self, workspace: &Workspace) {
+        if matches!(
+            self.start_mode(),
+            Some(StartMode::Secondary) | Some(StartMode::ReadOnly)
+        ) {
+            return;
+        }
         let observation = crate::file_observer::observe_workspace(
             workspace.workspace_id.clone(),
             workspace.cwd.clone(),
@@ -4311,6 +4515,7 @@ impl AgentsCore {
         worktree_root: Option<String>,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
+        self.require_writable("create_workspace")?;
         let workspace = self
             .inner
             .workspaces
@@ -4357,6 +4562,7 @@ impl AgentsCore {
         metadata: std::collections::HashMap<String, serde_json::Value>,
         key: &str,
     ) -> Result<(Workspace, bool)> {
+        self.require_writable("create_workspace")?;
         let _guard = self.inner.creation_lock.lock().await;
         let kind_name = format!("{kind:?}");
         let metadata_json = serde_json::to_string(&metadata).unwrap_or_default();
@@ -4474,6 +4680,7 @@ impl AgentsCore {
         workspace_id: &str,
         background: bool,
     ) -> Result<Workspace> {
+        self.require_writable("set_workspace_background")?;
         self.inner
             .workspaces
             .lock()
@@ -4486,6 +4693,7 @@ impl AgentsCore {
         workspace_id: &str,
         title: Option<&str>,
     ) -> Result<Workspace> {
+        self.require_writable("set_workspace_title")?;
         self.inner
             .workspaces
             .lock()
@@ -4498,6 +4706,7 @@ impl AgentsCore {
         workspace_id: &str,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
+        self.require_writable("set_workspace_metadata")?;
         self.inner
             .workspaces
             .lock()
@@ -4513,6 +4722,7 @@ impl AgentsCore {
         id: &str,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<AgentRecord> {
+        self.require_writable("set_agent_metadata")?;
         let mut registry = self.inner.registry.write().await;
         let record = registry
             .get_mut(id)
@@ -4544,6 +4754,7 @@ impl AgentsCore {
         ref_name: Option<&str>,
         action: &str,
     ) -> Result<Workspace> {
+        self.require_writable("create_workspace")?;
         if !crate::workspace::is_valid_branch_slug(slug) {
             return Err(AgentsError::InvalidConfig(format!(
                 "invalid worktree slug '{slug}'"
@@ -4632,6 +4843,7 @@ impl AgentsCore {
     /// A dirty owned worktree refuses the whole archive (no
     /// data loss); ordinary directories stay intact.
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.require_writable("archive_workspace")?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.archive_arrived(seq);
@@ -4812,6 +5024,7 @@ impl AgentsCore {
     /// provider's native unarchive hook. Idempotent on an
     /// already-active workspace.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.require_writable("restore_workspace")?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.undo_arrived(seq);
@@ -5016,6 +5229,7 @@ impl AgentsCore {
         name: Option<String>,
         max_runs: Option<u32>,
     ) -> Result<Schedule> {
+        self.require_writable("create_schedule")?;
         let mut schedule = Schedule::new(prompt, cadence, target)?;
         schedule.name = name;
         schedule.max_runs = max_runs;
@@ -5049,6 +5263,7 @@ impl AgentsCore {
     where
         F: FnOnce(&mut Schedule) -> Result<()>,
     {
+        self.require_writable("mutate_schedule")?;
         // Reload so cross-process (MCP/CLI) schedules are visible.
         let _ = self.load_schedules().await;
         let mut map = self.inner.schedules.lock().await;
@@ -5129,6 +5344,7 @@ impl AgentsCore {
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
+        self.require_writable("delete_schedule")?;
         validate_schedule_id(id)?;
         // Reload so cross-process (MCP/CLI) schedules are visible.
         let _ = self.load_schedules().await;
@@ -5159,6 +5375,15 @@ impl AgentsCore {
     /// create-new claim file so two cores on one home cannot
     /// double-fire, record the run, then execute it.
     pub async fn tick_schedules(&self, now: DateTime<Utc>) {
+        // Firing schedules is primary-daemon work; a secondary or
+        // read-only core never ticks (its explicit schedule edits
+        // are picked up by the daemon's next tick).
+        if matches!(
+            self.start_mode(),
+            Some(StartMode::Secondary) | Some(StartMode::ReadOnly)
+        ) {
+            return;
+        }
         let _ = self.load_schedules().await;
         for schedule in self.due_schedules(now).await {
             let from = schedule.last_run_at.unwrap_or(schedule.created_at);
@@ -5289,6 +5514,7 @@ impl AgentsCore {
     }
 
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
+        self.require_writable("save_daemon_config")?;
         write_json_atomic(&self.home().join("config.json"), config)
     }
 }
@@ -5841,5 +6067,493 @@ mod schedule_safety_tests {
             Some("embedder append\n\ndaemon append")
         );
         assert_eq!(compose_system_prompt(None, [None, Some("  ")]), None);
+    }
+}
+
+#[cfg(test)]
+mod start_mode_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Provider client that only counts session creations and
+    /// turns, so a test can prove startup ran no recovery turn.
+    struct CountingClient {
+        sessions: Arc<AtomicUsize>,
+        turns: Arc<AtomicUsize>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    struct CountingSession {
+        turns: Arc<AtomicUsize>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for CountingSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("counting".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            _e: &tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>,
+        ) -> Result<AgentRunResult> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                session_id: "counting".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for CountingClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            self.sessions.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(CountingSession {
+                turns: self.turns.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    struct Seeded {
+        agent_id: String,
+        record_path: PathBuf,
+        record_bytes: Vec<u8>,
+        schedule_path: PathBuf,
+        schedule_bytes: Vec<u8>,
+    }
+
+    /// A home as a running daemon leaves it: one `running`
+    /// record, one persisted queued message, one due schedule.
+    fn seed_home(home: &std::path::Path) -> Seeded {
+        for dir in ["agents", "projects", "schedules", "timeline"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let agent_id = "seeded-running".to_string();
+        let mut record = AgentRecord::new(
+            agent_id.clone(),
+            "mock".into(),
+            home.to_string_lossy().into_owned(),
+        );
+        record.last_status = AgentStatus::Running;
+        let mut registry = AgentRegistry::new(home.to_path_buf());
+        let record = registry.insert(record).unwrap();
+        let record_path = registry.path_for(&record);
+        let record_bytes = std::fs::read(&record_path).unwrap();
+
+        #[cfg(feature = "sqlite")]
+        {
+            let ensured = crate::store::ensure_sqlite_store(home).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            timeline
+                .sync_queue(
+                    &agent_id,
+                    &[QueuedMessage {
+                        message_id: "queued-1".into(),
+                        text: "follow up".into(),
+                        sender: MessageSenderKind::Human,
+                        behavior: ActiveTurnBehavior::Queue,
+                        seq: 0,
+                        provider_switch: None,
+                        dispatching: false,
+                        has_receipt: false,
+                    }],
+                    false,
+                )
+                .unwrap();
+        }
+
+        let mut schedule = Schedule::new(
+            "scheduled prompt".into(),
+            ScheduleCadence::Every { every_ms: 1_000 },
+            ScheduleTarget::Agent {
+                agent_id: agent_id.clone(),
+            },
+        )
+        .unwrap();
+        // Due long ago: a primary ticker would fire it at once.
+        schedule.created_at = Utc::now() - chrono::Duration::hours(1);
+        schedule.updated_at = schedule.created_at;
+        let schedule_path = home.join("schedules").join(format!("{}.json", schedule.id));
+        write_json_atomic(&schedule_path, &schedule).unwrap();
+        let schedule_bytes = std::fs::read(&schedule_path).unwrap();
+
+        Seeded {
+            agent_id,
+            record_path,
+            record_bytes,
+            schedule_path,
+            schedule_bytes,
+        }
+    }
+
+    async fn counting_core(
+        home: &std::path::Path,
+    ) -> (AgentsCore, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: sessions.clone(),
+            turns: turns.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        (core, sessions, turns)
+    }
+
+    fn assert_seeded_untouched(seeded: &Seeded) {
+        assert_eq!(
+            std::fs::read(&seeded.record_path).unwrap(),
+            seeded.record_bytes,
+            "running record must not be repaired"
+        );
+        assert_eq!(
+            std::fs::read(&seeded.schedule_path).unwrap(),
+            seeded.schedule_bytes,
+            "due schedule must not fire or be rewritten"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn persisted_queue_len(home: &std::path::Path, agent_id: &str) -> usize {
+        let ensured = crate::store::ensure_sqlite_store(home).unwrap();
+        let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+        timeline
+            .load_queues()
+            .unwrap()
+            .into_iter()
+            .filter(|(id, _, _)| id == agent_id)
+            .map(|(_, items, _)| items.len())
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn secondary_and_readonly_load_without_recovery() {
+        for mode in [StartMode::Secondary, StartMode::ReadOnly] {
+            let home = tempfile::tempdir().unwrap();
+            let seeded = seed_home(home.path());
+            let (core, sessions, turns) = counting_core(home.path()).await;
+            core.start_with_mode(mode).await.unwrap();
+            // Give any (wrongly) spawned resume/queue/ticker work
+            // a chance to run before asserting nothing happened.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+            assert_eq!(core.start_mode(), Some(mode));
+            let snapshot = core.snapshot(&seeded.agent_id).unwrap();
+            assert_eq!(snapshot.record.last_status, AgentStatus::Running);
+            assert!(
+                core.queued_messages(&seeded.agent_id).await.is_empty(),
+                "queue must not be restored into memory"
+            );
+            assert_eq!(core.due_schedules(Utc::now()).await.len(), 1);
+            // Explicit background sweeps are primary-only no-ops.
+            core.tick_schedules(Utc::now()).await;
+            assert!(core.collect_idle_runtimes(Utc::now()).await.is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            assert_eq!(
+                sessions.load(Ordering::SeqCst),
+                0,
+                "{mode:?} created a session"
+            );
+            assert_eq!(turns.load(Ordering::SeqCst), 0, "{mode:?} ran a turn");
+            assert!(core.inner.observations.lock().await.is_empty());
+            assert!(!home.path().join("schedules").join(".claims").exists());
+            assert_seeded_untouched(&seeded);
+            #[cfg(feature = "sqlite")]
+            assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+            core.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_missing_home_creates_nothing_and_refuses_mutations() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("missing").join("home");
+        let (core, _sessions, _turns) = counting_core(&home).await;
+        core.start_with_mode(StartMode::ReadOnly).await.unwrap();
+
+        assert!(!home.exists(), "read-only start created the home");
+        assert!(core.list_snapshots(true, true).is_empty());
+        assert!(core.list_workspaces(true).await.is_empty());
+        assert!(core.list_schedules().await.is_empty());
+
+        let create = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(create, Err(AgentsError::ReadOnly(_))),
+            "{create:?}"
+        );
+        // Schedule/config paths historically bypassed
+        // require_started; read-only must still refuse them.
+        let schedule = core
+            .create_schedule(
+                "x".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::Agent {
+                    agent_id: "a".into(),
+                },
+            )
+            .await;
+        assert!(matches!(schedule, Err(AgentsError::ReadOnly(_))));
+        assert!(matches!(
+            core.save_daemon_config(&DaemonConfig::default()),
+            Err(AgentsError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            core.create_project("/tmp").await,
+            Err(AgentsError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            core.delete_schedule("deadbeef").await,
+            Err(AgentsError::ReadOnly(_))
+        ));
+        assert!(!home.exists(), "read-only mutation created the home");
+
+        // A read-only core is never upgraded in-process.
+        assert!(matches!(
+            core.start_with_mode(StartMode::Secondary).await,
+            Err(AgentsError::AlreadyStarted)
+        ));
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_mutations_on_seeded_home_all_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::ReadOnly).await.unwrap();
+        let id = &seeded.agent_id;
+        for result in [
+            core.run_agent(id, "hi").await.map(|_| ()),
+            core.archive_agent(id).await.map(|_| ()),
+            core.delete_agent(id).await.map(|_| ()),
+            core.close_agent(id).await,
+            core.interrupt_agent(id).await.map(|_| ()),
+            core.set_model(id, Some("m")).await,
+            core.set_mode(id, "plan").await,
+            core.acknowledge_attention(id).await,
+            core.fork_agent(id, None).await.map(|_| ()),
+            core.rewind_agent(id, "m1").await.map(|_| ()),
+            core.create_workspace("p", "/tmp".into(), WorkspaceKind::Directory)
+                .await
+                .map(|_| ()),
+            core.archive_workspace("w").await.map(|_| ()),
+            core.restore_workspace("w").await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(AgentsError::ReadOnly(_))),
+                "{result:?}"
+            );
+        }
+        let schedule_id = core.list_schedules().await[0].id.clone();
+        assert!(matches!(
+            core.pause_schedule(&schedule_id).await,
+            Err(AgentsError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            core.update_schedule(
+                &schedule_id,
+                ScheduleUpdate {
+                    prompt: Some("y".into()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(AgentsError::ReadOnly(_))
+        ));
+        assert_eq!(turns.load(Ordering::SeqCst), 0);
+        assert_seeded_untouched(&seeded);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secondary_explicit_create_works_without_repair() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Secondary).await.unwrap();
+
+        let created = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Explicit work runs; the seeded running record is still
+        // not repaired and its queue/schedule are untouched.
+        core.run_agent(&created.id, "hello").await.unwrap();
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        let schedule = core
+            .create_schedule(
+                "later".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                ScheduleTarget::Agent {
+                    agent_id: created.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(core.get_schedule(&schedule.id).await.is_some());
+        assert_eq!(
+            core.snapshot(&seeded.agent_id).unwrap().record.last_status,
+            AgentStatus::Running
+        );
+        assert_seeded_untouched(&seeded);
+        #[cfg(feature = "sqlite")]
+        assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_reload_state_sees_external_change() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::ReadOnly).await.unwrap();
+        assert_eq!(
+            core.snapshot(&seeded.agent_id).unwrap().record.last_status,
+            AgentStatus::Running
+        );
+        // The daemon settles the agent in another process.
+        {
+            let mut registry = AgentRegistry::new(home.path().to_path_buf());
+            registry.load_from_disk_without_migration().unwrap();
+            let record = registry.get_mut(&seeded.agent_id).unwrap();
+            record.last_status = AgentStatus::Idle;
+            let snapshot = record.clone();
+            registry.save(&snapshot).unwrap();
+        }
+        // Stale until reload (what `agents wait` does per poll).
+        assert_eq!(
+            core.snapshot(&seeded.agent_id).unwrap().record.last_status,
+            AgentStatus::Running
+        );
+        core.reload_state().await.unwrap();
+        assert_eq!(
+            core.snapshot(&seeded.agent_id).unwrap().record.last_status,
+            AgentStatus::Idle
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_start_still_repairs_running_records() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        // No resume turn; the restored queue dispatch is the
+        // turn that must still happen in primary mode.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"resumeOnStartup":false}}"#,
+        )
+        .unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        assert_eq!(core.start_mode(), Some(StartMode::Primary));
+        // Repair is synchronous in start: the record already left
+        // `running` (closed, or running again under the restored
+        // queue's dispatch — never the seeded stale state, whose
+        // file bytes primary rewrites).
+        assert_ne!(
+            std::fs::read(&seeded.record_path).unwrap(),
+            seeded.record_bytes,
+            "primary must repair the running record"
+        );
+        // Restored queue dispatches on primary startup.
+        for _ in 0..100 {
+            if turns.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(turns.load(Ordering::SeqCst) >= 1, "primary queue dispatch");
+        core.stop().await.unwrap();
     }
 }

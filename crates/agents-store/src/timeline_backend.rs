@@ -6,7 +6,7 @@
 //! text chunks live in `timeline_text` as JSON strings (matching TS's NUL/surrogate
 //! safety). No napi binding: stateful IO exercised by Rust contract tests.
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -260,6 +260,33 @@ impl SqliteTimelineBackend {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::setup(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Open an existing database read-only: no file creation, no
+    /// schema migration, no WAL/journal pragmas that write. The
+    /// caller checks existence; a missing file or a schema this
+    /// reader cannot read is an error, never a migration trigger.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        let min_reader: Option<i64> = conn
+            .query_row(
+                "SELECT min_reader_version FROM schema_versions WHERE module = ?1",
+                params!["timeline"],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if min_reader.is_some_and(|v| v > 2) {
+            return Err(TimelineError::Message(format!(
+                "timeline schema min_reader_version {} is newer than supported (2)",
+                min_reader.unwrap()
+            )));
+        }
         Ok(Self { conn })
     }
 

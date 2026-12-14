@@ -27,7 +27,7 @@
 //! No napi binding: stateful IO owned by the Rust core, exercised by
 //! Rust contract tests and the production store path.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::path::Path;
 
@@ -321,6 +321,36 @@ impl SqliteAgentMessageQueueStore {
     pub fn open_in_memory() -> Result<Self, QueueStoreError> {
         let conn = Connection::open_in_memory().map_err(QueueStoreError::from)?;
         Self::setup(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Open an existing database read-only (see
+    /// `SqliteTimelineBackend::open_read_only`): no creation, no
+    /// migration, writes refused by SQLite itself.
+    pub fn open_read_only(path: &Path) -> Result<Self, QueueStoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(QueueStoreError::from)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(QueueStoreError::from)?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(QueueStoreError::from)?;
+        let min_reader: Option<i64> = conn
+            .query_row(
+                "SELECT min_reader_version FROM schema_versions WHERE module = ?1",
+                params!["agent_message_queues"],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(QueueStoreError::from)?;
+        if min_reader.is_some_and(|v| v > 1) {
+            return Err(QueueStoreError::Message(format!(
+                "agent_message_queues schema min_reader_version {} is newer than supported (1)",
+                min_reader.unwrap()
+            )));
+        }
         Ok(Self { conn })
     }
 
