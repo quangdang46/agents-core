@@ -233,6 +233,10 @@ pub struct SessionState {
     /// Admission completed (hello accepted, or auth disabled).
     pub authenticated: bool,
     pub principal_id: Option<String>,
+    /// Qualified routed producer for a virtual session
+    /// (docs/connected-hosts.md); `None` direct. Reported as
+    /// `server_info.sourceId` and used as the `host.add` producer.
+    pub source_id: Option<String>,
     pub credential_id: Option<String>,
     /// `password` | `localCredential` | `credential`
     pub auth_kind: Option<String>,
@@ -310,6 +314,7 @@ impl SessionState {
     fn evict(&mut self) {
         self.closed = true;
         self.authenticated = false;
+        self.source_id = None;
         self.permissions.clear();
         self.subscriptions.clear();
         self.channels.clear();
@@ -529,6 +534,7 @@ fn session_server_info(ctx: &RpcContext, session: &SessionState) -> Value {
             local_credential_auth: session.auth_kind.as_deref() == Some("localCredential"),
             permissions,
             principal_id: session.principal_id.clone(),
+            source_id: session.source_id.clone(),
         },
     )
 }
@@ -882,8 +888,54 @@ async fn handle_channel_envelope(
             return;
         }
     };
+    // Routed-producer origin assertion (docs/connected-hosts.md):
+    // both fields or neither, bounded like channelId. The
+    // destination qualifies it under the physical link principal,
+    // so the assertion only ever names a producer inside that
+    // principal's namespace.
+    let origin: Option<(String, String)> = match (
+        body.get("originServerId"),
+        body.get("originProducer"),
+    ) {
+        (None, None) => None,
+        (Some(server), Some(producer)) => {
+            fn valid(v: &Value) -> Option<&str> {
+                v.as_str().filter(|s| {
+                    !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control())
+                })
+            }
+            match (valid(server), valid(producer)) {
+                (Some(server), Some(producer)) => Some((server.to_string(), producer.to_string())),
+                _ => {
+                    err(
+                            out,
+                            None,
+                            "invalid_channel",
+                            "originServerId/originProducer must be 1-128 bytes without control characters",
+                        );
+                    return;
+                }
+            }
+        }
+        _ => {
+            err(
+                out,
+                None,
+                "invalid_channel",
+                "originServerId and originProducer must arrive together",
+            );
+            return;
+        }
+    };
     let channel = {
         let mut physical = session.lock().await;
+        let source_id = origin.as_ref().map(|(server, producer)| {
+            agents_host_link::qualified_routed_producer(
+                physical.principal_id.as_deref().unwrap_or("local"),
+                server,
+                producer,
+            )
+        });
         let effective: HashSet<String> = match &requested {
             Some(requested) => physical
                 .permissions
@@ -894,7 +946,28 @@ async fn handle_channel_envelope(
             None => physical.permissions.clone(),
         };
         if let Some(existing) = physical.channels.get(&channel_id).cloned() {
-            let admitted = existing.session.lock().await.permissions.clone();
+            let (admitted, admitted_source) = {
+                let s = existing.session.lock().await;
+                (s.permissions.clone(), s.source_id.clone())
+            };
+            if source_id.is_some() && admitted_source != source_id {
+                // A channel never silently changes producer: close
+                // it, the next envelope re-admits under the new
+                // qualified identity.
+                physical.channels.remove(&channel_id);
+                drop(physical);
+                ctx.registry.lock().await.remove(&existing.registry_id);
+                send(
+                    out,
+                    json!({
+                        "type": "session",
+                        "channelId": channel_id,
+                        "closed": true,
+                        "reason": "source_changed",
+                    }),
+                );
+                return;
+            }
             if requested.is_some() && admitted != effective {
                 // Grant change closes the channel; it does not
                 // silently re-scope a live virtual session.
@@ -934,6 +1007,7 @@ async fn handle_channel_envelope(
                 conn_id: Some(registry_id),
                 authenticated: true,
                 principal_id: physical.principal_id.clone(),
+                source_id: source_id.clone(),
                 credential_id: physical.credential_id.clone(),
                 principal_kind: physical.principal_kind,
                 auth_kind: physical.auth_kind.clone(),
@@ -1030,15 +1104,16 @@ async fn handle_channel_envelope(
             .cloned()
             .collect();
         permissions.sort();
-        send(
-            out,
-            json!({
-                "type": "session",
-                "channelId": channel_id,
-                "admitted": true,
-                "permissions": permissions,
-            }),
-        );
+        let mut admitted = json!({
+            "type": "session",
+            "channelId": channel_id,
+            "admitted": true,
+            "permissions": permissions,
+        });
+        if let Some(source_id) = channel.session.lock().await.source_id.clone() {
+            admitted["sourceId"] = json!(source_id);
+        }
+        send(out, admitted);
         return;
     };
     let nested_channel = inner.get("channelId").is_some();
@@ -4697,12 +4772,17 @@ async fn dispatch_admitted(
                 );
                 return;
             };
-            let producer = session
-                .lock()
-                .await
-                .principal_id
-                .clone()
-                .unwrap_or_else(|| "local".to_string());
+            // Routed sessions register under their qualified
+            // producer, never the link principal: a direct consumer
+            // of B cannot claim a routed producer's source key by
+            // repeating it (docs/connected-hosts.md).
+            let producer = {
+                let s = session.lock().await;
+                s.source_id
+                    .clone()
+                    .or_else(|| s.principal_id.clone())
+                    .unwrap_or_else(|| "local".to_string())
+            };
             let target = agents_core::HostTarget {
                 kind: req_str(body, "kind").unwrap_or_else(|| "direct".to_string()),
                 url,
@@ -4837,10 +4917,19 @@ async fn dispatch_admitted(
                 return;
             };
             let params = body.get("params").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            let (caller, producer) = {
+                let s = session.lock().await;
+                (
+                    s.permissions.clone(),
+                    s.source_id
+                        .clone()
+                        .or_else(|| s.principal_id.clone())
+                        .unwrap_or_else(|| "local".to_string()),
+                )
+            };
             match ctx
                 .host_links
-                .call(&registration_id, &rpc, params, &caller)
+                .call(&registration_id, &rpc, params, &caller, &producer)
                 .await
             {
                 Ok(result) => send(

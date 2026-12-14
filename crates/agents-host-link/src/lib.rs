@@ -97,6 +97,41 @@ impl ReconnectPolicy {
     }
 }
 
+/// Percent-encode one routed-producer component
+/// (docs/connected-hosts.md): unreserved bytes stay literal, every
+/// other UTF-8 byte is `%XX`, so `:`/`%` inside a component can
+/// never forge a component boundary.
+pub fn percent_encode_component(component: &str) -> String {
+    let mut out = String::with_capacity(component.len());
+    for byte in component.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Producer identity a destination assigns a routed session:
+/// `route:<B principal>:<A serverId>:<A producer>`, each component
+/// percent-encoded. The namespace belongs to the authenticated
+/// link principal on B; a direct B consumer supplying the same
+/// source key is a different producer.
+pub fn qualified_routed_producer(
+    link_principal: &str,
+    origin_server_id: &str,
+    origin_producer: &str,
+) -> String {
+    format!(
+        "route:{}:{}:{}",
+        percent_encode_component(link_principal),
+        percent_encode_component(origin_server_id),
+        percent_encode_component(origin_producer)
+    )
+}
+
 /// Why a connect attempt failed. Only transient failures retry;
 /// auth/self/identity failures stay in error until the registration
 /// or the destination changes (docs/connected-hosts.md).
@@ -170,7 +205,13 @@ fn build_forwarded_message(rpc: &str, request_id: &str, params: &Value) -> Value
         for (key, value) in params_obj {
             if matches!(
                 key.as_str(),
-                "type" | "requestId" | "request_id" | "sessionPermissions" | "channelId"
+                "type"
+                    | "requestId"
+                    | "request_id"
+                    | "sessionPermissions"
+                    | "channelId"
+                    | "originServerId"
+                    | "originProducer"
             ) {
                 continue;
             }
@@ -806,6 +847,7 @@ impl HostLinkManager {
         rpc: &str,
         params: Value,
         caller_permissions: &HashSet<String>,
+        caller_producer: &str,
     ) -> Result<Value, String> {
         let required = forwarded_rpc_permission(rpc)
             .ok_or_else(|| format!("RPC '{rpc}' is not forwardable to a connected host"))?;
@@ -848,8 +890,21 @@ impl HostLinkManager {
         let frame = if link.multiplexing {
             json!({
                 "type": "session",
-                "channelId": format!("routed:{}", effective.join(",")),
+                // One channel per (producer, effective grant set):
+                // producers sharing a link never share a virtual
+                // session, so their source-key namespaces and
+                // subscriptions stay isolated on B.
+                "channelId": format!(
+                    "routed:{}:{}",
+                    percent_encode_component(caller_producer),
+                    effective.join(",")
+                ),
                 "sessionPermissions": effective,
+                // Origin assertion inside the link principal's
+                // namespace; B qualifies it, params cannot spoof it
+                // (stripped in build_forwarded_message).
+                "originServerId": self.self_server_id,
+                "originProducer": caller_producer,
                 "message": message,
             })
         } else {
@@ -944,10 +999,17 @@ impl HostLinkManager {
         rpc: &str,
         params: Value,
         caller_permissions: &HashSet<String>,
+        caller_producer: &str,
     ) -> Result<Value, String> {
         let registration_id = self.resolve_registration_id(server_id)?;
-        self.call(&registration_id, rpc, params, caller_permissions)
-            .await
+        self.call(
+            &registration_id,
+            rpc,
+            params,
+            caller_permissions,
+            caller_producer,
+        )
+        .await
     }
 }
 
@@ -1158,7 +1220,12 @@ mod tests {
                                             value["sessionPermissions"],
                                             json!(["workspace.read"])
                                         );
-                                        assert_eq!(value["channelId"], "routed:workspace.read");
+                                        assert_eq!(
+                                            value["channelId"],
+                                            "routed:agent%3Acaller-1:workspace.read"
+                                        );
+                                        assert_eq!(value["originProducer"], "agent:caller-1");
+                                        assert!(value["originServerId"].is_string());
                                         let _ = events.send("channel");
                                         let response = json!({
                                             "type": "session",
@@ -1437,13 +1504,25 @@ pump(sock, sys.stdout.buffer)
             .map(|s| s.to_string())
             .collect();
         let err = links
-            .call(&registration_id, "agent.create", json!({}), &caller)
+            .call(
+                &registration_id,
+                "agent.create",
+                json!({}),
+                &caller,
+                "local",
+            )
             .await
             .unwrap_err();
         assert!(err.starts_with("permission_denied"), "unexpected: {err}");
         assert!(err.contains("workspace.write"), "unexpected: {err}");
         let result = links
-            .call(&registration_id, "agent.list", json!({}), &caller)
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
             .await
             .unwrap();
         assert_eq!(result["agents"], json!([]));
@@ -1468,7 +1547,13 @@ pump(sock, sys.stdout.buffer)
             .map(|s| s.to_string())
             .collect();
         let result = links
-            .call(&registration_id, "agent.list", json!({}), &caller)
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
             .await
             .unwrap();
         assert_eq!(result["agents"], json!([]));
@@ -1480,6 +1565,29 @@ pump(sock, sys.stdout.buffer)
         }
         assert!(saw_channel, "call must ride a virtual channel");
         links.disconnect_all().await;
+    }
+
+    #[test]
+    fn routed_producer_qualification_cannot_collide() {
+        // Separator/escape bytes inside a component encode away, so
+        // distinct (principal, server, producer) triples never map
+        // to one producer string.
+        assert_eq!(
+            qualified_routed_producer("link:1", "srv/a", "agent:x%3Ay"),
+            "route:link%3A1:srv%2Fa:agent%3Ax%253Ay"
+        );
+        assert_ne!(
+            qualified_routed_producer("p", "a:b", "c"),
+            qualified_routed_producer("p", "a", "b:c")
+        );
+        assert_ne!(
+            qualified_routed_producer("p:q", "a", "b"),
+            qualified_routed_producer("p", "q:a", "b")
+        );
+        assert_ne!(
+            qualified_routed_producer("p", "a", "b:c"),
+            "b:c".to_string()
+        );
     }
 
     #[test]
@@ -1508,6 +1616,8 @@ pump(sock, sys.stdout.buffer)
                 "request_id": "spoofed",
                 "sessionPermissions": ["daemon.manage"],
                 "channelId": "routed:daemon.manage",
+                "originServerId": "spoofed",
+                "originProducer": "spoofed",
                 "limit": 5,
             }),
         );
@@ -1516,6 +1626,8 @@ pump(sock, sys.stdout.buffer)
         assert!(message.get("request_id").is_none());
         assert!(message.get("sessionPermissions").is_none());
         assert!(message.get("channelId").is_none());
+        assert!(message.get("originServerId").is_none());
+        assert!(message.get("originProducer").is_none());
         assert_eq!(message["limit"], 5);
     }
 
@@ -1598,7 +1710,7 @@ pump(sock, sys.stdout.buffer)
         let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
         for _ in 0..2 {
             let err = links
-                .call(&registration_id, "agent.list", json!({}), &caller)
+                .call(&registration_id, "agent.list", json!({}), &caller, "local")
                 .await
                 .unwrap_err();
             assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
@@ -1628,7 +1740,13 @@ pump(sock, sys.stdout.buffer)
         let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
         for _ in 0..2 {
             let result = links
-                .call(&registration_id, "agent.list", params.clone(), &caller)
+                .call(
+                    &registration_id,
+                    "agent.list",
+                    params.clone(),
+                    &caller,
+                    "local",
+                )
                 .await
                 .unwrap();
             assert_eq!(result["agents"], json!([]));

@@ -73,7 +73,7 @@ The authenticated producer owns its source key. Repeating an unchanged add retur
 including a user's disabled state. Changed input requires an explicit update. Display labels and
 access can be changed by users with `tunnel.manage`; connection and metadata changes require the
 producer or `access.manage`. Removing a producer-managed entry allows that producer to add it again.
-Disabling retains the opt-out. Registration fields are length-capped before save (producer/source key/label/server id 256 bytes, URL 2048, credential 4096). Host add/update/remove/disable invalidates the cached physical link, and a cached link is only reused while the saved registration is still enabled and unchanged, so an edit made behind the link manager's back never rides a stale connection.
+Disabling retains the opt-out. Registration fields are length-capped before save (source key/label/server id 256 bytes, producer 1024 to fit the qualified routed form below, URL 2048, credential 4096). Host add/update/remove/disable invalidates the cached physical link, and a cached link is only reused while the saved registration is still enabled and unchanged, so an edit made behind the link manager's back never rides a stale connection.
 
 Each enabled registration owns one physical daemon link, shared by status monitoring and every
 routed API scope. Each scope owns an isolated virtual session on B. A derives its identity from the
@@ -85,7 +85,7 @@ current authority. A routed API cannot select a second hop, and saving a host gr
 A producer that registers a host through a routed API is qualified on B as
 `route:<B principal>:<A serverId>:<A producer>`, with each component percent-encoded. This namespace belongs to the authenticated link
 principal. An ordinary direct B consumer does not become that producer by supplying a source key.
-The optional `server_info.sourceId` reports this producer identity separately from the authenticated admission principal.
+The optional `server_info.sourceId` reports this producer identity separately from the authenticated admission principal; direct sessions omit it. The forwarding daemon asserts the origin in the channel envelope (`originServerId` + `originProducer`, both or neither, 128 bytes each); B qualifies it under the link principal at channel admission, a channel never silently changes producer, and `host.add` inside the channel registers under the qualified producer.
 Trusted server plugins retain the authority of their runtime; they are not sandboxed by this feature.
 
 ## Delegating agents

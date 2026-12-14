@@ -230,9 +230,16 @@ impl CoreToolExecutor {
                         )?);
                     }
                 }
+                // Producer identity asserted to the destination:
+                // the calling agent, or the top-level MCP owner.
+                let producer = self
+                    .caller_agent_id
+                    .as_deref()
+                    .map(|id| format!("agent:{id}"))
+                    .unwrap_or_else(|| "local".to_string());
                 let payload = match self
                     .host_links()?
-                    .call_by_server_id(server_id, rpc, params, &caller)
+                    .call_by_server_id(server_id, rpc, params, &caller, &producer)
                     .await
                 {
                     Ok(payload) => payload,

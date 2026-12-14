@@ -224,8 +224,15 @@ pub async fn observe_until_settled(
             }
         }
         tokio::time::sleep(poll_interval).await;
+        let producer = format!("agent:{}", subscription.caller_agent_id);
         let result = host_links
-            .call_by_server_id(&subscription.server_id, "agent.list", json!({}), &caller)
+            .call_by_server_id(
+                &subscription.server_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                &producer,
+            )
             .await;
         match result {
             Ok(payload) => {

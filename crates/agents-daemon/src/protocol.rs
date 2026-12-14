@@ -349,6 +349,11 @@ pub struct ServerInfoAuth {
     /// Effective (attenuated) grants for this session.
     pub permissions: Vec<String>,
     pub principal_id: Option<String>,
+    /// Qualified routed producer identity
+    /// (`route:<principal>:<serverId>:<producer>`,
+    /// docs/connected-hosts.md) for virtual sessions; `None` on a
+    /// direct session, where `sourceId` is omitted entirely.
+    pub source_id: Option<String>,
 }
 
 /// The `server_info` payload, sent inside
@@ -359,7 +364,7 @@ pub fn server_info_payload_with_auth(
     hostname: &str,
     auth: &ServerInfoAuth,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "status": "server_info",
         "protocolVersion": PROTOCOL_VERSION,
         "serverId": server_id,
@@ -371,7 +376,11 @@ pub fn server_info_payload_with_auth(
         "localCredentialAuth": auth.local_credential_auth,
         "permissions": auth.permissions,
         "principalId": auth.principal_id,
-    })
+    });
+    if let Some(source_id) = &auth.source_id {
+        payload["sourceId"] = json!(source_id);
+    }
+    payload
 }
 
 /// `server_info` without auth facts (kept for embedders/tests).
@@ -551,6 +560,8 @@ mod tests {
         assert_eq!(payload["status"], "server_info");
         assert_eq!(payload["protocolVersion"], 1);
         assert_eq!(payload["features"]["dottedRpc"], true);
+        // Direct sessions omit sourceId (routed-only field).
+        assert!(payload.get("sourceId").is_none());
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);
         assert_eq!(payload["features"]["providerSwitch"], true);
         assert_eq!(payload["features"]["timelineRewind"], true);
