@@ -1,5 +1,8 @@
 # RPC Namespacing
 
+The methods that exist today are listed in [rpc-index.md](rpc-index.md);
+this doc is the naming rule for adding new ones.
+
 New WebSocket session RPCs use dotted names with the direction as the final segment. The
 `checkout.*` names in this doc are hypothetical examples of the shape — no `checkout.*` RPC
 exists; forge operations today are `forge.github.*` / `forge.gitlab.*` / `forge.gitea.*`:

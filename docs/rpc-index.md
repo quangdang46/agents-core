@@ -1,0 +1,210 @@
+# RPC index
+
+Every `.request` method the daemon dispatch accepts, in one place:
+the permission gate checked in `crates/agents-daemon/src/rpc.rs`
+(any-of unless the row says otherwise), whether the method is
+forwardable to a connected host through `host.call.request`
+(the allowlist in `crates/agents-host-link/src/lib.rs`
+`forwarded_rpc_permission`, with the canonical grant both the
+caller session and the link principal must hold — see
+[connected-hosts.md](connected-hosts.md)), and the doc that
+covers the method in detail. Naming rules live in
+[rpc-namespacing.md](rpc-namespacing.md); the permission model
+(principals, presets, attenuation) lives in
+[permissions.md](permissions.md).
+
+This table is kept honest by a drift test
+(`crates/agents-daemon/tests/rpc_index.rs`): it extracts the
+dispatch literals from `rpc.rs` and the forwardable set from
+host-link and fails if this table's method set, ordering, or
+forwardable marks diverge. The permission column is maintained
+by hand against the `require_any` / `require_all` gates in
+`rpc.rs` — update it in the same change that moves a gate.
+
+## Envelope and admission
+
+Requests are JSON text frames over one WebSocket connection.
+Parameters sit at the top level next to `type` and `requestId`;
+the reply is the matching `.response` type with the result under
+`payload` and `requestId` repeated both at the top level and
+inside `payload`:
+
+```json
+{ "type": "agent.list.request", "requestId": "req_123" }
+{ "type": "agent.list.response", "requestId": "req_123",
+  "payload": { "agents": [], "requestId": "req_123" } }
+```
+
+A request may also arrive wrapped in the session envelope
+`{ "type": "session", "message": { ... } }` (at most two wraps
+deep); with a `channelId` the envelope is a multiplexed
+virtual-session channel admitted under the physical link (see
+[connected-hosts.md](connected-hosts.md)). One method streams:
+`usage.list_reports.request` emits one
+`usage.list_reports.update` per settled report, then a terminal
+`.response` whose payload carries `error: null`.
+
+Before admission the only accepted messages are `hello` (auth
+kind `password`, `localCredential`, or `credential`, plus
+optional `sessionPermissions` attenuation — the session's
+effective grants are the intersection with the principal's,
+never wider) and `daemon.auth.pairing.redeem.request`, whose
+pairing code is the secret. Anything else before admission
+closes the socket (4002); auth failure closes 4401 (preceded by
+`hello.rejected` when the client can parse it), a full verify
+queue closes 1013, and a hello that never arrives closes 4001.
+After admission the daemon sends the session-wrapped `status` /
+`server_info` message (features, permissions, principal), and
+every method below checks the session's effective permissions.
+`ping` (needs `daemon.read`) is answered with `pong`; it is not
+a `.request` method and so is not in the table.
+
+## Methods (99)
+
+<!-- rpc-index:begin -->
+| Method | Permission (any-of) | Forwardable via `host.call` | Detail |
+| --- | --- | --- | --- |
+| `agent.archive.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.attention.acknowledge.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.create.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.delete.request` | `workspace.write` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.detach.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.fork.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.list.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.logs.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [timeline-sync.md](timeline-sync.md) |
+| `agent.metadata.update.request` | `workspace.write` or `hub.execute` | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.mode.set.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.model.set.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.permission.respond.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.prompt.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.provider.switch.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.queue.list.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.queue.promote.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.queue.withdraw.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.run.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.skills.get_status.request` | `daemon.read` | yes — needs `daemon.read` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.skills.import_legacy_selection.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.skills.reconcile.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.skills.save_selection.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.skills.uninstall.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.stop.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
+| `agent.subscribe.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [timeline-sync.md](timeline-sync.md) |
+| `agent.timeline.rewind.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [timeline-sync.md](timeline-sync.md) |
+| `agent.timeline.set_subscription.request` | `workspace.read` or `hub.execute` | no | [timeline-sync.md](timeline-sync.md) |
+| `agent.unsubscribe.request` | none (admission only) | no | [agent-lifecycle.md](agent-lifecycle.md) |
+| `daemon.auth.credential.revoke.request` | `access.manage` (self-revoke excepted; service principals cannot self-revoke) | no | [permissions.md](permissions.md) |
+| `daemon.auth.pairing.create.request` | `access.manage` | no | [permissions.md](permissions.md) |
+| `daemon.auth.pairing.redeem.request` | none (pre-admission; the pairing code is the secret) | no | [permissions.md](permissions.md) |
+| `daemon.auth.password.set.request` | `daemon.manage` **and** `access.manage` (all-of) | no | [permissions.md](permissions.md) |
+| `daemon.auth.principal.list.request` | `access.manage` | no | [permissions.md](permissions.md) |
+| `daemon.auth.principal.revoke.request` | `access.manage` | no | [permissions.md](permissions.md) |
+| `daemon.config.get.request` | `daemon.read` | no | [data-model.md](data-model.md) |
+| `daemon.config.update.request` | `daemon.manage` | no | [data-model.md](data-model.md) |
+| `forge.gitea.issue.create.request` | `workspace.write` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitea.pull_request.checkout.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitea.pull_request.facts.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitea.pull_request.merge.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitea.pull_request.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.issue.close.request` | `workspace.write` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.issue.create.request` | `workspace.write` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.pull_request.checkout.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.pull_request.facts.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.pull_request.merge.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.pull_request.poll.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.github.pull_request.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitlab.issue.create.request` | `workspace.write` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitlab.merge_request.checkout.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitlab.merge_request.facts.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitlab.merge_request.merge.request` | `daemon.manage` | no | [forge-providers.md](forge-providers.md) |
+| `forge.gitlab.merge_request.request` | `workspace.read` | no | [forge-providers.md](forge-providers.md) |
+| `host.add.request` | `tunnel.manage` | no | [connected-hosts.md](connected-hosts.md) |
+| `host.call.request` | `tunnel.manage` | no | [connected-hosts.md](connected-hosts.md) |
+| `host.list.request` | `daemon.read` | no | [connected-hosts.md](connected-hosts.md) |
+| `host.probe.request` | `tunnel.manage` | no | [connected-hosts.md](connected-hosts.md) |
+| `host.remove.request` | `tunnel.manage` | no | [connected-hosts.md](connected-hosts.md) |
+| `host.update.request` | `tunnel.manage` | no | [connected-hosts.md](connected-hosts.md) |
+| `plugin.list.request` | `daemon.read` | yes — needs `daemon.read` | [plugins.md](plugins.md) |
+| `plugin.logs.request` | `daemon.read` | yes — needs `daemon.read` | [plugins.md](plugins.md) |
+| `plugin.provider.catalog.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.provider.session.run.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.provider.status.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.restart.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
+| `plugin.settings.get.request` | `daemon.read` | no | [plugins.md](plugins.md) |
+| `plugin.settings.set.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
+| `plugin.tool.call.request` | `daemon.manage` + tool permissions | no | [plugins.md](plugins.md) |
+| `plugin.tunnel.close.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.tunnel.open.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.tunnel.status.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.usage.check.request` | `daemon.read` + source permissions | no | [plugins.md](plugins.md) |
+| `plugin.worktree.create.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
+| `plugin.worktree.remove.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
+| `plugin.worktree.restore.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
+| `provider.list.request` | `daemon.read` | no | [providers.md](providers.md) |
+| `schedule.create.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `schedule.delete.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `schedule.list.request` | `workspace.read` or `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `schedule.pause.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `schedule.resume.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `schedule.update.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
+| `server.info.request` | `daemon.read` | yes — needs `daemon.read` | [protocol-compatibility.md](protocol-compatibility.md) |
+| `usage.list_reports.request` | `daemon.read` + source permissions | no | [plugins.md](plugins.md) |
+| `workspace.archive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.create.request` | `workspace.write` or `hub.execute` (plus `daemon.manage` when `worktreeManagerPluginId` is set) | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.git.status.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [file-observation.md](file-observation.md) |
+| `workspace.labels.create.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.labels.delete.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.labels.list.request` | `workspace.read` or `hub.execute` | no | [data-model.md](data-model.md) |
+| `workspace.labels.set.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.labels.update.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.list.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [data-model.md](data-model.md) |
+| `workspace.metadata.update.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.pin.set.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
+| `workspace.recovery.inspect.request` | `workspace.read` or `workspace.manage` or `hub.execute` | yes — needs `workspace.read` | [data-model.md](data-model.md) |
+| `workspace.recovery.restore.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.title.set.request` | `workspace.manage` or `hub.execute` | no | [hub.md](hub.md) |
+| `workspace.unarchive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+<!-- rpc-index:end -->
+
+## Server events
+
+Fan-out messages the daemon pushes to admitted, subscribed
+sessions (permission-gated per session; see
+[timeline-sync.md](timeline-sync.md) and
+[permissions.md](permissions.md)). They are not requests and
+carry no `requestId` correlation:
+
+- `agent.stream.update`, `agent.update`, `agent.removed` —
+  live agent output and snapshot changes.
+- `agent.queue.changed` — held-queue changes for a subscribed
+  agent.
+- `agent.timeline.rewind`, `agent.timeline.retired` — timeline
+  rows retired by a rewind or retirement.
+- `agent.attention`, `agent.provider_subagent`,
+  `agent.background_work` — attention requests and
+  provider-reported child/background activity.
+- `workspace.git.status.update` — workspace git status changes
+  (see [file-observation.md](file-observation.md)).
+- `plugin.notification` — plugin-originated notifications for
+  sessions holding the plugin's declared permissions (see
+  [plugins.md](plugins.md)).
+
+## Errors
+
+Failures answer with an `rpc_error` frame, never a dropped
+socket (admission failures above excepted):
+
+```json
+{ "type": "rpc_error", "requestId": "req_123",
+  "error": { "code": "permission_denied", "message": "..." } }
+```
+
+`requestId` echoes the request's, or is `null` when the
+offending message carried none. Codes a client should expect
+include `unknown_rpc` (unrecognized `type`), `invalid_json`,
+`invalid_request` (malformed parameters), `unauthorized`
+(message before hello), `permission_denied`, and
+`attachments_unsupported`; domain failures use their own codes
+(`agent_not_found`, `provider_unavailable`, `forge_error`,
+`host_error`, `plugin_error`, `schedule_error`, `skills_error`,
+and per-operation `*_failed` codes). Branch on `code`, not on
+the human-readable `message`.

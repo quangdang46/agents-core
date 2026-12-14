@@ -97,8 +97,10 @@ Before messaging an archived workspace, call `workspace.recovery.inspect.request
 agent and loads its persisted provider session. A Hub message is a direct send (no `sourceAgentId`), so `activeTurnBehavior: "steer"` uses the provider's native steering and interrupts the running turn when that provider cannot steer, and `activeTurnBehavior: "queue"` waits for the running turn to end when the host advertises `server_info.features.nonAgentMessageQueue`.
 Execution completion and arrival-specific output authority remain Hub responsibilities.
 
-The older `hub.execution.*` RPCs remain accepted for existing clients. Their execution ownership
-and create deduplication behavior are unchanged; new continuation work uses the ordinary RPCs.
+There are no `hub.execution.*` RPCs in this daemon's dispatch (see
+[rpc-index.md](rpc-index.md) for the full method set): continuation work uses the ordinary
+RPCs above. `hub.execution.*` survives only as a legacy persisted scope string that migrates
+once to `hub.execute` when a Hub relationship loads (see [permissions.md](permissions.md)).
 
 ## Disconnect and revocation
 

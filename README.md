@@ -221,6 +221,7 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
 | [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md) | Relay endpoint security design |
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md) | Protocol vs feature contract |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md) | RPC naming convention |
+| [docs/rpc-index.md](docs/rpc-index.md) | Every daemon `.request` method: permission, host-forwardable, detail doc |
 | [docs/file-observation.md](docs/file-observation.md) | Workspace file watcher |
 | [docs/glossary.md](docs/glossary.md) | Core terminology |
 | [docs/development.md](docs/development.md) | Build, run, debug |

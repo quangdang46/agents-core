@@ -70,6 +70,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/development.md](docs/development.md)                           | Cargo build/run/test, scratch home, scoped cargo fmt                                                     |
 | [docs/docker.md](docs/docker.md) | Headless Docker image, /data volume, daemon auth in containers |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                                           |
+| [docs/rpc-index.md](docs/rpc-index.md)                               | Every daemon `.request` method: permission gate, host-forwardable mark, detail doc; drift-tested against dispatch            |
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                                 |
 | [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                                          |
 | [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                                   |

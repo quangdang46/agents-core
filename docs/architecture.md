@@ -92,7 +92,9 @@ never a secondary fallback.
 The daemon speaks JSON text frames over one WebSocket connection. The hello
 handshake and message shapes stay compatible with earlier clients; see
 [protocol-compatibility.md](protocol-compatibility.md) for the contract and
-[rpc-namespacing.md](rpc-namespacing.md) for naming new RPCs. Wire types live
+[rpc-namespacing.md](rpc-namespacing.md) for naming new RPCs, and
+[rpc-index.md](rpc-index.md) for the full method index (permission gate and
+host-forwardable mark per method). Wire types live
 in `crates/agents-daemon/src/protocol.rs`; dispatch lives in
 `crates/agents-daemon/src/rpc.rs` and delegates every operation to the core.
 
