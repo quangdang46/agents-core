@@ -185,9 +185,26 @@ fn write_file_atomic_inner(
                 fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
             }
         } else {
-            fs::write(&temp_path, data)?;
+            // Sync before rename like the private path: rename alone
+            // does not make the new contents durable.
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
         }
-        replace_file(&temp_path, file_path, runtime)
+        replace_file(&temp_path, file_path, runtime)?;
+        // Sync the parent directory so the rename itself survives
+        // power loss; without it an acknowledged revoke/config
+        // write can revert to the previous file.
+        #[cfg(unix)]
+        {
+            let parent = file_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
