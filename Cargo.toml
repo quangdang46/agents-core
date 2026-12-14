@@ -62,7 +62,7 @@ agents-daemon = { path = "crates/agents-daemon" }
 agents-host-link = { path = "crates/agents-host-link" }
 async-trait = "0.1"
 futures-util = "0.3"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
 # Default features off: only Utc/std/serde are used (clock is
 # required for Utc::now and pulls the timezone db crate).
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
