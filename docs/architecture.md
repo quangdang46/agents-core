@@ -79,6 +79,13 @@ every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
 `wait`, `status`, `provider ls|catalog`, `workspace ls|inspect`,
 `schedule ls`) to read-only and mutating commands to secondary; `wait`
 reloads state per poll. The injected MCP server starts secondary.
+Exception: when a daemon holds the home flock, CLI live-agent and
+workspace mutations (`run|create|stop|archive|switch|rewind|fork|
+delete`, `workspace create|archive|restore`) route through the daemon
+RPCs (`features.cliAgentRouting`, loopback local credential, URL from
+`--daemon-url`/`AGENTS_DAEMON_URL`/`daemon.listen`) instead of running
+a second session in a secondary core; unreachable daemon fails closed,
+never a secondary fallback.
 
 ## WebSocket protocol
 

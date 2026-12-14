@@ -313,6 +313,10 @@ pub struct ServerFeatures {
     /// hold and this stays `false`.
     #[serde(default)]
     pub canonical_submitted_prompts: bool,
+    /// CLI live-agent mutations route through this daemon when
+    /// it holds the home (docs/architecture.md).
+    #[serde(default)]
+    pub cli_agent_routing: bool,
 }
 
 impl Default for ServerFeatures {
@@ -367,6 +371,7 @@ impl Default for ServerFeatures {
             whole_turn_timeline: true,
             projected_subagent_timeline: false,
             canonical_submitted_prompts: false,
+            cli_agent_routing: true,
         }
     }
 }

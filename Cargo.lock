@@ -37,6 +37,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-daemon",
+ "agents-fs",
  "agents-plugins",
  "agents-providers",
  "clap",

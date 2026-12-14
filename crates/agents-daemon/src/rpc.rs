@@ -2850,6 +2850,7 @@ async fn dispatch_admitted(
                                 "queued": receipt.queued,
                                 "messageId": receipt.message_id,
                                 "provider": provider,
+                                "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
                             }),
                         ),
                     ),
