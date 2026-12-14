@@ -301,9 +301,9 @@ async fn run_writes_timeline_to_sqlite_not_jsonl() {
         vec![1, 2]
     );
 
-    // The durable write went to paseo.db; no JSONL file was created.
-    let db = home.join("paseo.db");
-    assert!(db.exists(), "paseo.db exists after start");
+    // The durable write went to agents-core.db; no JSONL file was created.
+    let db = home.join("agents-core.db");
+    assert!(db.exists(), "agents-core.db exists after start");
     let jsonl = home.join("timeline").join(format!("{}.jsonl", agent.id));
     assert!(!jsonl.exists(), "no JSONL file for the run");
 
@@ -393,7 +393,7 @@ async fn jsonl_home_migrates_then_writes_to_sqlite() {
     )
     .unwrap();
     let jsonl_before = std::fs::read(&jsonl_path).unwrap();
-    std::fs::remove_file(home.join("paseo.db")).unwrap();
+    std::fs::remove_file(home.join("agents-core.db")).unwrap();
 
     // A fresh core migrates the JSONL once, then writes new turns to SQLite.
     let core = AgentsCore::new(CoreConfig::new(home.clone()));
@@ -421,7 +421,7 @@ async fn jsonl_home_migrates_then_writes_to_sqlite() {
         Some("Mock reply to: hello again")
     );
 
-    let store = agents_store::SqliteStore::open(&home.join("paseo.db")).unwrap();
+    let store = agents_store::SqliteStore::open(&home.join("agents-core.db")).unwrap();
     let head = store.head(&agent_id).unwrap().unwrap();
     assert_eq!(head.seq, 5);
     assert_eq!(head.size, 4);
