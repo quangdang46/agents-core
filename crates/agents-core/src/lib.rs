@@ -79,8 +79,8 @@ pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use orchestrator::{
     prompt_request_hash, AgentSnapshot, AgentsCore, AgentsHandle, MessageAdmission,
     ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata, ProviderRegistry,
-    ProviderSwitchReceipt, SendMessageReceipt, SendMessageStatus, StartMode, TimelineHeadInfo,
-    PROMPT_RECEIPT_NAMESPACE,
+    ProviderSwitchReceipt, QueuePromoteReceipt, QueueSnapshot, SendMessageReceipt,
+    SendMessageStatus, StartMode, TimelineHeadInfo, PROMPT_RECEIPT_NAMESPACE,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
@@ -99,7 +99,10 @@ pub use schedule::{
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
-pub use tasks::{ProviderSwitch, ProviderSwitchBehavior, ProviderSwitchSettings};
+pub use tasks::{
+    ActiveTurnBehavior, ProviderSwitch, ProviderSwitchBehavior, ProviderSwitchSettings,
+    QueuedMessage,
+};
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{Project, Workspace, WorkspaceKind};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};

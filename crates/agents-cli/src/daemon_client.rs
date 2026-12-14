@@ -75,6 +75,21 @@ pub async fn call_daemon(
     rpc: &str,
     params: Value,
 ) -> Result<Value, agents_core::AgentsError> {
+    call_daemon_gated(home, url, rpc, params, "pluginRuntime", 40).await
+}
+
+/// [`call_daemon`] with the `server_info.features` flag the RPC
+/// needs and a response deadline in seconds (a queue promote that
+/// dispatches synchronously waits for its turn, so 40s is not
+/// enough there).
+pub async fn call_daemon_gated(
+    home: &Path,
+    url: &str,
+    rpc: &str,
+    params: Value,
+    feature: &str,
+    response_timeout_secs: u64,
+) -> Result<Value, agents_core::AgentsError> {
     validate_loopback_ws_url(url)?;
     let token = read_local_credential(home)?;
     let (mut ws, _) = tokio::time::timeout(
@@ -109,8 +124,8 @@ pub async fn call_daemon(
             )));
         }
         if frame["message"]["payload"]["status"] == "server_info" {
-            if frame["message"]["payload"]["features"]["pluginRuntime"] != json!(true) {
-                return Err(err("daemon does not advertise pluginRuntime"));
+            if frame["message"]["payload"]["features"][feature] != json!(true) {
+                return Err(err(format!("daemon does not advertise {feature}")));
             }
             break;
         }
@@ -122,7 +137,7 @@ pub async fn call_daemon(
     ws.send(Message::Text(body.to_string().into()))
         .await
         .map_err(|e| err(format!("daemon request send failed: {e}")))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(response_timeout_secs);
     loop {
         let frame = next_frame(&mut ws, deadline).await?;
         let inner = if frame["type"] == "session" {

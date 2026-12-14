@@ -503,13 +503,48 @@ child's lifecycle, because the track is where a failed child stays visible.
 The queue is the list of messages the host holds for an agent. One list covers every sender, in the order the host sends
 them: queued prompts, agent messages, finish notifications, and change-request updates.
 
-The host owns the [queue](#relationships). Clients read it as the agent's
-`agent.queue` synced collection, subscribed while the agent is in view. On
-reconnect, the client sends its cursor and gets back only the rows added,
-changed, or removed since. A queued message therefore survives a client
-reload, is sent with every client closed, and shows on every client that
-views the agent. Attachments upload to the host before the message is
-queued, so any client can open a row's attachments.
+The host owns the [queue](#relationships). A queued message therefore
+survives a client reload, is sent with every client closed, and shows on
+every client that views the agent. Attachments upload to the host before
+the message is queued, so any client can open a row's attachments.
+
+**Queue track wire:** gate on `server_info.features.agentQueueTrack`.
+`agent.queue.list.request` (`workspace.read|hub.execute`) answers
+`agent.queue.list.response` with `payload: {agentId, held, messages}`, the
+rows in dispatch order and dispatching rows included (`dispatching: true`).
+A row is `{messageId, text, sender, behavior, seq, dispatching}` plus
+`providerSwitch` on a staged switch. `agent.queue.withdraw.request` and
+`agent.queue.promote.request` (both `workspace.write|hub.execute`) take
+`agentId` + `messageId`; withdraw answers `{agentId, messageId, withdrawn:
+true, message}` with the removed row, and the withdrawn prompt's receipt
+stays spent, so its `messageId` answers `duplicate` instead of
+resubmitting. Promote takes `activeTurnBehavior: "steer"` (the default) or
+`"interrupt"` and answers `{agentId, accepted: true, messageId, behavior,
+queued, status}`: `steer` enters the running turn and stays `queued: true`
+when the provider cannot steer, `interrupt` cuts the running turn, reopens
+a held queue, and dispatches in queue order so nothing overtakes an older
+row, and a provider-switch row always promotes through the switch path
+(preflight, interrupt, dispatch in queue order) whatever behaviour was
+asked for. Steering a row queued behind a staged switch is refused, since
+it would enter the current provider's turn instead of the switch target's.
+An unknown row answers `queue_message_not_found`, a dispatching row
+`queue_message_dispatching`, and an unknown agent `agent_not_found`. The
+same operations are `agents queue list|withdraw|promote <agent-id>
+[message-id] [--behavior steer|interrupt]` on the CLI (against the running
+daemon, which owns the live queue) and the `list_agent_queue` /
+`withdraw_queued_message` / `promote_queued_message` MCP tools; all three
+RPCs are host-link forwardable (`agent.queue.list` under `workspace.read`,
+withdraw/promote under `workspace.write`), and the MCP tools accept
+`serverId` routing.
+
+Every queue mutation (admission, hold/reopen, dispatch start and settle,
+withdraw, promote, clear) fans out to subscribed
+`workspace.read|hub.execute` sessions as `agent.queue.changed` carrying the
+whole snapshot payload. There is no cursor sync yet: no `agent.queue`
+synced collection, no reconnect delta — a client refetches
+`agent.queue.list` on the event (and on reconnect) and replaces its rows.
+The snapshot is bounded by the 100-message queue cap, so the refetch stays
+small; cursor deltas are deferred until a client needs them.
 
 Rows take these commands:
 

@@ -118,6 +118,7 @@ impl ConnectError {
 pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     match rpc {
         "agent.list"
+        | "agent.queue.list"
         | "agent.logs"
         | "agent.subscribe"
         | "workspace.list"
@@ -131,6 +132,8 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.delete"
         | "agent.permission.respond"
         | "agent.provider.switch"
+        | "agent.queue.withdraw"
+        | "agent.queue.promote"
         | "agent.timeline.rewind"
         | "agent.fork"
         | "agent.detach"
@@ -1455,6 +1458,18 @@ pump(sock, sys.stdout.buffer)
         );
         assert_eq!(
             forwarded_rpc_permission("agent.timeline.rewind"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.queue.list"),
+            Some("workspace.read")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.queue.withdraw"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("agent.queue.promote"),
             Some("workspace.write")
         );
         assert_eq!(forwarded_rpc_permission("host.call"), None);

@@ -297,6 +297,35 @@ pub struct ProviderSwitchReceipt {
     pub result: Option<AgentRunResult>,
 }
 
+/// Point-in-time view of one agent's message queue (the queue
+/// track, docs/agent-lifecycle.md): whether dispatch is held and
+/// every row in dispatch order, including rows currently
+/// dispatching to the provider (`dispatching: true` — those rows
+/// take no withdraw/promote command). No cursor: a subscriber
+/// refetches the whole snapshot on `QueueChanged`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub agent_id: String,
+    pub held: bool,
+    pub messages: Vec<QueuedMessage>,
+}
+
+/// Receipt for [`AgentsCore::promote_queued`]: the promoted row,
+/// the effective behaviour (a provider-switch row always promotes
+/// as `interrupt` through the switch path), whether it is still
+/// queued after the attempt (a steer the provider could not take
+/// stays queued), and the last drain result when this call
+/// dispatched synchronously.
+#[derive(Debug, Clone)]
+pub struct QueuePromoteReceipt {
+    pub message_id: String,
+    pub behavior: ActiveTurnBehavior,
+    pub queued: bool,
+    pub status: SendMessageStatus,
+    pub result: Option<AgentRunResult>,
+}
+
 /// Receipt journal namespace for `agent.prompt` message ids
 /// (`agent_request_receipts.namespace`); the scope is the agent id
 /// and the key is the client-supplied `messageId`.
@@ -577,6 +606,12 @@ struct Inner {
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
+    /// Batches currently dispatching to the provider, by agent.
+    /// `take_dispatch_batch` removes a batch from the queue before
+    /// dispatch, so this is what keeps dispatching rows visible in
+    /// [`AgentsCore::queue_snapshot`] and refused by
+    /// withdraw/promote until the batch settles or returns.
+    dispatching: Mutex<HashMap<String, Vec<QueuedMessage>>>,
     /// Prompt receipts claimed by this process
     /// `(namespace, scope_id, key)`. A `dispatching` receipt in
     /// this set is a live in-process dispatch (a duplicate is
@@ -631,6 +666,7 @@ impl AgentsCore {
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
+                dispatching: Mutex::new(HashMap::new()),
                 receipt_claims: Mutex::new(HashSet::new()),
                 creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
@@ -1801,9 +1837,21 @@ impl AgentsCore {
             // The batch leaves the durable queue before dispatch:
             // a crash mid-turn is outcome-unknown via the receipt
             // journal, never a blind resubmission from the queue.
+            // It stays visible as dispatching rows meanwhile.
+            self.inner
+                .dispatching
+                .lock()
+                .await
+                .insert(id.to_string(), batch.clone());
             self.persist_queue_logged(id).await;
-            match self.dispatch_batch_locked(id, &batch).await {
-                Ok(result) => last = Some(result),
+            self.publish_queue_changed(id);
+            let dispatched = self.dispatch_batch_locked(id, &batch).await;
+            self.inner.dispatching.lock().await.remove(id);
+            match dispatched {
+                Ok(result) => {
+                    last = Some(result);
+                    self.publish_queue_changed(id);
+                }
                 Err(failure) => {
                     let mut queues = self.inner.queues.lock().await;
                     if let Some(q) = queues.get_mut(id) {
@@ -1814,6 +1862,7 @@ impl AgentsCore {
                     }
                     drop(queues);
                     self.persist_queue_logged(id).await;
+                    self.publish_queue_changed(id);
                     return Err(failure.error);
                 }
             }
@@ -2024,7 +2073,9 @@ impl AgentsCore {
         }
     }
 
-    /// The agent's queued messages, in dispatch order.
+    /// The agent's queued messages, in dispatch order. Rows
+    /// currently dispatching are not included; see
+    /// [`AgentsCore::queue_snapshot`] for the full queue track.
     pub async fn queued_messages(&self, id: &str) -> Vec<QueuedMessage> {
         self.inner
             .queues
@@ -2033,6 +2084,373 @@ impl AgentsCore {
             .get(id)
             .map(|q| q.peek_all().into_iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Announce a queue mutation to subscribers. The event is a
+    /// refetch signal only; rows travel in the snapshot a
+    /// subscriber then reads (no cursor sync).
+    fn publish_queue_changed(&self, id: &str) {
+        self.inner.bus.publish(CoreEvent::QueueChanged {
+            agent_id: id.to_string(),
+        });
+    }
+
+    /// The agent's queue track: held state plus every row in
+    /// dispatch order, dispatching rows included. Unknown agent
+    /// is [`AgentsError::AgentNotFound`]; an agent with no queue
+    /// reads as empty and not held.
+    pub async fn queue_snapshot(&self, id: &str) -> Result<QueueSnapshot> {
+        if self.inner.registry.read().await.get(id).is_none() {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
+        let (held, mut messages) = {
+            let queues = self.inner.queues.lock().await;
+            match queues.get(id) {
+                Some(q) => (
+                    q.is_held(),
+                    q.peek_all().into_iter().cloned().collect::<Vec<_>>(),
+                ),
+                None => (false, Vec::new()),
+            }
+        };
+        // Dispatching batches left the queue before dispatch;
+        // merge them back in seq order. A steer attempt marks its
+        // row dispatching in place, so ids already present win.
+        let dispatching = self
+            .inner
+            .dispatching
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        for row in dispatching {
+            if !messages.iter().any(|m| m.message_id == row.message_id) {
+                messages.push(row);
+            }
+        }
+        messages.sort_by_key(|m| m.seq);
+        Ok(QueueSnapshot {
+            agent_id: id.to_string(),
+            held,
+            messages,
+        })
+    }
+
+    /// Withdraw one queued message (queue-track Cancel/Edit):
+    /// removes it, mirrors the queue to the durable store, and
+    /// returns the row so an editor can restore its text/switch.
+    /// A dispatching row refuses with
+    /// [`AgentsError::QueuedMessageDispatching`]; an unknown id
+    /// with [`AgentsError::QueuedMessageNotFound`]. The prompt
+    /// receipt is deliberately left `admitted`: the `messageId`
+    /// stays spent and a retry answers `duplicate` instead of
+    /// resubmitting (docs/agent-lifecycle.md).
+    pub async fn withdraw_queued(&self, id: &str, message_id: &str) -> Result<QueuedMessage> {
+        self.require_started()?;
+        self.require_writable("withdraw_queued")?;
+        if self.inner.registry.read().await.get(id).is_none() {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
+        if self
+            .inner
+            .dispatching
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|rows| rows.iter().any(|m| m.message_id == message_id))
+        {
+            return Err(AgentsError::QueuedMessageDispatching {
+                agent_id: id.to_string(),
+                message_id: message_id.to_string(),
+            });
+        }
+        let (pos, withdrawn) = {
+            let mut queues = self.inner.queues.lock().await;
+            let queue = queues
+                .get_mut(id)
+                .ok_or_else(|| AgentsError::QueuedMessageNotFound {
+                    agent_id: id.to_string(),
+                    message_id: message_id.to_string(),
+                })?;
+            if queue
+                .peek_all()
+                .iter()
+                .any(|m| m.message_id == message_id && m.dispatching)
+            {
+                return Err(AgentsError::QueuedMessageDispatching {
+                    agent_id: id.to_string(),
+                    message_id: message_id.to_string(),
+                });
+            }
+            let pos =
+                queue
+                    .position(message_id)
+                    .ok_or_else(|| AgentsError::QueuedMessageNotFound {
+                        agent_id: id.to_string(),
+                        message_id: message_id.to_string(),
+                    })?;
+            let withdrawn = queue.withdraw(message_id).expect("position checked");
+            (pos, withdrawn)
+        };
+        if let Err(e) = self.persist_queue(id).await {
+            // The durable mirror still holds the row; put it back
+            // rather than acknowledging a withdraw a restart undoes.
+            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                q.insert_at(pos, withdrawn);
+            }
+            return Err(e);
+        }
+        self.publish_queue_changed(id);
+        Ok(withdrawn)
+    }
+
+    /// Promote one queued message ("Send now") as `steer` or
+    /// `interrupt`; any other behaviour is refused. A
+    /// provider-switch row delegates to
+    /// [`AgentsCore::promote_provider_switch`] (preflight, then
+    /// interrupt and dispatch in queue order) whatever behaviour
+    /// was asked for — a switch cannot enter a running turn. A
+    /// dispatching row refuses; an unknown id is
+    /// [`AgentsError::QueuedMessageNotFound`].
+    ///
+    /// `steer` into a running turn delivers only this row; when
+    /// the provider cannot steer the row stays queued (receipt
+    /// `queued`, never an interrupt fallback). Steering a row
+    /// queued behind a staged provider switch refuses, because it
+    /// would enter the current provider's turn instead of the
+    /// switch target's. `interrupt` (and `steer` with no running
+    /// turn) reopens a held queue and dispatches in queue order,
+    /// so nothing overtakes an older row; that dispatch is
+    /// synchronous and its result rides the receipt.
+    pub async fn promote_queued(
+        &self,
+        id: &str,
+        message_id: &str,
+        behavior: ActiveTurnBehavior,
+    ) -> Result<QueuePromoteReceipt> {
+        self.require_started()?;
+        self.require_writable("promote_queued")?;
+        if behavior == ActiveTurnBehavior::Queue {
+            return Err(AgentsError::InvalidConfig(
+                "promote behaviour must be 'steer' or 'interrupt'".into(),
+            ));
+        }
+        let snapshot = self.queue_snapshot(id).await?;
+        let row = snapshot
+            .messages
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .cloned()
+            .ok_or_else(|| AgentsError::QueuedMessageNotFound {
+                agent_id: id.to_string(),
+                message_id: message_id.to_string(),
+            })?;
+        if row.dispatching {
+            return Err(AgentsError::QueuedMessageDispatching {
+                agent_id: id.to_string(),
+                message_id: message_id.to_string(),
+            });
+        }
+        if row.provider_switch.is_some() {
+            let receipt = self.promote_provider_switch(id, message_id).await?;
+            return Ok(QueuePromoteReceipt {
+                message_id: receipt.message_id,
+                behavior: ActiveTurnBehavior::Interrupt,
+                queued: receipt.queued,
+                status: if receipt.queued {
+                    SendMessageStatus::Queued
+                } else {
+                    SendMessageStatus::Dispatched
+                },
+                result: receipt.result,
+            });
+        }
+        let running = self
+            .inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .map(|r| r.last_status == AgentStatus::Running)
+            .unwrap_or(false);
+        if behavior == ActiveTurnBehavior::Steer && running {
+            let switch_ahead = snapshot
+                .messages
+                .iter()
+                .take_while(|m| m.message_id != message_id)
+                .any(|m| m.provider_switch.is_some());
+            if switch_ahead {
+                return Err(AgentsError::Other(format!(
+                    "queued message '{message_id}' for agent {id} is behind a staged provider switch; promote it as 'interrupt' so queue order decides the provider"
+                )));
+            }
+            return self.promote_queued_steer(id, &row).await;
+        }
+        // Interrupt, or steer with nothing to steer into: cut any
+        // running turn, reopen, and dispatch in queue order (the
+        // provider-switch promote shape). Restamp the row first so
+        // its receipt records the promote behaviour.
+        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+            q.set_behavior(message_id, behavior);
+        }
+        if running {
+            self.interrupt_agent(id).await?;
+        }
+        let lock = self.agent_op_lock(id).await;
+        let _guard = lock.lock().await;
+        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+            q.reopen();
+        }
+        self.persist_queue_logged(id).await;
+        self.publish_queue_changed(id);
+        let result = self.drain_queue_locked(id).await?;
+        let queued = self
+            .queue_snapshot(id)
+            .await
+            .map(|s| s.messages.iter().any(|m| m.message_id == message_id))
+            .unwrap_or(false);
+        Ok(QueuePromoteReceipt {
+            message_id: message_id.to_string(),
+            behavior,
+            queued,
+            status: if queued {
+                SendMessageStatus::Queued
+            } else {
+                SendMessageStatus::Dispatched
+            },
+            result,
+        })
+    }
+
+    /// The steer arm of [`AgentsCore::promote_queued`]: mark the
+    /// row dispatching (withdraw/promote/drain all refuse it while
+    /// the attempt runs), steer its text into the running turn,
+    /// and settle the receipt. Cannot-steer and steer errors keep
+    /// the row queued with its receipt back at `admitted`.
+    async fn promote_queued_steer(
+        &self,
+        id: &str,
+        row: &QueuedMessage,
+    ) -> Result<QueuePromoteReceipt> {
+        let message_id = row.message_id.as_str();
+        let previous_behavior = {
+            let mut queues = self.inner.queues.lock().await;
+            let queue = queues
+                .get_mut(id)
+                .ok_or_else(|| AgentsError::QueuedMessageNotFound {
+                    agent_id: id.to_string(),
+                    message_id: message_id.to_string(),
+                })?;
+            let previous = queue.set_behavior(message_id, ActiveTurnBehavior::Steer);
+            if previous.is_none() || !queue.set_dispatching(message_id, true) {
+                return Err(AgentsError::QueuedMessageNotFound {
+                    agent_id: id.to_string(),
+                    message_id: message_id.to_string(),
+                });
+            }
+            previous.expect("checked above")
+        };
+        if let Err(e) = self.persist_queue(id).await {
+            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                q.set_dispatching(message_id, false);
+                q.set_behavior(message_id, previous_behavior);
+            }
+            return Err(e);
+        }
+        self.publish_queue_changed(id);
+        if row.has_receipt {
+            self.transition_prompt_receipt(
+                id,
+                message_id,
+                ReceiptFrom::Admitted,
+                ReceiptTo::Dispatching,
+                Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
+            )
+            .await;
+        }
+        let steered = match self.inner.sessions.lock().await.get(id).cloned() {
+            Some(session) => {
+                let turn_id = self
+                    .inner
+                    .machines
+                    .lock()
+                    .await
+                    .get(id)
+                    .and_then(|m| m.active_turn_id.clone())
+                    .unwrap_or_default();
+                session.steer_active_turn(&row.text, &turn_id).await
+            }
+            None => Ok(false),
+        };
+        match steered {
+            Ok(true) => {
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.withdraw(message_id);
+                }
+                self.persist_queue_logged(id).await;
+                if row.has_receipt {
+                    self.transition_prompt_receipt(
+                        id,
+                        message_id,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Completed,
+                        Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
+                    )
+                    .await;
+                }
+                self.publish_queue_changed(id);
+                Ok(QueuePromoteReceipt {
+                    message_id: message_id.to_string(),
+                    behavior: ActiveTurnBehavior::Steer,
+                    queued: false,
+                    status: SendMessageStatus::Dispatched,
+                    result: None,
+                })
+            }
+            Ok(false) => {
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.set_dispatching(message_id, false);
+                }
+                self.persist_queue_logged(id).await;
+                if row.has_receipt {
+                    self.transition_prompt_receipt(
+                        id,
+                        message_id,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Admitted,
+                        Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
+                    )
+                    .await;
+                }
+                self.publish_queue_changed(id);
+                Ok(QueuePromoteReceipt {
+                    message_id: message_id.to_string(),
+                    behavior: ActiveTurnBehavior::Steer,
+                    queued: true,
+                    status: SendMessageStatus::Queued,
+                    result: None,
+                })
+            }
+            Err(e) => {
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.set_dispatching(message_id, false);
+                }
+                self.persist_queue_logged(id).await;
+                if row.has_receipt {
+                    self.transition_prompt_receipt(
+                        id,
+                        message_id,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Admitted,
+                        Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
+                    )
+                    .await;
+                }
+                self.publish_queue_changed(id);
+                Err(e)
+            }
+        }
     }
 
     /// Admit a provider switch for an agent. `Queue` appends behind
@@ -2106,6 +2524,7 @@ impl AgentsCore {
             }
             return Err(e);
         }
+        self.publish_queue_changed(id);
         // Dispatch now if no turn/dispatch holds the agent; the
         // holder's drain normally picks a mid-turn switch up when
         // the turn settles, and the spawned waiter covers the race
@@ -2203,6 +2622,7 @@ impl AgentsCore {
             q.reopen();
         }
         self.persist_queue_logged(id).await;
+        self.publish_queue_changed(id);
         let result = self.drain_queue_locked(id).await?;
         let queued = self
             .queued_messages(id)
@@ -3029,6 +3449,7 @@ impl AgentsCore {
                 });
                 drop(queues);
                 core.persist_queue_logged(&parent_id).await;
+                core.publish_queue_changed(&parent_id);
             } else {
                 let _ = core.run_agent(&parent_id, &text).await;
             }
@@ -3456,10 +3877,17 @@ impl AgentsCore {
         }
         // Hold the queue: messages admitted before the Stop wait until a
         // direct prompt reopens it.
-        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
-            q.hold();
-        }
+        let held_queue = match self.inner.queues.lock().await.get_mut(id) {
+            Some(q) => {
+                q.hold();
+                true
+            }
+            None => false,
+        };
         self.persist_queue_logged(id).await;
+        if held_queue {
+            self.publish_queue_changed(id);
+        }
         let mut machines = self.inner.machines.lock().await;
         let interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
         if interrupted {
@@ -3835,6 +4263,7 @@ impl AgentsCore {
                 }
                 return Err(e);
             }
+            self.publish_queue_changed(id);
             if held {
                 return Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
@@ -3900,6 +4329,7 @@ impl AgentsCore {
                         q.reopen();
                     }
                     core.persist_queue_logged(&agent_id).await;
+                    core.publish_queue_changed(&agent_id);
                     let result = core
                         .run_agent_with_user_message_id(&agent_id, &prompt, receipt_key.as_deref())
                         .await;
@@ -3929,12 +4359,16 @@ impl AgentsCore {
             }
             ActiveTurnBehavior::Steer => {
                 // Admit first so the message survives a failed steer.
+                // Marked dispatching for the attempt: withdraw,
+                // promote, and batch drain all refuse the row until
+                // the steer settles.
                 {
                     let mut queues = self.inner.queues.lock().await;
-                    queues
+                    let queue = queues
                         .entry(id.to_string())
-                        .or_insert_with(MessageQueue::new)
-                        .admit(message.clone())?;
+                        .or_insert_with(MessageQueue::new);
+                    queue.admit(message.clone())?;
+                    queue.set_dispatching(&effective_id, true);
                 }
                 if let Err(e) = self.persist_queue(id).await {
                     if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
@@ -3942,6 +4376,7 @@ impl AgentsCore {
                     }
                     return Err(e);
                 }
+                self.publish_queue_changed(id);
                 if message_id.is_some() {
                     self.transition_prompt_receipt(
                         id,
@@ -3977,6 +4412,7 @@ impl AgentsCore {
                             q.withdraw(&message.message_id);
                         }
                         self.persist_queue_logged(id).await;
+                        self.publish_queue_changed(id);
                         if message_id.is_some() {
                             self.transition_prompt_receipt(
                                 id,
@@ -3995,6 +4431,11 @@ impl AgentsCore {
                     Ok(false) => {
                         // Cannot steer: stays queued until the turn
                         // settles; receipt reverts to admitted.
+                        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                            q.set_dispatching(&effective_id, false);
+                        }
+                        self.persist_queue_logged(id).await;
+                        self.publish_queue_changed(id);
                         if message_id.is_some() {
                             self.transition_prompt_receipt(
                                 id,
@@ -4017,6 +4458,11 @@ impl AgentsCore {
                         // the queued copy dispatches at drain. The
                         // error is deferred to `wait` so admission
                         // does not roll the receipt back.
+                        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                            q.set_dispatching(&effective_id, false);
+                        }
+                        self.persist_queue_logged(id).await;
+                        self.publish_queue_changed(id);
                         if message_id.is_some() {
                             self.transition_prompt_receipt(
                                 id,
@@ -4048,6 +4494,7 @@ impl AgentsCore {
                     }
                     return Err(e);
                 }
+                self.publish_queue_changed(id);
                 Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
                     dispatch: None,
@@ -4352,6 +4799,7 @@ impl AgentsCore {
         // Archiving clears the agent's message queue.
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
+        self.publish_queue_changed(id);
         Ok(snapshot)
     }
 
@@ -4391,6 +4839,7 @@ impl AgentsCore {
         self.inner.machines.lock().await.remove(id);
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
+        self.publish_queue_changed(id);
         self.inner.projections.lock().await.remove(id);
         #[cfg(feature = "sqlite")]
         {
@@ -4646,6 +5095,7 @@ impl AgentsCore {
                 q.reopen();
             }
             self.persist_queue_logged(id).await;
+            self.publish_queue_changed(id);
         }
         result
     }
@@ -7551,5 +8001,460 @@ mod turn_event_budget_tests {
             pending["agent-1"].len(),
             crate::provider::MAX_PENDING_PERMISSIONS
         );
+    }
+}
+
+#[cfg(test)]
+mod queue_track_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Session whose runs block while `block` is set (interrupt or
+    /// clearing `block` releases them) and whose steer outcome is
+    /// configurable, so queue rows can be observed mid-turn and
+    /// mid-dispatch.
+    struct QueueFakeSession {
+        block: Arc<AtomicBool>,
+        steer_ok: Arc<AtomicBool>,
+        runs: Arc<std::sync::Mutex<Vec<String>>>,
+        steered: Arc<std::sync::Mutex<Vec<String>>>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+    #[async_trait::async_trait]
+    impl AgentSession for QueueFakeSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("queue-fake".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            prompt: &str,
+            _events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            self.runs.lock().unwrap().push(prompt.to_string());
+            while self.block.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Ok(AgentRunResult {
+                session_id: "queue-fake".into(),
+                final_text: format!("done: {prompt}"),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, prompt: &str, _t: &str) -> Result<bool> {
+            if self.steer_ok.load(Ordering::SeqCst) {
+                self.steered.lock().unwrap().push(prompt.to_string());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        async fn interrupt(&self) -> Result<()> {
+            self.block.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<crate::AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct QueueFakeClient {
+        session: Arc<QueueFakeSession>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+    #[async_trait::async_trait]
+    impl AgentClient for QueueFakeClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(self.session.clone())
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Ok(self.session.clone())
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    struct Fixture {
+        core: AgentsCore,
+        agent_id: String,
+        block: Arc<AtomicBool>,
+        steer_ok: Arc<AtomicBool>,
+        runs: Arc<std::sync::Mutex<Vec<String>>>,
+        steered: Arc<std::sync::Mutex<Vec<String>>>,
+        _home: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let home = tempfile::tempdir().unwrap();
+        let block = Arc::new(AtomicBool::new(false));
+        let steer_ok = Arc::new(AtomicBool::new(true));
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Arc::new(QueueFakeSession {
+            block: block.clone(),
+            steer_ok: steer_ok.clone(),
+            runs: runs.clone(),
+            steered: steered.clone(),
+            flags: Default::default(),
+        });
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(QueueFakeClient {
+            session,
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        Fixture {
+            core,
+            agent_id: record.id,
+            block,
+            steer_ok,
+            runs,
+            steered,
+            _home: home,
+        }
+    }
+
+    async fn wait_running(f: &Fixture) {
+        for _ in 0..200 {
+            if f.core
+                .snapshot(&f.agent_id)
+                .is_some_and(|s| s.record.last_status == AgentStatus::Running)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("agent never reached running");
+    }
+
+    async fn admit_queued(f: &Fixture, message_id: &str, text: &str) {
+        let admission = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                text,
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some(message_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_withdraw_receipt_spent_and_promote_steer() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "later one").await;
+        admit_queued(&f, "q2", "later two").await;
+
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert!(!snapshot.held);
+        assert_eq!(
+            snapshot
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q1", "q2"]
+        );
+        assert!(snapshot.messages.iter().all(|m| !m.dispatching));
+
+        // Withdraw returns the row, announces the change, and the
+        // receipt stays spent: the same messageId answers duplicate
+        // and resubmits nothing.
+        let mut events = f.core.subscribe();
+        let withdrawn = f.core.withdraw_queued(&f.agent_id, "q1").await.unwrap();
+        assert_eq!(withdrawn.text, "later one");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, CoreEvent::QueueChanged { ref agent_id } if agent_id == &f.agent_id),
+            "{event:?}"
+        );
+        assert!(matches!(
+            f.core.withdraw_queued(&f.agent_id, "q1").await,
+            Err(AgentsError::QueuedMessageNotFound { .. })
+        ));
+        let retry = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "later one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("q1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.receipt.status, SendMessageStatus::Duplicate);
+        assert_eq!(
+            f.core
+                .queue_snapshot(&f.agent_id)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+
+        // Cannot-steer keeps the row queued; steer then delivers it.
+        f.steer_ok.store(false, Ordering::SeqCst);
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "q2", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert!(receipt.queued);
+        assert_eq!(receipt.status, SendMessageStatus::Queued);
+        f.steer_ok.store(true, Ordering::SeqCst);
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "q2", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert!(!receipt.queued);
+        assert_eq!(receipt.status, SendMessageStatus::Dispatched);
+        assert_eq!(f.steered.lock().unwrap().clone(), vec!["later two"]);
+        assert!(f
+            .core
+            .queue_snapshot(&f.agent_id)
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
+
+        // Unknown rows and a queue-behaviour promote refuse.
+        assert!(matches!(
+            f.core
+                .promote_queued(&f.agent_id, "nope", ActiveTurnBehavior::Steer)
+                .await,
+            Err(AgentsError::QueuedMessageNotFound { .. })
+        ));
+        assert!(matches!(
+            f.core
+                .promote_queued(&f.agent_id, "q2", ActiveTurnBehavior::Queue)
+                .await,
+            Err(AgentsError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            f.core.queue_snapshot("missing-agent").await,
+            Err(AgentsError::AgentNotFound(_))
+        ));
+
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn promote_interrupt_reopens_held_queue_and_dispatches_in_order() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "held one").await;
+        admit_queued(&f, "q2", "held two").await;
+        // Stop holds the queue; the running turn settles.
+        f.core.interrupt_agent(&f.agent_id).await.unwrap();
+        running.await.unwrap().unwrap();
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert!(snapshot.held, "{snapshot:?}");
+        assert_eq!(snapshot.messages.len(), 2);
+
+        // Promoting q2 as interrupt reopens and dispatches in
+        // queue order: q1 still goes first, joined in one batch.
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "q2", ActiveTurnBehavior::Interrupt)
+            .await
+            .unwrap();
+        assert!(!receipt.queued);
+        assert_eq!(receipt.behavior, ActiveTurnBehavior::Interrupt);
+        assert!(f
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt == "held one\nheld two"));
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert!(!snapshot.held);
+        assert!(snapshot.messages.is_empty());
+        f.core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatching_rows_are_visible_and_refuse_commands() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        // Idle admission dispatches at once in a spawned drain; the
+        // batch blocks inside the provider run.
+        let admission = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "dispatch me",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("d1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Dispatched);
+        let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        for _ in 0..200 {
+            if snapshot.messages.iter().any(|m| m.dispatching) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        }
+        assert_eq!(snapshot.messages.len(), 1, "{snapshot:?}");
+        assert!(snapshot.messages[0].dispatching);
+        assert!(matches!(
+            f.core.withdraw_queued(&f.agent_id, "d1").await,
+            Err(AgentsError::QueuedMessageDispatching { .. })
+        ));
+        assert!(matches!(
+            f.core
+                .promote_queued(&f.agent_id, "d1", ActiveTurnBehavior::Interrupt)
+                .await,
+            Err(AgentsError::QueuedMessageDispatching { .. })
+        ));
+        f.block.store(false, Ordering::SeqCst);
+        admission.wait().await.unwrap();
+        assert!(f
+            .core
+            .queue_snapshot(&f.agent_id)
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
+        f.core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn promote_switch_row_delegates_and_steer_behind_switch_refuses() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        let switch = f
+            .core
+            .queue_provider_switch(
+                &f.agent_id,
+                "mock",
+                ProviderSwitchSettings::default(),
+                "switch prompt",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap();
+        assert!(switch.queued);
+        admit_queued(&f, "behind", "for the target").await;
+
+        // Steering a row behind the divider would deliver it to
+        // the current provider; refuse and keep it queued.
+        let refused = f
+            .core
+            .promote_queued(&f.agent_id, "behind", ActiveTurnBehavior::Steer)
+            .await;
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("staged provider switch"));
+        f.core.withdraw_queued(&f.agent_id, "behind").await.unwrap();
+
+        // Promoting the switch row (even as steer) delegates to
+        // the switch promote: interrupt, then dispatch.
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, &switch.message_id, ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert_eq!(receipt.behavior, ActiveTurnBehavior::Interrupt);
+        assert!(!receipt.queued);
+        assert!(f.runs.lock().unwrap().iter().any(|p| p == "switch prompt"));
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
     }
 }
