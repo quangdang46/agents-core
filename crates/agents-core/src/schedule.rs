@@ -809,7 +809,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let schedule = Schedule::new("hi".into(), ScheduleCadence::Every { every_ms: 60_000 }, target).unwrap();
+        let schedule = Schedule::new(
+            "hi".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            target,
+        )
+        .unwrap();
         let wire = schedule_wire_json(&schedule);
         let text = wire.to_string();
         assert!(

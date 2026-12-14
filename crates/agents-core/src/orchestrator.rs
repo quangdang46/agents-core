@@ -1103,16 +1103,19 @@ impl AgentsCore {
             // secondary mode; read-only refuses them.
             return Ok(());
         }
-        // Restart recovery: agents left `running` by a crash get the
-        // resume prompt resent (config `agents.resumeOnStartup`,
-        // default true; `agents.resumePrompt` overrides the text).
-        // Archived/background agents are not resumed.
+        // Restart recovery is off by default (docs/agent-lifecycle.md):
+        // only `agents.resumeOnStartup: true` resends the resume
+        // prompt to agents left `running` by a crash
+        // (`agents.resumePrompt` overrides the text, default
+        // `Resume working.`). Archived/background agents are not
+        // resumed.
         let config = self.load_daemon_config().unwrap_or_default();
-        if config.agents.resume_on_startup.unwrap_or(true) {
-            let prompt = config.agents.resume_prompt.clone().unwrap_or_else(|| {
-                "The daemon restarted while you were working. Continue from where you left off."
-                    .to_string()
-            });
+        if config.agents.resume_on_startup.unwrap_or(false) {
+            let prompt = config
+                .agents
+                .resume_prompt
+                .clone()
+                .unwrap_or_else(|| "Resume working.".to_string());
             let stale: Vec<String> = {
                 let registry = self.inner.registry.read().await;
                 let visible: std::collections::HashSet<String> = registry

@@ -472,6 +472,13 @@ async fn restart_recovery_resends_resume_prompt() {
         serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
     record["lastStatus"] = serde_json::json!("running");
     std::fs::write(&record_path, record.to_string()).unwrap();
+    // Restart recovery is opt-in (docs: resumeOnStartup default
+    // false); enable it for this recovery proof.
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"agents":{"resumeOnStartup":true}}"#,
+    )
+    .unwrap();
 
     let core = AgentsCore::new(CoreConfig::new(home.clone()));
     core.register_provider(Arc::new(MockClient::new())).await;
@@ -481,7 +488,7 @@ async fn restart_recovery_resends_resume_prompt() {
     for _ in 0..100 {
         let rows = core.fetch_timeline(&agent_id, 0, 200).await;
         if rows.iter().any(|r| {
-            matches!(&r.kind, agents_core::TimelineKind::UserMessage { text, .. } if text.contains("daemon restarted"))
+            matches!(&r.kind, agents_core::TimelineKind::UserMessage { text, .. } if text.contains("Resume working."))
         }) {
             resumed = true;
             break;
