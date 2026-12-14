@@ -24,7 +24,10 @@ pub const MAX_HOST_REGISTRATIONS: usize = 64;
 /// Field caps enforced before a registration is persisted
 /// (`hosts.json` is echoed in host views and read on every link
 /// connect, so unbounded fields are unbounded state).
-pub const MAX_HOST_PRODUCER_BYTES: usize = 256;
+/// Producer cap is wider than the other identity fields: a routed
+/// producer is `route:<principal>:<serverId>:<producer>` with each
+/// component percent-encoded (docs/connected-hosts.md).
+pub const MAX_HOST_PRODUCER_BYTES: usize = 1024;
 pub const MAX_HOST_SOURCE_KEY_BYTES: usize = 256;
 pub const MAX_HOST_LABEL_BYTES: usize = 256;
 pub const MAX_HOST_URL_BYTES: usize = 2048;

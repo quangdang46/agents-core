@@ -2720,6 +2720,133 @@ async fn virtual_channel_admission_attenuates_and_grant_change_closes() {
 }
 
 #[tokio::test]
+async fn routed_producer_qualification_avoids_source_key_collision() {
+    // docs/connected-hosts.md: a producer registering through a
+    // routed (virtual-channel) session is qualified on B as
+    // route:<B principal>:<A serverId>:<A producer>, percent-encoded.
+    // A direct B consumer repeating the same source key is a
+    // different producer, so both registrations coexist; the direct
+    // session's server_info omits sourceId.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    let info = hello_local(&mut owner, &daemon.home).await;
+    assert!(info.get("sourceId").is_none(), "direct omit: {info}");
+
+    // Routed channel admission reports the qualified identity.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "routed-a",
+            "sessionPermissions": ["daemon.read", "tunnel.manage"],
+            "originServerId": "srv:A",
+            "originProducer": "agent:x",
+        }))
+        .await;
+    let admitted = owner.next().await;
+    assert_eq!(admitted["admitted"], true, "frame: {admitted}");
+    assert_eq!(admitted["sourceId"], "route:local:srv%3AA:agent%3Ax");
+
+    // server.info inside the channel carries sourceId separately
+    // from the admission principal.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "routed-a",
+            "message": { "type": "server.info.request", "requestId": "si1" },
+        }))
+        .await;
+    let info_frame = owner.next().await;
+    assert_eq!(
+        info_frame["message"]["payload"]["sourceId"], "route:local:srv%3AA:agent%3Ax",
+        "frame: {info_frame}"
+    );
+
+    // host.add inside the channel registers under the qualified
+    // producer.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "routed-a",
+            "message": {
+                "type": "host.add.request",
+                "requestId": "ra1",
+                "sourceKey": "desk",
+                "url": "ws://127.0.0.1:7001",
+            },
+        }))
+        .await;
+    let routed = owner.next().await;
+    assert_eq!(
+        routed["message"]["payload"]["host"]["producer"], "route:local:srv%3AA:agent%3Ax",
+        "frame: {routed}"
+    );
+    let routed_id = routed["message"]["payload"]["host"]["registrationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Direct add of the same source key with different input does
+    // not collide with (or claim) the routed registration.
+    owner
+        .send(json!({
+            "type": "host.add.request",
+            "requestId": "da1",
+            "sourceKey": "desk",
+            "url": "ws://127.0.0.1:7002",
+        }))
+        .await;
+    let direct = owner.next_of_type("host.add.response").await;
+    assert_eq!(direct["payload"]["host"]["producer"], "local");
+    assert_ne!(
+        direct["payload"]["host"]["registrationId"]
+            .as_str()
+            .unwrap(),
+        routed_id
+    );
+
+    // A second routed producer whose unencoded form would blur
+    // into the first ("srv" + "A:agent:x") is distinct too.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "routed-b",
+            "sessionPermissions": ["tunnel.manage"],
+            "originServerId": "srv",
+            "originProducer": "A:agent:x",
+            "message": {
+                "type": "host.add.request",
+                "requestId": "rb1",
+                "sourceKey": "desk",
+                "url": "ws://127.0.0.1:7003",
+            },
+        }))
+        .await;
+    let second = owner.next().await;
+    assert_eq!(
+        second["message"]["payload"]["host"]["producer"], "route:local:srv:A%3Aagent%3Ax",
+        "frame: {second}"
+    );
+
+    // Half an origin assertion is refused, never guessed.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "routed-c",
+            "originProducer": "agent:x",
+        }))
+        .await;
+    let refused = owner.next().await;
+    assert_eq!(
+        refused["error"]["code"], "invalid_channel",
+        "frame: {refused}"
+    );
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn schedule_tick_fires_due_schedule_and_records_run() {
     use agents_core::{ScheduleCadence, ScheduleRunStatus, ScheduleTarget};
     let home = tempfile::tempdir().unwrap();
