@@ -1391,6 +1391,16 @@ mod tests {
         let (auth, _home) = manager();
         assert!(!auth.password_configured());
         assert!(!auth.verify_password("anything"));
+        // Persisted-hash compatibility across bcrypt crate
+        // versions: a stored $2b$ hash (the format every
+        // version writes) must keep verifying after a bump, or
+        // every daemon password breaks on upgrade.
+        auth.set_password_hash(Some(
+            "$2b$04$/xaGpCpieVZdwjb7qIuWVObi/jDIqjBTF/lwMFvCvRCxGFJG2CHMW".to_string(),
+        ))
+        .unwrap();
+        assert!(auth.verify_password("correct horse"));
+        assert!(!auth.verify_password("wrong"));
         let hash = AuthManager::hash_password("correct horse").unwrap();
         assert!(hash.starts_with("$2"), "bcrypt hash: {hash}");
         auth.set_password_hash(Some(hash)).unwrap();
