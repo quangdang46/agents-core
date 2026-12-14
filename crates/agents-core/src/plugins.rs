@@ -78,8 +78,9 @@ fn is_https_url(value: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginRequirements {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paseo: Option<String>,
+    // Wire key stays `paseo` until the alias unit; internal name only.
+    #[serde(default, rename = "paseo", skip_serializing_if = "Option::is_none")]
+    pub agents: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
 }
@@ -689,14 +690,14 @@ pub enum PluginProcessRequest {
     #[serde(rename = "shutdown")]
     Shutdown,
     #[serde(rename = "paseo_frame")]
-    PaseoFrame {
+    AgentsFrame {
         #[serde(default)]
         data: Value,
         #[serde(rename = "isBinary")]
         is_binary: bool,
     },
     #[serde(rename = "paseo_close")]
-    PaseoClose,
+    AgentsClose,
 }
 
 /// Plugin process → daemon message (TS `PluginProcessMessage`).
@@ -837,14 +838,14 @@ pub enum PluginProcessMessage {
         input: Value,
     },
     #[serde(rename = "paseo_frame")]
-    PaseoFrame {
+    AgentsFrame {
         #[serde(default)]
         data: Value,
         #[serde(rename = "isBinary")]
         is_binary: bool,
     },
     #[serde(rename = "paseo_close")]
-    PaseoClose,
+    AgentsClose,
 }
 
 #[cfg(test)]

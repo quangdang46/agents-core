@@ -25,7 +25,7 @@ was dropped because the TS tree no longer exists here.
   original 183-module kernel, named `agents-<domain>`
   (collisions: `agents-cli-format`, `agents-timeline`,
   `agents-plugin-contract`, `agents-provider-model`,
-  `agents-agent-model`). `paseo-core-protocol` remains as a
+  `agents-agent-model`). `agents-protocol` remains as a
   re-export shim hosting the 412 kernel contract tests — the
   compatibility truth for the port. A divergence from a contract
   test is a bug in the port, not in the test.

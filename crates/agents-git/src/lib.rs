@@ -1,7 +1,7 @@
 //! Git kernel helpers.
 //!
-//! Split out of `paseo-core-protocol` (Refs #4): pure move, no
-//! behavior change. `paseo-core-protocol` re-exports these
+//! Split out of `agents-protocol` (Refs #4): pure move, no
+//! behavior change. `agents-protocol` re-exports these
 //! modules so contract tests keep compiling.
 
 pub mod git_metadata_event_rules;

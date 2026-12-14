@@ -1,7 +1,7 @@
 //! Pure timeline projection/merge helpers (no IO, no SQLite).
 //!
-//! Split out of `paseo-core-protocol` as the first kernel domain
-//! (issue #4): pure move, no behavior change. `paseo-core-protocol`
+//! Split out of `agents-protocol` as the first kernel domain
+//! (issue #4): pure move, no behavior change. `agents-protocol`
 //! re-exports these modules so contract tests and existing consumers
 //! keep compiling unchanged.
 

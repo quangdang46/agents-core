@@ -8,7 +8,7 @@
 //!   `trim().toLowerCase()`.
 //! - Tokenization only accepts ASCII `[a-z0-9]`, matching the JS regex —
 //!   non-ASCII lowercase letters produced by `to_lowercase` are not tokens.
-//! - `get_paseo_tool_leaf_name` can return `Some("")` (e.g. `"paseo."`),
+//! - `get_agents_tool_leaf_name` can return `Some("")` (e.g. `"paseo."`),
 //!   matching the TS `join(".")` result rather than `null`.
 
 /// JS `name.trim().toLowerCase()`.
@@ -58,7 +58,7 @@ fn split_double_underscore_nonempty(normalized: &str) -> Vec<&str> {
         .collect()
 }
 
-fn is_paseo_namespace_segment(segment: &str) -> bool {
+fn is_agents_namespace_segment(segment: &str) -> bool {
     segment == "paseo" || segment.starts_with("paseo_")
 }
 
@@ -84,7 +84,7 @@ pub fn is_likely_namespaced_tool_name(name: &str) -> bool {
 }
 
 /// JS `isPaseoToolName`.
-pub fn is_paseo_tool_name(name: &str) -> bool {
+pub fn is_agents_tool_name(name: &str) -> bool {
     let normalized = normalize_tool_name(name);
     if is_speak_tool_name(&normalized) {
         return false;
@@ -93,11 +93,11 @@ pub fn is_paseo_tool_name(name: &str) -> bool {
         let segments = split_double_underscore_nonempty(&normalized);
         return segments.len() >= 3
             && segments[0] == "mcp"
-            && is_paseo_namespace_segment(segments[1]);
+            && is_agents_namespace_segment(segments[1]);
     }
     if normalized.contains('.') {
         let first_segment = normalized.split('.').next().unwrap_or("");
-        return is_paseo_namespace_segment(first_segment);
+        return is_agents_namespace_segment(first_segment);
     }
     false
 }
@@ -106,18 +106,18 @@ pub fn is_paseo_tool_name(name: &str) -> bool {
 ///
 /// Returns `Some("")` for inputs like `"paseo."` — the TS implementation
 /// returns `""` from `join(".")`, not `null`.
-pub fn get_paseo_tool_leaf_name(name: &str) -> Option<String> {
+pub fn get_agents_tool_leaf_name(name: &str) -> Option<String> {
     let normalized = normalize_tool_name(name);
     if normalized.contains("__") {
         let segments = split_double_underscore_nonempty(&normalized);
-        if segments.len() >= 3 && segments[0] == "mcp" && is_paseo_namespace_segment(segments[1]) {
+        if segments.len() >= 3 && segments[0] == "mcp" && is_agents_namespace_segment(segments[1]) {
             return Some(segments[2..].join("__"));
         }
         return None;
     }
     if normalized.contains('.') {
         let first_segment = normalized.split('.').next().unwrap_or("");
-        if is_paseo_namespace_segment(first_segment) {
+        if is_agents_namespace_segment(first_segment) {
             return Some(
                 normalized
                     .split('.')

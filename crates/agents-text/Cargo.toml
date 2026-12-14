@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Text/data kernel helpers: base64, display model, duration, error, JS scanner, JSON render/sanitize, scan slice, text match, YAML stringify (split from paseo-core-protocol, issue #4)"
+description = "Text/data kernel helpers: base64, display model, duration, error, JS scanner, JSON render/sanitize, scan slice, text match, YAML stringify (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_text"

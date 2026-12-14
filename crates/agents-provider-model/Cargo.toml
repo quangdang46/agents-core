@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Provider kernel helpers: history plan/timestamps, model normalize, options, snapshot codec, usage env, stale session error (split from paseo-core-protocol, issue #4)"
+description = "Provider kernel helpers: history plan/timestamps, model normalize, options, snapshot codec, usage env, stale session error (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_provider_model"

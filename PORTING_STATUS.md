@@ -165,9 +165,9 @@ this file keeps only facts that are still load-bearing.
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
   clippy job is still advisory — making it a gate is an owner
-  decision. Fmt gate covers 35/36 crates; `paseo-core-protocol`
+  decision. Fmt gate covers 35/36 crates; `agents-protocol`
   is excluded by policy.
-- Kernel split complete: `paseo-core-protocol` is only `lib.rs`
+- Kernel split complete: `agents-protocol` is only `lib.rs`
   re-exports plus contract tests. The 27 domain crates are
   `agents-<domain>` (the `-kernel` infix was dropped; collisions
   became `agents-cli-format`, `agents-timeline`,
@@ -484,7 +484,7 @@ this file keeps only facts that are still load-bearing.
 - Policy values not settled: timeline retention,
   agent/workspace count caps, plugin clone disk cap.
 - Owner decisions: Discord link for templates; whether the
-  `paseo-core-protocol` fmt exclusion is permanent; dead public
+  `agents-protocol` fmt exclusion is permanent; dead public
   wrappers / zero-caller public inventory in `agents-core`;
   clippy CI gating; release channel (source-only today).
 

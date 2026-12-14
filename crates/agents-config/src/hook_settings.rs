@@ -49,7 +49,7 @@ pub fn command_contains_marker(hook: &Value, marker: &str, windows: bool) -> boo
     cmd_has || win_has
 }
 
-pub fn remove_paseo_hooks(value: Option<&Value>, marker: &str, windows: bool) -> Vec<Value> {
+pub fn remove_agents_hooks(value: Option<&Value>, marker: &str, windows: bool) -> Vec<Value> {
     let mut entries: Vec<Value> = Vec::new();
     for entry in normalize_matchers(value) {
         let hooks_value = entry.get("hooks");

@@ -607,7 +607,7 @@ mod tests {
                 args: vec!["--profile".to_string(), "ultra".to_string()],
                 env: HashMap::from([("CODEX_HOME".to_string(), "/tmp/x".to_string())]),
                 models: vec!["xxx".into()],
-                paseo_tools: None,
+                agents_tools: None,
                 ..Default::default()
             },
         );

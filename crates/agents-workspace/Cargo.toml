@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Workspace kernel helpers: automation gate, bootstrap dedupe, git metadata, labels, registry model, script runtime store, service env, worktree input/errors, sha256 (split from paseo-core-protocol, issue #4)"
+description = "Workspace kernel helpers: automation gate, bootstrap dedupe, git metadata, labels, registry model, script runtime store, service env, worktree input/errors, sha256 (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_workspace"

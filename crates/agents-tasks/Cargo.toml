@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Task kernel helpers: task graph, background work, workflow machine (split from paseo-core-protocol, issue #4)"
+description = "Task kernel helpers: task graph, background work, workflow machine (split from agents-protocol, issue #4)"
 
 [lib]
 name = "agents_tasks"

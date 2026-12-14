@@ -36,7 +36,7 @@ members = [
     "crates/agents-media",
     "crates/agents-identity",
     "crates/agents-compat",
-    "crates/paseo-core-protocol",
+    "crates/agents-protocol",
 ]
 
 [workspace.package]

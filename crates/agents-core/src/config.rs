@@ -249,9 +249,14 @@ pub struct ProviderOverride {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub additional_models: Vec<ProviderModel>,
-    /// Paseo-tool policy for this provider (see `tools` module).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paseo_tools: Option<ToolPolicyConfig>,
+    /// Agents-tool policy for this provider (see `tools` module).
+    /// Wire key stays `paseoTools` until the alias unit.
+    #[serde(
+        default,
+        rename = "paseoTools",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agents_tools: Option<ToolPolicyConfig>,
     /// Tool names to disable for this provider (docs examples
     /// write it top-level, e.g. `["WebSearch"]` for third-party
     /// Claude endpoints). Folded into the provider option
@@ -446,7 +451,7 @@ impl ProviderOverride {
     }
 }
 
-/// Paseo-tool policy: which tools a provider receives.
+/// Agents-tool policy: which tools a provider receives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolPolicyConfig {

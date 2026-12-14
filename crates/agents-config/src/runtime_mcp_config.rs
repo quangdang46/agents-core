@@ -10,8 +10,8 @@
 use agents_js::js_url::resolve_dot_segments;
 use serde_json::{json, Map, Value};
 
-pub const PASEO_MCP_SERVER_NAME: &str = "paseo";
-const PASEO_MCP_PATHNAME: &str = "/mcp/agents";
+pub const AGENTS_MCP_SERVER_NAME: &str = "paseo";
+const AGENTS_MCP_PATHNAME: &str = "/mcp/agents";
 
 fn is_special(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
@@ -132,7 +132,7 @@ fn parse_pathname(url: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
-fn is_internal_paseo_mcp_server(server: &Value) -> bool {
+fn is_internal_agents_mcp_server(server: &Value) -> bool {
     let ty = server.get("type").and_then(Value::as_str).unwrap_or("");
     if ty != "http" && ty != "sse" {
         return false;
@@ -141,27 +141,27 @@ fn is_internal_paseo_mcp_server(server: &Value) -> bool {
         return false;
     };
     match parse_pathname(url) {
-        Some(pathname) => pathname == PASEO_MCP_PATHNAME,
+        Some(pathname) => pathname == AGENTS_MCP_PATHNAME,
         None => false,
     }
 }
 
 /// `stripInternalPaseoMcpServer(config)`.
-pub fn strip_internal_paseo_mcp_server(config: &Value) -> Value {
+pub fn strip_internal_agents_mcp_server(config: &Value) -> Value {
     let Some(obj) = config.as_object() else {
         return config.clone();
     };
     let Some(mcp_servers) = obj.get("mcpServers").and_then(Value::as_object) else {
         return config.clone();
     };
-    let Some(paseo_server) = mcp_servers.get(PASEO_MCP_SERVER_NAME) else {
+    let Some(agents_server) = mcp_servers.get(AGENTS_MCP_SERVER_NAME) else {
         return config.clone();
     };
-    if !is_internal_paseo_mcp_server(paseo_server) {
+    if !is_internal_agents_mcp_server(agents_server) {
         return config.clone();
     }
     let mut next_mcp: Map<String, Value> = mcp_servers.clone();
-    next_mcp.shift_remove(PASEO_MCP_SERVER_NAME);
+    next_mcp.shift_remove(AGENTS_MCP_SERVER_NAME);
     let mut next = obj.clone();
     if next_mcp.is_empty() {
         next.shift_remove("mcpServers");
@@ -172,13 +172,13 @@ pub fn strip_internal_paseo_mcp_server(config: &Value) -> Value {
 }
 
 /// `withRuntimePaseoMcpServer({ config, agentId, mcpBaseUrl, mcpAuthToken })`.
-pub fn with_runtime_paseo_mcp_server(
+pub fn with_runtime_agents_mcp_server(
     config: &Value,
     agent_id: &str,
     mcp_base_url: Option<&str>,
     mcp_auth_token: Option<&str>,
 ) -> Value {
-    let stored = strip_internal_paseo_mcp_server(config);
+    let stored = strip_internal_agents_mcp_server(config);
     let Some(base_url) = mcp_base_url.filter(|u| !u.is_empty()) else {
         return stored;
     };
@@ -188,13 +188,13 @@ pub fn with_runtime_paseo_mcp_server(
         .and_then(Value::as_object)
         .cloned();
     if let Some(servers) = &existing {
-        if servers.contains_key(PASEO_MCP_SERVER_NAME) {
+        if servers.contains_key(AGENTS_MCP_SERVER_NAME) {
             return stored;
         }
     }
-    let mut paseo_server = Map::new();
-    paseo_server.insert("type".to_string(), json!("http"));
-    paseo_server.insert(
+    let mut agents_server = Map::new();
+    agents_server.insert("type".to_string(), json!("http"));
+    agents_server.insert(
         "url".to_string(),
         json!(format!("{base_url}?callerAgentId={agent_id}")),
     );
@@ -204,12 +204,12 @@ pub fn with_runtime_paseo_mcp_server(
             "Authorization".to_string(),
             json!(format!("Bearer {token}")),
         );
-        paseo_server.insert("headers".to_string(), Value::Object(headers));
+        agents_server.insert("headers".to_string(), Value::Object(headers));
     }
     let mut servers = Map::new();
     servers.insert(
-        PASEO_MCP_SERVER_NAME.to_string(),
-        Value::Object(paseo_server),
+        AGENTS_MCP_SERVER_NAME.to_string(),
+        Value::Object(agents_server),
     );
     if let Some(existing) = existing {
         for (k, v) in existing {

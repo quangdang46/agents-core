@@ -107,8 +107,9 @@ pub struct Workspace {
     pub worktree_root: Option<String>,
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub is_paseo_owned_worktree: bool,
+    // Persisted/wire key stays `isPaseoOwnedWorktree` until the alias unit.
+    #[serde(default, rename = "isPaseoOwnedWorktree")]
+    pub is_agents_owned_worktree: bool,
     #[serde(default)]
     pub main_repo_root: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -167,7 +168,7 @@ impl Workspace {
             branch: None,
             worktree_root: None,
             base_branch: None,
-            is_paseo_owned_worktree: false,
+            is_agents_owned_worktree: false,
             main_repo_root: None,
             created_at: now,
             updated_at: now,
@@ -1063,7 +1064,7 @@ impl WorkspaceRegistry {
         ws.branch = Some(branch);
         ws.base_branch = base_branch;
         ws.main_repo_root = Some(main_repo_root);
-        ws.is_paseo_owned_worktree = true;
+        ws.is_agents_owned_worktree = true;
         self.workspaces.push(ws.clone());
         self.save()?;
         Ok(ws)

@@ -30,7 +30,7 @@ use agents_js::js_text::{is_js_whitespace, js_trim, js_trim_end};
 use serde_json::{Map, Value};
 
 use agents_tools::tool_name_normalization::{
-    get_paseo_tool_leaf_name, is_likely_external_tool_name, is_paseo_tool_name,
+    get_agents_tool_leaf_name, is_agents_tool_name, is_likely_external_tool_name,
 };
 
 pub const MAX_SUMMARY_CHARS: usize = 120;
@@ -137,7 +137,7 @@ enum ContextSpec {
     Workspace,
 }
 
-struct PaseoToolEntry {
+struct AgentsToolEntry {
     name: &'static str,
     label: &'static str,
     context: ContextSpec,
@@ -145,229 +145,229 @@ struct PaseoToolEntry {
 
 use ContextSpec as C;
 
-static PASEO_TOOL_CATALOG: &[PaseoToolEntry] = &[
+static AGENTS_TOOL_CATALOG: &[AgentsToolEntry] = &[
     // Agents
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "create_agent",
         label: "Create agent",
         context: C::Fields(&["title", "initialPrompt"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "send_agent_prompt",
         label: "Send message",
         context: C::Fields(&["prompt"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "get_agent_status",
         label: "Check agent",
         context: C::TargetAgent,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "get_agent_activity",
         label: "Read agent activity",
         context: C::TargetAgent,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_agents",
         label: "List agents",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "update_agent",
         label: "Update agent",
         context: C::FieldOrTargetAgent("name"),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "set_agent_mode",
         label: "Set agent mode",
         context: C::Fields(&["modeId"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "cancel_agent",
         label: "Cancel agent",
         context: C::TargetAgent,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "archive_agent",
         label: "Archive agent",
         context: C::TargetAgent,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "kill_agent",
         label: "Kill agent",
         context: C::TargetAgent,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_pending_permissions",
         label: "List permissions",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "respond_to_permission",
         label: "Respond to permission",
         context: C::TargetAgent,
     },
     // Workspaces and scripts
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "create_workspace",
         label: "Create workspace",
         context: C::Workspace,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_hosts",
         label: "List hosts",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_workspaces",
         label: "List workspaces",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "rename_workspace",
         label: "Rename workspace",
         context: C::Fields(&["title"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "update_workspace",
         label: "Update workspace",
         context: C::Fields(&["title", "workspaceId"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "archive_workspace",
         label: "Archive workspace",
         context: C::Fields(&["workspaceId"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_workspace_scripts",
         label: "List scripts",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "start_workspace_script",
         label: "Start script",
         context: C::Fields(&["scriptName"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "stop_workspace_script",
         label: "Stop script",
         context: C::Fields(&["scriptName"]),
     },
     // Terminals
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "create_terminal",
         label: "Create terminal",
         context: C::Fields(&["name", "command"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_terminals",
         label: "List terminals",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "capture_terminal",
         label: "Read terminal",
         context: C::Fields(&["terminalId"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "send_terminal_keys",
         label: "Send keys",
         context: C::Fields(&["keys"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "kill_terminal",
         label: "Kill terminal",
         context: C::Fields(&["terminalId"]),
     },
     // Change requests
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "subscribe_change_request",
         label: "Watch change request",
         context: C::Fields(&["url"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "unsubscribe_change_request",
         label: "Stop watching change request",
         context: C::Fields(&["url"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "change_request_update",
         label: "Change request update",
         context: C::None,
     },
     // Schedules and heartbeats
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "create_schedule",
         label: "Create schedule",
         context: C::Fields(&["name", "cron"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "create_heartbeat",
         label: "Create heartbeat",
         context: C::Fields(&["name", "cron"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "update_schedule",
         label: "Update schedule",
         context: C::Fields(&["name", "id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_schedules",
         label: "List schedules",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "inspect_schedule",
         label: "Inspect schedule",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "schedule_logs",
         label: "Read schedule logs",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "run_schedule_once",
         label: "Run schedule",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "pause_schedule",
         label: "Pause schedule",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "resume_schedule",
         label: "Resumed schedule",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "delete_schedule",
         label: "Delete schedule",
         context: C::Fields(&["id"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "delete_heartbeat",
         label: "Delete heartbeat",
         context: C::Fields(&["id"]),
     },
     // Providers
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_providers",
         label: "List providers",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_models",
         label: "List models",
         context: C::Fields(&["provider"]),
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "list_profiles",
         label: "List profiles",
         context: C::None,
     },
-    PaseoToolEntry {
+    AgentsToolEntry {
         name: "inspect_provider",
         label: "Inspect provider",
         context: C::Fields(&["provider"]),
@@ -461,9 +461,9 @@ fn humanize_leaf_name(leaf_name: &str) -> String {
     }
 }
 
-fn paseo_leaf_name(tool_name: &str) -> Option<String> {
-    if is_paseo_tool_name(tool_name) {
-        return get_paseo_tool_leaf_name(tool_name);
+fn agents_leaf_name(tool_name: &str) -> Option<String> {
+    if is_agents_tool_name(tool_name) {
+        return get_agents_tool_leaf_name(tool_name);
     }
     let normalized = tool_name.trim().to_lowercase();
     if normalized.starts_with("paseo_") && !normalized.starts_with("paseo__") {
@@ -521,8 +521,8 @@ static COMPLETED_LABELS: &[(&str, &str)] = &[
 ];
 
 /// `getPaseoToolActionLabel`: semantic action label for summaries.
-pub fn get_paseo_tool_action_label(tool_name: &str) -> Option<String> {
-    let leaf_name = paseo_leaf_name(tool_name)?;
+pub fn get_agents_tool_action_label(tool_name: &str) -> Option<String> {
+    let leaf_name = agents_leaf_name(tool_name)?;
     match COMPLETED_LABELS.iter().find(|(n, _)| *n == leaf_name) {
         Some((_, label)) => Some((*label).to_string()),
         None => Some(humanize_leaf_name(&leaf_name)),
@@ -530,15 +530,15 @@ pub fn get_paseo_tool_action_label(tool_name: &str) -> Option<String> {
 }
 
 /// `getPaseoToolTargetAgentId`: the agent a Paseo call acts on.
-pub fn get_paseo_tool_target_agent_id(tool_name: &str, detail: Option<&Value>) -> Option<String> {
+pub fn get_agents_tool_target_agent_id(tool_name: &str, detail: Option<&Value>) -> Option<String> {
     let detail = detail?;
-    paseo_leaf_name(tool_name)?;
+    agents_leaf_name(tool_name)?;
     read_string_field(read_tool_input(detail), "agentId")
 }
 
-/// `PASEO_TOOL_NAMES` in catalog order.
-pub fn paseo_tool_names() -> Vec<String> {
-    PASEO_TOOL_CATALOG
+/// `AGENTS_TOOL_NAMES` in catalog order.
+pub fn agents_tool_names() -> Vec<String> {
+    AGENTS_TOOL_CATALOG
         .iter()
         .map(|e| e.name.to_string())
         .collect()
@@ -557,7 +557,7 @@ fn read_string_field(input: Option<&Map<String, Value>>, key: &str) -> Option<St
 
 /// `buildPaseoToolDisplay`: `null` for tools outside the Paseo namespace
 /// (returned here as `None`, and as `Value::Null` by the napi binding).
-pub fn build_paseo_tool_display(
+pub fn build_agents_tool_display(
     tool_name: &str,
     detail: &Value,
     target_agent_title: Option<&Value>,
@@ -565,10 +565,10 @@ pub fn build_paseo_tool_display(
     if detail.get("type").and_then(Value::as_str) != Some("unknown") {
         return None;
     }
-    let leaf_name = paseo_leaf_name(tool_name)?;
+    let leaf_name = agents_leaf_name(tool_name)?;
     // Unknown Paseo leaves still get a humanized display name (TS:
     // `if (!entry) return { displayName: humanizeLeafName(leafName) }`).
-    let Some(entry) = PASEO_TOOL_CATALOG.iter().find(|e| e.name == leaf_name) else {
+    let Some(entry) = AGENTS_TOOL_CATALOG.iter().find(|e| e.name == leaf_name) else {
         let mut display = Map::new();
         display.insert(
             "displayName".to_string(),
@@ -795,18 +795,18 @@ pub fn build_tool_call_display_model(input: &Value) -> Value {
         Value::Object(model)
     };
 
-    if let Some(paseo) = build_paseo_tool_display(
+    if let Some(agents_display) = build_agents_tool_display(
         str_field(input, "name"),
         detail,
         input.get("targetAgentTitle"),
     ) {
         return finish(
-            paseo
+            agents_display
                 .get("displayName")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            paseo
+            agents_display
                 .get("summary")
                 .and_then(Value::as_str)
                 .map(str::to_string),

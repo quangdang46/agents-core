@@ -57,7 +57,7 @@ deleting the agent, or a provider removing one of its own children, deletes hist
 `AgentTimeline` serializes every operation of one agent, child scopes included, and keeps its
 state in an `AgentTimelineBackend`: the sequence, the rows and retirements, prompt identities, the
 open rewind, and the children. The backend contract is pinned by the kernel contract tests in
-`crates/paseo-core-protocol`. The daemon uses the SQLite backend in the
+`crates/agents-protocol`. The daemon uses the SQLite backend in the
 [daemon database](data-model.md#daemon-database). History, retirements, the open rewind, and
 provider children survive a daemon restart in the same epoch, so clients keep their cursors. A
 closed or archived agent holds no history in memory. Each fetch reads the page from the database

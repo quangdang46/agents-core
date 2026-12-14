@@ -39,7 +39,7 @@ owns business logic.
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
 | `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue list|withdraw|promote/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr view|facts|merge|checkout|poll / issue create|close` |
 | `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (timeline, host, fs, forge, tasks, schedule, js, tools, plugin-contract, cli-format, hub, provider-model, checkout, terminal, highlight, workspace, git, agent-model, frame, collection, text, activity, session, config, media, identity, compat) |
-| `crates/paseo-core-protocol` | Re-export shim over the domain crates (split complete, no modules of its own); hosts the contract tests |
+| `crates/agents-protocol` | Re-export shim over the domain crates (split complete, no modules of its own); hosts the contract tests |
 
 Dependency direction is one way: surfaces depend on `agents-core`,
 `agents-providers` implements the core's provider traits, and

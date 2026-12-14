@@ -2,7 +2,7 @@
 //!
 //! Reads newline-delimited JSON-RPC from stdin, writes responses to
 //! stdout. Intended to be launched by an MCP host (e.g. an agent that
-//! supports MCP servers over stdio) or by a provider as the Paseo tool
+//! supports MCP servers over stdio) or by a provider as the agents tool
 //! fallback (`/mcp/agents` in the TS daemon).
 //!
 //! Usage: `agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`
@@ -44,7 +44,7 @@ async fn main() -> std::io::Result<()> {
         cli.provider
             .as_deref()
             .and_then(|id| config.agents.providers.get(id))
-            .and_then(|p| p.paseo_tools.as_ref()),
+            .and_then(|p| p.agents_tools.as_ref()),
     );
     let overrides = config.agents.providers;
     let registry = registry_with_overrides(&overrides);

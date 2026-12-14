@@ -1880,7 +1880,7 @@ impl AgentsCore {
             let provider_override = daemon.agents.providers.get(&record.provider);
             let policy = crate::tools::ToolPolicy::resolve_daemon(
                 &daemon.daemon,
-                provider_override.and_then(|p| p.paseo_tools.as_ref()),
+                provider_override.and_then(|p| p.agents_tools.as_ref()),
             );
             // Opt-outs: operator `options.supportsMcpServers:
             // false`, or a provider client that cannot consume
@@ -5173,7 +5173,7 @@ impl AgentsCore {
 
     /// autoArchive hook: when the record opted in and is not yet
     /// archived, archive it after its first terminal turn. An
-    /// isolated (worktree / paseo-owned) workspace is archived too
+    /// isolated (worktree / agents-owned) workspace is archived too
     /// once no other active agent references it. Returns whether
     /// the agent was archived.
     async fn maybe_auto_archive(&self, id: &str) -> bool {
@@ -5207,7 +5207,7 @@ impl AgentsCore {
                     .into_iter()
                     .find(|w| w.workspace_id == workspace_id)
                     .map(|w| {
-                        w.is_paseo_owned_worktree
+                        w.is_agents_owned_worktree
                             || matches!(w.kind, crate::workspace::WorkspaceKind::Worktree)
                     })
                     .unwrap_or(false);
@@ -6321,7 +6321,7 @@ impl AgentsCore {
         if workspace.is_archived() {
             return Ok(workspace);
         }
-        let remove_root = if workspace.is_paseo_owned_worktree {
+        let remove_root = if workspace.is_agents_owned_worktree {
             match &workspace.worktree_root {
                 Some(root) if std::path::Path::new(root).exists() => {
                     let others = self.list_workspaces(false).await.iter().any(|w| {
@@ -6437,7 +6437,7 @@ impl AgentsCore {
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         let cwd_exists = std::path::Path::new(&workspace.cwd).exists();
-        let worktree = match (&workspace.worktree_root, workspace.is_paseo_owned_worktree) {
+        let worktree = match (&workspace.worktree_root, workspace.is_agents_owned_worktree) {
             (Some(root), true) if std::path::Path::new(root).exists() => "present",
             (Some(_), true) if workspace.main_repo_root.is_some() && workspace.branch.is_some() => {
                 "missing-recreatable"
@@ -6496,7 +6496,7 @@ impl AgentsCore {
         if !workspace.is_archived() {
             return Ok(workspace);
         }
-        if workspace.is_paseo_owned_worktree {
+        if workspace.is_agents_owned_worktree {
             if let Some(root) = &workspace.worktree_root {
                 if !std::path::Path::new(root).exists() {
                     let (main_root, branch) = match (&workspace.main_repo_root, &workspace.branch)

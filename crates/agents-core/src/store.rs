@@ -3,7 +3,7 @@
 //! The default durable backend is SQLite (`$HOME/paseo.db`, the same file
 //! the TS daemon uses — see `docs/data-model.md`), provided by the
 //! `agents-store` crate, which adapts the contract-tested kernel backends
-//! in `crates/paseo-core-protocol`. Homes that already have JSONL
+//! in `crates/agents-protocol`. Homes that already have JSONL
 //! timelines (`$HOME/timeline/*.jsonl`) get them imported once, when
 //! `paseo.db` is first created.
 //!
@@ -46,8 +46,8 @@ pub use agents_store::MessageQueueStore as SqliteMessageQueueStore;
 pub use agents_store::TimelineStore as SqliteTimelineStore;
 
 /// `$HOME/paseo.db`.
-pub fn paseo_db_path(home: &Path) -> PathBuf {
-    agents_store::paseo_db_path(home)
+pub fn agents_db_path(home: &Path) -> PathBuf {
+    agents_store::agents_db_path(home)
 }
 
 fn store_error(error: agents_store::StoreError) -> AgentsError {
@@ -64,7 +64,7 @@ fn is_unknown_timeline(error: &agents_store::StoreError) -> bool {
 /// Open the home's `paseo.db` (creating it, with both modules' schemas,
 /// when missing). Does not migrate JSONL — see [`ensure_sqlite_store`].
 pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
-    SqliteStore::open(&paseo_db_path(home)).map_err(store_error)
+    SqliteStore::open(&agents_db_path(home)).map_err(store_error)
 }
 
 /// Open the home's existing `paseo.db` read-only for a
@@ -72,7 +72,7 @@ pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
 /// (a missing home reads as empty and creates nothing), never
 /// creates or migrates the database.
 pub fn open_sqlite_store_read_only(home: &Path) -> Result<Option<SqliteStore>> {
-    let db_path = paseo_db_path(home);
+    let db_path = agents_db_path(home);
     if !db_path.is_file() {
         return Ok(None);
     }
@@ -127,7 +127,7 @@ pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
         &home.join(".jsonl-migration.lock"),
         std::time::Duration::from_secs(10),
     )?;
-    let db_path = paseo_db_path(home);
+    let db_path = agents_db_path(home);
     let created = !db_path.exists();
     let marker = jsonl_migration_marker(home);
     let resume = marker.exists();
