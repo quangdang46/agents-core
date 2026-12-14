@@ -473,14 +473,16 @@ async fn fanout_loop(
         if let Some((name, payload)) = hook {
             plugins.dispatch_hook(name, payload);
         }
-        // Queue-track fan-out carries the whole snapshot (no
-        // cursor sync; docs/agent-lifecycle.md). A queue cleared
+        // Queue-track fan-out carries the whole snapshot plus
+        // its cursor (docs/agent-lifecycle.md). A queue cleared
         // by delete reads as empty rather than dropping the event.
         let queue_payload = match &event {
             CoreEvent::QueueChanged { agent_id } => {
                 Some(match core.queue_snapshot(agent_id).await {
                     Ok(snapshot) => queue_snapshot_json(&snapshot),
-                    Err(_) => json!({ "agentId": agent_id, "held": false, "messages": [] }),
+                    Err(_) => {
+                        json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false })
+                    }
                 })
             }
             _ => None,

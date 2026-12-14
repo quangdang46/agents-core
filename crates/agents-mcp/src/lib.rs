@@ -437,10 +437,13 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
         // Remote queue track forwards agent.queue.* (list is
         // workspace.read at the destination, withdraw/promote
         // workspace.write; the host-link allowlist decides).
-        "list_agent_queue" => (
-            "agent.queue.list",
-            json!({ "agentId": required_arg(args, "agentId")? }),
-        ),
+        "list_agent_queue" => {
+            let mut params = json!({ "agentId": required_arg(args, "agentId")? });
+            if let Some(cursor) = arg(args, "sinceCursor") {
+                params["sinceCursor"] = json!(cursor);
+            }
+            ("agent.queue.list", params)
+        }
         "withdraw_queued_message" => (
             "agent.queue.withdraw",
             json!({
@@ -1024,10 +1027,21 @@ impl ToolExecutor for CoreToolExecutor {
                     .queue_snapshot(agent_id)
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
+                if arg(&args, "sinceCursor") == Some(snapshot.cursor.as_str()) {
+                    return Ok(json!({
+                        "agentId": snapshot.agent_id,
+                        "held": snapshot.held,
+                        "messages": [],
+                        "cursor": snapshot.cursor,
+                        "unchanged": true,
+                    }));
+                }
                 Ok(json!({
                     "agentId": snapshot.agent_id,
                     "held": snapshot.held,
                     "messages": snapshot.messages.iter().map(queued_message_json).collect::<Vec<_>>(),
+                    "cursor": snapshot.cursor,
+                    "unchanged": false,
                 }))
             }
             "withdraw_queued_message" => {
@@ -1516,6 +1530,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "list_agent_queue" => object(
             json!({
                 "agentId": { "type": "string" },
+                "sinceCursor": { "type": "string", "description": "Cursor from a previous list_agent_queue; when current, answers unchanged:true with no rows" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId"],

@@ -4570,6 +4570,35 @@ async fn queue_track_rpc_permissions_and_roundtrip() {
     assert_eq!(list["payload"]["messages"][0]["messageId"], "q1");
     assert_eq!(list["payload"]["messages"][0]["text"], "queued q1");
     assert_eq!(list["payload"]["messages"][0]["dispatching"], false);
+    assert_eq!(list["payload"]["unchanged"], false);
+    let cursor = list["payload"]["cursor"].as_str().unwrap().to_string();
+    // Current sinceCursor: unchanged, no rows. Stale cursor: full.
+    viewer
+        .send(json!({
+            "type": "agent.queue.list.request",
+            "requestId": "q-list-cursor",
+            "agentId": agent_id,
+            "sinceCursor": cursor,
+        }))
+        .await;
+    let unchanged = viewer.next_of_type("agent.queue.list.response").await;
+    assert_eq!(unchanged["payload"]["unchanged"], true, "{unchanged}");
+    assert_eq!(
+        unchanged["payload"]["messages"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(unchanged["payload"]["cursor"], cursor);
+    viewer
+        .send(json!({
+            "type": "agent.queue.list.request",
+            "requestId": "q-list-stale",
+            "agentId": agent_id,
+            "sinceCursor": "foreign-epoch:0",
+        }))
+        .await;
+    let full = viewer.next_of_type("agent.queue.list.response").await;
+    assert_eq!(full["payload"]["unchanged"], false, "{full}");
+    assert_eq!(full["payload"]["messages"][0]["messageId"], "q1");
     for (rpc, request_id) in [
         ("agent.queue.withdraw.request", "q-withdraw-denied"),
         ("agent.queue.promote.request", "q-promote-denied"),

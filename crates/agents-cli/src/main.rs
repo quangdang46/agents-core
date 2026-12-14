@@ -208,7 +208,13 @@ enum Commands {
 enum QueueCommands {
     /// List an agent's queued messages (held state, dispatching
     /// rows included).
-    List { agent_id: String },
+    List {
+        agent_id: String,
+        /// Cursor from a previous list; when current the daemon
+        /// answers unchanged with no rows.
+        #[arg(long)]
+        since_cursor: Option<String>,
+    },
     /// Withdraw one queued message (its messageId stays spent).
     Withdraw {
         agent_id: String,
@@ -1131,9 +1137,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Queue(command) => {
             let (rpc, params, timeout_secs) = match &command {
-                QueueCommands::List { agent_id } => (
+                QueueCommands::List {
+                    agent_id,
+                    since_cursor,
+                } => (
                     "agent.queue.list",
-                    serde_json::json!({ "agentId": agent_id }),
+                    serde_json::json!({ "agentId": agent_id, "sinceCursor": since_cursor }),
                     40,
                 ),
                 QueueCommands::Withdraw {
@@ -1174,7 +1183,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &payload);
             } else {
                 match command {
-                    QueueCommands::List { agent_id } => {
+                    QueueCommands::List { agent_id, .. } => {
                         let held = payload["held"].as_bool().unwrap_or(false);
                         let messages = payload["messages"].as_array().cloned().unwrap_or_default();
                         println!(
