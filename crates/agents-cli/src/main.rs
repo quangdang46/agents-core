@@ -367,6 +367,19 @@ enum HostCommands {
 
 #[derive(Subcommand)]
 enum PluginCommands {
+    /// Validate a plugin directory's manifest without starting it
+    /// or needing pluginsEnabled. Prints a config snippet.
+    Validate { directory: PathBuf },
+    /// Scaffold a new Python plugin (manifest + plugin.py + README).
+    /// Refuses to overwrite existing scaffold files unless --force.
+    Init {
+        directory: PathBuf,
+        /// Plugin id (default: directory name).
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
     /// Start configured plugins, list them with tools/hooks, stop them.
     Ls,
     /// Call one plugin tool with JSON arguments.
@@ -816,6 +829,184 @@ async fn build_core(
     core.start_with_mode(mode).await?;
     Ok(core)
 }
+
+fn validate_plugin_dir(
+    directory: &std::path::Path,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    let err = |m: String| agents_core::AgentsError::Other(m);
+    if !directory.is_dir() {
+        return Err(err(format!(
+            "plugin directory not found: {}",
+            directory.display()
+        )));
+    }
+    let manifest_file = agents_core::plugins::manifest_path(directory);
+    let raw = agents_core::read_to_string_capped(&manifest_file, agents_core::MAX_MANIFEST_BYTES)
+        .map_err(|e| err(format!("cannot read {}: {e}", manifest_file.display())))?;
+    let manifest = agents_core::plugins::parse_plugin_manifest(&raw).map_err(err)?;
+    let mut warnings = Vec::new();
+    if manifest_file
+        .file_name()
+        .is_some_and(|n| n == agents_core::plugins::LEGACY_MANIFEST_FILENAME)
+    {
+        warnings.push(format!(
+            "legacy manifest name; rename to {}",
+            agents_core::plugins::MANIFEST_FILENAME
+        ));
+    }
+    let command = manifest.command.clone().unwrap_or_default();
+    if command.is_empty() {
+        return Err(err(
+            "plugin manifest: 'command' argv is required to run this plugin".into(),
+        ));
+    }
+    if command[0].contains('/') && !directory.join(&command[0]).is_file() {
+        return Err(err(format!(
+            "plugin command not found in directory: {}",
+            command[0]
+        )));
+    }
+    for asset in manifest.icon.iter().chain(manifest.media.iter().flatten()) {
+        if !directory.join(asset).is_file() {
+            warnings.push(format!("manifest asset missing on disk: {asset}"));
+        }
+    }
+    let canonical = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": manifest.id,
+        "manifest": manifest_file.display().to_string(),
+        "command": command,
+        "permissions": manifest.permissions.clone().unwrap_or_default(),
+        "warnings": warnings,
+        "configSnippet": {
+            "pluginsEnabled": true,
+            "plugins": { manifest.id.clone(): {
+                "source": "directory",
+                "path": canonical,
+                "enabled": true,
+                "permissions": manifest.permissions.unwrap_or_default(),
+            }},
+        },
+    }))
+}
+
+fn init_plugin_dir(
+    directory: &std::path::Path,
+    id: Option<&str>,
+    force: bool,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    let err = |m: String| agents_core::AgentsError::Other(m);
+    let id = match id {
+        Some(id) => id.to_string(),
+        None => directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string(),
+    };
+    if !agents_core::plugins::is_valid_plugin_id(&id) {
+        return Err(err(format!(
+            "invalid plugin id '{id}': lowercase letter, then letters/digits/dashes (pass --id)"
+        )));
+    }
+    std::fs::create_dir_all(directory)
+        .map_err(|e| err(format!("cannot create {}: {e}", directory.display())))?;
+    let files: [(&str, String); 3] = [
+        ("agents-plugin.json", serde_json::to_string_pretty(&serde_json::json!({
+            "id": id, "name": id, "description": "TODO: what this plugin does.",
+            "command": ["python3", "plugin.py"], "permissions": ["workspace.read"],
+        })).unwrap() + "\n"),
+        ("plugin.py", PLUGIN_SCAFFOLD_PY.to_string()),
+        ("README.md", format!("# {id}\n\nScaffolded by `agents plugin init`. Validate with\n`agents plugin validate .`, enable via the config snippet it\nprints, then `agents plugin ls` / `agents plugin call {id} echo '{{}}'`.\nSee `docs/plugins.md` and `plugin-examples/reference-python`\nfor host calls, settings, and hooks.\n")),
+    ];
+    if !force {
+        for (name, _) in &files {
+            if directory.join(name).exists() {
+                return Err(err(format!(
+                    "{} already exists (use --force to overwrite scaffold files)",
+                    directory.join(name).display()
+                )));
+            }
+        }
+    }
+    for (name, content) in &files {
+        std::fs::write(directory.join(name), content).map_err(|e| {
+            err(format!(
+                "cannot write {}: {e}",
+                directory.join(name).display()
+            ))
+        })?;
+    }
+    Ok(
+        serde_json::json!({ "ok": true, "id": id, "directory": directory,
+        "files": files.iter().map(|(n, _)| *n).collect::<Vec<_>>() }),
+    )
+}
+
+const PLUGIN_SCAFFOLD_PY: &str = r#"#!/usr/bin/env python3
+"""Minimal agents-core plugin: one echo tool, one hook.
+
+Stdout is JSON-RPC only; log to stderr. For host calls
+(host.agent.list, host.settings.get/set, notifications) copy
+plugin-examples/reference-python instead: calling the host from
+a tool/hook needs a reader thread plus pending-id correlation.
+"""
+import json
+import sys
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        request = json.loads(line)
+    except ValueError:
+        continue
+    method, request_id = request.get("method"), request.get("id")
+    params = request.get("params") or {}
+    if method == "initialize":
+        result = {
+            "protocolVersion": 1,
+            "capabilities": ["tools", "hooks"],
+            "tools": [{
+                "name": "echo",
+                "description": "Return the arguments unchanged.",
+                "inputSchema": {"type": "object"},
+                "requiredPermissions": ["workspace.read"],
+            }],
+            "hooks": ["agent.state"],
+        }
+    elif method == "plugin.tool.call":
+        if params.get("name") != "echo":
+            send({"jsonrpc": "2.0", "id": request_id, "error": {
+                "code": -32601, "message": "unknown tool"}})
+            continue
+        result = params.get("arguments") or {}
+    elif method == "plugin.hook.invoke":
+        print(f"hook {params.get('name')}: {params.get('payload')}",
+              file=sys.stderr, flush=True)
+        result = {}
+    elif method == "plugin.ping":
+        result = {"ok": True}
+    elif method == "shutdown":
+        break
+    else:
+        if request_id is not None:
+            send({"jsonrpc": "2.0", "id": request_id, "error": {
+                "code": -32601, "message": f"unknown method {method}"}})
+        continue
+    if request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "result": result})
+"#;
 
 fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
     if json_mode {
@@ -1702,6 +1893,49 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             // Daemon-backed commands act on the running daemon's
             // plugin manager; this process's own manager would be
             // fake parity (empty logs, throwaway restart).
+            // validate/init are pure filesystem: no config gate, no
+            // daemon, no plugin process started.
+            match &command {
+                PluginCommands::Validate { directory } => {
+                    let report = validate_plugin_dir(directory)?;
+                    if json_mode {
+                        print_json(true, &report);
+                    } else {
+                        println!(
+                            "ok: {} ({})",
+                            report["id"].as_str().unwrap_or_default(),
+                            report["manifest"].as_str().unwrap_or_default()
+                        );
+                        for warning in report["warnings"].as_array().into_iter().flatten() {
+                            println!("warning: {}", warning.as_str().unwrap_or_default());
+                        }
+                        println!(
+                            "enable in $AGENTS_CORE_HOME/config.json:\n{}",
+                            serde_json::to_string_pretty(&report["configSnippet"]).unwrap()
+                        );
+                    }
+                    return Ok(());
+                }
+                PluginCommands::Init {
+                    directory,
+                    id,
+                    force,
+                } => {
+                    let report = init_plugin_dir(directory, id.as_deref(), *force)?;
+                    if json_mode {
+                        print_json(true, &report);
+                    } else {
+                        println!(
+                            "created plugin '{}' in {}",
+                            report["id"].as_str().unwrap_or_default(),
+                            directory.display()
+                        );
+                        println!("next: agents plugin validate {}", directory.display());
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
             let daemon_call: Option<(&str, serde_json::Value)> = match &command {
                 PluginCommands::Logs { plugin_id } => {
                     Some(("plugin.logs", serde_json::json!({ "pluginId": plugin_id })))
@@ -1941,7 +2175,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 message: e.to_string(),
                             }),
                         },
-                        PluginCommands::Ls
+                        PluginCommands::Validate { .. }
+                        | PluginCommands::Init { .. }
+                        | PluginCommands::Ls
                         | PluginCommands::Call { .. }
                         | PluginCommands::Logs { .. }
                         | PluginCommands::Restart { .. }

@@ -74,3 +74,36 @@ fn plugin_cli_settings_round_trip_and_usage_reports() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plugin_init_then_validate_round_trip() {
+    let base = std::env::temp_dir().join(format!("agents-cli-plugin-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let dir = base.join("my-plugin");
+    // No config.json / pluginsEnabled needed for init+validate.
+    let (ok, out) = run(&home, &["plugin", "init", dir.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(dir.join("agents-plugin.json").is_file());
+    assert!(dir.join("plugin.py").is_file());
+    // Second init refuses to overwrite.
+    let (ok, _) = run(&home, &["plugin", "init", dir.to_str().unwrap()]);
+    assert!(!ok);
+    let (ok, out) = run(
+        &home,
+        &["--json", "plugin", "validate", dir.to_str().unwrap()],
+    );
+    assert!(ok, "{out}");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["id"], "my-plugin");
+    assert_eq!(
+        value["configSnippet"]["plugins"]["my-plugin"]["source"],
+        "directory"
+    );
+    // Broken manifest fails validate.
+    std::fs::write(dir.join("agents-plugin.json"), "{\"id\":\"Bad Id\"}").unwrap();
+    let (ok, _) = run(&home, &["plugin", "validate", dir.to_str().unwrap()]);
+    assert!(!ok);
+    let _ = std::fs::remove_dir_all(&base);
+}

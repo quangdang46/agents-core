@@ -81,6 +81,14 @@ remove the install directory to reinstall. Registry sources are not
 implemented; unknown `source` values are rejected at startup with a
 log line.
 
+Scaffold and validate without the daemon (neither needs
+`pluginsEnabled` nor starts a plugin process):
+
+```bash
+agents plugin init ./my-plugin      # manifest + plugin.py + README
+agents plugin validate ./my-plugin  # manifest check + config snippet
+```
+
 Check the setup without the daemon:
 
 ```bash
