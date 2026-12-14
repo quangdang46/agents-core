@@ -77,6 +77,71 @@ fn configured_models(id: &str, over: &ProviderOverride) -> Vec<AgentModelDefinit
         .collect()
 }
 
+/// `additionalModels` merged over the base catalog (`models`
+/// when configured, else the built-in/discovered list): a
+/// same-id entry updates label/description/thinking in place, a
+/// new id appends, and an explicit `isDefault: true` becomes
+/// the only default.
+fn merged_models(
+    id: &str,
+    base: Vec<AgentModelDefinition>,
+    over: &ProviderOverride,
+) -> Vec<AgentModelDefinition> {
+    let mut models: Vec<AgentModelDefinition> = base
+        .into_iter()
+        .map(|mut m| {
+            m.provider = id.to_string();
+            m
+        })
+        .collect();
+    for extra in &over.additional_models {
+        let definition = AgentModelDefinition {
+            provider: id.to_string(),
+            id: extra.id().to_string(),
+            aliases: None,
+            is_selectable: Some(true),
+            label: extra.label().to_string(),
+            description: extra.description().map(str::to_string),
+            is_default: extra.is_default(),
+            context_window_max_tokens: None,
+            thinking_options: extra.thinking_options(),
+            default_thinking_option_id: extra.default_thinking_option_id(),
+            legacy: None,
+        };
+        match models.iter_mut().find(|m| m.id == definition.id) {
+            Some(existing) => {
+                existing.label = definition.label;
+                if definition.description.is_some() {
+                    existing.description = definition.description;
+                }
+                if definition.thinking_options.is_some() {
+                    existing.thinking_options = definition.thinking_options;
+                    existing.default_thinking_option_id = definition.default_thinking_option_id;
+                }
+                if definition.is_default.is_some() {
+                    existing.is_default = definition.is_default;
+                }
+            }
+            None => models.push(definition),
+        }
+    }
+    if over
+        .additional_models
+        .iter()
+        .any(|m| m.is_default() == Some(true))
+    {
+        let default_id = over
+            .additional_models
+            .iter()
+            .find(|m| m.is_default() == Some(true))
+            .map(|m| m.id().to_string());
+        for model in &mut models {
+            model.is_default = Some(Some(model.id.as_str()) == default_id.as_deref());
+        }
+    }
+    models
+}
+
 fn register_cli(registry: &mut ProviderRegistry, spec: ProviderSpec, metadata: ProviderMetadata) {
     // The interactive drivers are the registered clients for
     // their base providers (proven real in the dogfood loops);
@@ -221,7 +286,7 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
                     args: Vec::new(),
                     env: over.env.clone(),
                     extra_args,
-                    models: configured_models(id, over),
+                    models: merged_models(id, configured_models(id, over), over),
                 })),
                 metadata,
             );
@@ -253,8 +318,13 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             }
             spec.extra_args = over.args.clone();
             spec.env.extend(over.env.clone());
-            if !over.models.is_empty() {
-                spec.models = configured_models(id, over);
+            if !over.models.is_empty() || !over.additional_models.is_empty() {
+                let base = if over.models.is_empty() {
+                    spec.models.clone()
+                } else {
+                    configured_models(id, over)
+                };
+                spec.models = merged_models(id, base, over);
             }
             let metadata = metadata(over, spec.label);
             registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
@@ -293,8 +363,13 @@ pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) ->
             .and_then(|o| o.get("rpcTimeoutMs"))
             .and_then(|v| v.as_u64())
             .filter(|ms| *ms > 0);
-        if !over.models.is_empty() {
-            spec.models = configured_models(id, over);
+        if !over.models.is_empty() || !over.additional_models.is_empty() {
+            let base = if over.models.is_empty() {
+                spec.models.clone()
+            } else {
+                configured_models(id, over)
+            };
+            spec.models = merged_models(id, base, over);
         }
         let metadata = metadata(over, spec.label);
         register_cli(&mut registry, spec, metadata);
@@ -351,6 +426,34 @@ mod tests {
             .await
             .unwrap();
         assert!(builtin.models.iter().all(|m| m.is_default != Some(true)));
+    }
+
+    #[tokio::test]
+    async fn additional_models_merge_relabel_append_and_default() {
+        let over: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "extends": "claude",
+            "models": [{ "id": "base-1", "label": "Base" }],
+            "additionalModels": [
+                { "id": "base-1", "label": "Relabeled" },
+                { "id": "experimental", "label": "Experimental", "isDefault": true }
+            ]
+        }))
+        .unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("claude-plus".to_string(), over);
+        let registry = registry_with_overrides(&overrides);
+        let catalog = registry
+            .get("claude-plus")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].label, "Relabeled");
+        assert_eq!(catalog.models[0].is_default, Some(false));
+        assert_eq!(catalog.models[1].id, "experimental");
+        assert_eq!(catalog.models[1].is_default, Some(true));
+        assert!(catalog.models.iter().all(|m| m.provider == "claude-plus"));
     }
 
     #[test]

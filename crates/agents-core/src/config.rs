@@ -212,6 +212,15 @@ pub struct ProviderOverride {
     /// load paths silently fell back to defaults (audit loop 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ProviderModel>,
+    /// Static additions merged over discovered/`models` entries:
+    /// same id updates in place, new id appends
+    /// (docs/custom-providers.md `additionalModels`).
+    #[serde(
+        default,
+        rename = "additionalModels",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub additional_models: Vec<ProviderModel>,
     /// Paseo-tool policy for this provider (see `tools` module).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paseo_tools: Option<ToolPolicyConfig>,

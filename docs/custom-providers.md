@@ -26,7 +26,7 @@
 > target contract: `omp`, `options.*` beyond
 > `supportsMcpServers`/`rpcTimeoutMs`/`clientCapabilities` and
 > the provider option keys below, catalog-refresh timeouts,
-> OpenCode v2 server reuse, `additionalModels`/
+> OpenCode v2 server reuse, top-level
 > `disallowedTools`, and Claude settings model discovery are
 > NOT wired in the Rust build yet — unknown fields are
 > preserved on load/save but have no effect.
