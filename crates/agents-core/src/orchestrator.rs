@@ -679,6 +679,13 @@ struct Inner {
     workspaces: Mutex<WorkspaceRegistry>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
+    /// Schedule ids with a run currently executing in this
+    /// process: a due tick skips instead of overlapping runs of
+    /// the same schedule (a 1ms cadence must not spawn an agent
+    /// per ticker interval). In-process only, so a crash cannot
+    /// leave a schedule permanently blocked by a stale Running
+    /// record.
+    schedule_running: Mutex<HashSet<String>>,
     providers: RwLock<ProviderRegistry>,
     bus: EventBus,
     started: AtomicBool,
@@ -719,6 +726,7 @@ impl AgentsCore {
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
+                schedule_running: Mutex::new(HashSet::new()),
                 providers: RwLock::new(ProviderRegistry::new()),
                 bus: EventBus::new(),
                 started: AtomicBool::new(false),
@@ -6447,6 +6455,31 @@ impl AgentsCore {
         )
     }
 
+    /// Delete run-claim files older than a week: claims only
+    /// dedupe the exact `scheduled_for` they name, and the
+    /// schedule's next run has long moved past them; without
+    /// pruning a minutely cron leaves ~1440 files a day forever.
+    fn prune_schedule_claims(&self, now: DateTime<Utc>) {
+        let claims = self.schedules_path().join(".claims");
+        let Ok(entries) = std::fs::read_dir(&claims) else {
+            return;
+        };
+        let cutoff = now.timestamp() - 7 * 24 * 60 * 60;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(ts) = name
+                .strip_suffix(".lock")
+                .and_then(|stem| stem.rsplit('-').next())
+                .and_then(|ts| ts.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            if ts < cutoff {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Fire every schedule due at `now`: reload from disk first
     /// (cross-process creation), claim each due run with a
     /// create-new claim file so two cores on one home cannot
@@ -6462,7 +6495,17 @@ impl AgentsCore {
             return;
         }
         let _ = self.load_schedules().await;
+        self.prune_schedule_claims(now);
         for schedule in self.due_schedules(now).await {
+            if self
+                .inner
+                .schedule_running
+                .lock()
+                .await
+                .contains(&schedule.id)
+            {
+                continue;
+            }
             let from = schedule.last_run_at.unwrap_or(schedule.created_at);
             let Some(scheduled_for) = schedule.next_run_after(from) else {
                 continue;
@@ -6482,12 +6525,30 @@ impl AgentsCore {
             {
                 continue;
             }
+            if !self
+                .inner
+                .schedule_running
+                .lock()
+                .await
+                .insert(schedule.id.clone())
+            {
+                continue;
+            }
             let run_id = format!("run-{}", scheduled_for.timestamp_millis());
             {
                 let mut map = self.inner.schedules.lock().await;
                 if let Some(stored) = map.get_mut(&schedule.id) {
                     stored.last_run_at = Some(now);
                     stored.updated_at = now;
+                    // Bounded history: keep the newest runs so
+                    // the schedule file (rewritten per run, read
+                    // capped) cannot grow until it is skipped on
+                    // load and the schedule silently stops.
+                    const MAX_SCHEDULE_RUNS_KEPT: usize = 50;
+                    if stored.runs.len() >= MAX_SCHEDULE_RUNS_KEPT {
+                        let excess = stored.runs.len() + 1 - MAX_SCHEDULE_RUNS_KEPT;
+                        stored.runs.drain(..excess);
+                    }
                     stored.runs.push(ScheduleRun {
                         id: run_id.clone(),
                         scheduled_for,
@@ -6581,6 +6642,11 @@ impl AgentsCore {
                         eprintln!("warning: schedule {} persist failed: {e}", snapshot.id);
                     }
                 }
+                core.inner
+                    .schedule_running
+                    .lock()
+                    .await
+                    .remove(&schedule.id);
             });
         }
     }
@@ -8193,6 +8259,77 @@ mod provider_options_tests {
                 .map(|docs| docs["alwaysLoad"].clone()),
             Some(json!(true))
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_trims_runs_prunes_claims_and_skips_overlap() {
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen).await;
+        let schedule = core
+            .create_schedule(
+                "scheduled".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::NewAgent {
+                    provider: "strict".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    model: None,
+                    mode_id: None,
+                    thinking_option_id: None,
+                    title: None,
+                    provider_options: None,
+                    feature_values: None,
+                    system_prompt: None,
+                    mcp_servers: None,
+                },
+            )
+            .await
+            .unwrap();
+        // Seed 60 historical runs and an ancient claim file.
+        {
+            let mut map = core.inner.schedules.lock().await;
+            let stored = map.get_mut(&schedule.id).unwrap();
+            for i in 0..60 {
+                stored.runs.push(ScheduleRun {
+                    id: format!("run-old-{i}"),
+                    scheduled_for: Utc::now(),
+                    started_at: None,
+                    ended_at: None,
+                    status: ScheduleRunStatus::Succeeded,
+                    agent_id: None,
+                    output: None,
+                    error: None,
+                });
+            }
+            let snapshot = stored.clone();
+            drop(map);
+            core.persist_schedule(&snapshot).unwrap();
+        }
+        let claims = home.path().join("schedules").join(".claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        let old_claim = claims.join(format!("{}-1000000000.lock", schedule.id));
+        std::fs::write(&old_claim, "").unwrap();
+        // Overlap: a run already executing in this process skips.
+        core.inner
+            .schedule_running
+            .lock()
+            .await
+            .insert(schedule.id.clone());
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        assert!(!old_claim.exists(), "ancient claim pruned");
+        let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
+        assert_eq!(runs.len(), 60, "overlap tick fired nothing");
+        core.inner
+            .schedule_running
+            .lock()
+            .await
+            .remove(&schedule.id);
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
+        assert!(runs.len() <= 50, "history trimmed: {}", runs.len());
         core.stop().await.unwrap();
     }
 
