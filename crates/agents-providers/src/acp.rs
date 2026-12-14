@@ -405,6 +405,16 @@ impl AcpTransport {
         self.inner.request(method, params).await
     }
 
+    /// `request` with a deadline and pending-waiter cleanup.
+    pub async fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: std::time::Duration,
+    ) -> Result<Value> {
+        self.inner.request_timeout(method, params, limit).await
+    }
+
     /// Answer a server request (e.g. `session/request_permission`).
     pub async fn respond(&self, id: &Value, result: Value) -> Result<()> {
         self.inner.respond(id, result).await
@@ -771,14 +781,28 @@ impl AcpSession {
     /// incoming so an idle flood filling the bounded channel
     /// cannot strand the response behind it in the stdout pipe.
     /// During a turn the receiver is held by `run` (which drains
-    /// it), so the request goes direct.
+    /// it), so the request goes direct. Bounded: a silent agent
+    /// must not hang `close` before the child is killed, and the
+    /// deadline removes the pending waiter.
     async fn request_draining(&self, method: &str, params: Value) -> Result<Value> {
         let mut incoming = self.incoming.lock().unwrap().take();
         let result = match incoming.as_mut() {
             Some(rx) => {
-                crate::jsonrpc::drain_while(rx, self.transport.request(method, params)).await
+                crate::jsonrpc::drain_while(
+                    rx,
+                    self.transport.request_timeout(
+                        method,
+                        params,
+                        std::time::Duration::from_secs(30),
+                    ),
+                )
+                .await
             }
-            None => self.transport.request(method, params).await,
+            None => {
+                self.transport
+                    .request_timeout(method, params, std::time::Duration::from_secs(30))
+                    .await
+            }
         };
         if incoming.is_some() {
             *self.incoming.lock().unwrap() = incoming;

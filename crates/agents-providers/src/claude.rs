@@ -1185,9 +1185,38 @@ impl AgentSession for ClaudeSession {
         })?;
         self.running.store(true, Ordering::SeqCst);
         let outcome = async {
-            self.send_line(Self::user_message(prompt)).await?;
             let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone())
                 .with_task_state(self.task_state.lock().unwrap().clone());
+            // Send concurrently with draining stdout: a prompt
+            // larger than the stdin pipe buffer blocks until the
+            // child reads, and a child flooding stdout while not
+            // reading stdin deadlocks against a send-first loop.
+            // Lines arriving during the send are idle backlog /
+            // task traffic and feed the mapper exactly as the
+            // main loop would have.
+            {
+                let mut send = Box::pin(self.send_line(Self::user_message(prompt)));
+                loop {
+                    tokio::select! {
+                        biased;
+                        sent = &mut send => {
+                            sent?;
+                            break;
+                        }
+                        line = lines.recv() => {
+                            let Some(line) = line else {
+                                return Err(AgentsError::provider(
+                                    self.provider_id.clone(),
+                                    "Claude process ended mid-turn",
+                                ));
+                            };
+                            for event in mapper.feed(&line, &self.provider_id, &turn_id) {
+                                let _ = events.send(event);
+                            }
+                        }
+                    }
+                }
+            }
             let mut segments: Vec<String> = Vec::new();
             let mut interrupt_sent = false;
             let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -1873,9 +1902,13 @@ done
         assert_eq!(result.final_text, "hello");
         // Idle flood fills the bounded channel and blocks.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // A prompt far larger than the stdin pipe buffer: the
+        // send must drain stdout concurrently or it deadlocks
+        // against the flooding child that is not reading stdin.
+        let big_prompt = "x".repeat(200_000);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            session.run("hi again", &tx),
+            session.run(&big_prompt, &tx),
         )
         .await
         .expect("turn after idle flood must not hang")
