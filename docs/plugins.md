@@ -133,7 +133,7 @@ Host → plugin:
 | `plugin.provider.catalog` | `providerId` | one settled catalog object |
 | `plugin.provider.session.run` | `providerId`, `sessionId`, `request` | one settled session object |
 | `plugin.ping` | `{}` | any JSON |
-| `shutdown` (notification) | `{}` | exit; killed after 2s |
+| `shutdown` (notification) | `{}` | exit; process group killed after 2s |
 
 `initialize` result:
 
@@ -152,7 +152,9 @@ Host → plugin:
 ```
 
 A `protocolVersion` above the host's fails startup. Duplicate or
-empty tool names fail startup.
+empty tool names fail startup. `hooks`, when present, must be an
+array of unique, non-empty strings; duplicates, empty names,
+non-string entries, or a non-array value fail startup.
 
 A plugin may also contribute usage sources in the `initialize`
 result: `"usageSources": [{"id": "quota", "name": "Quota",
@@ -278,7 +280,7 @@ next `host.settings.get` and next initialize.
 
 ## Permissions
 
-Three checks, all attenuation-only:
+Checks, all attenuation-only:
 
 1. The plugin's effective grant is manifest ∩ operator config.
 2. A tool call requires the calling session to hold every
@@ -286,6 +288,9 @@ Three checks, all attenuation-only:
    been granted them.
 3. A plugin → host request requires the matching permission in the
    plugin's effective grant.
+4. Lifecycle hook delivery requires `workspace.read` in the
+   plugin's effective grant. Declaring hooks without that grant is
+   allowed at startup, but the hooks are never invoked.
 
 Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
@@ -317,10 +322,21 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
   `crashed`. The next tool call respawns it once (auto-restart), or
   call `plugin.restart.request`. `restartCount` is reported in
   `plugin.list`.
-- Daemon shutdown sends `shutdown`, waits 2s, then kills.
+- Daemon shutdown stops plugins in parallel: pending requests fail
+  at once, the `shutdown` write is deadline-bounded, the leader gets
+  a 2s grace, then its whole process group is killed — including
+  grandchildren, and including when the leader exits on `shutdown`
+  but left children behind. An oversize stdout line (over the
+  100 MiB cap) group-kills the plugin the same way. Plugins run in
+  their own process group so the kill cannot reach the daemon's.
 - Hooks fire from core events: `agent.state`, `agent.removed`,
-  `agent.attention`. One plugin's hook failure is logged and does not
-  affect other plugins or event fan-out.
+  `agent.attention`, only for plugins holding the `workspace.read`
+  grant. Delivery is decoupled from client event fan-out: events
+  queue on a bounded worker (64 jobs, `try_send`); a full queue
+  drops the hook event and logs it rather than blocking fan-out.
+  Plugins are invoked concurrently within one event, and one
+  plugin's hook failure or slowness does not affect other plugins
+  or client delivery.
 
 ## Not implemented yet
 
