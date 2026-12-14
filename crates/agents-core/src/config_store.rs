@@ -459,16 +459,39 @@ fn merge_patch(
 /// enabled, models) is built at launch.
 fn is_live_path(path: &[String]) -> bool {
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    // Known leaves only: a typo'd subkey must not report applied.
+    // rpcTimeoutMs is captured at registry construction
+    // (restart-required); clientCapabilities has no consumer.
+    if matches!(
+        segments.as_slice(),
+        ["agents", "providers", _, "options", "rpcTimeoutMs", ..]
+            | [
+                "agents",
+                "providers",
+                _,
+                "options",
+                "clientCapabilities",
+                ..
+            ]
+    ) {
+        return false;
+    }
     matches!(
         segments.as_slice(),
         ["daemon", "appendSystemPrompt"]
-            | ["daemon", "tools", ..]
-            | ["daemon", "mcp", ..]
-            | ["daemon", "browserTools", ..]
-            | ["agents", "skills", ..]
+            | ["daemon", "tools", "enabled"]
+            | [
+                "daemon",
+                "tools",
+                "groups",
+                "orchestration" | "schedules" | "changeRequests" | "browser"
+            ]
+            | ["daemon", "mcp", "enabled" | "injectIntoAgents"]
+            | ["agents", "skills", "selection", ..]
             | ["agents", "idleRuntimeCleanup"]
             | ["agents", "catalogRefreshTimeoutMs"]
             | ["agents", "providers", _, "options", ..]
+            | ["agents", "providers", _, "disallowedTools", ..]
             | ["agents", "providers", _, "paseoTools", ..]
             | ["agents", "providers", _, "agentsTools", ..]
             | ["worktrees", "root"]
@@ -497,6 +520,8 @@ fn is_stored_no_consumer_path(path: &[String]) -> bool {
             // No relay transport consumes any relay field yet,
             // requireProtectedSecurity included.
             | ["daemon", "relay", ..]
+            | ["daemon", "browserTools", ..]
+            | ["agents", "providers", _, "options", "clientCapabilities", ..]
             | ["app", "baseUrl", ..]
             | ["worktrees", "servicePorts", ..]
             | ["providers", "local", "modelsDir", ..]
