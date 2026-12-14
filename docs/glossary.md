@@ -43,7 +43,7 @@ here. UI labels belong to UI consumers and are not defined in this repo.
   consumer concept; the core itself is one daemon with one home.
 - **Core home** — The state directory (`~/.agents-core` by default,
   `--home` / `$AGENTS_CORE_HOME`): `config.json`, agent records,
-  registries, `schedules/`, `paseo.db`. See [data-model.md](data-model.md).
+  registries, `schedules/`, `agents-core.db`. See [data-model.md](data-model.md).
 - **Provider** — An adapter that runs one kind of coding agent behind the
   core's `AgentClient`/`AgentSession` traits (`crates/agents-providers`).
   Providers handle their own authentication.
@@ -55,7 +55,7 @@ here. UI labels belong to UI consumers and are not defined in this repo.
 - **Mode** — A provider-offered session mode (for example a permission or
   planning mode), selected per agent and owned by the provider.
 - **Timeline** — One agent's ordered history: prompts, assistant text,
-  tool calls, and system rows, stored in `paseo.db`. See
+  tool calls, and system rows, stored in `agents-core.db`. See
   [timeline-sync.md](timeline-sync.md).
 - **Steer** — Sending a message into a running turn instead of queueing
   it for the next one.

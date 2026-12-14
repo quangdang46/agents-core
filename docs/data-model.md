@@ -36,6 +36,8 @@ checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot
 
 Most stores are JSON files; agent timelines and agent message queues live in the [daemon database](#daemon-database). JSON data is validated at runtime with serde types in `crates/agents-core`. JSON stores write atomically (write to temp file, then rename). There is no schema-versioning/migration framework for JSON stores — types rely on optional fields with defaults for forward compatibility.
 
+State files use `agents-core.db`/`agents-core.pid`/`agents-plugin.json`; legacy `paseo.db` migrates on first writable open, `paseo.pid` is dual-locked, and `paseo-plugin.json` is still accepted.
+
 Environment variables use `AGENTS_CORE_*` names; legacy `PASEO_*` spellings remain a compat alias (new name wins).
 
 All core stores live under the core home (`$AGENTS_CORE_HOME`, defaults to `~/.agents-core`).
@@ -52,12 +54,12 @@ Store APIs own persistence atomicity and should not make services coordinate raw
 $AGENTS_CORE_HOME/
 ├── config.json                          # Daemon configuration
 ├── server-id                            # Stable daemon identifier (plain text, "srv_<base64url>")
-├── paseo.pid                            # Daemon PID lock file
+├── agents-core.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
 ├── daemon-auth.json                     # Principals/credentials (mode 0600)
 ├── hosts.json                           # Connected-host registrations (mode 0600)
 ├── finish-subscriptions.json            # Routed finish-notification intent (mode 0600)
-├── paseo.db                             # Daemon database (SQLite, with -wal and -shm files)
+├── agents-core.db                             # Daemon database (SQLite, with -wal and -shm files)
 ├── worktrees/                           # Default root for core-owned worktrees (worktrees.root)
 ├── agents/
 │   └── {sanitized-cwd}/
@@ -184,7 +186,7 @@ Terminal activity contributes to the workspace status bucket **per `workspaceId`
 
 ## Daemon database
 
-`$AGENTS_CORE_HOME/paseo.db` is one SQLite file that the core opens at startup
+`$AGENTS_CORE_HOME/agents-core.db` is one SQLite file that the core opens at startup
 (`crates/agents-store`, over the timeline backends in
 `crates/agents-timeline`). Agent timelines and agent message queues live here. Each store is a
 schema module: its own table-name prefix and an append-only list of migrations.
@@ -681,7 +683,7 @@ These small files are not validated as full schemas but are persisted under `$AG
 | `daemon-auth.json`    | Principals + credential hashes | Mode `0600`; see [permissions.md](./permissions.md). |
 | `hosts.json`          | Connected-host registrations | Mode `0600`, holds destination credentials; see [connected-hosts.md](./connected-hosts.md). |
 | `finish-subscriptions.json` | Routed finish-notification intent | Mode `0600`; see [connected-hosts.md](./connected-hosts.md). |
-| `paseo.pid`           | JSON `{ pid, startedAt }`                                      | Daemon home lock: the daemon holds an exclusive non-blocking `flock` on it from before primary start for its whole lifetime, so a second daemon on the same `$AGENTS_CORE_HOME` exits naming the holder, before recovery or `local-credential` rotation. The record is diagnostic only — a stale file left by a crashed daemon never blocks a restart, and it is not deleted on shutdown. Non-Unix has no flock; the record is still written and the socket bind is the only guard. |
+| `agents-core.pid`           | JSON `{ pid, startedAt }`                                      | Daemon home lock: the daemon holds an exclusive non-blocking `flock` on it from before primary start for its whole lifetime, so a second daemon on the same `$AGENTS_CORE_HOME` exits naming the holder, before recovery or `local-credential` rotation. The record is diagnostic only — a stale file left by a crashed daemon never blocks a restart, and it is not deleted on shutdown. Non-Unix has no flock; the record is still written and the socket bind is the only guard. |
 | `local-credential`    | 32 random bytes encoded as base64url text                      | Rotated before each listen and deleted on shutdown; mode `0600`.                  |
 There is no `daemon.log` file and no relay keypair file: the daemon logs to stderr, `log.*`
 config is stored-no-consumer, and no relay transport is implemented.

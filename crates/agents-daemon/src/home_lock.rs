@@ -22,13 +22,17 @@
 use agents_fs::file_lock::FileLock;
 use std::path::{Path, PathBuf};
 
-pub const PID_FILENAME: &str = "paseo.pid";
+pub const PID_FILENAME: &str = "agents-core.pid";
+/// Legacy pid/lock name: also locked so an old daemon and a
+/// new one cannot both own the home during upgrade.
+pub const LEGACY_PID_FILENAME: &str = "paseo.pid";
 
 /// A held daemon home lock. Keep it alive for the daemon's whole
 /// lifetime; dropping it releases the flock.
 #[derive(Debug)]
 pub struct DaemonHomeLock {
     _lock: FileLock,
+    _legacy_lock: Option<FileLock>,
     path: PathBuf,
 }
 
@@ -59,7 +63,27 @@ impl DaemonHomeLock {
             "startedAt": chrono::Utc::now().to_rfc3339(),
         });
         lock.write_contents(format!("{record}\n").as_bytes())?;
-        Ok(DaemonHomeLock { _lock: lock, path })
+        let legacy_path = home.join(LEGACY_PID_FILENAME);
+        let mut legacy_lock = match FileLock::try_acquire(&legacy_path)? {
+            Some(lock) => lock,
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "another (legacy) agents-daemon{} already owns home {} ({} is locked)",
+                        holder_description(&legacy_path),
+                        home.display(),
+                        legacy_path.display(),
+                    ),
+                ));
+            }
+        };
+        legacy_lock.write_contents(format!("{record}\n").as_bytes())?;
+        Ok(DaemonHomeLock {
+            _lock: lock,
+            _legacy_lock: Some(legacy_lock),
+            path,
+        })
     }
 
     pub fn path(&self) -> &Path {

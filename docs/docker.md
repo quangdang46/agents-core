@@ -24,7 +24,7 @@ plaintext, so reaching the daemon from another machine needs a
 tunnel or TLS-terminating proxy, not a wider publish.
 
 State lives in the `/data` volume (`AGENTS_CORE_HOME=/data`), including
-`paseo.db`, agent records, `daemon-auth.json`, `config.json`,
+`agents-core.db`, agent records, `daemon-auth.json`, `config.json`,
 `local-credential`, `projects/`, and `schedules/`. Back up the volume,
 not the container.
 
