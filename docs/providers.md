@@ -56,7 +56,12 @@ Rules that hold for every adapter:
   instead of accumulating while idle, so a flooding child
   backpressures into its stdout pipe and the next turn drains the
   backlog; control-plane requests made while idle drain queued
-  incoming first so their response is not stranded behind a flood.
+  incoming first so their response is not stranded behind a flood,
+  and turn acceptance is awaited concurrently with incoming
+  processing (never by discarding it: deltas, approvals and
+  completion may precede the acceptance response). Request
+  deadlines remove their pending waiter, so timeouts against a
+  wedged child do not leak.
   Turn events go through the bounded `AgentEventSink`: past its
   capacity/queued-byte budget the core aborts the turn with a
   budget error and closes the session rather than buffering a

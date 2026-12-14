@@ -203,17 +203,51 @@ where
     tokio::pin!(fut);
     loop {
         tokio::select! {
+            // Biased toward the future: once the response is
+            // ready, return before consuming another queued
+            // message — messages after the response in stream
+            // order belong to the caller's next phase (e.g. a
+            // Codex turn's notifications), only pre-response
+            // traffic is discarded.
+            biased;
+            out = &mut fut => return out,
             msg = rx.recv() => {
                 if msg.is_none() {
                     return fut.await;
                 }
             }
-            out = &mut fut => return out,
         }
     }
 }
 
 impl JsonRpcTransport {
+    /// `request` with a deadline. On expiry the pending entry is
+    /// removed, so repeated timeouts against a wedged server do
+    /// not leak one waiter per call (dropping a plain `timeout`
+    /// future around `request` would).
+    pub async fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: std::time::Duration,
+    ) -> Result<Value> {
+        let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
+        match tokio::time::timeout(limit, self.request_with_id_raw(id.clone(), method, params))
+            .await
+        {
+            Ok(result) => {
+                result.map_err(|e| AgentsError::provider(&self.label, json_rpc_error_message(&e)))
+            }
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(AgentsError::provider(
+                    &self.label,
+                    format!("{method} timed out"),
+                ))
+            }
+        }
+    }
+
     /// Send a request with a fresh numeric id and await its result.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
