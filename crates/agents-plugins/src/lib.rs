@@ -50,9 +50,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -86,6 +86,17 @@ pub const HOOK_QUEUE_CAPACITY: usize = 64;
 /// Hook payloads name agents/workspaces, so delivery is a
 /// workspace read.
 pub const HOOK_REQUIRED_PERMISSION: &str = "workspace.read";
+/// Auto-restart budget: at most this many crash respawns per
+/// plugin inside [`DEFAULT_AUTO_RESTART_WINDOW`]; past that,
+/// calls fail fast instead of fork-bombing a crash-looping
+/// plugin. An explicit `restart` resets the budget.
+const DEFAULT_AUTO_RESTART_BUDGET: usize = 5;
+const DEFAULT_AUTO_RESTART_WINDOW: Duration = Duration::from_secs(60);
+/// Minimum gap before the second and later auto-restarts inside
+/// the window, doubling per attempt up to the cap. The first
+/// respawn after a crash is immediate.
+const DEFAULT_RESTART_BACKOFF_BASE: Duration = Duration::from_millis(200);
+const DEFAULT_RESTART_BACKOFF_CAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -593,6 +604,20 @@ fn host_method_permission(method: &str) -> Option<&'static str> {
 
 struct Pending {
     tx: oneshot::Sender<std::result::Result<Value, (i64, String)>>,
+    /// Spawn generation that owns this request; a reader from
+    /// an older generation must never resolve it.
+    generation: u64,
+}
+
+/// One generation's validated `initialize` declarations.
+#[derive(Clone, Default)]
+struct DeclaredSet {
+    tools: Vec<PluginToolDefinition>,
+    hooks: Vec<String>,
+    usage_sources: Vec<PluginUsageSource>,
+    tunnel_providers: Vec<PluginTunnelProvider>,
+    worktree_manager: Option<PluginWorktreeManager>,
+    providers: Vec<PluginProviderContribution>,
 }
 
 struct ProcessInner {
@@ -605,12 +630,18 @@ struct ProcessInner {
     pending: HashMap<u64, Pending>,
     next_id: u64,
     status: PluginStatus,
-    tools: Vec<PluginToolDefinition>,
-    hooks: Vec<String>,
-    usage_sources: Vec<PluginUsageSource>,
-    tunnel_providers: Vec<PluginTunnelProvider>,
-    worktree_manager: Option<PluginWorktreeManager>,
-    providers: Vec<PluginProviderContribution>,
+    /// Declarations of the current generation. Cleared when a
+    /// spawn begins, so a respawning plugin never advertises the
+    /// previous generation's tools while `initialize` runs.
+    declarations: DeclaredSet,
+    /// Last successfully initialized declarations, retained
+    /// across a crash so callers can be authorized (or refused)
+    /// before a respawn is triggered on their behalf. The
+    /// post-respawn check against `declarations` stays
+    /// authoritative.
+    last_known: Option<DeclaredSet>,
+    /// Timestamps of recent auto-restart attempts (budget).
+    auto_restarts: VecDeque<Instant>,
     last_error: Option<String>,
     malformed_lines: u64,
 }
@@ -621,6 +652,24 @@ struct PluginProcess {
     manifest: PluginManifest,
     granted: HashSet<String>,
     inner: Mutex<ProcessInner>,
+    /// Serializes lifecycle transitions (initial spawn,
+    /// crash respawn, explicit restart, shutdown) so two
+    /// callers can never spawn the same plugin concurrently
+    /// or resurrect it past a shutdown. Held across
+    /// `initialize`; ordinary requests do not take it.
+    lifecycle: Mutex<()>,
+    /// Current spawn generation, bumped on every spawn and
+    /// every shutdown transition. Readers, pending requests,
+    /// stdin writes, and host callbacks carry the generation
+    /// they belong to and are dropped once it is stale — a
+    /// grandchild holding the old stdout pipe open cannot
+    /// resolve the new generation's requests, call host
+    /// methods, or mark it crashed when the pipe finally EOFs.
+    generation: AtomicU64,
+    /// Set by `shutdown_all`: auto-restart must never
+    /// resurrect this registration. An explicit `restart`
+    /// issued after the shutdown completed clears it.
+    terminal: AtomicBool,
     logs: StdMutex<VecDeque<String>>,
     restart_count: AtomicU64,
     auto_restart: bool,
@@ -640,16 +689,45 @@ impl PluginProcess {
             logs.pop_front();
         }
     }
-    async fn info(&self) -> PluginInfo {
-        let mut inner = self.inner.lock().await;
-        if inner.status == PluginStatus::Running {
-            if let Some(child) = inner.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    inner.status = PluginStatus::Crashed;
-                    inner.last_error = Some(format!("plugin exited with {status}"));
+    /// Reap-check a running leader: a plugin whose leader
+    /// exited while a grandchild holds stdout open never EOFs
+    /// its reader, so status would otherwise stay `Running`
+    /// and requests would write into a dead stdin.
+    async fn refresh_status(&self) -> PluginStatus {
+        let (status, crash_pid, pending) = {
+            let mut inner = self.inner.lock().await;
+            let mut crash_pid = None;
+            let mut pending = Vec::new();
+            if inner.status == PluginStatus::Running {
+                if let Some(child) = inner.child.as_mut() {
+                    if let Ok(Some(exit)) = child.try_wait() {
+                        inner.status = PluginStatus::Crashed;
+                        inner.last_error = Some(format!("plugin exited with {exit}"));
+                        // Same teardown as the reader-EOF crash
+                        // path: the reader may never EOF while
+                        // a grandchild holds stdout, so pending
+                        // requests would otherwise hang until
+                        // their timeout and the group would
+                        // outlive its leader.
+                        crash_pid = inner.pid.take();
+                        pending = inner.pending.drain().map(|(_, p)| p).collect();
+                    }
                 }
             }
+            (inner.status, crash_pid, pending)
+        };
+        kill_process_group(crash_pid);
+        for pending in pending {
+            let _ = pending
+                .tx
+                .send(Err((-32000, "plugin process exited".to_string())));
         }
+        status
+    }
+
+    async fn info(&self) -> PluginInfo {
+        self.refresh_status().await;
+        let inner = self.inner.lock().await;
         let mut granted: Vec<String> = self.granted.iter().cloned().collect();
         granted.sort();
         PluginInfo {
@@ -659,17 +737,43 @@ impl PluginProcess {
             directory: self.directory.display().to_string(),
             status: inner.status,
             granted_permissions: granted,
-            tools: inner.tools.clone(),
-            hooks: inner.hooks.clone(),
-            usage_sources: inner.usage_sources.clone(),
-            tunnel_providers: inner.tunnel_providers.clone(),
-            worktree_manager: inner.worktree_manager.clone(),
-            providers: inner.providers.clone(),
+            tools: inner.declarations.tools.clone(),
+            hooks: inner.declarations.hooks.clone(),
+            usage_sources: inner.declarations.usage_sources.clone(),
+            tunnel_providers: inner.declarations.tunnel_providers.clone(),
+            worktree_manager: inner.declarations.worktree_manager.clone(),
+            providers: inner.declarations.providers.clone(),
             restart_count: self.restart_count.load(Ordering::SeqCst),
             malformed_lines: inner.malformed_lines,
             last_error: inner.last_error.clone(),
         }
     }
+}
+
+/// Caller and plugin grant must both hold every required
+/// permission (attenuation only). `subject` names the
+/// contribution, e.g. `tool 'echo'`.
+fn check_required_permissions(
+    process: &Arc<PluginProcess>,
+    required: &[String],
+    caller_permissions: &HashSet<String>,
+    subject: &str,
+) -> Result<()> {
+    for permission in required {
+        if !caller_permissions.contains(permission) {
+            return Err(PluginError::PermissionDenied {
+                plugin: process.id.clone(),
+                message: format!("caller lacks '{permission}' required by {subject}"),
+            });
+        }
+        if !process.granted.contains(permission) {
+            return Err(PluginError::PermissionDenied {
+                plugin: process.id.clone(),
+                message: format!("plugin was not granted '{permission}' required by {subject}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub struct PluginManager {
@@ -689,6 +793,20 @@ pub struct PluginManager {
     pub write_timeout: Duration,
     pub auto_restart: bool,
     next_exposure: AtomicU64,
+    /// Bumped when `shutdown_all` begins; a start that entered
+    /// before the bump aborts instead of registering a plugin
+    /// the shutdown snapshot never saw. A start issued after
+    /// the shutdown completed sees the new epoch and proceeds
+    /// (the manager stays reusable).
+    shutdown_epoch: AtomicU64,
+    /// `shutdown_all` calls currently in progress. Lifecycle
+    /// transitions that begin while one is active refuse, so
+    /// nothing respawns into a draining manager.
+    shutdown_active: AtomicUsize,
+    auto_restart_budget: usize,
+    auto_restart_window: Duration,
+    restart_backoff_base: Duration,
+    restart_backoff_cap: Duration,
 }
 
 impl PluginManager {
@@ -706,6 +824,12 @@ impl PluginManager {
             write_timeout: Duration::from_secs(10),
             auto_restart: true,
             next_exposure: AtomicU64::new(1),
+            shutdown_epoch: AtomicU64::new(0),
+            shutdown_active: AtomicUsize::new(0),
+            auto_restart_budget: DEFAULT_AUTO_RESTART_BUDGET,
+            auto_restart_window: DEFAULT_AUTO_RESTART_WINDOW,
+            restart_backoff_base: DEFAULT_RESTART_BACKOFF_BASE,
+            restart_backoff_cap: DEFAULT_RESTART_BACKOFF_CAP,
         }
     }
 
@@ -742,6 +866,7 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
+        let epoch_at_entry = self.shutdown_epoch.load(Ordering::SeqCst);
         let manifest_path = manifest_path(directory);
         let text =
             agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
@@ -802,42 +927,123 @@ impl PluginManager {
                 pending: HashMap::new(),
                 next_id: 1,
                 status: PluginStatus::Stopped,
-                tools: Vec::new(),
-                hooks: Vec::new(),
-                usage_sources: Vec::new(),
-                tunnel_providers: Vec::new(),
-                worktree_manager: None,
-                providers: Vec::new(),
+                declarations: DeclaredSet::default(),
+                last_known: None,
+                auto_restarts: VecDeque::new(),
                 last_error: None,
                 malformed_lines: 0,
             }),
+            lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            terminal: AtomicBool::new(false),
             logs: StdMutex::new(VecDeque::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
             initial_settings,
         });
+        // Reserve the id atomically: the duplicate check above
+        // is only error precedence, this insert-or-refuse under
+        // one lock hold is what stops two concurrent starts of
+        // the same id from both spawning. Registering before
+        // spawning also means shutdown/hooks always see the
+        // process; a failed start unregisters it again (only
+        // its own registration, never a successor's).
+        {
+            let mut plugins = self.plugins.lock().await;
+            if plugins.contains_key(&process.id) {
+                return Err(PluginError::Manifest(format!(
+                    "plugin '{}' is already started; duplicate ids are refused",
+                    process.id
+                )));
+            }
+            plugins.insert(process.id.clone(), process.clone());
+        }
         // Seed operator settings once; a stored object (written by
         // the plugin or operator RPC) is never overwritten by config.
         if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
             if !store.exists(&process.id) {
-                store.set(&process.id, seed)?;
+                if let Err(e) = store.set(&process.id, seed) {
+                    self.unregister(&process).await;
+                    return Err(e);
+                }
             }
         }
-        // Register before spawning so shutdown/hooks always see
-        // the process; a failed start unregisters it again.
-        self.plugins
-            .lock()
-            .await
-            .insert(process.id.clone(), process.clone());
-        if let Err(e) = self.spawn_and_initialize(&process).await {
-            self.plugins.lock().await.remove(&process.id);
-            let _ = self.shutdown_process(&process).await;
+        let _lifecycle = process.lifecycle.lock().await;
+        if self.shutdown_active.load(Ordering::SeqCst) > 0
+            || self.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_entry
+        {
+            // A shutdown began while this start was in flight;
+            // its snapshot may never have seen this process, so
+            // spawning now would resurrect past it.
+            self.unregister(&process).await;
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin manager is shutting down".to_string(),
+            });
+        }
+        if let Err(e) = self.spawn_and_initialize_locked(&process).await {
+            self.unregister(&process).await;
             return Err(e);
+        }
+        if self.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_entry {
+            // Shutdown began during initialize and is queued on
+            // this lifecycle lock; stop the new generation here
+            // rather than reporting a start that is already
+            // being torn down.
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            self.unregister(&process).await;
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin manager is shutting down".to_string(),
+            });
         }
         Ok(process.info().await)
     }
 
-    async fn spawn_and_initialize(&self, process: &Arc<PluginProcess>) -> Result<()> {
+    /// Remove `process` from the registry only if it is still
+    /// the registered incarnation of its id.
+    async fn unregister(&self, process: &Arc<PluginProcess>) {
+        let mut plugins = self.plugins.lock().await;
+        if plugins
+            .get(&process.id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, process))
+        {
+            plugins.remove(&process.id);
+        }
+    }
+
+    /// Spawn one generation and run `initialize`. The caller
+    /// must hold `process.lifecycle`; that serialization is
+    /// what makes the generation assignment, declaration swap,
+    /// and failure cleanup atomic against respawn/restart/
+    /// shutdown. On failure the generation is torn down and
+    /// status is `Failed` (auto-restart may retry it later,
+    /// subject to the restart budget).
+    async fn spawn_and_initialize_locked(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        // Tear down any previous generation first: a crashed
+        // leader may have left a grandchild in its process
+        // group holding stdout open. The teardown bumps the
+        // generation, so the old reader is stale from here on
+        // even if that grandchild escaped the group kill.
+        let has_previous = {
+            let inner = process.inner.lock().await;
+            inner.child.is_some()
+                || inner.stdin.is_some()
+                || inner.pid.is_some()
+                || !inner.pending.is_empty()
+        };
+        if has_previous {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
+        }
+        {
+            // No stale declarations while initialize runs, and
+            // not `Running` until declarations are validated:
+            // hooks and tool calls must not reach a plugin that
+            // has not finished initializing.
+            let mut inner = process.inner.lock().await;
+            inner.declarations = DeclaredSet::default();
+            inner.status = PluginStatus::Stopped;
+        }
         let command = process.manifest.command.clone().unwrap_or_default();
         // A just-installed plugin executable can hit ETXTBSY; retry
         // briefly via the shared spawner (command rebuilt per attempt).
@@ -847,7 +1053,7 @@ impl PluginManager {
         let core_home = self.core_home.clone();
         let program = resolve_program(&directory, &command[0]);
         let args: Vec<String> = command[1..].to_vec();
-        let mut child = agents_core::subprocess::spawn_retrying_etxtbsy(|| {
+        let mut child = match agents_core::subprocess::spawn_retrying_etxtbsy(|| {
             let mut cmd = Command::new(&program);
             cmd.args(&args)
                 .current_dir(&directory)
@@ -881,24 +1087,38 @@ impl PluginManager {
             cmd
         })
         .await
-        .map_err(|e| PluginError::Io {
-            plugin: process.id.clone(),
-            message: format!("spawn '{}': {e}", command[0]),
-        })?;
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let error = PluginError::Io {
+                    plugin: process.id.clone(),
+                    message: format!("spawn '{}': {e}", command[0]),
+                };
+                let mut inner = process.inner.lock().await;
+                inner.status = PluginStatus::Failed;
+                inner.last_error = Some(error.to_string());
+                return Err(error);
+            }
+        };
         let pid = child.id();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        {
+        let generation = {
             let mut inner = process.inner.lock().await;
+            let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
             inner.child = Some(child);
             inner.pid = pid;
             inner.stdin = Some(stdin);
             inner.pending.clear();
-            inner.status = PluginStatus::Running;
+            inner.declarations = DeclaredSet::default();
+            inner.status = PluginStatus::Stopped;
             inner.last_error = None;
-        }
+            generation
+        };
         // stderr drain: bounded log buffer, never blocks the child.
+        // Lines from a stale generation are dropped, not logged
+        // as the current plugin's output.
         let p = process.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -910,10 +1130,14 @@ impl PluginManager {
                 .await
                 {
                     Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
-                        p.log(format!("stderr: {line}"));
+                        if p.generation.load(Ordering::SeqCst) == generation {
+                            p.log(format!("stderr: {line}"));
+                        }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
-                        p.log("stderr: [line truncated: exceeds 64 KiB]".to_string());
+                        if p.generation.load(Ordering::SeqCst) == generation {
+                            p.log("stderr: [line truncated: exceeds 64 KiB]".to_string());
+                        }
                         if agents_core::line_reader::discard_until_newline(&mut reader)
                             .await
                             .is_err()
@@ -925,7 +1149,7 @@ impl PluginManager {
                 }
             }
         });
-        // stdout JSON-RPC reader.
+        // stdout JSON-RPC reader, bound to this generation.
         let p = process.clone();
         let host = self.host.clone();
         let settings = self.settings.clone();
@@ -943,7 +1167,8 @@ impl PluginManager {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_plugin_line(&p, host.clone(), settings.clone(), &line).await;
+                        handle_plugin_line(&p, generation, host.clone(), settings.clone(), &line)
+                            .await;
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         too_long = true;
@@ -952,121 +1177,91 @@ impl PluginManager {
                     _ => break,
                 }
             }
-            if too_long {
-                let (mut child, pid) = {
-                    let mut inner = p.inner.lock().await;
-                    inner.last_error =
-                        Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
-                    (inner.child.take(), inner.pid.take())
-                };
-                // Group-kill + reap outside the lock so status and
-                // shutdown are not wedged behind the wait.
-                kill_process_group(pid.or_else(|| child.as_ref().and_then(|c| c.id())));
-                if let Some(child) = child.as_mut() {
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                }
-            }
-            // Crash path: group-kill now, while the pid still
-            // names our leader's group, then forget it. Keeping
-            // the pid for a later shutdown risks SIGKILLing an
-            // unrelated group after pid reuse in a long-lived
-            // daemon. A clean shutdown sets Stopped first and
-            // owns its own group-kill, so only Running (crash)
-            // kills here.
-            let crash_pid = {
-                let mut inner = p.inner.lock().await;
-                if inner.status == PluginStatus::Running {
-                    inner.status = PluginStatus::Crashed;
-                    if inner.last_error.is_none() {
-                        inner.last_error = Some("plugin stdout closed".to_string());
-                    }
-                    inner.pid.take()
-                } else {
-                    None
-                }
-            };
-            kill_process_group(crash_pid);
-            let mut inner = p.inner.lock().await;
-            for (_, pending) in inner.pending.drain() {
-                let _ = pending
-                    .tx
-                    .send(Err((-32000, "plugin process exited".to_string())));
-            }
+            reader_exited(&p, generation, too_long).await;
         });
         let mut granted: Vec<String> = process.granted.iter().cloned().collect();
         granted.sort();
-        let result = self
-            .request(
-                process,
-                "initialize",
-                json!({
-                    "protocolVersion": PLUGIN_PROTOCOL_VERSION,
-                    "pluginId": process.id,
-                    "pluginDirectory": process.directory.display().to_string(),
-                    "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "provider", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
-                    "permissions": granted,
-                    "settings": self.current_settings(process),
-                }),
-                self.initialize_timeout,
-            )
-            .await;
-        match result {
-            Ok(value) => {
-                let version = value
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if version == 0 || version > PLUGIN_PROTOCOL_VERSION as u64 {
-                    let _ = self.shutdown_process(process).await;
-                    return Err(PluginError::Manifest(format!(
-                        "plugin '{}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})",
-                        process.id
-                    )));
-                }
-                let requested: HashSet<String> = process
-                    .manifest
-                    .permissions
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                let declarations =
-                    match parse_initialize_declarations(&process.id, &value, &requested) {
-                        Ok(declarations) => declarations,
-                        Err(e) => {
-                            let _ = self.shutdown_process(process).await;
-                            return Err(e);
-                        }
-                    };
-                let InitializeDeclarations {
-                    tools,
-                    hooks,
-                    usage_sources,
-                    tunnel_providers,
-                    worktree_manager,
-                    providers,
-                } = declarations;
-                let mut inner = process.inner.lock().await;
-                inner.worktree_manager = worktree_manager;
-                inner.providers = providers;
-                inner.tools = tools;
-                inner.hooks = hooks;
-                inner.usage_sources = usage_sources;
-                inner.tunnel_providers = tunnel_providers;
-                inner.status = PluginStatus::Running;
-                Ok(())
-            }
-            Err(e) => {
-                {
-                    let mut inner = process.inner.lock().await;
-                    inner.status = PluginStatus::Failed;
-                    inner.last_error = Some(e.to_string());
-                }
-                let _ = self.shutdown_process(process).await;
-                Err(e)
-            }
+        let result = request_process(
+            process,
+            "initialize",
+            json!({
+                "protocolVersion": PLUGIN_PROTOCOL_VERSION,
+                "pluginId": process.id,
+                "pluginDirectory": process.directory.display().to_string(),
+                "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "provider", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
+                "permissions": granted,
+                "settings": self.current_settings(process),
+            }),
+            self.initialize_timeout,
+            self.write_timeout,
+            Some(generation),
+        )
+        .await;
+        // Every failure path tears this generation down, then
+        // records `Failed` (teardown itself reports `Stopped`).
+        let fail = |error: PluginError| async move {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
+            let mut inner = process.inner.lock().await;
+            inner.status = PluginStatus::Failed;
+            inner.last_error = Some(error.to_string());
+            error
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(e) => return Err(fail(e).await),
+        };
+        let version = value
+            .get("protocolVersion")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if version == 0 || version > PLUGIN_PROTOCOL_VERSION as u64 {
+            return Err(fail(PluginError::Manifest(format!(
+                "plugin '{}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})",
+                process.id
+            )))
+            .await);
         }
+        let requested: HashSet<String> = process
+            .manifest
+            .permissions
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let declarations = match parse_initialize_declarations(&process.id, &value, &requested) {
+            Ok(declarations) => declarations,
+            Err(e) => return Err(fail(e).await),
+        };
+        let InitializeDeclarations {
+            tools,
+            hooks,
+            usage_sources,
+            tunnel_providers,
+            worktree_manager,
+            providers,
+        } = declarations;
+        let declared = DeclaredSet {
+            tools,
+            hooks,
+            usage_sources,
+            tunnel_providers,
+            worktree_manager,
+            providers,
+        };
+        let mut inner = process.inner.lock().await;
+        if process.generation.load(Ordering::SeqCst) != generation {
+            // Superseded while initializing (defensive: the
+            // lifecycle lock should prevent it). Never apply
+            // one generation's declarations to another.
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin generation superseded during initialize".to_string(),
+            });
+        }
+        inner.last_known = Some(declared.clone());
+        inner.declarations = declared;
+        inner.status = PluginStatus::Running;
+        Ok(())
     }
 
     async fn request(
@@ -1076,7 +1271,7 @@ impl PluginManager {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        request_process(process, method, params, timeout, self.write_timeout).await
+        request_process(process, method, params, timeout, self.write_timeout, None).await
     }
 
     async fn get(&self, id: &str) -> Result<Arc<PluginProcess>> {
@@ -1137,19 +1332,111 @@ impl PluginManager {
         Ok(settings)
     }
 
+    /// Declarations to authorize against before any respawn:
+    /// the current set while running, otherwise the last
+    /// successfully initialized set. `false` means nothing was
+    /// ever initialized, so there is nothing to authorize
+    /// against yet and the check must wait until after a
+    /// respawn. Authorizing first means an unauthorized or
+    /// unknown-target call cannot trigger a respawn of a
+    /// crashed plugin; the post-respawn check against the new
+    /// generation's declarations remains authoritative, so a
+    /// plugin that changes its declarations on respawn is
+    /// still gated by the new set.
+    async fn declaration_snapshot(process: &Arc<PluginProcess>) -> (bool, DeclaredSet) {
+        let inner = process.inner.lock().await;
+        if inner.status == PluginStatus::Running {
+            (true, inner.declarations.clone())
+        } else if let Some(last_known) = &inner.last_known {
+            (true, last_known.clone())
+        } else {
+            (false, inner.declarations.clone())
+        }
+    }
+
+    /// Current declarations, for the authoritative check after
+    /// `ensure_running`.
+    async fn current_declarations(process: &Arc<PluginProcess>) -> DeclaredSet {
+        process.inner.lock().await.declarations.clone()
+    }
+
     async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
-        let status = process.info().await.status;
+        if process.refresh_status().await == PluginStatus::Running
+            && !process.terminal.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        // Serialize the respawn decision: concurrent callers
+        // on a crashed plugin queue here, the first respawns,
+        // the rest observe `Running` and share that generation
+        // instead of each spawning their own.
+        let _lifecycle = process.lifecycle.lock().await;
+        if self.shutdown_active.load(Ordering::SeqCst) > 0 {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin manager is shutting down".to_string(),
+            });
+        }
+        if process.terminal.load(Ordering::SeqCst) {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin was shut down".to_string(),
+            });
+        }
+        let status = process.refresh_status().await;
         if status == PluginStatus::Running {
             return Ok(());
         }
-        if process.auto_restart {
-            process.restart_count.fetch_add(1, Ordering::SeqCst);
-            return self.spawn_and_initialize(process).await;
+        if !process.auto_restart {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: format!("status {status:?}"),
+            });
         }
-        Err(PluginError::NotRunning {
-            plugin: process.id.clone(),
-            message: format!("status {status:?}"),
-        })
+        // Restart budget + backoff: a crash-looping plugin
+        // fails fast instead of respawning on every call.
+        {
+            let mut inner = process.inner.lock().await;
+            let now = Instant::now();
+            while inner
+                .auto_restarts
+                .front()
+                .is_some_and(|at| now.duration_since(*at) >= self.auto_restart_window)
+            {
+                inner.auto_restarts.pop_front();
+            }
+            if inner.auto_restarts.len() >= self.auto_restart_budget {
+                return Err(PluginError::NotRunning {
+                    plugin: process.id.clone(),
+                    message: format!(
+                        "auto-restart budget exhausted ({} restarts in {:?}); explicit restart resets it",
+                        self.auto_restart_budget, self.auto_restart_window
+                    ),
+                });
+            }
+            if let Some(last) = inner.auto_restarts.back() {
+                // First respawn in the window is immediate;
+                // later ones wait base, 2*base, ... capped.
+                let shift = (inner.auto_restarts.len() - 1).min(16) as u32;
+                let backoff = self
+                    .restart_backoff_base
+                    .saturating_mul(1u32 << shift)
+                    .min(self.restart_backoff_cap);
+                let elapsed = now.duration_since(*last);
+                if elapsed < backoff {
+                    return Err(PluginError::NotRunning {
+                        plugin: process.id.clone(),
+                        message: format!(
+                            "auto-restart backoff: retry in {}ms",
+                            (backoff - elapsed).as_millis()
+                        ),
+                    });
+                }
+            }
+            inner.auto_restarts.push_back(now);
+        }
+        process.restart_count.fetch_add(1, Ordering::SeqCst);
+        self.spawn_and_initialize_locked(process).await
     }
 
     /// Call a plugin tool. The caller session must hold every permission
@@ -1162,36 +1449,29 @@ impl PluginManager {
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
         let process = self.get(plugin_id).await?;
-        self.ensure_running(&process).await?;
-        let definition = {
-            let inner = process.inner.lock().await;
-            inner
+        let authorize = |declared: &DeclaredSet| -> Result<()> {
+            let definition = declared
                 .tools
                 .iter()
                 .find(|t| t.name == tool)
-                .cloned()
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
                     message: format!("plugin '{plugin_id}' has no tool '{tool}'"),
-                })?
+                })?;
+            check_required_permissions(
+                &process,
+                &definition.required_permissions,
+                caller_permissions,
+                &format!("tool '{tool}'"),
+            )
         };
-        for permission in &definition.required_permissions {
-            if !caller_permissions.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!("caller lacks '{permission}' required by tool '{tool}'"),
-                });
-            }
-            if !process.granted.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "plugin was not granted '{permission}' required by tool '{tool}'"
-                    ),
-                });
-            }
+        let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
+        if authoritative {
+            authorize(&snapshot)?;
         }
+        self.ensure_running(&process).await?;
+        authorize(&Self::current_declarations(&process).await)?;
         self.request(
             &process,
             "plugin.tool.call",
@@ -1213,38 +1493,29 @@ impl PluginManager {
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
         let process = self.get(plugin_id).await?;
-        self.ensure_running(&process).await?;
-        let source = {
-            let inner = process.inner.lock().await;
-            inner
+        let authorize = |declared: &DeclaredSet| -> Result<()> {
+            let source = declared
                 .usage_sources
                 .iter()
                 .find(|s| s.id == source_id)
-                .cloned()
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
                     message: format!("plugin '{plugin_id}' has no usage source '{source_id}'"),
-                })?
+                })?;
+            check_required_permissions(
+                &process,
+                &source.required_permissions,
+                caller_permissions,
+                &format!("usage source '{source_id}'"),
+            )
         };
-        for permission in &source.required_permissions {
-            if !caller_permissions.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "caller lacks '{permission}' required by usage source '{source_id}'"
-                    ),
-                });
-            }
-            if !process.granted.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "plugin was not granted '{permission}' required by usage source '{source_id}'"
-                    ),
-                });
-            }
+        let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
+        if authoritative {
+            authorize(&snapshot)?;
         }
+        self.ensure_running(&process).await?;
+        authorize(&Self::current_declarations(&process).await)?;
         let report = self
             .request(
                 &process,
@@ -1284,7 +1555,7 @@ impl PluginManager {
                 if inner.status != PluginStatus::Running {
                     continue;
                 }
-                inner.usage_sources.clone()
+                inner.declarations.usage_sources.clone()
             };
             for source in sources {
                 match self
@@ -1310,10 +1581,8 @@ impl PluginManager {
         caller_permissions: &HashSet<String>,
     ) -> Result<(Arc<PluginProcess>, PluginTunnelProvider)> {
         let process = self.get(plugin_id).await?;
-        self.ensure_running(&process).await?;
-        let provider = {
-            let inner = process.inner.lock().await;
-            inner
+        let authorize = |declared: &DeclaredSet| -> Result<PluginTunnelProvider> {
+            let provider = declared
                 .tunnel_providers
                 .iter()
                 .find(|p| p.id == provider_id)
@@ -1322,26 +1591,21 @@ impl PluginManager {
                     plugin: plugin_id.to_string(),
                     code: -32601,
                     message: format!("plugin '{plugin_id}' has no tunnel provider '{provider_id}'"),
-                })?
+                })?;
+            check_required_permissions(
+                &process,
+                &provider.required_permissions,
+                caller_permissions,
+                &format!("tunnel provider '{provider_id}'"),
+            )?;
+            Ok(provider)
         };
-        for permission in &provider.required_permissions {
-            if !caller_permissions.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "caller lacks '{permission}' required by tunnel provider '{provider_id}'"
-                    ),
-                });
-            }
-            if !process.granted.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "plugin was not granted '{permission}' required by tunnel provider '{provider_id}'"
-                    ),
-                });
-            }
+        let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
+        if authoritative {
+            authorize(&snapshot)?;
         }
+        self.ensure_running(&process).await?;
+        let provider = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, provider))
     }
 
@@ -1479,13 +1743,12 @@ impl PluginManager {
         &self,
         plugin_id: &str,
         provider_id: &str,
+        method: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<(Arc<PluginProcess>, PluginProviderContribution)> {
         let process = self.get(plugin_id).await?;
-        self.ensure_running(&process).await?;
-        let provider = {
-            let inner = process.inner.lock().await;
-            inner
+        let authorize = |declared: &DeclaredSet| -> Result<PluginProviderContribution> {
+            let provider = declared
                 .providers
                 .iter()
                 .find(|p| p.id == provider_id)
@@ -1494,26 +1757,36 @@ impl PluginManager {
                     plugin: plugin_id.to_string(),
                     code: -32601,
                     message: format!("plugin '{plugin_id}' has no provider '{provider_id}'"),
-                })?
+                })?;
+            check_required_permissions(
+                &process,
+                &provider.required_permissions,
+                caller_permissions,
+                &format!("provider '{provider_id}'"),
+            )?;
+            let capability = match method {
+                "plugin.provider.status" => provider.has_status,
+                "plugin.provider.catalog" => provider.has_catalog,
+                "plugin.provider.session.run" => provider.has_session,
+                _ => false,
+            };
+            if !capability {
+                return Err(PluginError::Rpc {
+                    plugin: plugin_id.to_string(),
+                    code: -32601,
+                    message: format!(
+                        "plugin '{plugin_id}' provider '{provider_id}' does not support {method}"
+                    ),
+                });
+            }
+            Ok(provider)
         };
-        for permission in &provider.required_permissions {
-            if !caller_permissions.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "caller lacks '{permission}' required by provider '{provider_id}'"
-                    ),
-                });
-            }
-            if !process.granted.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
-                    message: format!(
-                        "plugin was not granted '{permission}' required by provider '{provider_id}'"
-                    ),
-                });
-            }
+        let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
+        if authoritative {
+            authorize(&snapshot)?;
         }
+        self.ensure_running(&process).await?;
+        let provider = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, provider))
     }
 
@@ -1525,24 +1798,9 @@ impl PluginManager {
         params: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
-        let (process, provider) = self
-            .provider_contribution(plugin_id, provider_id, caller_permissions)
+        let (process, _provider) = self
+            .provider_contribution(plugin_id, provider_id, method, caller_permissions)
             .await?;
-        let capability = match method {
-            "plugin.provider.status" => provider.has_status,
-            "plugin.provider.catalog" => provider.has_catalog,
-            "plugin.provider.session.run" => provider.has_session,
-            _ => false,
-        };
-        if !capability {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32601,
-                message: format!(
-                    "plugin '{plugin_id}' provider '{provider_id}' does not support {method}"
-                ),
-            });
-        }
         let result = self
             .request(&process, method, params, self.request_timeout)
             .await?;
@@ -1701,37 +1959,48 @@ impl PluginManager {
     async fn worktree_manager(
         &self,
         plugin_id: &str,
+        method: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<(Arc<PluginProcess>, PluginWorktreeManager)> {
         let process = self.get(plugin_id).await?;
-        self.ensure_running(&process).await?;
-        let manager = {
-            let inner = process.inner.lock().await;
-            inner
+        let authorize = |declared: &DeclaredSet| -> Result<PluginWorktreeManager> {
+            let manager = declared
                 .worktree_manager
                 .clone()
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
                     message: format!("plugin '{plugin_id}' has no worktree manager"),
-                })?
-        };
-        for permission in &manager.required_permissions {
-            if !caller_permissions.contains(permission) {
-                return Err(PluginError::PermissionDenied {
+                })?;
+            check_required_permissions(
+                &process,
+                &manager.required_permissions,
+                caller_permissions,
+                "worktree manager",
+            )?;
+            let capability = match method {
+                "plugin.worktree.create" => true,
+                "plugin.worktree.remove" => manager.has_remove,
+                "plugin.worktree.restore" => manager.has_restore,
+                _ => false,
+            };
+            if !capability {
+                return Err(PluginError::Rpc {
                     plugin: plugin_id.to_string(),
-                    message: format!("caller lacks '{permission}' required by worktree manager"),
-                });
-            }
-            if !process.granted.contains(permission) {
-                return Err(PluginError::PermissionDenied {
-                    plugin: plugin_id.to_string(),
+                    code: -32601,
                     message: format!(
-                        "plugin was not granted '{permission}' required by worktree manager"
+                        "plugin '{plugin_id}' worktree manager does not support {method}"
                     ),
                 });
             }
+            Ok(manager)
+        };
+        let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
+        if authoritative {
+            authorize(&snapshot)?;
         }
+        self.ensure_running(&process).await?;
+        let manager = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, manager))
     }
 
@@ -1742,20 +2011,9 @@ impl PluginManager {
         request: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
-        let (process, manager) = self.worktree_manager(plugin_id, caller_permissions).await?;
-        let capability = match method {
-            "plugin.worktree.create" => true,
-            "plugin.worktree.remove" => manager.has_remove,
-            "plugin.worktree.restore" => manager.has_restore,
-            _ => false,
-        };
-        if !capability {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32601,
-                message: format!("plugin '{plugin_id}' worktree manager does not support {method}"),
-            });
-        }
+        let (process, _manager) = self
+            .worktree_manager(plugin_id, method, caller_permissions)
+            .await?;
         let has_path = ["cwd", "worktreeRoot"].iter().any(|key| {
             request
                 .get(key)
@@ -1917,23 +2175,49 @@ impl PluginManager {
         }
     }
 
+    /// Explicit restart: stop the current generation and spawn
+    /// a fresh one, serialized against respawn and shutdown.
+    /// Resets the auto-restart budget. A restart issued after
+    /// `shutdown_all` completed revives the plugin; one that
+    /// races an in-progress shutdown loses to it instead of
+    /// resurrecting the plugin past the shutdown.
     pub async fn restart(&self, id: &str) -> Result<PluginInfo> {
         let process = self.get(id).await?;
-        let _ = self.shutdown_process(&process).await;
+        let terminal_at_entry = process.terminal.load(Ordering::SeqCst);
+        if self.shutdown_active.load(Ordering::SeqCst) > 0 {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin manager is shutting down".to_string(),
+            });
+        }
+        let _lifecycle = process.lifecycle.lock().await;
+        if self.shutdown_active.load(Ordering::SeqCst) > 0
+            || (process.terminal.load(Ordering::SeqCst) && !terminal_at_entry)
+        {
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin manager is shutting down".to_string(),
+            });
+        }
+        process.terminal.store(false, Ordering::SeqCst);
+        process.inner.lock().await.auto_restarts.clear();
+        shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         process.restart_count.fetch_add(1, Ordering::SeqCst);
-        self.spawn_and_initialize(&process).await?;
+        self.spawn_and_initialize_locked(&process).await?;
         Ok(process.info().await)
-    }
-
-    async fn shutdown_process(&self, process: &Arc<PluginProcess>) -> Result<()> {
-        shutdown_process_inner(process.clone(), self.write_timeout).await;
-        Ok(())
     }
 
     /// Stop the hook worker and every plugin in parallel: one
     /// plugin ignoring `shutdown` (2s grace, then group-kill)
-    /// does not serialize the rest.
+    /// does not serialize the rest. Each plugin is marked
+    /// terminal under its lifecycle lock, so a respawn or
+    /// restart racing the shutdown either completes first
+    /// (and is then stopped) or is refused; nothing resurrects
+    /// afterwards. The manager stays reusable: a start or
+    /// explicit restart issued after this returns works.
     pub async fn shutdown_all(&self) {
+        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shutdown_active.fetch_add(1, Ordering::SeqCst);
         // Close + abort the hook worker first so no new hook
         // starts against stopping plugins; queued hooks drop.
         *self.hook_tx.lock().unwrap() = None;
@@ -1945,10 +2229,12 @@ impl PluginManager {
         for process in processes {
             let write_timeout = self.write_timeout;
             set.spawn(async move {
-                shutdown_process_inner(process, write_timeout).await;
+                let _lifecycle = process.lifecycle.lock().await;
+                shutdown_process_inner_locked(process.clone(), write_timeout, true).await;
             });
         }
         while set.join_next().await.is_some() {}
+        self.shutdown_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1958,10 +2244,21 @@ async fn request_process(
     params: Value,
     timeout: Duration,
     write_timeout: Duration,
+    generation: Option<u64>,
 ) -> Result<Value> {
-    let (id, rx) = {
+    let (id, rx, generation) = {
         let mut inner = process.inner.lock().await;
-        if inner.status != PluginStatus::Running {
+        let current = process.generation.load(Ordering::SeqCst);
+        // `generation: Some` is the initialize request for a
+        // generation that is not `Running` yet; ordinary
+        // requests require a running, non-terminal plugin.
+        let allowed = match generation {
+            Some(expected) => expected == current && inner.stdin.is_some(),
+            None => {
+                inner.status == PluginStatus::Running && !process.terminal.load(Ordering::SeqCst)
+            }
+        };
+        if !allowed {
             return Err(PluginError::NotRunning {
                 plugin: process.id.clone(),
                 message: inner
@@ -1973,14 +2270,20 @@ async fn request_process(
         let id = inner.next_id;
         inner.next_id += 1;
         let (tx, rx) = oneshot::channel();
-        inner.pending.insert(id, Pending { tx });
-        (id, rx)
+        inner.pending.insert(
+            id,
+            Pending {
+                tx,
+                generation: current,
+            },
+        );
+        (id, rx, current)
     };
     let line = serde_json::to_string(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
     }))
     .unwrap();
-    if let Err(e) = write_line(process, &line, write_timeout).await {
+    if let Err(e) = write_line(process, &line, write_timeout, generation).await {
         process.inner.lock().await.pending.remove(&id);
         return Err(e);
     }
@@ -2550,7 +2853,8 @@ async fn emit_hook_to_plugins(
         }
         let declared = {
             let inner = process.inner.lock().await;
-            inner.status == PluginStatus::Running && inner.hooks.iter().any(|h| h == hook)
+            inner.status == PluginStatus::Running
+                && inner.declarations.hooks.iter().any(|h| h == hook)
         };
         if declared {
             targets.push(process);
@@ -2567,6 +2871,7 @@ async fn emit_hook_to_plugins(
                 json!({ "name": hook, "payload": payload }),
                 request_timeout,
                 write_timeout,
+                None,
             )
             .await;
             (process.id.clone(), result)
@@ -2609,12 +2914,25 @@ async fn hook_worker(
     }
 }
 
-/// Stop one plugin: fail pending requests at once, write the
-/// `shutdown` notification with a bounded deadline, wait a short
-/// grace, then group-kill. The group is killed even when the
-/// leader exits on `shutdown`, so grandchildren it spawned do
-/// not outlive it.
-async fn shutdown_process_inner(process: Arc<PluginProcess>, write_timeout: Duration) {
+/// Stop one plugin generation: invalidate its readers first
+/// (generation bump), fail pending requests at once, write
+/// the `shutdown` notification with a bounded deadline, wait
+/// a short grace, then group-kill. The group is killed even
+/// when the leader exits on `shutdown`, so grandchildren it
+/// spawned do not outlive it. The caller must hold
+/// `process.lifecycle`. `terminal` marks a `shutdown_all`
+/// stop that auto-restart must not resurrect; internal
+/// teardowns (restart, respawn, failed initialize) pass
+/// `false`.
+async fn shutdown_process_inner_locked(
+    process: Arc<PluginProcess>,
+    write_timeout: Duration,
+    terminal: bool,
+) {
+    if terminal {
+        process.terminal.store(true, Ordering::SeqCst);
+    }
+    let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (mut child, stdin, pid, pending) = {
         let mut inner = process.inner.lock().await;
         inner.status = PluginStatus::Stopped;
@@ -2659,7 +2977,77 @@ async fn shutdown_process_inner(process: Arc<PluginProcess>, write_timeout: Dura
     if had_child {
         kill_process_group(pid);
     }
-    process.inner.lock().await.pid = None;
+    let mut inner = process.inner.lock().await;
+    if process.generation.load(Ordering::SeqCst) == generation {
+        inner.pid = None;
+    }
+}
+
+/// A generation's stdout reader reached EOF (or an oversize
+/// line). Only the current generation may change status, fail
+/// pending requests, or kill the process group: a stale
+/// reader — a grandchild that held the old pipe open past a
+/// respawn — must not mark the new generation crashed, drain
+/// its requests, or group-kill its pid when the pipe finally
+/// closes.
+async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: bool) {
+    if too_long {
+        let taken = {
+            let mut inner = process.inner.lock().await;
+            if process.generation.load(Ordering::SeqCst) != generation {
+                None
+            } else {
+                inner.last_error =
+                    Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
+                Some((inner.child.take(), inner.pid.take()))
+            }
+        };
+        if let Some((mut child, pid)) = taken {
+            // Group-kill + reap outside the lock so status and
+            // shutdown are not wedged behind the wait.
+            kill_process_group(pid.or_else(|| child.as_ref().and_then(|c| c.id())));
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+        }
+    }
+    // Crash path: group-kill now, while the pid still names
+    // our leader's group, then forget it. Keeping the pid for
+    // a later shutdown risks SIGKILLing an unrelated group
+    // after pid reuse in a long-lived daemon. A clean
+    // shutdown bumps the generation first and owns its own
+    // group-kill, so only a still-current generation whose
+    // leader was running (or still initializing) is a crash.
+    let (crash_pid, pending) = {
+        let mut inner = process.inner.lock().await;
+        if process.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let crash_pid = if inner.status == PluginStatus::Running
+            || (inner.status == PluginStatus::Stopped && inner.stdin.is_some())
+        {
+            inner.status = PluginStatus::Crashed;
+            if inner.last_error.is_none() {
+                inner.last_error = Some("plugin stdout closed".to_string());
+            }
+            inner.pid.take()
+        } else {
+            None
+        };
+        let pending: Vec<Pending> = inner
+            .pending
+            .extract_if(|_, pending| pending.generation == generation)
+            .map(|(_, pending)| pending)
+            .collect();
+        (crash_pid, pending)
+    };
+    kill_process_group(crash_pid);
+    for pending in pending {
+        let _ = pending
+            .tx
+            .send(Err((-32000, "plugin process exited".to_string())));
+    }
 }
 
 fn resolve_program(directory: &Path, program: &str) -> PathBuf {
@@ -2673,8 +3061,21 @@ fn resolve_program(directory: &Path, program: &str) -> PathBuf {
     }
 }
 
-async fn write_line(process: &Arc<PluginProcess>, line: &str, timeout: Duration) -> Result<()> {
+async fn write_line(
+    process: &Arc<PluginProcess>,
+    line: &str,
+    timeout: Duration,
+    generation: u64,
+) -> Result<()> {
     let mut inner = process.inner.lock().await;
+    if process.generation.load(Ordering::SeqCst) != generation {
+        // The generation this frame belongs to is gone; never
+        // write it into a successor's stdin.
+        return Err(PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: "plugin generation superseded".to_string(),
+        });
+    }
     let stdin = inner
         .stdin
         .as_mut()
@@ -2708,14 +3109,24 @@ async fn write_line(process: &Arc<PluginProcess>, line: &str, timeout: Duration)
 
 async fn handle_plugin_line(
     process: &Arc<PluginProcess>,
+    generation: u64,
     host: Option<Arc<dyn PluginHost>>,
     settings: Option<PluginSettingsStore>,
     line: &str,
 ) {
+    // A stale generation's output is dropped whole: no host
+    // callbacks, no settings writes, no pending resolution,
+    // no log or malformed accounting against its successor.
+    if process.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
     let value: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
             let mut inner = process.inner.lock().await;
+            if process.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
             inner.malformed_lines += 1;
             drop(inner);
             process.log(format!("malformed stdout line ignored: {e}"));
@@ -2727,9 +3138,17 @@ async fn handle_plugin_line(
         // Plugin → host request or notification.
         let params = value.get("params").cloned().unwrap_or(Value::Null);
         if id.is_none() {
-            if method == "plugin.log" || method == "plugin.event" {
+            if (method == "plugin.log" || method == "plugin.event")
+                && process.generation.load(Ordering::SeqCst) == generation
+            {
                 process.log(format!("{method}: {params}"));
             }
+            return;
+        }
+        // Re-check before dispatching a host callback: the
+        // generation may have been superseded while this line
+        // was parsed.
+        if process.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         let response = match host_method_permission(method) {
@@ -2776,12 +3195,24 @@ async fn handle_plugin_line(
                 },
             },
         };
-        let _ = write_line(process, &response.to_string(), Duration::from_secs(10)).await;
+        let _ = write_line(
+            process,
+            &response.to_string(),
+            Duration::from_secs(10),
+            generation,
+        )
+        .await;
         return;
     }
     // Response to a host request.
     if let Some(id) = id.as_ref().and_then(|v| v.as_u64()) {
-        let pending = process.inner.lock().await.pending.remove(&id);
+        let pending = {
+            let mut inner = process.inner.lock().await;
+            match inner.pending.get(&id) {
+                Some(pending) if pending.generation == generation => inner.pending.remove(&id),
+                _ => None,
+            }
+        };
         if let Some(pending) = pending {
             if let Some(error) = value.get("error") {
                 let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
@@ -2819,6 +3250,25 @@ for line in sys.stdin:
         break
     if method == "initialize":
         init_settings = msg["params"].get("settings", {})
+        with open("spawn-count", "a") as f:
+            f.write("1\n")
+        spawn_no = len(open("spawn-count").readlines())
+        if mode == "grandchild-stdout" and not os.path.exists("grandchild-spawned"):
+            open("grandchild-spawned", "w").write("1")
+            # Detached (own session, so group-kill cannot reach
+            # it) but inherits stdout: writes forged lines after
+            # the leader crashed and a new generation respawned.
+            script = (
+                "import time,sys;"
+                "time.sleep(1.2);"
+                "sys.stdout.write('forged-malformed'+chr(10));"
+                "sys.stdout.write('{\"jsonrpc\":\"2.0\",\"method\":\"plugin.log\",\"params\":{\"forged\":true}}'+chr(10));"
+                "sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":777,\"method\":\"host.agent.list\",\"params\":{}}' + chr(10));"
+                "sys.stdout.flush();time.sleep(0.2)"
+            )
+            subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if mode == "slow-init-v2" and spawn_no >= 2:
+            time.sleep(0.8)
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
@@ -2854,12 +3304,17 @@ for line in sys.stdin:
             subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
         if mode == "worktree":
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
+        if mode == "slow-init-v2" and spawn_no >= 2:
+            result["tools"] = [{"name":"echo2","description":"echo2","requiredPermissions":["workspace.read"]}]
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
         if mode == "deaf":
             time.sleep(8)
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
         if mode == "crash":
+            os._exit(3)
+        if mode in ("crash-once", "grandchild-stdout") and not os.path.exists("crashed-once"):
+            open("crashed-once", "w").write("1")
             os._exit(3)
         if mode == "slow":
             time.sleep(2)
@@ -2947,6 +3402,21 @@ for line in sys.stdin:
 
     fn perms(list: &[&str]) -> HashSet<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn spawn_count(dir: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(dir.path().join("spawn-count"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    struct CountingHost(std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl PluginHost for CountingHost {
+        async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"method": method, "agents": []}))
+        }
     }
 
     #[tokio::test]
@@ -4105,6 +4575,372 @@ for line in sys.stdin:
         let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
         assert!(err.to_string().contains("already started"), "{err}");
         assert_eq!(manager.list().await.len(), 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_after_crash_respawn_once() {
+        let dir = write_plugin("crash-once", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PluginError::Rpc { .. } | PluginError::NotRunning { .. }
+            ),
+            "{err}"
+        );
+        // Eight concurrent callers on the crashed plugin share
+        // one respawn instead of spawning eight generations.
+        let mut set = JoinSet::new();
+        for i in 0..8 {
+            let manager = manager.clone();
+            set.spawn(async move {
+                manager
+                    .call_tool(
+                        "test-plugin",
+                        "echo",
+                        json!({"i": i}),
+                        &perms(&["workspace.read"]),
+                    )
+                    .await
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            joined.unwrap().unwrap();
+        }
+        assert_eq!(spawn_count(&dir), 2);
+        let info = &manager.list().await[0];
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_start_spawns_once() {
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        let mut set = JoinSet::new();
+        for _ in 0..2 {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            set.spawn(async move { manager.start_plugin(&path, None).await });
+        }
+        let mut oks = 0;
+        let mut duplicates = 0;
+        while let Some(joined) = set.join_next().await {
+            match joined.unwrap() {
+                Ok(_) => oks += 1,
+                Err(e) => {
+                    assert!(e.to_string().contains("already started"), "{e}");
+                    duplicates += 1;
+                }
+            }
+        }
+        assert_eq!((oks, duplicates), (1, 1));
+        assert_eq!(spawn_count(&dir), 1);
+        assert_eq!(manager.list().await.len(), 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stale_grandchild_stdout_cannot_touch_new_generation() {
+        let dir = write_plugin("grandchild-stdout", &["workspace.read"]);
+        let host = Arc::new(CountingHost(std::sync::atomic::AtomicUsize::new(0)));
+        let manager = PluginManager::new(Some(host.clone()), None);
+        let manager = Arc::new(manager);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // Leader crashes; its detached grandchild still holds
+        // the old stdout pipe and writes forged lines at 1.2s.
+        // The in-flight call cannot EOF-fail while the pipe is
+        // held open, so drive it concurrently and let a status
+        // refresh observe the dead leader.
+        let crashing = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .call_tool(
+                        "test-plugin",
+                        "echo",
+                        json!({}),
+                        &perms(&["workspace.read"]),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(manager.list().await[0].status, PluginStatus::Crashed);
+        let _ = crashing.await.unwrap().unwrap_err();
+        // Respawn a new generation before the forged lines land.
+        let result = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"gen": 2}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["gen"], 2);
+        assert_eq!(spawn_count(&dir), 2);
+        // Let the grandchild write its forged malformed/log/
+        // host-request lines and exit, EOFing the old reader.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let info = &manager.list().await[0];
+        assert_eq!(info.status, PluginStatus::Running, "{info:?}");
+        assert_eq!(info.malformed_lines, 0);
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+        assert!(
+            !manager
+                .logs("test-plugin")
+                .await
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("forged")),
+            "stale generation log line leaked"
+        );
+        // The new generation is still fully usable.
+        let result = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"after": true}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["after"], true);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_resurrect_via_auto_restart_or_racing_restart() {
+        // Auto-restart after shutdown_all: refused, no respawn.
+        let dir = write_plugin("crash-once", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let _ = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        manager.shutdown_all().await;
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 1);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+
+        // Restart issued while shutdown is in progress loses.
+        let dir = write_plugin("ignore-shutdown", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let shutdown = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.shutdown_all().await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let err = manager.restart("test-plugin").await.unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        shutdown.await.unwrap();
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert_eq!(spawn_count(&dir), 1);
+
+        // Restart racing shutdown from the other side: either
+        // order ends stopped, and nothing respawns afterwards.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let restart = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart("test-plugin").await })
+        };
+        manager.shutdown_all().await;
+        let _ = restart.await.unwrap();
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        let spawns = spawn_count(&dir);
+        let _ = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(spawn_count(&dir), spawns);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_or_unknown_call_does_not_respawn_crashed_plugin() {
+        let dir = write_plugin("crash-once", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let _ = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        // Caller without the tool's permission: denied against
+        // the last-known declarations, plugin stays crashed.
+        let err = manager
+            .call_tool("test-plugin", "echo", json!({}), &perms(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 1);
+        // Unknown tool: likewise no respawn.
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "nope",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32601, .. }),
+            "{err}"
+        );
+        assert_eq!(spawn_count(&dir), 1);
+        // Authorized call respawns exactly once.
+        manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&dir), 2);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn auto_restart_budget_and_backoff_fail_fast() {
+        // Backoff: second respawn inside the gap is refused.
+        let dir = write_plugin("crash", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.restart_backoff_base = Duration::from_millis(500);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let _ = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        let _ = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(spawn_count(&dir), 2);
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("backoff"), "{err}");
+        assert_eq!(spawn_count(&dir), 2);
+        manager.shutdown_all().await;
+
+        // Budget: past the cap, calls fail without spawning;
+        // explicit restart resets it.
+        let dir = write_plugin("crash", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.auto_restart_budget = 2;
+        manager.restart_backoff_base = Duration::from_millis(1);
+        manager.restart_backoff_cap = Duration::from_millis(1);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        for _ in 0..3 {
+            let _ = manager
+                .call_tool(
+                    "test-plugin",
+                    "echo",
+                    json!({}),
+                    &perms(&["workspace.read"]),
+                )
+                .await
+                .unwrap_err();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(spawn_count(&dir), 3);
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert_eq!(spawn_count(&dir), 3);
+        assert_eq!(manager.list().await[0].restart_count, 2);
+        let info = manager.restart("test-plugin").await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 4);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn respawn_does_not_advertise_stale_declarations_during_initialize() {
+        let dir = write_plugin("slow-init-v2", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        let info = manager.start_plugin(dir.path(), None).await.unwrap();
+        assert!(info.tools.iter().any(|t| t.name == "echo"));
+        let restart = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart("test-plugin").await })
+        };
+        // Second initialize sleeps 0.8s; mid-restart the plugin
+        // must not advertise the old generation's tools or
+        // report Running.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let info = &manager.list().await[0];
+        assert_ne!(info.status, PluginStatus::Running, "{info:?}");
+        assert!(info.tools.is_empty(), "stale tools: {:?}", info.tools);
+        let info = restart.await.unwrap().unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert!(info.tools.iter().any(|t| t.name == "echo2"));
+        assert!(!info.tools.iter().any(|t| t.name == "echo"));
         manager.shutdown_all().await;
     }
 }
