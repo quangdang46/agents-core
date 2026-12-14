@@ -29,7 +29,9 @@ pub fn parse_duration_ms(value: &serde_json::Value, field_name: &str) -> Result<
             let trimmed = agents_js::js_text::js_trim(text);
             match parse_pattern(trimmed) {
                 Some((amount, multiplier)) => {
-                    let total = amount * multiplier;
+                    // Checked: a saturating-parsed amount times the unit
+                    // multiplier must report out-of-range, not wrap.
+                    let total = amount.checked_mul(multiplier).unwrap_or(i128::MAX);
                     if total <= 0 || total > 9_007_199_254_740_991i128 {
                         return Err(format!(
                             "{field_name} is out of range: {}",
@@ -71,4 +73,18 @@ fn parse_pattern(trimmed: &str) -> Option<(i128, i128)> {
         .find(|(name, _)| *name == unit)
         .map(|(_, ms)| *ms)?;
     Some((amount, multiplier))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn huge_amount_is_out_of_range_not_wrapped() {
+        let v = serde_json::json!("340282366920938463463374607431768212s");
+        assert!(parse_duration_ms(&v, "ttl").is_err());
+        assert_eq!(
+            parse_duration_ms(&serde_json::json!("30s"), "ttl"),
+            Ok(30_000)
+        );
+    }
 }

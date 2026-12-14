@@ -72,7 +72,10 @@ fn scalar(value: &Value) -> String {
                 s.clone()
             }
         }
-        _ => unreachable!("scalar called on container"),
+        // Non-empty containers reaching scalar position (deeply nested
+        // arrays the block emitter does not unroll) render as JSON flow,
+        // which is valid YAML, instead of panicking.
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
     }
 }
 
@@ -265,4 +268,14 @@ pub fn yaml_stringify(value: &Value) -> String {
     let mut out = String::new();
     emit(value, 0, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deeply_nested_arrays_do_not_panic() {
+        assert!(yaml_stringify(&serde_json::json!([[[1]]])).contains("[1]"));
+        assert!(yaml_stringify(&serde_json::json!([{"a": [[1]]}])).contains('1'));
+    }
 }

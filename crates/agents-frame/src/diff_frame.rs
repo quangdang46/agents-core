@@ -126,7 +126,12 @@ fn validate_runs(line: &Value) -> DResult<()> {
             },
             _ => return Err(err("Invalid run length")),
         };
-        length += n;
+        // Checked: many max-safe-integer runs must reject, not wrap
+        // (release) or panic (debug) into a covering total.
+        length = match length.checked_add(n) {
+            Some(total) => total,
+            None => return Err(err("Runs do not cover line")),
+        };
     }
     let content = get_str(line, "content");
     if length != agents_js::js_text::js_len(content) as i64 {
@@ -459,12 +464,12 @@ pub fn runs_to_tokens(line: &Value) -> Vec<Value> {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .max(0) as usize;
-            let end = (offset + len).min(units.len());
+            let end = offset.saturating_add(len).min(units.len());
             let text = String::from_utf16_lossy(&units[offset.min(units.len())..end]);
             out.push(
                 json!({"text": text, "style": run.get("style").cloned().unwrap_or(Value::Null)}),
             );
-            offset += len;
+            offset = offset.saturating_add(len);
         }
     }
     out
@@ -537,4 +542,22 @@ pub fn materialize_diff_file(entry: &Value, body: Option<&Value>, omitted: bool)
         file.insert("oldPath".to_string(), old_path.clone());
     }
     Value::Object(file)
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+    #[test]
+    fn run_length_overflow_rejected_and_tokens_saturate() {
+        let runs: Vec<Value> = (0..1025)
+            .map(|_| json!({"length": 9007199254740991i64, "style": null}))
+            .collect();
+        let line = json!({"content": "a", "runs": runs});
+        assert!(validate_runs(&line).is_err());
+        let tokens = runs_to_tokens(&json!({"content":"ab","runs":[
+            {"length": i64::MAX, "style": null},
+            {"length": i64::MAX, "style": null},
+            {"length": i64::MAX, "style": null}]}));
+        assert_eq!(tokens.len(), 3);
+    }
 }

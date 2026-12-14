@@ -692,7 +692,8 @@ impl SqliteTimelineBackend {
         let gap = if !stale_cursor && direction == "after" {
             match cursor.and_then(|c| c.get("seq").and_then(Value::as_i64)) {
                 Some(cursor_seq) => {
-                    (has_rows && cursor_seq < record.min_seq - 1) || cursor_seq > max_seq
+                    (has_rows && cursor_seq < record.min_seq.saturating_sub(1))
+                        || cursor_seq > max_seq
                 }
                 None => false,
             }
@@ -1634,9 +1635,9 @@ impl StoredPageSelection<'_> {
         if !has_rows {
             let cursor = input.get("cursorSeq").and_then(Value::as_i64).unwrap_or(
                 if direction == "before" {
-                    max_seq + 1
+                    max_seq.saturating_add(1)
                 } else {
-                    min_seq - 1
+                    min_seq.saturating_sub(1)
                 },
             );
             let has_older = if direction == "after" {
@@ -1800,8 +1801,8 @@ impl StoredPageSelection<'_> {
             input
                 .get("cursorSeq")
                 .and_then(Value::as_i64)
-                .map(|cursor| cursor + 1)
-                .unwrap_or(min_seq - 1 + 1),
+                .map(|cursor| cursor.saturating_add(1))
+                .unwrap_or(min_seq),
         );
         let limit = input
             .get("limit")
@@ -1899,8 +1900,8 @@ impl StoredPageSelection<'_> {
             input
                 .get("cursorSeq")
                 .and_then(Value::as_i64)
-                .map(|cursor| cursor - 1)
-                .unwrap_or(max_seq + 1 - 1),
+                .map(|cursor| cursor.saturating_sub(1))
+                .unwrap_or(max_seq),
         );
         let last_in_page: Option<RowShape> = self
             .sql

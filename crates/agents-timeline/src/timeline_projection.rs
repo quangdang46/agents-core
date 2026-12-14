@@ -1216,9 +1216,9 @@ impl TimelineProjection {
                 Some(cursor) => cursor,
                 None => {
                     if direction == "before" {
-                        max_seq + 1
+                        max_seq.saturating_add(1)
                     } else {
-                        min_seq - 1
+                        min_seq.saturating_sub(1)
                     }
                 }
             };
@@ -1303,7 +1303,7 @@ impl TimelineProjection {
         cursor_seq: Option<i64>,
         limit: i64,
     ) -> Value {
-        let start_seq = min_seq.max(cursor_seq.map(|c| c + 1).unwrap_or(min_seq));
+        let start_seq = min_seq.max(cursor_seq.map(|c| c.saturating_add(1)).unwrap_or(min_seq));
         let mut low = 0usize;
         let mut high = self.source_ranges.len();
         while low < high {
@@ -1387,7 +1387,7 @@ impl TimelineProjection {
         limit: i64,
         whole_turns: bool,
     ) -> Value {
-        let end_seq = max_seq.min(cursor_seq.map(|c| c - 1).unwrap_or(max_seq));
+        let end_seq = max_seq.min(cursor_seq.map(|c| c.saturating_sub(1)).unwrap_or(max_seq));
         let mut low = 0usize;
         let mut high = self.rows.len();
         while low < high {
