@@ -2197,6 +2197,19 @@ impl AgentsCore {
     /// error so a message is never acknowledged as queued when
     /// it was not saved.
     async fn persist_queue(&self, id: &str) -> Result<()> {
+        // The durable queue belongs to the primary daemon: a
+        // secondary core starts with an empty in-memory queue
+        // map, so mirroring its view would replace (erase) the
+        // daemon's persisted rows for the agent on switch /
+        // archive / delete / rewind. Secondary queue mutations
+        // stay in-process; routing them to the daemon is the
+        // queue CLI's existing path.
+        if matches!(
+            self.start_mode(),
+            Some(StartMode::Secondary) | Some(StartMode::ReadOnly)
+        ) {
+            return Ok(());
+        }
         #[cfg(feature = "sqlite")]
         {
             let _persist_guard = self.inner.queue_persist_lock.lock().await;
@@ -8621,6 +8634,23 @@ mod start_mode_tests {
             assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
             core.stop().await.unwrap();
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn secondary_persist_queue_never_wipes_daemon_rows() {
+        // A secondary core's in-memory queue map starts empty;
+        // mirroring it would erase the primary's persisted
+        // queue for the agent (switch/archive/delete paths all
+        // persist after mutating).
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Secondary).await.unwrap();
+        core.persist_queue(&seeded.agent_id).await.unwrap();
+        assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
