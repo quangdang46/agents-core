@@ -45,13 +45,8 @@ struct Cli {
     /// Running daemon WebSocket URL for daemon-backed commands
     /// (plugin logs/restart/tunnel). Loopback only: the local
     /// credential is owner-equivalent.
-    #[arg(
-        long,
-        global = true,
-        env = "AGENTS_DAEMON_URL",
-        default_value = "ws://127.0.0.1:6767"
-    )]
-    daemon_url: String,
+    #[arg(long, global = true, env = "AGENTS_DAEMON_URL")]
+    daemon_url: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -749,6 +744,57 @@ fn parse_mcp_servers_flag(
     }
 }
 
+/// Does a daemon hold this home (exclusive flock on
+/// `paseo.pid`)? Live-agent mutations must then route through
+/// it: a secondary core has no live session/queue, so e.g.
+/// `stop` would report success while the daemon turn runs on.
+fn daemon_holds_home(home: &std::path::Path) -> bool {
+    agents_fs::file_lock::is_exclusively_locked(&home.join("paseo.pid")).unwrap_or(false)
+}
+
+/// Resolve daemon URL: flag/env > `daemon.listen` config >
+/// loopback default. Wildcard listen maps to loopback.
+fn resolve_daemon_url(home: &std::path::Path, flag: Option<String>) -> String {
+    if let Some(url) = flag {
+        return url;
+    }
+    let listen = AgentsCore::new(CoreConfig::new(home.to_path_buf()))
+        .load_daemon_config()
+        .ok()
+        .map(|c| c.daemon.listen);
+    let (host, port) = agents_core::resolve_listen(None, None, listen.as_deref())
+        .unwrap_or(("127.0.0.1".into(), 6767));
+    let host = match host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    format!("ws://{host}:{port}")
+}
+
+/// Route one RPC through the daemon iff it holds the home.
+/// Fail-closed: a held home with an unreachable daemon is an
+/// error naming --daemon-url, never a secondary fallback.
+async fn routed(
+    home: &std::path::Path,
+    daemon_url: &str,
+    rpc: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<Option<serde_json::Value>, agents_core::AgentsError> {
+    if !daemon_holds_home(home) {
+        return Ok(None);
+    }
+    daemon_client::call_daemon_gated(home, daemon_url, rpc, params, "cliAgentRouting", timeout_secs)
+        .await
+        .map(Some)
+        .map_err(|e| {
+            agents_core::AgentsError::Other(format!(
+                "daemon holds this home but routing {rpc} failed ({e});                  check --daemon-url ({daemon_url}) — refusing secondary fallback"
+            ))
+        })
+}
+
 /// Build a core for one CLI command. The CLI never owns the home
 /// (a daemon may be running against it), so no command starts
 /// primary: read commands load read-only (no home creation, no
@@ -820,7 +866,7 @@ async fn main() {
 
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
-    let daemon_url = cli.daemon_url.clone();
+    let daemon_url = resolve_daemon_url(&home, cli.daemon_url.clone());
     match cli.command.expect("checked in main") {
         Commands::Run {
             prompt,
@@ -846,6 +892,76 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 };
                 return run_worker(home, worker_id, prompt).await;
             }
+            if daemon_holds_home(&home) {
+                // Live session/queue belong to the daemon: create
+                // + run/prompt there, never a second session here.
+                let agent_id = match agent_id {
+                    Some(id) => id,
+                    None => {
+                        let payload = routed(
+                            &home,
+                            &daemon_url,
+                            "agent.create",
+                            serde_json::json!({"provider": provider, "cwd": cwd,
+                                "model": model, "modeId": mode,
+                                "providerOptions": parse_provider_options(provider_options.clone())?}),
+                            40,
+                        )
+                        .await?
+                        .expect("daemon holds home");
+                        payload["agent"]["id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string()
+                    }
+                };
+                if detach {
+                    routed(
+                        &home,
+                        &daemon_url,
+                        "agent.prompt",
+                        serde_json::json!({"agentId": agent_id, "prompt": prompt}),
+                        40,
+                    )
+                    .await?
+                    .expect("daemon holds home");
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({"agentId": agent_id, "detached": true})
+                        );
+                    } else {
+                        println!("agent {agent_id} running in background (daemon)");
+                        println!("agents logs {agent_id}   # follow the timeline");
+                        println!("agents stop {agent_id}   # stop it");
+                    }
+                    return Ok(());
+                }
+                let payload = routed(
+                    &home,
+                    &daemon_url,
+                    "agent.run",
+                    serde_json::json!({"agentId": agent_id, "prompt": prompt}),
+                    3600,
+                )
+                .await?
+                .expect("daemon holds home");
+                if json_mode {
+                    print_json(
+                        true,
+                        &serde_json::json!({"agentId": agent_id,
+                        "finalText": payload["finalText"], "canceled": payload["canceled"]}),
+                    );
+                } else {
+                    if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
+                        println!("{t}");
+                    }
+                    if payload["canceled"].as_bool() == Some(true) {
+                        println!("(turn canceled)");
+                    }
+                }
+                return Ok(());
+            }
             let core = build_core(home.clone(), StartMode::Secondary).await?;
             let agent_id = match agent_id {
                 Some(id) => id,
@@ -857,7 +973,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             cwd: cwd.clone(),
                             model,
                             mode_id: mode,
-                            provider_options: parse_provider_options(provider_options)?,
+                            provider_options: parse_provider_options(provider_options.clone())?,
                             ..Default::default()
                         })
                         .await?;
@@ -972,6 +1088,30 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             title,
             provider_options,
         } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.create",
+                serde_json::json!({"provider": provider, "cwd": cwd, "model": model,
+                    "modeId": mode, "title": title,
+                    "providerOptions": parse_provider_options(provider_options.clone())?}),
+                40,
+            )
+            .await?
+            {
+                let agent = &payload["agent"];
+                if json_mode {
+                    print_json(true, agent);
+                } else {
+                    println!(
+                        "{}  {}  {}",
+                        agent["id"].as_str().unwrap_or_default(),
+                        agent["provider"].as_str().unwrap_or_default(),
+                        agent["cwd"].as_str().unwrap_or_default()
+                    );
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core
                 .agents()
@@ -1053,6 +1193,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Stop { agent_id } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.stop",
+                serde_json::json!({"agentId": agent_id}),
+                40,
+            )
+            .await?
+            {
+                if payload["interrupted"].as_bool() == Some(true) {
+                    println!("interrupted agent {agent_id}");
+                } else {
+                    println!("agent {agent_id} is not running");
+                }
+                return Ok(());
+            }
+            // Detached worker:        Commands::Stop { agent_id } => {
             // Detached worker: signal it by pid file, after
             // validating the id, the pid, and (on Linux) that the
             // pid is still this agent's worker.
@@ -1091,6 +1248,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Archive { agent_id } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.archive",
+                serde_json::json!({"agentId": agent_id}),
+                40,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload["agent"]);
+                } else {
+                    println!("archived {agent_id}");
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core.archive_agent(&agent_id).await?;
             if json_mode {
@@ -1113,6 +1286,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Err(agents_core::AgentsError::Other(
                     "--prompt must be non-empty".to_string(),
                 ));
+            }
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.provider.switch",
+                serde_json::json!({"agentId": agent_id, "provider": provider, "prompt": prompt,
+                    "model": model, "modeId": mode, "thinkingOptionId": thinking,
+                    "activeTurnBehavior": behavior}),
+                3600,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload);
+                } else if payload["queued"].as_bool() == Some(true) {
+                    println!(
+                        "provider switch to {provider} queued for agent {agent_id} ({})",
+                        payload["messageId"].as_str().unwrap_or_default()
+                    );
+                } else {
+                    println!("agent {agent_id} switched to {provider}");
+                    if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
+                        println!("{t}");
+                    }
+                }
+                return Ok(());
             }
             let core = build_core(home, StartMode::Secondary).await?;
             let (behavior, promote) = match behavior.as_str() {
@@ -1268,6 +1467,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             agent_id,
             message_id,
         } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.timeline.rewind",
+                serde_json::json!({"agentId": agent_id, "messageId": message_id}),
+                3600,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload);
+                } else {
+                    println!(
+                        "rewound agent {agent_id}: {} timeline rows retired",
+                        payload["retired"].as_u64().unwrap_or(0)
+                    );
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let retired = core.rewind_agent(&agent_id, &message_id).await?;
             if json_mode {
@@ -1281,6 +1499,30 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Fork { agent_id, title } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.fork",
+                serde_json::json!({"agentId": agent_id, "title": title}),
+                3600,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(
+                        true,
+                        &serde_json::json!({
+                    "agentId": payload["agentId"], "sourceAgentId": agent_id,
+                    "agent": payload["agent"]}),
+                    );
+                } else {
+                    println!(
+                        "forked agent {agent_id} -> {}",
+                        payload["agentId"].as_str().unwrap_or_default()
+                    );
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let forked = core.fork_agent(&agent_id, title).await?;
             if json_mode {
@@ -1298,6 +1540,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Delete { agent_id } => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "agent.delete",
+                serde_json::json!({"agentId": agent_id}),
+                40,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload);
+                } else {
+                    println!("deleted {agent_id}");
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core.delete_agent(&agent_id).await?;
             if json_mode {
@@ -2024,6 +2282,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Archive { workspace_id }) => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "workspace.archive",
+                serde_json::json!({"workspaceId": workspace_id}),
+                600,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload["workspace"]);
+                } else {
+                    println!("{workspace_id}  archived");
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let ws = core.archive_workspace(&workspace_id).await?;
             if json_mode {
@@ -2034,6 +2308,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Restore { workspace_id }) => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "workspace.recovery.restore",
+                serde_json::json!({"workspaceId": workspace_id}),
+                600,
+            )
+            .await?
+            {
+                if json_mode {
+                    print_json(true, &payload["workspace"]);
+                } else {
+                    println!(
+                        "{workspace_id}  restored  {}",
+                        payload["workspace"]["cwd"].as_str().unwrap_or_default()
+                    );
+                }
+                return Ok(());
+            }
             let core = build_core(home, StartMode::Secondary).await?;
             let ws = core.restore_workspace(&workspace_id).await?;
             if json_mode {
@@ -2074,6 +2367,31 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Err(agents_core::AgentsError::InvalidConfig(
                     "--slug/--ref-name require --kind worktree".into(),
                 ));
+            }
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "workspace.create",
+                serde_json::json!({"cwd": path, "kind": kind, "worktreeSlug": slug,
+                    "refName": ref_name, "action": action}),
+                600,
+            )
+            .await?
+            {
+                let ws = &payload["workspace"];
+                if json_mode {
+                    print_json(true, ws);
+                } else {
+                    println!(
+                        "{}  {}",
+                        ws["id"]
+                            .as_str()
+                            .or_else(|| ws["workspaceId"].as_str())
+                            .unwrap_or_default(),
+                        ws["cwd"].as_str().unwrap_or_default()
+                    );
+                }
+                return Ok(());
             }
             let core = build_core(home, StartMode::Secondary).await?;
             let kind = match kind.as_str() {

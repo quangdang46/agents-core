@@ -113,3 +113,32 @@ fn corrupt_config_fails_instead_of_defaulting() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn daemon_held_home_routes_or_fails_closed_never_secondary() {
+    // Hold the daemon home flock ourselves: CLI create must try
+    // the daemon (unreachable here) and fail closed, not create
+    // a secondary agent the daemon cannot see.
+    let home = TempHome::new();
+    let _lock = agents_fs::file_lock::FileLock::try_acquire(&home.path().join("paseo.pid"))
+        .unwrap()
+        .expect("lock free");
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .arg("--daemon-url")
+        .arg("ws://127.0.0.1:9")
+        .args(["create", "--provider", "mock"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("refusing secondary fallback"), "{stderr}");
+    assert!(
+        !home.path().join("agents").exists()
+            || std::fs::read_dir(home.path().join("agents"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+}

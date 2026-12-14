@@ -163,6 +163,43 @@ fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Probe whether another holder exclusively locks `path`,
+/// without creating the file or taking the lock (taking it
+/// even briefly could make a starting daemon refuse). Missing
+/// file = not locked. Non-Unix: always false (documented
+/// flock limitation).
+pub fn is_exclusively_locked(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = match OpenOptions::new().read(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        loop {
+            // SAFETY: valid fd; LOCK_SH|LOCK_NB fails with
+            // EWOULDBLOCK iff an exclusive lock is held.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if rc == 0 {
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                return Ok(false);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => return Ok(true),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
 /// Locked read-modify-write for a JSON store file shared across
 /// processes.
 ///
@@ -381,5 +418,18 @@ mod tests {
         assert!(err.to_string().contains("state cap"), "{err}");
         assert!(!path.exists(), "oversize document must not be written");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn probe_reports_held_free_and_missing_without_creating() {
+        let dir = temp_dir("probe");
+        let path = dir.join("paseo.pid");
+        assert!(!is_exclusively_locked(&path).unwrap());
+        assert!(!path.exists(), "probe must not create the file");
+        let lock = FileLock::try_acquire(&path).unwrap().unwrap();
+        assert!(is_exclusively_locked(&path).unwrap());
+        drop(lock);
+        assert!(!is_exclusively_locked(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
