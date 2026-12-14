@@ -63,6 +63,12 @@ pub struct ForgeResolution {
     pub host: String,
     pub repo: String,
     pub remote_url: String,
+    /// Explicit non-default port from the remote, if any. Forge
+    /// CLIs pin by hostname only, so a lookup for
+    /// `git.example.com:8443` could send the credential for the
+    /// default-port instance to a different tenant; such
+    /// remotes publish host-only and never look up.
+    pub non_default_port: bool,
 }
 
 /// Injectable reference-repository lookup: `Ok(Some(repo))` settles
@@ -201,11 +207,24 @@ impl ForgeWebResolver {
         // Cloud SSH alias -> web host; self-hosted passes through.
         let web_host =
             agents_forge::git_remote::forge_web_host(forge.as_deref().unwrap_or_default(), &host);
+        let default_port = match location.transport.as_str() {
+            "https" => Some("443"),
+            "http" => Some("80"),
+            // ssh.github.com:443 is GitHub's documented SSH-over-
+            // 443 endpoint, same instance as github.com.
+            _ if host == "ssh.github.com" => Some("443"),
+            _ => Some("22"),
+        };
+        let non_default_port = location
+            .port
+            .as_deref()
+            .is_some_and(|port| Some(port) != default_port);
         Some(ForgeResolution {
             forge,
             host: web_host,
             repo: location.path,
             remote_url: remote_url.to_string(),
+            non_default_port,
         })
     }
 
@@ -222,11 +241,11 @@ impl ForgeWebResolver {
         let resolved = (self.ssh_alias)(alias)
             .map(|host| agents_forge::git_remote::normalize_host(&host))
             .filter(|host| valid_web_host(host));
-        self.cache
-            .lock()
-            .expect("forge web cache")
-            .aliases
-            .insert(alias.to_string(), resolved.clone());
+        let mut cache = self.cache.lock().expect("forge web cache");
+        if cache.aliases.len() >= 512 {
+            cache.aliases.clear();
+        }
+        cache.aliases.insert(alias.to_string(), resolved.clone());
         resolved
     }
 
@@ -263,15 +282,24 @@ impl ForgeWebResolver {
             let pending = retry_at.is_some();
             if pending {
                 if let Some((waiter_id, callback)) = waiter {
-                    cache
-                        .waiters
-                        .entry(remote_key.clone())
-                        .or_default()
-                        .insert(waiter_id, callback);
+                    // Bounded: waiter ids are workspace-scoped,
+                    // but churn must not grow the map without
+                    // limit.
+                    if cache.waiters.len() < 512 || cache.waiters.contains_key(&remote_key) {
+                        let waiters = cache.waiters.entry(remote_key.clone()).or_default();
+                        if waiters.len() < 64 || waiters.contains_key(&waiter_id) {
+                            waiters.insert(waiter_id, callback);
+                        }
+                    }
                 }
             }
+            // Bounded lookup concurrency: each lookup is a thread
+            // plus up to minutes of forge CLI subprocesses, and
+            // reads alone trigger it. Excess remotes stay
+            // host-only until a later refresh finds a free slot.
             let due = has_lookup
                 && retry_at.is_some_and(|at| at <= now)
+                && cache.in_flight.len() < 4
                 && !cache.in_flight.contains(&remote_key);
             if due {
                 cache.in_flight.insert(remote_key.clone());
@@ -389,6 +417,9 @@ fn valid_web_host(host: &str) -> bool {
 /// others are exactly `owner/name`). A self-hosted remote validates
 /// against the nested shape until a probe picks its forge.
 fn lookup_possible(resolution: &ForgeResolution) -> bool {
+    if resolution.non_default_port {
+        return false;
+    }
     match resolution.forge.as_deref() {
         Some(forge) => crate::forge::validate_forge_repo(forge, &resolution.repo).is_ok(),
         None => crate::forge::validate_forge_repo("gitlab", &resolution.repo).is_ok(),
@@ -767,6 +798,7 @@ mod tests {
             host: host.to_string(),
             repo: repo.to_string(),
             remote_url: format!("git@{host}:{repo}.git"),
+            non_default_port: false,
         }
     }
 
@@ -943,5 +975,26 @@ mod tests {
             Some("ssh.github.com")
         );
         assert_eq!(parse_ssh_g_hostname("user git\n"), None);
+    }
+
+    #[test]
+    fn non_default_port_remote_publishes_host_only() {
+        let resolver = ForgeWebResolver::with_parts(
+            Arc::new(|_| panic!("lookup must not run for non-default port")),
+            Arc::new(|_| None),
+        );
+        let resolution = resolver
+            .resolve_remote("https://git.example.com:8443/o/r.git")
+            .unwrap();
+        assert!(resolution.non_default_port);
+        assert!(!lookup_possible(&resolution));
+        let default = resolver
+            .resolve_remote("https://git.example.com:443/o/r.git")
+            .unwrap();
+        assert!(!default.non_default_port);
+        let ssh443 = resolver
+            .resolve_remote("ssh://git@ssh.github.com:443/o/r.git")
+            .unwrap();
+        assert!(!ssh443.non_default_port);
     }
 }
