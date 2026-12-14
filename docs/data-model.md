@@ -582,7 +582,7 @@ These small files are not validated as full schemas but are persisted under `$AG
 | --------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$AGENTS_CORE_HOME` daemon ID. Overridable via `PASEO_SERVER_ID` env.        |
 | `daemon-keypair.json` | `{ v: 2, publicKeyB64, secretKeyB64 }` (libsodium box keypair) | E2EE relay identity. Written with mode `0600`. Regenerated if file is unreadable. |
-| `paseo.pid`           | JSON `{ pid, startedAt, ... }`                                 | PID lock; prevents two daemons sharing one `$AGENTS_CORE_HOME`.                         |
+| `paseo.pid`           | JSON `{ pid, startedAt }`                                      | Daemon home lock: the daemon holds an exclusive non-blocking `flock` on it from before primary start for its whole lifetime, so a second daemon on the same `$AGENTS_CORE_HOME` exits naming the holder, before recovery or `local-credential` rotation. The record is diagnostic only — a stale file left by a crashed daemon never blocks a restart, and it is not deleted on shutdown. Non-Unix has no flock; the record is still written and the socket bind is the only guard. |
 | `local-credential`    | 32 random bytes encoded as base64url text                      | Rotated before each listen and deleted on shutdown; mode `0600`.                  |
 | `daemon.log`          | Daemon log output                                              | Default location; path/rotation configurable via `log.file` in `config.json`.     |
 

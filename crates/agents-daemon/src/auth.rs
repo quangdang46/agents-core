@@ -25,7 +25,11 @@
 //!
 //! The persistent store (`$HOME/daemon-auth.json`, mode `0600`, atomic
 //! rename) is reloaded from disk on every operation so CLI
-//! pair/revoke/principals work while the daemon runs. It never contains
+//! pair/revoke/principals work while the daemon runs. Mutations hold
+//! an exclusive flock on the sibling `daemon-auth.json.lock` across
+//! reload → mutate → rename (`agents_fs::file_lock::update_json_atomic`),
+//! so concurrent daemon/CLI writers cannot lose each other's
+//! principals, credentials, or invitations. It never contains
 //! a plaintext token, code, or password.
 
 use serde::{Deserialize, Serialize};
@@ -565,8 +569,9 @@ pub struct AuthManager {
     /// RPC refuses with `managed_by_env`.
     env_password: Option<String>,
     local_credential: Mutex<Option<String>>,
-    /// Serializes load-modify-save within this process. Cross-process
-    /// (CLI vs daemon) writes are atomic renames; last writer wins.
+    /// Serializes load-modify-save within this process (and is the
+    /// non-Unix fallback); cross-process exclusion is the
+    /// `daemon-auth.json.lock` flock in `with_store`.
     store_lock: Mutex<()>,
     pub limiter: AttemptLimiter,
 }
@@ -622,7 +627,7 @@ impl AuthManager {
             Ok(text) => serde_json::from_str(&text).map_err(|e| {
                 AuthError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("daemon-auth.json is corrupt: {e}"),
+                    format!("{} is corrupt: {e}", self.store_path().display()),
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthStore {
@@ -633,25 +638,27 @@ impl AuthManager {
         }
     }
 
-    fn save_store(&self, store: &AuthStore) -> AuthResult<()> {
-        let text = serde_json::to_string_pretty(store).expect("store serializes");
-        write_file_0600_atomic(&self.store_path(), text.as_bytes())?;
-        Ok(())
-    }
-
-    /// Load-modify-save under the store lock; reloads from disk first so
-    /// CLI changes made while the daemon runs are honored.
+    /// Load-modify-save under the store flock; reloads from disk
+    /// inside the lock so CLI changes made while the daemon runs
+    /// are honored and concurrent writers lose no entries. The
+    /// closure reports whether it changed anything; clean results
+    /// and errors write nothing. It must stay short (it runs
+    /// under the lock): password hashing happens before the call.
     fn with_store<T>(
         &self,
         f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
     ) -> AuthResult<T> {
         let _guard = self.store_lock.lock().expect("store lock");
-        let mut store = self.load_store()?;
-        let (value, dirty) = f(&mut store)?;
-        if dirty {
-            self.save_store(&store)?;
-        }
-        Ok(value)
+        agents_fs::file_lock::update_json_atomic(
+            &self.store_path(),
+            agents_core::MAX_STATE_FILE_BYTES,
+            Duration::from_secs(10),
+            AuthStore {
+                version: 1,
+                ..Default::default()
+            },
+            f,
+        )
     }
 
     fn read_store<T>(&self, f: impl FnOnce(&AuthStore) -> T) -> AuthResult<T> {
@@ -1408,5 +1415,35 @@ mod tests {
             env_auth.set_password_hash(None),
             Err(AuthError::ManagedByEnv)
         ));
+    }
+
+    #[test]
+    fn concurrent_managers_lose_no_invitations() {
+        // Separate managers on one home (daemon + CLI pair): only
+        // the daemon-auth.json.lock flock serializes their
+        // reload-mutate-rename cycles, so no invitation is lost.
+        let home = tempfile::tempdir().unwrap();
+        let owner = owner_permissions();
+        let codes: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let home = home.path().to_path_buf();
+                    let owner = &owner;
+                    scope.spawn(move || {
+                        let auth = AuthManager::new(home, None);
+                        auth.create_invitation(owner, None, 600, Some(format!("device-{i}")))
+                            .unwrap()
+                            .code
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // Every invitation survived and redeems exactly once.
+        let auth = AuthManager::new(home.path().to_path_buf(), None);
+        for code in &codes {
+            auth.redeem_invitation(code).unwrap();
+        }
+        assert_eq!(auth.list_principals().unwrap().len(), 16);
     }
 }

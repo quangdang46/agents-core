@@ -3942,3 +3942,128 @@ async fn attachments_rejected_without_burning_receipt_or_creating_agent() {
     let _ = shutdown.send(());
     let _ = serve.await;
 }
+
+/// Second daemon on the same home refuses before recovery or
+/// credential rotation: the `paseo.pid` flock is held for the
+/// first daemon's lifetime, and a stale record does not block a
+/// restart once it exits. Real binary, real processes.
+#[cfg(unix)]
+#[test]
+fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
+    use agents_core::registry::AgentRegistry;
+    use agents_core::{AgentRecord, AgentStatus};
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_daemon(home: &std::path::Path) -> Guard {
+        Guard(
+            Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
+                .args(["--home"])
+                .arg(home)
+                .args(["--host", "127.0.0.1", "--port", "0"])
+                .env_remove("PASEO_PASSWORD")
+                .env_remove("AGENTS_DAEMON_PASSWORD")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn agents-daemon"),
+        )
+    }
+
+    fn wait_for(daemon: &mut Guard, what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !ready() {
+            if let Some(status) = daemon.0.try_wait().expect("poll daemon") {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = daemon.0.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!("daemon exited ({status}) waiting for {what}: {stderr}");
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let home = tempfile::tempdir().expect("temp home");
+    let mut first = spawn_daemon(home.path());
+    let pid_path = home.path().join("paseo.pid");
+    let credential_path = home.path().join("local-credential");
+    wait_for(&mut first, "pid record and local credential", || {
+        pid_path.exists() && credential_path.exists()
+    });
+    let pid_record = std::fs::read(&pid_path).unwrap();
+    let record: Value = serde_json::from_slice(&pid_record).unwrap();
+    assert_eq!(record["pid"].as_u64(), Some(first.0.id() as u64));
+    assert!(record["startedAt"]
+        .as_str()
+        .is_some_and(|at| !at.is_empty()));
+    let credential = std::fs::read(&credential_path).unwrap();
+
+    // Seed the state a wrongly-started second primary would
+    // destroy: a `running` record its recovery would repair.
+    let mut seeded = AgentRecord::new(
+        "seeded-running".to_string(),
+        "mock".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    seeded.last_status = AgentStatus::Running;
+    let mut registry = AgentRegistry::new(home.path().to_path_buf());
+    let seeded = registry.insert(seeded).unwrap();
+    let record_path = registry.path_for(&seeded);
+    let record_bytes = std::fs::read(&record_path).unwrap();
+
+    // Second daemon, same home: exits promptly, naming the holder.
+    let mut second = spawn_daemon(home.path());
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = second.0.try_wait().expect("poll second daemon") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second daemon did not exit; the home lock did not refuse it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "second daemon exited {status}");
+    let mut stderr = String::new();
+    second
+        .0
+        .stderr
+        .take()
+        .expect("second daemon stderr")
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("already owns home"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("pid {}", first.0.id())),
+        "{stderr}"
+    );
+    // Nothing was recovered or rotated.
+    assert_eq!(std::fs::read(&record_path).unwrap(), record_bytes);
+    assert_eq!(std::fs::read(&credential_path).unwrap(), credential);
+    assert_eq!(std::fs::read(&pid_path).unwrap(), pid_record);
+
+    // First daemon dies: the stale pid record must not block a
+    // restart (the flock, not the record, is the authority).
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let mut third = spawn_daemon(home.path());
+    let third_pid = third.0.id() as u64;
+    wait_for(&mut third, "restart over stale pid record", || {
+        std::fs::read(&pid_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|record| record["pid"].as_u64() == Some(third_pid))
+            && std::fs::read(&credential_path).is_ok_and(|bytes| bytes != credential)
+    });
+}

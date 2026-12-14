@@ -162,6 +162,7 @@ name = "agents-fs"
 version = "0.1.0"
 dependencies = [
  "agents-js",
+ "libc",
  "serde",
  "serde_json",
 ]

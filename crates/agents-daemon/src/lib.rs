@@ -10,6 +10,7 @@
 //! `docs/permissions.md` for the model.
 
 pub mod auth;
+pub mod home_lock;
 /// Physical host link manager, extracted below the daemon (issue #3)
 /// so MCP `serverId` routing can share it without depending on the
 /// daemon. Re-exported here for existing `crate::host_link` paths.
@@ -19,6 +20,7 @@ pub mod rpc;
 pub mod server;
 
 pub use auth::{AuthManager, Authenticated, PrincipalKind};
+pub use home_lock::DaemonHomeLock;
 pub use protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
 pub use rpc::{RpcContext, SessionState};
 pub use server::{Daemon, DaemonConfig};
