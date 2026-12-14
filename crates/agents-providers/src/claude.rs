@@ -943,6 +943,7 @@ impl ClaudeClient {
             ),
             session_id: Mutex::new(resume),
             task_state: Mutex::new(ClaudeTaskState::default()),
+            mcp_config_file: Mutex::new(None),
         }))
     }
 }
@@ -1024,6 +1025,7 @@ pub struct ClaudeSession {
     mode: Mutex<String>,
     session_id: Mutex<Option<String>>,
     task_state: Mutex<ClaudeTaskState>,
+    mcp_config_file: Mutex<Option<PathBuf>>,
 }
 
 /// Build the Claude child command. Inherited daemon/operator
@@ -1068,8 +1070,12 @@ impl ClaudeSession {
         argv.extend(self.extra_args.iter().cloned());
         if let Some(servers) = &self.mcp_servers {
             if !servers.is_empty() {
+                let json = agents_core::provider::mcp_servers_claude_json(servers);
+                let path = crate::process::write_private_config_file(&json)
+                    .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
                 argv.push("--mcp-config".to_string());
-                argv.push(agents_core::provider::mcp_servers_claude_json(servers));
+                argv.push(path.to_string_lossy().into_owned());
+                *self.mcp_config_file.lock().unwrap() = Some(path);
             }
         }
         let env = crate::process::launch_env(&self.env);
@@ -1118,6 +1124,9 @@ impl ClaudeSession {
             crate::process::kill_child_group(&mut child);
         }
         *self.lines.lock().unwrap() = None;
+        if let Some(path) = self.mcp_config_file.lock().unwrap().take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     async fn send_line(&self, value: serde_json::Value) -> Result<()> {

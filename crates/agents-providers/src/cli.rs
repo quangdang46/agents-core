@@ -580,10 +580,23 @@ impl CliSession {
             self.config.provider_options.as_ref(),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
+        let mut mcp_config_file = None;
         if let Some(servers) = &self.config.mcp_servers {
             if !servers.is_empty() {
-                argv.push("--mcp-config".to_string());
-                argv.push(agents_core::provider::mcp_servers_claude_json(servers));
+                let json = agents_core::provider::mcp_servers_claude_json(servers);
+                match crate::process::write_private_config_file(&json) {
+                    Ok(path) => {
+                        argv.push("--mcp-config".to_string());
+                        argv.push(path.to_string_lossy().into_owned());
+                        mcp_config_file = Some(path);
+                    }
+                    Err(e) => {
+                        return Err(agents_core::AgentsError::provider(
+                            self.spec.id.to_string(),
+                            e.to_string(),
+                        ));
+                    }
+                }
             }
         }
         let env = launch_env(&self.spec.env);
@@ -606,6 +619,9 @@ impl CliSession {
             },
         )
         .await;
+        if let Some(path) = mcp_config_file {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
         }
