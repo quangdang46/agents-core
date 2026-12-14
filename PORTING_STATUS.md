@@ -159,8 +159,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **908 passed / 0 failed / 2 ignored** measured loop 14
-  (819 loop 13 + 89 loop 14 tests). Kernel
+- Tests: **917 passed / 0 failed / 2 ignored** measured loop 15
+  (908 loop 14 + 9 loop 15 tests). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -360,6 +360,28 @@ this file keeps only facts that are still load-bearing.
   (relay flag stored, no relay consumer yet); plugin hooks
   decoupled from client fan-out, group-kill shutdown,
   hook declaration validation + workspace.read grant.
+  Loop 15 (deep audit): Codex/MSP turn acceptance consumes
+  incoming concurrently (flood before the acceptance response
+  no longer strands the turn; early completion stashed),
+  acceptance errors restore the receiver, interrupt/steer and
+  ACP/Pi/Claude control paths drain with deadlines; queue
+  cursor sync landed as versioned snapshots
+  (`features.agentQueueCursorSync`, `sinceCursor` ->
+  `unchanged:true` when current; true row deltas still
+  deferred); schedule wire redacts nested MCP env/headers;
+  oversize state writes refused before they can brick capped
+  readers; restart recovery is off by default again
+  (`agents.resumeOnStartup: true` opts in, prompt
+  `Resume working.`); schedule overlap guard + run history
+  capped at 50 + claim files pruned after 7 days; forge-web
+  lookup concurrency/cache bounded and non-default-port
+  remotes fail closed (host-only, no lookup); agent-scoped
+  workspace creation records `parentWorkspaceId`; plugin
+  crash group-kills immediately and shutdown never kills a
+  stale pid; `notifyOnFinish: false` opt-out on MCP
+  create/send (full finish-following contract still open);
+  `host.update replaceIdentity` clears the pinned identity;
+  custom-provider `additionalModels` merge/relabel/default.
   Remaining: Muse live streaming
   (installer 403 + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
