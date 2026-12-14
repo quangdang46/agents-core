@@ -31,8 +31,23 @@ not the container.
 Auth is required. The daemon binds `0.0.0.0:6767` in the image and
 refuses a non-loopback bind without `AGENTS_CORE_PASSWORD` or a paired
 credential already in the volume — a container started without a
-password exits instead of serving unauthenticated. Pair a client with
-`docker exec agents-core agents daemon pair` once it is running.
+password exits instead of serving unauthenticated. Pair a client
+once it is running:
+
+```bash
+docker exec agents-core agents daemon pair --permissions viewer
+```
+
+Warning: a bare `agents daemon pair` (no `--permissions`) grants the
+full **owner** preset — every permission, including `access.manage`
+and `daemon.manage` — to whoever redeems the code. That is the local
+CLI default (filesystem access to the daemon home is owner-equivalent
+trust), and it differs from the RPC `daemon.auth.pairing.create`
+default of viewer. Pass `--permissions viewer` or
+`--permissions operator` (or an explicit list) unless the paired
+client really needs full control. The code is single-use and expires
+after 600 seconds by default (`--ttl-secs`, max 3600). See
+[permissions.md](permissions.md#pairing-grants-and-defaults).
 Never pass `--unsafe-disable-auth` in a container; it is loopback-only
 and the daemon rejects it on a non-loopback bind.
 

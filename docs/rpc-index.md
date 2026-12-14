@@ -93,7 +93,7 @@ a `.request` method and so is not in the table.
 | `agent.timeline.set_subscription.request` | `workspace.read` or `hub.execute` | no | [timeline-sync.md](timeline-sync.md) |
 | `agent.unsubscribe.request` | none (admission only) | no | [agent-lifecycle.md](agent-lifecycle.md) |
 | `daemon.auth.credential.revoke.request` | `access.manage` (self-revoke excepted; service principals cannot self-revoke) | no | [permissions.md](permissions.md) |
-| `daemon.auth.pairing.create.request` | `access.manage` | no | [permissions.md](permissions.md) |
+| `daemon.auth.pairing.create.request` | `access.manage` (grant defaults to viewer preset; `preset` xor `permissions`) | no | [permissions.md](permissions.md) |
 | `daemon.auth.pairing.redeem.request` | none (pre-admission; the pairing code is the secret) | no | [permissions.md](permissions.md) |
 | `daemon.auth.password.set.request` | `daemon.manage` **and** `access.manage` (all-of) | no | [permissions.md](permissions.md) |
 | `daemon.auth.principal.list.request` | `access.manage` | no | [permissions.md](permissions.md) |

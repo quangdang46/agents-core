@@ -64,6 +64,43 @@ connected-host links. See [data-model.md](data-model.md) §2.
 
 Owner, operator, and viewer are UI presets expanded into explicit permissions. Do not persist them as roles. Adding a permission must not silently widen an existing principal.
 
+Presets: `owner` is every permission in the table; `operator` is
+`daemon.read`, `workspace.read`, `workspace.write`, `workspace.manage`,
+and `automation.manage`; `viewer` is `daemon.read` and
+`workspace.read`.
+
+## Pairing grants and defaults
+
+The two ways to issue a pairing invitation default differently, on
+purpose:
+
+- **RPC** `daemon.auth.pairing.create.request` (needs `access.manage`):
+  omit both `preset` and `permissions` and the grant is the **viewer**
+  preset. `preset` and `permissions` are mutually exclusive — sending
+  both is `invalid_request`, never a silent winner. An explicitly
+  empty `permissions: []` is rejected (`invalid_permission`): omission
+  is how a caller asks for the default, and an empty list is treated
+  as a client bug rather than a request for a do-nothing principal.
+  Field types are strict: a present-but-wrong-typed `preset`, `label`,
+  `ttlSecs`, `principalKind`, or `externalSubject` (including `null`)
+  is `invalid_request`, never a silent fall-through to a default.
+  `ttlSecs` defaults to 600 and must be an integer in 1..=3600.
+- **CLI** `agents daemon pair`: with no `--permissions` the grant is
+  the **owner** preset — every permission, including `access.manage`
+  and `daemon.manage`. Filesystem access to the daemon home is
+  already owner-equivalent trust, but whoever redeems the code gets
+  that full grant, so the CLI warns on stderr and the help text says
+  so. Narrow it with `--permissions viewer`, `--permissions operator`,
+  or a comma-separated list unless full control is intended. This
+  includes the Docker path (`docker exec ... agents daemon pair`);
+  see [docker.md](docker.md).
+
+Either way the grant must be a subset of the issuer's own permissions
+(the CLI issuer is the local owner); a wider request fails with
+`permission_denied` naming the permissions the issuer does not hold.
+The code itself is single-use and expiring (default 600 seconds);
+only its hash is stored.
+
 Permissions are additive allows. Missing authority denies the operation. Do not add deny precedence.
 
 ## Resources

@@ -524,12 +524,19 @@ enum DaemonCommands {
     },
     /// Create a pairing invitation code (shown once; single-use,
     /// expiring). Operates on the auth store in the daemon home, so it
-    /// works while the daemon runs. The local operator is
-    /// owner-equivalent, so the default grant is the owner preset;
-    /// narrow it with --permissions.
+    /// works while the daemon runs.
+    ///
+    /// WARNING: with no --permissions this grants the full owner
+    /// preset (every permission, including access.manage and
+    /// daemon.manage) — the local operator is owner-equivalent, but
+    /// whoever redeems the code gets that full grant too. Narrow it
+    /// with --permissions viewer/operator/<list> unless full control
+    /// is intended. (The RPC pairing.create default is viewer, not
+    /// owner; see docs/permissions.md.)
     Pair {
         /// Comma-separated permissions, or a preset: owner, operator,
-        /// viewer.
+        /// viewer. Default: owner (all permissions) — see warning
+        /// above. An empty value is rejected, not a default.
         #[arg(long)]
         permissions: Option<String>,
         /// Invitation lifetime in seconds (default 600, max 3600).
@@ -2311,8 +2318,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "--ttl-secs must be between 1 and 3600".into(),
                 ));
             }
+            if permissions.is_none() {
+                // Point-of-use warning (stderr, so --json stdout stays
+                // machine-readable): the bare command is the docker /
+                // first-pair path, and its grant is full owner.
+                eprintln!(
+                    "warning: no --permissions given; this pairing code grants the \
+                     full owner preset (all permissions, including access.manage). \
+                     Narrow it with --permissions viewer|operator|<comma-separated list>."
+                );
+            }
             let requested = match &permissions {
                 None => owner_permissions(),
+                Some(value) if value.trim().is_empty() => {
+                    return Err(agents_core::AgentsError::Other(
+                        "--permissions must not be empty; omit it for the owner \
+                         default, or name viewer/operator/a permission list"
+                            .into(),
+                    ));
+                }
                 Some(value) => match expand_preset(value.trim()) {
                     Some(perms) => perms,
                     None => {

@@ -123,11 +123,16 @@ pub enum AuthError {
     InvitationExpired,
     InvitationUsed,
     InvalidPermission,
+    /// An explicitly empty grant. Rejected by decision (see
+    /// `create_invitation_typed`): omission selects the default.
+    EmptyPermissions,
     InvalidExternalSubject,
     InvalidLabel,
     TooManyInvitations,
-    /// Requested grants exceed the issuer's own authority.
-    PermissionDenied,
+    /// Requested grants exceed the issuer's own authority; carries
+    /// the permissions the issuer does not hold, so the error can
+    /// name them instead of leaving the caller to diff the sets.
+    PermissionDenied(Vec<String>),
     ManagedByEnv,
     InvalidPassword,
     NotFound,
@@ -141,10 +146,11 @@ impl AuthError {
             AuthError::InvitationExpired => "invitation_expired",
             AuthError::InvitationUsed => "invitation_used",
             AuthError::InvalidPermission => "invalid_permission",
+            AuthError::EmptyPermissions => "invalid_permission",
             AuthError::InvalidExternalSubject => "invalid_external_subject",
             AuthError::InvalidLabel => "invalid_label",
             AuthError::TooManyInvitations => "too_many_invitations",
-            AuthError::PermissionDenied => "permission_denied",
+            AuthError::PermissionDenied(_) => "permission_denied",
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
             AuthError::NotFound => "not_found",
@@ -160,12 +166,23 @@ impl std::fmt::Display for AuthError {
             AuthError::InvitationExpired => "pairing invitation expired",
             AuthError::InvitationUsed => "pairing invitation already used",
             AuthError::InvalidPermission => "invalid daemon permission",
+            AuthError::EmptyPermissions => {
+                "permissions must not be empty; omit the grant to use the default, \
+                 or name at least one permission"
+            }
             AuthError::InvalidExternalSubject => {
                 "externalSubject must be 1-256 bytes with no control characters"
             }
             AuthError::InvalidLabel => "label must be at most 256 bytes with no control characters",
             AuthError::TooManyInvitations => "too many live pairing invitations",
-            AuthError::PermissionDenied => "cannot grant permissions the issuer does not hold",
+            AuthError::PermissionDenied(missing) => {
+                return write!(
+                    f,
+                    "cannot grant permissions the issuer does not hold: {} \
+                     (the requested grant must be a subset of the issuer's permissions)",
+                    missing.join(", ")
+                );
+            }
             AuthError::ManagedByEnv => "password is managed by environment",
             AuthError::InvalidPassword => "password must be non-empty and at most 72 UTF-8 bytes",
             AuthError::NotFound => "not found",
@@ -815,7 +832,12 @@ impl AuthManager {
 
     /// Create a pairing invitation. `requested` must be a subset of the
     /// issuer's permissions (a delegating principal grants only authority
-    /// it holds); `None` selects the viewer preset. TTL is clamped to
+    /// it holds); `None` selects the viewer preset (the RPC default —
+    /// the local CLI passes the owner preset explicitly). An explicitly
+    /// empty `Some(vec![])` is rejected: it is almost certainly a client
+    /// bug (e.g. a filtered list), and minting a live credential for a
+    /// principal that can do nothing helps no one; omission is how a
+    /// caller asks for the default. TTL is clamped to
     /// [`MAX_INVITATION_TTL_SECS`]; a non-positive TTL creates an
     /// already-expired invitation (callers validate user input).
     pub fn create_invitation(
@@ -855,11 +877,19 @@ impl AuthManager {
             .map(validate_external_subject)
             .transpose()?;
         let label = validate_label(label)?;
+        if matches!(&requested, Some(perms) if perms.is_empty()) {
+            return Err(AuthError::EmptyPermissions);
+        }
         let permissions =
             validate_permissions(&requested.unwrap_or_else(default_pairing_permissions))?;
         let issuer: HashSet<&str> = issuer_permissions.iter().map(|s| s.as_str()).collect();
-        if !permissions.iter().all(|p| issuer.contains(p.as_str())) {
-            return Err(AuthError::PermissionDenied);
+        let missing: Vec<String> = permissions
+            .iter()
+            .filter(|p| !issuer.contains(p.as_str()))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(AuthError::PermissionDenied(missing));
         }
         let ttl = ttl_secs.min(MAX_INVITATION_TTL_SECS);
         let id = generate_id("pair")?;
@@ -1151,12 +1181,27 @@ mod tests {
     fn pairing_single_use_subset_and_store_has_no_secrets() {
         let (auth, home) = manager();
         let owner = owner_permissions();
-        // Issuer cannot grant what it does not hold.
+        // Issuer cannot grant what it does not hold, and the error
+        // names exactly the missing permissions (not the held ones).
         let viewer = expand_preset("viewer").unwrap();
+        let err = auth
+            .create_invitation(&viewer, Some(owner.clone()), 600, None)
+            .unwrap_err();
+        assert!(matches!(err, AuthError::PermissionDenied(_)));
+        let message = err.to_string();
+        assert!(message.contains("access.manage"), "{message}");
+        assert!(message.contains("subset"), "{message}");
+        assert!(!message.contains("daemon.read"), "{message}");
+        // Explicitly empty grant rejects (decision: omission is the
+        // way to ask for the default; empty is a client bug, not a
+        // request for a do-nothing principal).
         assert!(matches!(
-            auth.create_invitation(&viewer, Some(owner.clone()), 600, None),
-            Err(AuthError::PermissionDenied)
+            auth.create_invitation(&owner, Some(vec![]), 600, None),
+            Err(AuthError::EmptyPermissions)
         ));
+        // Omission still selects the viewer default.
+        let defaulted = auth.create_invitation(&owner, None, 600, None).unwrap();
+        assert_eq!(defaulted.permissions, viewer);
         // Invalid permission strings reject.
         assert!(matches!(
             auth.create_invitation(&owner, Some(vec!["bogus.perm".into()]), 600, None),

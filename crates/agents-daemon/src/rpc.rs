@@ -1585,15 +1585,29 @@ async fn handle_pairing_create(
     if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
-    let requested: Option<Vec<String>> = if let Some(preset) = req_str(body, "preset") {
-        match expand_preset(&preset) {
+    // Strict field types: a present-but-wrong-typed field (including
+    // null) is an error, never a silent fall-through to a default
+    // grant/label/TTL the caller did not ask for. Omitting both
+    // `preset` and `permissions` selects the viewer preset — unlike
+    // the local CLI, whose default is owner (docs/permissions.md).
+    if body.get("preset").is_some() && body.get("permissions").is_some() {
+        err(
+            out,
+            request_id,
+            "invalid_request",
+            "specify either preset or permissions, not both",
+        );
+        return;
+    }
+    let requested: Option<Vec<String>> = if let Some(value) = body.get("preset") {
+        match value.as_str().and_then(expand_preset) {
             Some(perms) => Some(perms),
             None => {
                 err(
                     out,
                     request_id,
                     "invalid_request",
-                    "preset must be owner, operator, or viewer",
+                    "preset must be a string: owner, operator, or viewer",
                 );
                 return;
             }
@@ -1616,30 +1630,44 @@ async fn handle_pairing_create(
                     err(
                         out,
                         request_id,
-                        "invalid_permission",
-                        "invalid daemon permission",
+                        "invalid_request",
+                        "permissions must be an array of permission strings",
                     );
                     return;
                 }
             }
         }
+        // An empty array is rejected in auth (EmptyPermissions):
+        // omission asks for the viewer default, empty is a bug.
         Some(perms)
     } else {
         None
     };
-    let ttl_secs = body
-        .get("ttlSecs")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(DEFAULT_INVITATION_TTL_SECS);
-    if !(1..=MAX_INVITATION_TTL_SECS).contains(&ttl_secs) {
-        err(
-            out,
-            request_id,
-            "invalid_request",
-            "ttlSecs must be between 1 and 3600",
-        );
-        return;
-    }
+    let ttl_secs = match body.get("ttlSecs") {
+        None => DEFAULT_INVITATION_TTL_SECS,
+        Some(value) => match value.as_i64() {
+            Some(ttl) if (1..=MAX_INVITATION_TTL_SECS).contains(&ttl) => ttl,
+            _ => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "ttlSecs must be an integer between 1 and 3600",
+                );
+                return;
+            }
+        },
+    };
+    let label = match body.get("label") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(label) => Some(label.to_string()),
+            None => {
+                err(out, request_id, "invalid_request", "label must be a string");
+                return;
+            }
+        },
+    };
     let principal_kind = match body.get("principalKind") {
         None => PrincipalKind::Device,
         Some(value) => match value.as_str().and_then(PrincipalKind::parse) {
@@ -1693,7 +1721,7 @@ async fn handle_pairing_create(
         &issuer,
         requested,
         ttl_secs,
-        req_str(body, "label"),
+        label,
         principal_kind,
         external_subject,
     ) {
