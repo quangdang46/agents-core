@@ -90,7 +90,8 @@ actually wires today:
 | `claude` | Interactive `claude --print --input-format stream-json` (multi-turn one process, steer/interrupt, `--resume` recall) |
 | `codex` | `codex app-server` JSON-RPC (turn/steer/interrupt/resume) |
 | `opencode` | `opencode serve` HTTP+SSE, per-spawn password, prompt in body |
-| `copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae`, `opencode-acp` | ACP sessions (`opencode` itself stays on serve) |
+| `opencode-acp` | ACP sessions, proven live (`opencode` itself stays on serve) |
+| `copilot`, `antigravity`, `cursor`, `kimi`, `kiro`, `trae` | ACP configured from vendor docs, **unproven** until dogfooded |
 | `pi` | `pi --mode rpc` JSONL (turn/steer/abort/resume/fork) |
 | `muse` | Catalog/availability only; `run` returns `ProviderUnavailable` |
 

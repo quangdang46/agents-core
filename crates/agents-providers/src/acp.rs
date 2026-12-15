@@ -42,6 +42,9 @@ pub struct AcpSpec {
     pub models: Vec<AgentModelDefinition>,
 }
 
+/// Built-in ACP specs. Only opencode-acp is proven live in this
+/// repo; cursor/kimi/kiro/trae/copilot/antigravity are configured
+/// from vendor docs and unproven until dogfooded (docs/providers.md).
 pub fn builtin_acp_specs() -> Vec<AcpSpec> {
     vec![
         AcpSpec {
@@ -65,7 +68,7 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
         AcpSpec {
             id: "kiro",
             label: "Kiro (ACP)",
-            binary: "kiro",
+            binary: "kiro-cli",
             args: vec!["acp"],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -74,8 +77,8 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
         AcpSpec {
             id: "trae",
             label: "Trae (ACP)",
-            binary: "trae",
-            args: vec!["acp"],
+            binary: "traecli",
+            args: vec!["acp", "serve"],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -1474,6 +1477,19 @@ mod tests {
             .unwrap();
         assert_eq!(antigravity.binary, "agy");
         assert_eq!(antigravity.args, vec!["acp"]);
+        for (id, binary, args) in [
+            ("cursor", "cursor-agent", vec!["acp"]),
+            ("kimi", "kimi", vec!["acp"]),
+            ("kiro", "kiro-cli", vec!["acp"]),
+            ("trae", "traecli", vec!["acp", "serve"]),
+        ] {
+            let spec = builtin_acp_specs()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap();
+            assert_eq!(spec.binary, binary, "{id}");
+            assert_eq!(spec.args, args, "{id}");
+        }
     }
 
     /// Full ACP loop against a mock agent (shell script speaking ACP):
