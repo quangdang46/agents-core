@@ -161,7 +161,6 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         "agent.list"
         | "agent.queue.list"
         | "agent.logs"
-        | "agent.subscribe"
         | "workspace.list"
         | "workspace.git.status"
         | "workspace.recovery.inspect" => Some("workspace.read"),
@@ -502,7 +501,7 @@ impl HostLinkManager {
             // The link forwards explicit behaviors and inclusive
             // lists as sent; it is not an older client whose
             // agent-sender steer means queue.
-            "capabilities": ["agent_active_turn_behaviors", "background_agents"],
+            "capabilities": ["agent_active_turn_behaviors", "background_agents", "evolvable_hello_rejection"],
             "auth": auth,
         });
         write
@@ -525,7 +524,10 @@ impl HostLinkManager {
                         if value["type"] == "hello.rejected" {
                             return Err(ConnectError::Fatal(format!(
                                 "host rejected hello: {}",
-                                value["payload"]["reason"].as_str().unwrap_or("unknown")
+                                value["reason"]
+                                    .as_str()
+                                    .or_else(|| value["payload"]["reason"].as_str())
+                                    .unwrap_or("unknown")
                             )));
                         }
                     }
@@ -652,12 +654,12 @@ impl HostLinkManager {
                         };
                         // Virtual-session channel envelope: the
                         // correlated reply is the inner message.
-                        let value =
-                            if value["type"] == "session" && value.get("channelId").is_some() {
-                                value["message"].clone()
-                            } else {
-                                value
-                            };
+                        let value = if value["type"] == "session" && value.get("message").is_some()
+                        {
+                            value["message"].clone()
+                        } else {
+                            value
+                        };
                         let Some(request_id) = value["requestId"].as_str().map(str::to_string)
                         else {
                             continue;
@@ -846,6 +848,7 @@ impl HostLinkManager {
             "serverId": link.server_id,
             "permissions": link.permissions,
             "status": "connected",
+            "multiplexing": link.multiplexing,
         }))
     }
 
@@ -880,6 +883,16 @@ impl HostLinkManager {
                     effective.join(", ")
                 }
             ));
+        }
+        if !link.multiplexing {
+            let mut link_sorted = link.permissions.clone();
+            link_sorted.sort();
+            if effective != link_sorted {
+                return Err(
+                    "permission_denied: destination does not support host multiplexing;                      plain forwarding would widen caller grants to the full link principal"
+                        .to_string(),
+                );
+            }
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
@@ -1180,7 +1193,7 @@ mod tests {
                     if mode == FakeMode::RejectHello {
                         let _ = ws
                             .send(Message::Text(
-                                json!({"type":"hello.rejected","payload":{"reason":"bad credential"}})
+                                json!({"type":"hello.rejected","reason":"bad credential"})
                                     .to_string()
                                     .into(),
                             ))
@@ -1643,6 +1656,7 @@ pump(sock, sys.stdout.buffer)
 
     #[test]
     fn forwarded_rpc_allowlist_refuses_second_hop() {
+        assert_eq!(forwarded_rpc_permission("agent.subscribe"), None);
         assert_eq!(
             forwarded_rpc_permission("agent.list"),
             Some("workspace.read")
