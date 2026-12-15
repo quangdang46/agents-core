@@ -1166,6 +1166,9 @@ impl AgentsCore {
             }
         }
         self.load_schedules().await?;
+        if mode.is_primary() {
+            self.repair_interrupted_schedule_runs(Utc::now()).await;
+        }
         // Queue restore/dispatch is primary recovery: a secondary
         // process must not dispatch (or re-sync/drop) queues the
         // daemon owns.
@@ -7056,6 +7059,65 @@ impl AgentsCore {
         )
     }
 
+    /// Primary-start repair: a run left `Running` by a crashed
+    /// process will never settle. Mark it failed/interrupted
+    /// (it counts as an attempted run toward maxRuns — provider
+    /// work may already have happened, so silently refiring
+    /// could duplicate it) instead of leaving it Running forever.
+    async fn repair_interrupted_schedule_runs(&self, now: DateTime<Utc>) {
+        let ids: Vec<String> = self
+            .inner
+            .schedules
+            .lock()
+            .await
+            .values()
+            .filter(|s| {
+                s.runs
+                    .iter()
+                    .any(|r| r.status == ScheduleRunStatus::Running)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for id in ids {
+            let _io = self.inner.schedules_io.lock().await;
+            let Ok(_lock) = self.schedule_file_lock(&id) else {
+                eprintln!("warning: schedule {id} repair lock failed");
+                continue;
+            };
+            let mut stored = match self.read_schedule_file(&id) {
+                Ok(Some(stored)) => stored,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("warning: schedule {id} repair reload failed: {e}");
+                    continue;
+                }
+            };
+            let mut repaired = false;
+            for run in &mut stored.runs {
+                if run.status == ScheduleRunStatus::Running {
+                    run.status = ScheduleRunStatus::Failed;
+                    run.ended_at = Some(now);
+                    run.error =
+                        Some("interrupted: daemon restarted before the run completed".into());
+                    repaired = true;
+                }
+            }
+            if !repaired {
+                continue;
+            }
+            stored.updated_at = now;
+            stored.refresh_completion(now);
+            if let Err(e) = self.persist_schedule(&stored) {
+                eprintln!("warning: schedule {id} repair persist failed: {e}");
+            }
+            self.inner
+                .schedules
+                .lock()
+                .await
+                .insert(stored.id.clone(), stored);
+        }
+    }
+
     /// Delete run-claim files older than a week: claims only
     /// dedupe the exact `scheduled_for` they name, and the
     /// schedule's next run has long moved past them; without
@@ -7148,13 +7210,34 @@ impl AgentsCore {
                 let claims = self.schedules_path().join(".claims");
                 let _ = std::fs::create_dir_all(&claims);
                 let claim = claims.join(format!("{}-{}.lock", fresh.id, scheduled_for.timestamp()));
-                if std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&claim)
-                    .is_err()
-                {
-                    continue;
+                let try_claim = |claim: &std::path::Path| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(claim)
+                };
+                if let Err(e) = try_claim(&claim) {
+                    // Claim creation and the run persist both happen
+                    // under this schedule's flock, which we now hold:
+                    // a claim with no persisted run for its
+                    // `scheduled_for` is orphaned by a crash/kill/
+                    // ENOSPC between claim and persist, not a live
+                    // peer. Reclaim it instead of wedging the
+                    // schedule until the 7-day prune. A persisted
+                    // run for this instant means it really fired.
+                    let already_recorded =
+                        fresh.runs.iter().any(|r| r.scheduled_for == scheduled_for);
+                    if e.kind() != std::io::ErrorKind::AlreadyExists
+                        || already_recorded
+                        || std::fs::remove_file(&claim).is_err()
+                        || try_claim(&claim).is_err()
+                    {
+                        continue;
+                    }
+                    eprintln!(
+                        "warning: schedule {} reclaimed orphaned run claim for {scheduled_for}",
+                        fresh.id
+                    );
                 }
                 if !self
                     .inner
@@ -7163,6 +7246,7 @@ impl AgentsCore {
                     .await
                     .insert(fresh.id.clone())
                 {
+                    let _ = std::fs::remove_file(&claim);
                     continue;
                 }
                 let run_id = format!("run-{}", scheduled_for.timestamp_millis());
@@ -7190,7 +7274,17 @@ impl AgentsCore {
                     error: None,
                 });
                 if let Err(e) = self.persist_schedule(&stored) {
-                    eprintln!("warning: schedule {} persist failed: {e}", stored.id);
+                    // Never fire a run we could not record, and
+                    // never leave the claim behind: either would
+                    // wedge (or duplicate) this scheduled instant.
+                    // The next tick retries from the on-disk record.
+                    eprintln!(
+                        "warning: schedule {} persist failed, run not fired: {e}",
+                        stored.id
+                    );
+                    let _ = std::fs::remove_file(&claim);
+                    self.inner.schedule_running.lock().await.remove(&stored.id);
+                    continue;
                 }
                 self.inner
                     .schedules
@@ -9598,6 +9692,125 @@ mod provider_options_tests {
             .await;
         let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
         assert!(runs.len() <= 50, "history trimmed: {}", runs.len());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_orphan_claim_reclaimed_and_running_run_repaired() {
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen.clone()).await;
+        let target = ScheduleTarget::NewAgent {
+            provider: "strict".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            model: None,
+            mode_id: None,
+            thinking_option_id: None,
+            title: None,
+            provider_options: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        };
+        let schedule = core
+            .create_schedule(
+                "scheduled".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                target.clone(),
+            )
+            .await
+            .unwrap();
+        // Orphan claim: created, then crash before persist.
+        let scheduled_for = schedule.created_at + chrono::Duration::seconds(1);
+        let claims = home.path().join("schedules").join(".claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        std::fs::write(
+            claims.join(format!(
+                "{}-{}.lock",
+                schedule.id,
+                scheduled_for.timestamp()
+            )),
+            "",
+        )
+        .unwrap();
+        core.tick_schedules(schedule.created_at + chrono::Duration::seconds(2))
+            .await;
+        let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
+        assert_eq!(runs.len(), 1, "orphan claim must not wedge the schedule");
+        core.stop().await.unwrap();
+
+        // A run left Running by a crash is repaired on primary start.
+        let mut crashed = core.get_schedule(&schedule.id).await.unwrap();
+        crashed.runs[0].status = ScheduleRunStatus::Running;
+        crashed.runs[0].ended_at = None;
+        core.persist_schedule(&crashed).unwrap();
+        let core2 = started_core(home.path(), seen).await;
+        let repaired = core2.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(repaired.runs[0].status, ScheduleRunStatus::Failed);
+        assert!(repaired.runs[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("interrupted"));
+        assert!(repaired.runs[0].ended_at.is_some());
+        let on_disk = core2.read_schedule_file(&schedule.id).unwrap().unwrap();
+        assert_eq!(on_disk.runs[0].status, ScheduleRunStatus::Failed);
+        core2.stop().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn schedule_persist_failure_removes_claim_and_does_not_fire() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root bypasses mode bits, so the read-only-dir fault
+        // cannot be injected as euid 0; non-root CI exercises it.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen).await;
+        let schedule = core
+            .create_schedule(
+                "scheduled".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::NewAgent {
+                    provider: "strict".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    model: None,
+                    mode_id: None,
+                    thinking_option_id: None,
+                    title: None,
+                    provider_options: None,
+                    feature_values: None,
+                    system_prompt: None,
+                    mcp_servers: None,
+                },
+            )
+            .await
+            .unwrap();
+        let claims = home.path().join("schedules").join(".claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        // Claims dir writable, schedules dir not: claim succeeds,
+        // the atomic schedule persist cannot create its temp file.
+        let schedules_dir = home.path().join("schedules");
+        std::fs::set_permissions(&schedules_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        core.tick_schedules(schedule.created_at + chrono::Duration::seconds(2))
+            .await;
+        std::fs::set_permissions(&schedules_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&claims).unwrap().count(),
+            0,
+            "persist failure must remove the claim"
+        );
+        assert!(
+            core.get_schedule(&schedule.id)
+                .await
+                .unwrap()
+                .runs
+                .is_empty(),
+            "unrecorded run must not fire"
+        );
         core.stop().await.unwrap();
     }
 
