@@ -444,8 +444,16 @@ enum PluginTunnelCommands {
         id: String,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        #[arg(long)]
+        /// Target port (1..=65535; 0 is refused at parse time,
+        /// not by the daemon).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
         port: u16,
+        /// Optional human label for the exposure (target.label).
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional hostname slug for the exposure (target.slug).
+        #[arg(long)]
+        slug: Option<String>,
     },
     /// Close a tunnel exposure in the running daemon.
     Close {
@@ -474,7 +482,8 @@ enum PluginUsageCommands {
         plugin_id: String,
         source_id: String,
     },
-    /// Settled usage reports across running plugins.
+    /// Settled usage reports across plugins (crashed/failed ones
+    /// respawn for their last-known sources; stopped ones skip).
     Reports,
 }
 
@@ -2262,13 +2271,29 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     id,
                     host,
                     port,
-                }) => Some((
-                    "plugin.tunnel.open",
-                    serde_json::json!({
-                        "pluginId": plugin_id, "providerId": provider_id,
-                        "target": { "id": id, "host": host, "port": port },
-                    }),
-                )),
+                    label,
+                    slug,
+                }) => {
+                    // Optional pass-throughs are omitted, never
+                    // sent as null: the manager refuses a present
+                    // but blank/non-string label/slug.
+                    let mut target = serde_json::json!({
+                        "id": id, "host": host, "port": port,
+                    });
+                    if let Some(label) = label {
+                        target["label"] = serde_json::json!(label);
+                    }
+                    if let Some(slug) = slug {
+                        target["slug"] = serde_json::json!(slug);
+                    }
+                    Some((
+                        "plugin.tunnel.open",
+                        serde_json::json!({
+                            "pluginId": plugin_id, "providerId": provider_id,
+                            "target": target,
+                        }),
+                    ))
+                }
                 PluginCommands::Tunnel(PluginTunnelCommands::Close {
                     plugin_id,
                     provider_id,

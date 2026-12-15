@@ -1,0 +1,13 @@
+{
+  "id": "tunnel-ssh",
+  "name": "Tunnel SSH",
+  "description": "Tunnel provider: local TCP forward by default, ssh -N -L when configured.",
+  "command": [
+    "python3",
+    "plugin.py"
+  ],
+  "permissions": [
+    "daemon.read",
+    "daemon.manage"
+  ]
+}

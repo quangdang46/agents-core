@@ -234,8 +234,12 @@ calling session and the plugin grant must both hold the source's
 `requiredPermissions`. Daemon RPCs: `plugin.usage.check.request`
 (`daemon.read`, one report) and `usage.list_reports.request`
 (`daemon.read`, one `usage.list_reports.update` per settled report
-across all running plugins, then a terminal response; a failing
+across all plugins, then a terminal response; a failing
 source yields an error entry and does not stop the others).
+Listing respawns a crashed/failed plugin for its last-known
+sources — authorization against those declarations runs first,
+so an unauthorized caller triggers no spawn — and skips a
+stopped plugin instead of resurrecting it.
 
 A plugin may also contribute tunnel providers in the
 `initialize` result: `"tunnelProviders": [{"id": "edge",
@@ -245,8 +249,11 @@ Opening sends `plugin.tunnel.open` with
 `{providerId, exposureId, target}`,
 where the host mints `exposureId` and validates `target` as
 `{id, host, port}` (non-empty strings, port 1..=65535, optional
-`label`/`slug` pass through); the plugin returns one settled
-object, for example `{status: "ready", url: "https://…"}`.
+`label`/`slug` pass through and must be non-empty strings when
+present; `agents plugin tunnel open --label/--slug` sets them);
+the plugin returns one settled object, for example
+`{status: "ready", url: "https://…"}` (see
+`plugin-examples/tunnel-ssh` for a working provider).
 Closing sends `plugin.tunnel.close` with
 `{providerId, exposureId}`. Results must be objects; the host
 stamps `pluginId`/`providerId` (and `exposureId` on open/close).

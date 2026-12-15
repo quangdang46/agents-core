@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const EXAMPLES: [&str; 9] = [
+const EXAMPLES: [&str; 10] = [
     "echo-python",
     "reference-python",
     "webhook-notify",
@@ -22,6 +22,7 @@ const EXAMPLES: [&str; 9] = [
     "provider-template",
     "worktree-git",
     "notify-shell",
+    "tunnel-ssh",
 ];
 
 fn examples_dir() -> PathBuf {
@@ -528,6 +529,150 @@ async fn usage_quota_report_and_record_persists() {
         .await
         .unwrap();
     assert_eq!(reset["used"], 0);
+    h.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn tunnel_ssh_local_forward_open_status_close() {
+    // Real TCP echo target the forward must reach.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let h = start("tunnel-ssh", None).await;
+    let status = h
+        .manager
+        .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "ready");
+    assert_eq!(status["mode"], "local");
+    assert_eq!(status["exposures"], json!([]));
+    assert_eq!(status["pluginId"], "tunnel-ssh");
+    assert_eq!(status["providerId"], "ssh");
+
+    let opened = h
+        .manager
+        .tunnel_open(
+            "tunnel-ssh",
+            "ssh",
+            json!({"id": "echo", "host": "127.0.0.1", "port": target_port,
+                   "label": "Echo", "slug": "echo"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["status"], "ready");
+    assert_eq!(opened["mode"], "local");
+    assert_eq!(opened["target"]["label"], "Echo");
+    assert_eq!(opened["target"]["slug"], "echo");
+    let listen_port = opened["listenPort"].as_u64().unwrap() as u16;
+    assert!(listen_port > 0);
+    assert_eq!(opened["url"], format!("http://127.0.0.1:{listen_port}"));
+    let exposure = opened["exposureId"].as_str().unwrap().to_string();
+
+    // Bytes really flow through the forward to the echo target.
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    conn.write_all(b"ping-through-tunnel").unwrap();
+    let mut buf = [0u8; 19];
+    conn.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping-through-tunnel");
+    drop(conn);
+
+    let status = h
+        .manager
+        .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(status["exposures"].as_array().unwrap().len(), 1);
+    assert_eq!(status["exposures"][0]["exposureId"], exposure);
+
+    // Non-allowlisted target host and a bad slug are refused by
+    // the plugin, not forwarded.
+    let err = h
+        .manager
+        .tunnel_open(
+            "tunnel-ssh",
+            "ssh",
+            json!({"id": "lan", "host": "192.168.1.10", "port": 80}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("allowedTargetHosts"), "{err}");
+    let err = h
+        .manager
+        .tunnel_open(
+            "tunnel-ssh",
+            "ssh",
+            json!({"id": "echo2", "host": "127.0.0.1", "port": target_port,
+                   "slug": "Not A Slug"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("slug"), "{err}");
+
+    let closed = h
+        .manager
+        .tunnel_close("tunnel-ssh", "ssh", &exposure, &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["exposureId"], exposure);
+    let status = h
+        .manager
+        .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(status["exposures"], json!([]));
+    // The forwarded port is gone after close.
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", listen_port)).is_err(),
+        "forward still accepting after close"
+    );
+    h.manager.shutdown_all().await;
+
+    // ssh mode without sshHost: status says unconfigured and
+    // open fails clearly, spawning nothing.
+    let h = start("tunnel-ssh", Some(json!({"mode": "ssh"}))).await;
+    let status = h
+        .manager
+        .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "unconfigured");
+    assert_eq!(status["mode"], "ssh");
+    let err = h
+        .manager
+        .tunnel_open(
+            "tunnel-ssh",
+            "ssh",
+            json!({"id": "echo", "host": "127.0.0.1", "port": target_port}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("sshHost"), "{err}");
     h.manager.shutdown_all().await;
 }
 
