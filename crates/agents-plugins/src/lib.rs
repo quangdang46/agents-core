@@ -491,6 +491,105 @@ pub fn plugin_source_directory(
     }
 }
 
+/// How old `.git/index.lock` must be before it is treated as
+/// crash debris rather than a live git process. Git writes the
+/// lock for the duration of an index update (seconds); a lock
+/// older than this with no checkout progress is stale.
+const STALE_INDEX_LOCK: Duration = Duration::from_secs(600);
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: kill with signal 0 only probes existence.
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Sweep orphaned clone staging dirs (`.<id>.clone-<pid>`)
+/// whose owning process is gone: a kill/crash mid-clone left
+/// them behind forever, one full checkout per crash. A staging
+/// dir whose pid is alive (or unparseable) is left alone.
+fn sweep_orphan_clone_staging(installs: &Path) {
+    let Ok(entries) = std::fs::read_dir(installs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((_, pid)) = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.rsplit_once(".clone-"))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid != std::process::id() && !pid_alive(pid) {
+            eprintln!(
+                "plugin install: removing orphaned clone staging {}",
+                entry.path().display()
+            );
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Recover a stale `.git/index.lock` in an installed checkout
+/// (crash/kill during a previous checkout/fetch index update
+/// wedged every later update with git's lock error). A fresh
+/// lock is a clear error instead: a live git process may hold
+/// it, and removing it could corrupt the index.
+fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
+    let git_dir = checkout.join(".git");
+    let git_dir = if git_dir.is_file() {
+        // `gitdir: <path>` pointer (worktree/submodule layout).
+        let text = std::fs::read_to_string(&git_dir).unwrap_or_default();
+        match text.trim().strip_prefix("gitdir:").map(str::trim) {
+            Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+            Some(path) => checkout.join(path),
+            None => return Ok(()),
+        }
+    } else {
+        git_dir
+    };
+    let lock = git_dir.join("index.lock");
+    let Ok(metadata) = std::fs::metadata(&lock) else {
+        return Ok(());
+    };
+    let age = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .unwrap_or(Duration::ZERO);
+    if age >= STALE_INDEX_LOCK {
+        eprintln!(
+            "plugin '{plugin_id}': removing stale {} (age {age:?})",
+            lock.display()
+        );
+        std::fs::remove_file(&lock)
+            .map_err(|e| install_error(plugin_id, format!("remove stale index.lock: {e}")))?;
+        Ok(())
+    } else {
+        Err(install_error(
+            plugin_id,
+            format!(
+                "{} exists (age {age:?}); another git process may be updating the \
+                 plugin checkout — retry later, or remove it if no git process is running",
+                lock.display()
+            ),
+        ))
+    }
+}
+
 fn install_git_plugin(
     core_home: &Path,
     plugin_id: &str,
@@ -520,6 +619,7 @@ fn install_git_plugin(
     }
 
     let installs = core_home.join("plugin-installs");
+    sweep_orphan_clone_staging(&installs);
     let checkout = installs.join(plugin_id);
     let checkout_str = checkout.display().to_string();
     if checkout.join(".git").exists() {
@@ -605,6 +705,7 @@ fn install_git_plugin(
         }
         None => "origin/HEAD".to_string(),
     };
+    recover_stale_index_lock(plugin_id, &checkout)?;
     run_git(
         plugin_id,
         &[
@@ -4293,6 +4394,93 @@ for line in sys.stdin:
         let mut bad = entry.clone();
         bad.source = "registry".to_string();
         assert!(resolve_plugin_source(home.path(), "test-plugin", &bad).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_install_sweeps_orphan_staging_and_recovers_stale_index_lock() {
+        fn git(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("plugin.py"), PLUGIN_PY).unwrap();
+        std::fs::write(
+            repo.path().join(MANIFEST_FILENAME),
+            json!({
+                "id": "test-plugin",
+                "command": ["python3", "plugin.py"],
+                "permissions": ["workspace.read"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo.path(), &["init", "--quiet", "-b", "main"]);
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "v1"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let installs = home.path().join("plugin-installs");
+        // Orphan staging from a dead pid, live staging (our pid,
+        // another plugin), and an unrelated dir.
+        let orphan = installs.join(".test-plugin.clone-2147483646");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("partial"), "x").unwrap();
+        let live = installs.join(format!(".other.clone-{}", std::process::id()));
+        std::fs::create_dir_all(&live).unwrap();
+        let unrelated = installs.join("keep-me");
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        let entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+            "source": "git",
+            "url": repo.path().display().to_string(),
+            "enabled": true
+        }))
+        .unwrap();
+        resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap();
+        assert!(!orphan.exists(), "dead-pid staging swept");
+        assert!(live.exists(), "live-pid staging kept");
+        assert!(unrelated.exists(), "unrelated dir kept");
+
+        // Fresh index.lock: clear refusal, lock preserved.
+        let checkout = installs.join("test-plugin");
+        let lock = checkout.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let err = resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap_err();
+        assert!(err.to_string().contains("index.lock"), "{err}");
+        assert!(lock.exists(), "fresh lock never removed");
+
+        // Stale index.lock (backdated past the threshold):
+        // recovered and the update proceeds.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let times = [
+            libc::timespec {
+                tv_sec: old.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+                    as libc::time_t,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: old.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+                    as libc::time_t,
+                tv_nsec: 0,
+            },
+        ];
+        let c_path = std::ffi::CString::new(lock.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+        resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap();
+        assert!(!lock.exists(), "stale lock removed");
     }
 
     #[tokio::test]
