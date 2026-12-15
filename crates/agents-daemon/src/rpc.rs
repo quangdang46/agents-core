@@ -260,6 +260,7 @@ pub struct SessionState {
     /// Admitted virtual channels by channel id (physical sessions
     /// only; a virtual session never admits sub-channels).
     pub channels: HashMap<String, VirtualChannel>,
+    pub long_rpc_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl SessionState {
@@ -2235,6 +2236,68 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
 }
 
 async fn dispatch_admitted(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    msg_type: &str,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    // Long RPCs run spawned so one slow call does not head-of-line
+    // block ping/reads/other channels on this connection. Responses
+    // may be out of order; requestId correlates. Cap in-flight.
+    let long = msg_type.starts_with("forge.")
+        || msg_type.starts_with("plugin.")
+        || matches!(
+            msg_type,
+            "provider.list.request"
+                | "usage.list_reports.request"
+                | "host.call.request"
+                | "host.probe.request"
+                | "workspace.git.status.request"
+        );
+    if long {
+        let slots = {
+            let mut s = session.lock().await;
+            s.long_rpc_slots
+                .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(16)))
+                .clone()
+        };
+        let Ok(permit) = slots.try_acquire_owned() else {
+            err(
+                out,
+                request_id,
+                "resource_limit",
+                "too many long RPCs in flight on this connection",
+            );
+            return;
+        };
+        let (ctx, session, out, msg_type, request_id, body) = (
+            ctx.clone(),
+            session.clone(),
+            out.clone(),
+            msg_type.to_string(),
+            request_id.map(str::to_string),
+            body.clone(),
+        );
+        tokio::spawn(async move {
+            let _permit = permit;
+            dispatch_admitted_inner(
+                &ctx,
+                &session,
+                &out,
+                &msg_type,
+                request_id.as_deref(),
+                &body,
+            )
+            .await;
+        });
+        return;
+    }
+    dispatch_admitted_inner(ctx, session, out, msg_type, request_id, body).await;
+}
+
+async fn dispatch_admitted_inner(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
