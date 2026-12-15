@@ -2212,6 +2212,15 @@ impl PluginManager {
         Ok(process.info().await)
     }
 
+    /// Stop one plugin terminally: no auto-respawn until an
+    /// explicit restart revives it. Idempotent.
+    pub async fn stop(&self, id: &str) -> Result<PluginInfo> {
+        let process = self.get(id).await?;
+        let _lifecycle = process.lifecycle.lock().await;
+        shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+        Ok(process.info().await)
+    }
+
     /// Stop the hook worker and every plugin in parallel: one
     /// plugin ignoring `shutdown` (2s grace, then group-kill)
     /// does not serialize the rest. Each plugin is marked
