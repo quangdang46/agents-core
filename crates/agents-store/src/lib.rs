@@ -50,29 +50,73 @@ pub const LEGACY_DB_FILE: &str = "paseo.db";
 /// (with `-wal`/`-shm`) under a home flock. Crash between
 /// renames is recovered: orphan legacy wal/shm next to the
 /// new db are moved over on the next resolve.
-pub fn agents_db_path(home: &std::path::Path) -> std::path::PathBuf {
+///
+/// Fail-closed: lock/rename errors propagate, and ambiguous
+/// states (both databases present, or a legacy wal/shm whose
+/// new-name counterpart also exists) are errors naming the
+/// files. Returning the new path anyway would let the caller
+/// create/open a fresh database and silently orphan the
+/// legacy data.
+pub fn agents_db_path(home: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     let new = home.join(AGENTS_DB_FILE);
     let legacy = home.join(LEGACY_DB_FILE);
     if !legacy.exists() && !home.join(format!("{LEGACY_DB_FILE}-wal")).exists() {
-        return new;
+        return Ok(new);
     }
     let _lock = agents_fs::file_lock::FileLock::acquire(
         &home.join(".db-migration.lock"),
         std::time::Duration::from_secs(10),
-    );
+    )?;
+    // Re-check under the lock: a peer may have migrated already.
+    if legacy.exists() && new.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "both {} and {} exist; refusing to orphan either database — \
+                 remove or rename one manually",
+                legacy.display(),
+                new.display()
+            ),
+        ));
+    }
     if !new.exists() && legacy.exists() {
-        let _ = std::fs::rename(&legacy, &new);
+        std::fs::rename(&legacy, &new).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "migrating legacy database {} -> {}: {e}",
+                    legacy.display(),
+                    new.display()
+                ),
+            )
+        })?;
     }
     if new.exists() {
         for suffix in ["-wal", "-shm"] {
             let from = home.join(format!("{LEGACY_DB_FILE}{suffix}"));
             let to = home.join(format!("{AGENTS_DB_FILE}{suffix}"));
-            if from.exists() && !to.exists() {
-                let _ = std::fs::rename(&from, &to);
+            if from.exists() && to.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "both {} and {} exist; refusing to orphan either — \
+                         resolve manually before starting",
+                        from.display(),
+                        to.display()
+                    ),
+                ));
+            }
+            if from.exists() {
+                std::fs::rename(&from, &to).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("migrating {} -> {}: {e}", from.display(), to.display()),
+                    )
+                })?;
             }
         }
     }
-    new
+    Ok(new)
 }
 
 /// Read-only resolve: existing new db wins, else legacy in
@@ -109,7 +153,7 @@ mod db_migration_tests {
             home.path().join("paseo.db")
         );
         assert!(home.path().join("paseo.db").exists());
-        let path = super::agents_db_path(home.path());
+        let path = super::agents_db_path(home.path()).unwrap();
         assert_eq!(path, home.path().join("agents-core.db"));
         assert_eq!(std::fs::read(&path).unwrap(), b"db");
         assert_eq!(
@@ -117,5 +161,67 @@ mod db_migration_tests {
             b"wal"
         );
         assert!(!home.path().join("paseo.db").exists());
+    }
+
+    #[test]
+    fn both_databases_present_fails_closed_without_touching_either() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("paseo.db"), b"legacy").unwrap();
+        std::fs::write(home.path().join("agents-core.db"), b"new").unwrap();
+        let err = super::agents_db_path(home.path()).unwrap_err();
+        assert!(err.to_string().contains("both"), "{err}");
+        assert_eq!(
+            std::fs::read(home.path().join("paseo.db")).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("agents-core.db")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn orphan_legacy_wal_recovers_and_wal_conflict_fails_closed() {
+        // Crash between db rename and wal rename: wal moves over.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("agents-core.db"), b"db").unwrap();
+        std::fs::write(home.path().join("paseo.db-wal"), b"wal").unwrap();
+        super::agents_db_path(home.path()).unwrap();
+        assert_eq!(
+            std::fs::read(home.path().join("agents-core.db-wal")).unwrap(),
+            b"wal"
+        );
+        // Both wals present: ambiguous, refuse rather than orphan.
+        std::fs::write(home.path().join("paseo.db-wal"), b"legacy-wal").unwrap();
+        let err = super::agents_db_path(home.path()).unwrap_err();
+        assert!(err.to_string().contains("both"), "{err}");
+        assert_eq!(
+            std::fs::read(home.path().join("paseo.db-wal")).unwrap(),
+            b"legacy-wal"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("agents-core.db-wal")).unwrap(),
+            b"wal"
+        );
+    }
+
+    #[test]
+    fn migration_lock_contention_propagates() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("paseo.db"), b"legacy").unwrap();
+        let _held = agents_fs::file_lock::FileLock::acquire(
+            &home.path().join(".db-migration.lock"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        // Bounded wait (10s) then an error, never a silent
+        // unlocked migration. Only assert on unix flock.
+        #[cfg(unix)]
+        {
+            let err = super::agents_db_path(home.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+            assert!(home.path().join("paseo.db").exists());
+            assert!(!home.path().join("agents-core.db").exists());
+        }
     }
 }
