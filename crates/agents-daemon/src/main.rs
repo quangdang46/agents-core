@@ -82,7 +82,16 @@ async fn main() -> std::io::Result<()> {
         }
     }
     let core = AgentsCore::new(CoreConfig::new(home));
-    let daemon_config = core.load_daemon_config().unwrap_or_default();
+    // A corrupt config must not silently become defaults:
+    // listen address, provider overrides, and auth-adjacent
+    // settings would all change without the operator knowing.
+    let daemon_config = match core.load_daemon_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("agents-daemon: config.json could not be loaded: {e}");
+            std::process::exit(2);
+        }
+    };
     let (host, port) = match agents_core::resolve_listen(
         cli.host.as_deref(),
         cli.port,
@@ -100,7 +109,7 @@ async fn main() -> std::io::Result<()> {
              Anything that can reach this socket controls the daemon. Loopback only."
         );
     }
-    let daemon = Daemon::new(
+    let daemon = match Daemon::try_new(
         core.clone(),
         DaemonConfig {
             host,
@@ -110,7 +119,13 @@ async fn main() -> std::io::Result<()> {
             password,
             ..Default::default()
         },
-    );
+    ) {
+        Ok(daemon) => daemon,
+        Err(e) => {
+            eprintln!("agents-daemon: {e}");
+            std::process::exit(2);
+        }
+    };
     // Bind first: bind policy (non-loopback/auth), port
     // availability, and the local credential are all settled
     // before Primary recovery/dispatch. A refused start must
