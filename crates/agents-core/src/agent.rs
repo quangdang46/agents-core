@@ -202,6 +202,11 @@ pub struct AgentRecord {
     pub persistence: Option<PersistenceHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Machine code for `last_error` (`permission_blocked`,
+    /// `turn_failed`, …), persisted with it so a later `wait`
+    /// can report the settled code, not just the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_attention: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +251,7 @@ impl AgentRecord {
             session_metrics: None,
             persistence: None,
             last_error: None,
+            last_error_code: None,
             requires_attention: None,
             attention_reason: None,
             attention_timestamp: None,

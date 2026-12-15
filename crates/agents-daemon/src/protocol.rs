@@ -488,6 +488,7 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
         "requiresAttention": r.requires_attention,
         "attentionReason": r.attention_reason,
         "lastError": r.last_error,
+        "lastErrorCode": r.last_error_code,
         "archivedAt": r.archived_at,
         "autoArchive": r.auto_archive,
         "background": r.background.unwrap_or(false),

@@ -598,9 +598,11 @@ enum ProviderCommands {
         id: String,
     },
     /// Probe provider binaries: missing vs broken vs ok (--version,
-    /// bounded). Auth is not checked and never claimed.
+    /// bounded). Auth is not checked and never claimed. A single
+    /// bad provider exits 1; the all-providers survey exits 0
+    /// with per-row statuses.
     Doctor {
-        /// Provider id; omit for all.
+        /// Provider id; omit for all (survey, exit 0).
         id: Option<String>,
     },
 }
@@ -1160,22 +1162,52 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
         E::ProjectNotFound(_) => ("project_not_found", 3),
         E::ScheduleNotFound(_) => ("schedule_not_found", 3),
         E::PermissionRequestNotFound(_) => ("permission_request_not_found", 3),
+        E::WorkspaceLabelNotFound(_) => ("workspace_label_not_found", 3),
+        E::QueuedMessageNotFound { .. } => ("queue_message_not_found", 3),
+        E::RewindMessageNotFound { .. } => ("message_not_found", 3),
+        E::WorkspaceLabelInvalid(_) => ("workspace_label_invalid", 2),
+        E::WorkspaceLabelAlreadyExists(_) => ("workspace_label_already_exists", 1),
         E::Timeout { .. } => ("timeout", 124),
         E::TurnStartCanceled | E::WorkspaceArchiveCanceled => ("canceled", 130),
         E::InvalidConfig(_) => ("invalid_config", 2),
         E::PermissionDenied(_) => ("permission_denied", 1),
         E::Provider { .. } | E::ProviderUnavailable(_) => ("provider_error", 1),
         E::Other(message) => {
-            // Routed RPC errors keep their wire code as a prefix.
-            for (wire, code, exit) in [
-                ("agent_not_found", "agent_not_found", 3),
-                ("workspace_not_found", "workspace_not_found", 3),
-                ("schedule_not_found", "schedule_not_found", 3),
-                ("permission_denied", "permission_denied", 1),
-                ("invalid_request", "invalid_request", 2),
+            // Routed RPC errors keep their wire code as a
+            // prefix: direct daemon calls flatten to
+            // `code: message`, the routed wrapper embeds it as
+            // `routing <rpc> failed (code: message)`. Parse
+            // only those positions — a message that merely
+            // mentions a code in prose is not that error.
+            let wire = message
+                .split_once("failed (")
+                .map(|(_, rest)| rest)
+                .unwrap_or(message.as_str())
+                .split_once(": ")
+                .map(|(code, _)| code)
+                .unwrap_or("");
+            for (known, exit) in [
+                ("agent_not_found", 3),
+                ("workspace_not_found", 3),
+                ("project_not_found", 3),
+                ("schedule_not_found", 3),
+                ("permission_request_not_found", 3),
+                ("workspace_label_not_found", 3),
+                ("queue_message_not_found", 3),
+                ("message_not_found", 3),
+                ("invalid_request", 2),
+                ("workspace_label_invalid", 2),
+                ("permission_denied", 1),
+                ("provider_unavailable", 1),
+                ("queue_message_dispatching", 1),
+                ("workspace_label_already_exists", 1),
+                ("resource_limit", 1),
+                ("canceled", 130),
+                ("timeout", 124),
             ] {
-                if message.contains(wire) {
-                    return (code, exit);
+                if wire == known {
+                    // Leak-free &'static str: `known` is one.
+                    return (known, exit);
                 }
             }
             ("error", 1)
@@ -1188,6 +1220,32 @@ fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
     if json_mode {
         println!("{}", serde_json::to_string_pretty(value).unwrap());
     }
+}
+
+/// Exit for a synchronously settled turn riding a switch /
+/// queue-promote receipt or daemon payload: canceled is 130, a
+/// settled error is 1, anything else (including still-queued,
+/// where the result is an earlier drain's) is success.
+fn settled_exit(queued: bool, canceled: bool, error: Option<&str>) -> Option<i32> {
+    if queued {
+        return None;
+    }
+    if canceled {
+        return Some(130);
+    }
+    if error.is_some() {
+        return Some(1);
+    }
+    None
+}
+
+/// Same, from a daemon payload's `queued`/`canceled`/`error`.
+fn payload_settled_exit(payload: &serde_json::Value) -> Option<i32> {
+    settled_exit(
+        payload["queued"].as_bool().unwrap_or(false),
+        payload["canceled"].as_bool().unwrap_or(false),
+        payload["error"].as_str(),
+    )
 }
 
 #[tokio::main]
@@ -1724,9 +1782,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             thinking,
             behavior,
         } => {
-            if prompt.trim().is_empty() {
-                return Err(agents_core::AgentsError::Other(
-                    "--prompt must be non-empty".to_string(),
+            if prompt.trim().is_empty() || provider.trim().is_empty() || agent_id.trim().is_empty()
+            {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "switch requires a non-empty agent id, provider, and --prompt".to_string(),
                 ));
             }
             if let Some(payload) = routed(
@@ -1752,6 +1811,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
                         println!("{t}");
                     }
+                    if payload["canceled"].as_bool() == Some(true) {
+                        println!("(turn canceled)");
+                    }
+                    if let Some(e) = payload["error"].as_str() {
+                        eprintln!("agents: error: {e}");
+                    }
+                }
+                if let Some(exit) = payload_settled_exit(&payload) {
+                    std::process::exit(exit);
                 }
                 return Ok(());
             }
@@ -1785,6 +1853,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "messageId": receipt.message_id,
                         "provider": provider,
                         "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                        "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                        "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                        "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
                     }),
                 );
             } else if receipt.queued {
@@ -1798,7 +1869,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if !result.final_text.is_empty() {
                         println!("{}", result.final_text);
                     }
+                    if result.canceled {
+                        println!("(turn canceled)");
+                    }
+                    if let Some(e) = &result.error {
+                        eprintln!("agents: error: {e}");
+                    }
                 }
+            }
+            if let Some(exit) = settled_exit(
+                receipt.queued,
+                receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
+                receipt.result.as_ref().and_then(|r| r.error.as_deref()),
+            ) {
+                std::process::exit(exit);
             }
             Ok(())
         }
@@ -1846,6 +1930,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 timeout_secs,
             )
             .await?;
+            let is_promote = matches!(command, QueueCommands::Promote { .. });
             if json_mode {
                 print_json(true, &payload);
             } else {
@@ -1899,8 +1984,26 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "promoted queued message {message_id} ({})",
                                 payload["behavior"].as_str().unwrap_or_default()
                             );
+                            if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty())
+                            {
+                                println!("{t}");
+                            }
+                            if payload["canceled"].as_bool() == Some(true) {
+                                println!("(turn canceled)");
+                            }
+                            if let Some(e) = payload["error"].as_str() {
+                                eprintln!("agents: error: {e}");
+                            }
                         }
                     }
+                }
+            }
+            // A promote that dispatched and settled in
+            // error/canceled exits 1/130 (payload error/code/
+            // canceled), like `run`; still-queued is success.
+            if is_promote {
+                if let Some(exit) = payload_settled_exit(&payload) {
+                    std::process::exit(exit);
                 }
             }
             Ok(())
@@ -2046,20 +2149,54 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // re-read the record each poll instead of watching
                 // the snapshot loaded at startup.
                 core.reload_state().await?;
-                let status = core.snapshot(&agent_id).map(|s| s.record.last_status);
+                let snapshot = core.snapshot(&agent_id);
+                let status = snapshot.as_ref().map(|s| s.record.last_status);
                 match status {
                     None => return Err(agents_core::AgentsError::AgentNotFound(agent_id)),
                     Some(s)
                         if s != agents_core::AgentStatus::Running
                             && s != agents_core::AgentStatus::Initializing =>
                     {
+                        let failed = matches!(
+                            s,
+                            agents_core::AgentStatus::Error | agents_core::AgentStatus::Closed
+                        );
+                        let record = snapshot.as_ref().map(|snap| &snap.record);
+                        let error = if failed {
+                            record.and_then(|r| r.last_error.clone())
+                        } else {
+                            None
+                        };
+                        let code = if failed {
+                            Some(
+                                record
+                                    .and_then(|r| r.last_error_code.clone())
+                                    .unwrap_or_else(|| {
+                                        if s == agents_core::AgentStatus::Closed {
+                                            "agent_closed".to_string()
+                                        } else {
+                                            "turn_failed".to_string()
+                                        }
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
                         if json_mode {
                             println!(
                                 "{}",
-                                serde_json::json!({ "agentId": agent_id, "status": s.to_string() })
+                                serde_json::json!({
+                                    "agentId": agent_id,
+                                    "status": s.to_string(),
+                                    "error": error,
+                                    "code": code,
+                                })
                             );
                         } else {
                             println!("agent {agent_id} settled: {s}");
+                            if let Some(e) = &error {
+                                eprintln!("agents: error: {e}");
+                            }
                         }
                         // Settled in error/closed is a failed wait,
                         // not success (scripts gate on this).
@@ -2115,9 +2252,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             std::env::var(var)
                                 .inspect(|_| std::env::remove_var(var))
                                 .map_err(|_| {
-                                    agents_core::AgentsError::Other(format!(
+                                    agents_core::AgentsError::InvalidConfig(format!(
                                         "--credential-env {var}: variable is unset"
                                     ))
+                                })
+                                .and_then(|value| {
+                                    if value.trim().is_empty() {
+                                        Err(agents_core::AgentsError::InvalidConfig(format!(
+                                            "--credential-env {var}: variable is empty"
+                                        )))
+                                    } else {
+                                        Ok(value)
+                                    }
                                 })?,
                         ),
                         None => None,
@@ -2247,6 +2393,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 _ => {}
             }
+            // JSON argument syntax is CLI validation (exit 2)
+            // on both paths: a routed call/settings must not
+            // forward Null for unparseable input, and a local
+            // call must not spawn plugins first.
+            let json_arg: Option<(&str, &String)> = match &command {
+                PluginCommands::Call { arguments, .. } => Some(("arguments", arguments)),
+                PluginCommands::Settings(PluginSettingsCommands::Set { settings, .. }) => {
+                    Some(("settings", settings))
+                }
+                PluginCommands::Provider(PluginProviderCommands::SessionRun {
+                    request, ..
+                }) => Some(("request", request)),
+                PluginCommands::Worktree(
+                    PluginWorktreeCommands::Create { request, .. }
+                    | PluginWorktreeCommands::Remove { request, .. }
+                    | PluginWorktreeCommands::Restore { request, .. },
+                ) => Some(("request", request)),
+                _ => None,
+            };
+            if let Some((what, raw)) = json_arg {
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                    agents_core::AgentsError::InvalidConfig(format!(
+                        "plugin {what} must be JSON: {e}"
+                    ))
+                })?;
+            }
             let daemon_call: Option<(&str, serde_json::Value)> = match &command {
                 PluginCommands::Logs { plugin_id } => {
                     Some(("plugin.logs", serde_json::json!({ "pluginId": plugin_id })))
@@ -2320,7 +2492,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     arguments,
                 } if daemon_holds_home(&home) => {
                     let arguments: serde_json::Value =
-                        serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+                        serde_json::from_str(arguments).expect("validated above");
                     Some((
                         "plugin.tool.call",
                         serde_json::json!({
@@ -2341,16 +2513,127 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     settings,
                 }) if daemon_holds_home(&home) => {
                     let settings: serde_json::Value =
-                        serde_json::from_str(settings).unwrap_or(serde_json::Value::Null);
+                        serde_json::from_str(settings).expect("validated above");
                     Some((
                         "plugin.settings.set",
                         serde_json::json!({ "pluginId": plugin_id, "settings": settings }),
                     ))
                 }
+                PluginCommands::Usage(PluginUsageCommands::Check {
+                    plugin_id,
+                    source_id,
+                }) if daemon_holds_home(&home) => Some((
+                    "plugin.usage.check",
+                    serde_json::json!({ "pluginId": plugin_id, "sourceId": source_id }),
+                )),
+                // Finite stream: one .update per settled report
+                // plus a terminal response; the client collects
+                // the updates (daemon_client).
+                PluginCommands::Usage(PluginUsageCommands::Reports) if daemon_holds_home(&home) => {
+                    Some(("usage.list_reports", serde_json::json!({})))
+                }
+                PluginCommands::Provider(PluginProviderCommands::Status {
+                    plugin_id,
+                    provider_id,
+                }) if daemon_holds_home(&home) => Some((
+                    "plugin.provider.status",
+                    serde_json::json!({ "pluginId": plugin_id, "providerId": provider_id }),
+                )),
+                PluginCommands::Provider(PluginProviderCommands::Catalog {
+                    plugin_id,
+                    provider_id,
+                }) if daemon_holds_home(&home) => Some((
+                    "plugin.provider.catalog",
+                    serde_json::json!({ "pluginId": plugin_id, "providerId": provider_id }),
+                )),
+                PluginCommands::Provider(PluginProviderCommands::SessionRun {
+                    plugin_id,
+                    provider_id,
+                    request,
+                }) if daemon_holds_home(&home) => {
+                    let request: serde_json::Value =
+                        serde_json::from_str(request).expect("validated above");
+                    Some((
+                        "plugin.provider.session.run",
+                        serde_json::json!({
+                            "pluginId": plugin_id, "providerId": provider_id,
+                            "request": request,
+                        }),
+                    ))
+                }
+                PluginCommands::Worktree(PluginWorktreeCommands::Create { plugin_id, request })
+                    if daemon_holds_home(&home) =>
+                {
+                    let request: serde_json::Value =
+                        serde_json::from_str(request).expect("validated above");
+                    Some((
+                        "plugin.worktree.create",
+                        serde_json::json!({ "pluginId": plugin_id, "request": request }),
+                    ))
+                }
+                PluginCommands::Worktree(PluginWorktreeCommands::Remove { plugin_id, request })
+                    if daemon_holds_home(&home) =>
+                {
+                    let request: serde_json::Value =
+                        serde_json::from_str(request).expect("validated above");
+                    Some((
+                        "plugin.worktree.remove",
+                        serde_json::json!({ "pluginId": plugin_id, "request": request }),
+                    ))
+                }
+                PluginCommands::Worktree(PluginWorktreeCommands::Restore {
+                    plugin_id,
+                    request,
+                }) if daemon_holds_home(&home) => {
+                    let request: serde_json::Value =
+                        serde_json::from_str(request).expect("validated above");
+                    Some((
+                        "plugin.worktree.restore",
+                        serde_json::json!({ "pluginId": plugin_id, "request": request }),
+                    ))
+                }
                 _ => None,
             };
             if let Some((rpc, params)) = daemon_call {
-                let payload = daemon_client::call_daemon(&home, &daemon_url, rpc, params).await?;
+                // Fail-closed: a daemon holding the home that
+                // cannot be reached is an error here, never a
+                // duplicate local manager racing its plugins.
+                let timeout_secs = if rpc == "plugin.provider.session.run"
+                    || rpc.starts_with("plugin.worktree.")
+                {
+                    600
+                } else {
+                    40
+                };
+                let (payload, updates) = daemon_client::call_daemon_gated_with_updates(
+                    &home,
+                    &daemon_url,
+                    rpc,
+                    params,
+                    "pluginRuntime",
+                    timeout_secs,
+                )
+                .await?;
+                // Normalize routed payloads to the local shapes:
+                // usage reports collect the .update stream,
+                // usage check unwraps `report`, provider/worktree
+                // unwrap `result`.
+                let payload = match rpc {
+                    "usage.list_reports" => serde_json::json!({
+                        "reports": updates
+                            .iter()
+                            .map(|update| update["report"].clone())
+                            .collect::<Vec<_>>(),
+                    }),
+                    "plugin.usage.check" => payload["report"].clone(),
+                    "plugin.provider.status"
+                    | "plugin.provider.catalog"
+                    | "plugin.provider.session.run"
+                    | "plugin.worktree.create"
+                    | "plugin.worktree.remove"
+                    | "plugin.worktree.restore" => payload["result"].clone(),
+                    _ => payload,
+                };
                 if json_mode {
                     print_json(true, &payload);
                 } else if rpc == "plugin.logs" {
@@ -2492,7 +2775,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } => {
                     let arguments: serde_json::Value =
                         serde_json::from_str(&arguments).map_err(|e| {
-                            agents_core::AgentsError::Other(format!("arguments must be JSON: {e}"))
+                            agents_core::AgentsError::InvalidConfig(format!(
+                                "plugin arguments must be JSON: {e}"
+                            ))
                         })?;
                     // Local operator is owner-equivalent.
                     let caller: std::collections::HashSet<String> =
@@ -2520,7 +2805,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             .collect();
                     let parse = |raw: &str| {
                         serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
-                            agents_core::AgentsError::Other(format!("argument must be JSON: {e}"))
+                            agents_core::AgentsError::InvalidConfig(format!(
+                                "plugin argument must be JSON: {e}"
+                            ))
                         })
                     };
                     let result = match other {
@@ -2624,6 +2911,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             println!("{}", serde_json::to_string_pretty(&value).unwrap());
                             Ok(())
                         }
+                        // JSON-argument parse failures ride a
+                        // -32602 wrapper above; they are CLI
+                        // validation (exit 2), not plugin failure.
+                        Err(agents_plugins::PluginError::Rpc {
+                            code: -32602,
+                            message,
+                            ..
+                        }) => Err(agents_core::AgentsError::InvalidConfig(message)),
                         Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
                     }
                 }
@@ -2728,10 +3023,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 MAX_INVITATION_TTL_SECS,
             };
             let kind = PrincipalKind::parse(&kind).ok_or_else(|| {
-                agents_core::AgentsError::Other("--kind must be device or service".into())
+                agents_core::AgentsError::InvalidConfig("--kind must be device or service".into())
             })?;
             if !(1..=MAX_INVITATION_TTL_SECS).contains(&ttl_secs) {
-                return Err(agents_core::AgentsError::Other(
+                return Err(agents_core::AgentsError::InvalidConfig(
                     "--ttl-secs must be between 1 and 3600".into(),
                 ));
             }
@@ -2748,7 +3043,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let requested = match &permissions {
                 None => owner_permissions(),
                 Some(value) if value.trim().is_empty() => {
-                    return Err(agents_core::AgentsError::Other(
+                    return Err(agents_core::AgentsError::InvalidConfig(
                         "--permissions must not be empty; omit it for the owner \
                          default, or name viewer/operator/a permission list"
                             .into(),
@@ -2763,7 +3058,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             .filter(|p| !p.is_empty())
                             .collect();
                         validate_permissions(&list).map_err(|e| {
-                            agents_core::AgentsError::Other(format!(
+                            agents_core::AgentsError::InvalidConfig(format!(
                                 "{e}: {value} (expected comma-separated permissions or owner/operator/viewer)"
                             ))
                         })?
@@ -2866,7 +3161,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?,
                 ),
                 _ => {
-                    return Err(agents_core::AgentsError::Other(
+                    return Err(agents_core::AgentsError::InvalidConfig(
                         "pass exactly one of --principal-id or --credential-id".into(),
                     ))
                 }
@@ -2880,6 +3175,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 println!("revoked {kind} {id}");
             } else {
                 println!("{kind} {id} not found or already revoked");
+            }
+            if !revoked {
+                // Not found is exit 3, like host remove; the
+                // report above is the one output document.
+                std::process::exit(3);
             }
             Ok(())
         }
@@ -3119,7 +3419,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 println!("auth: not checked (binary presence/version only)");
             }
             if id.is_some() && any_bad {
-                return Err(agents_core::AgentsError::ProviderUnavailable(id.unwrap()));
+                // The report above is the one output document
+                // (JSON array under --json); exit 1 without a
+                // second error document. All-providers mode is
+                // a survey: it exits 0 and each row carries its
+                // own status (docs/development.md).
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -3465,19 +3770,34 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         Commands::Schedule(ScheduleCommands::Pause { id }) => {
             let core = build_core(home, StartMode::Secondary).await?;
             let s = core.pause_schedule(&id).await?;
-            println!("{}  paused", s.id);
+            if json_mode {
+                print_json(true, &s);
+            } else {
+                println!("{}  paused", s.id);
+            }
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Resume { id }) => {
             let core = build_core(home, StartMode::Secondary).await?;
             let s = core.resume_schedule(&id).await?;
-            println!("{}  active", s.id);
+            if json_mode {
+                print_json(true, &s);
+            } else {
+                println!("{}  active", s.id);
+            }
             Ok(())
         }
         Commands::Schedule(ScheduleCommands::Delete { id }) => {
             let core = build_core(home, StartMode::Secondary).await?;
             core.delete_schedule(&id).await?;
-            println!("{id}  deleted");
+            if json_mode {
+                print_json(
+                    true,
+                    &serde_json::json!({ "scheduleId": id, "deleted": true }),
+                );
+            } else {
+                println!("{id}  deleted");
+            }
             Ok(())
         }
         Commands::Forge { forge, command } => match (forge, command) {
@@ -3884,6 +4204,72 @@ async fn run_worker(
             None => Ok(()),
         },
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod cli_taxonomy_tests {
+    use super::*;
+
+    #[test]
+    fn not_found_taxonomy_local_and_routed() {
+        use agents_core::AgentsError as E;
+        for (error, code) in [
+            (
+                E::WorkspaceLabelNotFound("x".into()),
+                "workspace_label_not_found",
+            ),
+            (
+                E::QueuedMessageNotFound {
+                    agent_id: "a".into(),
+                    message_id: "m".into(),
+                },
+                "queue_message_not_found",
+            ),
+            (
+                E::RewindMessageNotFound {
+                    message_id: "m".into(),
+                },
+                "message_not_found",
+            ),
+        ] {
+            assert_eq!(error_code_exit(&error), (code, 3));
+        }
+        // Routed wrapper and direct daemon flattening both parse.
+        for message in [
+            "daemon holds this home but routing agent.queue.promote failed (queue_message_not_found: no queued message 'm'); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            "message_not_found: rewind target message not found: m",
+            "workspace_label_not_found: workspace label not found: x",
+        ] {
+            let (code, exit) = error_code_exit(&E::Other(message.into()));
+            assert_eq!(exit, 3, "{message}");
+            assert!(code.ends_with("_not_found"), "{code}");
+        }
+        assert_eq!(
+            error_code_exit(&E::Other("invalid_request: bad".into())),
+            ("invalid_request", 2)
+        );
+        // Prose mentioning a code is not that error.
+        assert_eq!(
+            error_code_exit(&E::Other("provider said agent_not_found: nope".into())),
+            ("error", 1)
+        );
+    }
+
+    #[test]
+    fn settled_exit_only_when_dispatched() {
+        assert_eq!(settled_exit(false, false, Some("boom")), Some(1));
+        assert_eq!(settled_exit(false, true, None), Some(130));
+        assert_eq!(settled_exit(false, true, Some("boom")), Some(130));
+        assert_eq!(settled_exit(false, false, None), None);
+        // Still queued: the result is an earlier drain's.
+        assert_eq!(settled_exit(true, false, Some("boom")), None);
+        assert_eq!(
+            payload_settled_exit(&serde_json::json!({
+                "queued": false, "canceled": false, "error": "boom", "code": "turn_failed"
+            })),
+            Some(1)
+        );
     }
 }
 

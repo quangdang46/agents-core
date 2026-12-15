@@ -477,6 +477,18 @@ fn req_u64(body: &Value, field: &str, default: u64) -> u64 {
 
 /// Map a queue-track core error to its wire code; `fallback` is
 /// the per-operation failure code for anything unmapped.
+/// Schedule core error to wire code: not-found and validation
+/// keep their taxonomy instead of a generic `schedule_error`.
+fn schedule_error_code(error: &agents_core::AgentsError) -> &'static str {
+    use agents_core::AgentsError;
+    match error {
+        AgentsError::ScheduleNotFound(_) => "schedule_not_found",
+        AgentsError::AgentNotFound(_) => "agent_not_found",
+        AgentsError::InvalidConfig(_) => "invalid_request",
+        _ => "schedule_error",
+    }
+}
+
 fn queue_rpc_error(
     out: &Out,
     request_id: Option<&str>,
@@ -3112,6 +3124,13 @@ async fn dispatch_admitted_inner(
                                 "messageId": receipt.message_id,
                                 "provider": provider,
                                 "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                                // Settled outcome, like agent.run:
+                                // a dispatched switch whose turn
+                                // settled in error/canceled must not
+                                // read as success to CLI scripts.
+                                "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                                "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                                "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
                             }),
                         ),
                     ),
@@ -3305,6 +3324,10 @@ async fn dispatch_admitted_inner(
                                 "behavior": receipt.behavior.as_str(),
                                 "queued": receipt.queued,
                                 "status": receipt.status.as_str(),
+                                "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                                "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                                "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                                "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
                             }),
                         ),
                     ),
@@ -4984,7 +5007,7 @@ async fn dispatch_admitted_inner(
                         json!({ "schedule": agents_core::schedule_wire_json(&schedule) }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+                Err(e) => err(out, request_id, schedule_error_code(&e), &e.to_string()),
             }
         }
         "schedule.pause.request" | "schedule.resume.request" | "schedule.delete.request" => {
@@ -5027,7 +5050,7 @@ async fn dispatch_admitted_inner(
             };
             match result {
                 Ok(payload) => send(out, rpc_response(name, request_id, payload)),
-                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+                Err(e) => err(out, request_id, schedule_error_code(&e), &e.to_string()),
             }
         }
         "schedule.update.request" => {
@@ -5066,7 +5089,7 @@ async fn dispatch_admitted_inner(
                         json!({ "schedule": agents_core::schedule_wire_json(&schedule) }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "schedule_error", &e.to_string()),
+                Err(e) => err(out, request_id, schedule_error_code(&e), &e.to_string()),
             }
         }
         "host.list.request" => {

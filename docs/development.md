@@ -32,21 +32,51 @@ agent state:
 ./target/debug/agents --home /tmp/agents-dev logs <agent-id>
 ```
 
-Most read commands accept the global `--json` flag for machine-readable
+Most commands accept the global `--json` flag for machine-readable
 output; foreground `run --json` suppresses the text stream so stdout
-is pure JSON. Exceptions that print plain text regardless:
-`host add`, `daemon start`, and `schedule pause|resume|delete`.
-`workspace inspect` always prints pretty JSON. Errors under `--json`
-are one JSON document on stdout: `{"error": "<message>", "code":
-"<machine code>"}`. Exit codes scripts can branch on: `0` success,
-`1` generic failure (including `wait` settling in `error`/`closed`
-and a foreground `run` whose turn settles in error — its `--json`
-result then carries `error` plus a machine `code` such as
-`permission_blocked` or `turn_failed`, on both the secondary and
-daemon-routed paths),
-`2` usage/invalid config, `3` not found (agent/workspace/host/...),
-`124` timeout, `130` canceled turn. `stop` on a known idle agent is
-idempotent success (`interrupted: false`); an unknown agent is `3`.
+is pure JSON, and `schedule pause|resume|delete --json` print the
+schedule (or `{scheduleId, deleted: true}`) instead of the text
+line. The exception that prints plain text regardless is
+`daemon start`; `workspace inspect` always prints pretty JSON.
+Errors under `--json` are one JSON document on stdout:
+`{"error": "<message>", "code": "<machine code>"}` — never a report
+document followed by a second error document. Exit codes scripts
+can branch on: `0` success, `1` generic failure, `2`
+usage/invalid config, `3` not found, `124` timeout, `130` canceled
+turn. The matrix in detail:
+
+- A turn that settles in error is `1` (canceled: `130`) on every
+  foreground path: `run`, a dispatched `switch`, and a dispatched
+  `queue promote`, local and daemon-routed alike; their `--json`
+  results carry `error` plus a machine `code` such as
+  `permission_blocked` or `turn_failed` (the daemon switch/promote
+  payloads carry `error`/`code`/`canceled` too). A switch/promote
+  that is still queued is accepted success (`0`).
+- `wait` settling in `error`/`closed` is `1`; its `--json` result
+  is `{agentId, status, error, code}` (error/code null when idle).
+- Not found is `3`: agent, workspace, project, schedule, host
+  remove, daemon revoke of an unknown/already-revoked
+  principal/credential, workspace label, queued message, and
+  rewind target message — local and routed (the routed wire code
+  prefix, e.g. `queue_message_not_found`, maps back to `3`).
+- CLI validation is `2`: clap usage errors plus empty
+  `switch` prompt/provider, unparseable plugin JSON arguments
+  (`plugin call`/`settings set`/`provider session-run`/`worktree`
+  requests, routed or local), `daemon pair` permission/kind/ttl
+  validation, and `host add --credential-env` naming an
+  unset/empty variable.
+- `provider doctor <id>` for one bad provider prints its one
+  report document and exits `1`; `provider doctor` with no id is
+  a survey of all providers and exits `0`, each row carrying its
+  own status.
+- `stop` on a known idle agent is idempotent success
+  (`interrupted: false`); an unknown agent is `3`.
+- `plugin usage|provider|worktree` (like `ls|call|settings`) route
+  through the daemon when it holds the home — usage reports
+  collect the `usage.list_reports` update stream — and fail
+  closed if that daemon is unreachable, never spawning a
+  duplicate local plugin manager. Without a daemon they run
+  against a local manager as before.
 
 The daemon binds loopback by default and authentication is required.
 On bind it records the actually-bound address in
