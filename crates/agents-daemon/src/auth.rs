@@ -828,6 +828,28 @@ impl AuthManager {
         .unwrap_or(false)
     }
 
+    /// Snapshot of live principal/credential ids for session
+    /// revalidation: external writers (CLI revoke) mutate the store
+    /// directly, so the daemon polls this to evict live sessions
+    /// whose credential/principal is no longer live.
+    pub fn live_ids(&self) -> AuthResult<(HashSet<String>, HashSet<String>)> {
+        self.read_store(|store| {
+            let principals: HashSet<String> = store
+                .principals
+                .iter()
+                .filter(|p| p.revoked_at.is_none())
+                .map(|p| p.id.clone())
+                .collect();
+            let credentials: HashSet<String> = store
+                .credentials
+                .iter()
+                .filter(|c| c.revoked_at.is_none() && principals.contains(&c.principal_id))
+                .map(|c| c.id.clone())
+                .collect();
+            (principals, credentials)
+        })
+    }
+
     // -- pairing --------------------------------------------------------------
 
     /// Create a pairing invitation. `requested` must be a subset of the

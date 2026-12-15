@@ -638,6 +638,30 @@ async fn evict_sessions(
     evicted.len()
 }
 
+/// Evict live credential sessions revoked externally (CLI writes the
+/// auth store directly; RPC revoke evicts synchronously). Owner
+/// sessions (password/local credential, no ids) are untouched.
+/// Store load error keeps sessions: new admissions already fail
+/// closed on a corrupt store, mass-evict on transient IO is worse.
+pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
+    let (principals, credentials) = match ctx.auth.live_ids() {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("daemon: auth revalidation skipped: {e}");
+            return 0;
+        }
+    };
+    evict_sessions(ctx, None, |s| {
+        s.credential_id
+            .as_ref()
+            .is_some_and(|id| !credentials.contains(id))
+            || s.principal_id
+                .as_ref()
+                .is_some_and(|id| !principals.contains(id))
+    })
+    .await
+}
+
 /// Send a fresh `server_info` to every admitted session (per-session
 /// auth facts differ, so each payload is built from its own session).
 async fn broadcast_server_info(ctx: &RpcContext) {

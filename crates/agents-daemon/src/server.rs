@@ -27,8 +27,8 @@
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
 use crate::protocol::{agent_json, plugin_hook_payload, queue_snapshot_json_bounded};
 use crate::rpc::{
-    close_code, handle_inbound, ConnHandle, Out, Outbound, RpcContext, SessionRegistry,
-    SessionState, MAX_OUTBOUND_QUEUED_BYTES,
+    close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out, Outbound, RpcContext,
+    SessionRegistry, SessionState, MAX_OUTBOUND_QUEUED_BYTES,
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
@@ -367,6 +367,17 @@ impl Daemon {
         let fanout = tokio::spawn(async move {
             fanout_loop(fanout_core, fanout_registry, fanout_plugins).await;
         });
+        // External revocation (CLI) writes the auth store directly;
+        // poll once a second and evict live sessions it revoked.
+        let revalidate_ctx = ctx.clone();
+        let revalidate = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                evict_revoked_sessions(&revalidate_ctx).await;
+            }
+        });
 
         let handshake = Arc::new(self.handshake_policy());
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -426,6 +437,8 @@ impl Daemon {
         while conns.join_next().await.is_some() {}
         fanout.abort();
         let _ = fanout.await;
+        revalidate.abort();
+        let _ = revalidate.await;
         self.auth.remove_local_credential();
         plugins.shutdown_all().await;
         host_links.disconnect_all().await;

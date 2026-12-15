@@ -1152,6 +1152,34 @@ async fn revoked_credential_evicts_and_is_rejected() {
 }
 
 #[tokio::test]
+async fn external_cli_revoke_evicts_live_session() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let (token, principal_id, _credential_id) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+    let mut paired = Client::connect(&daemon.url).await;
+    hello_credential(&mut paired, &token).await;
+
+    // Simulate `agents daemon revoke`: separate process, direct store.
+    let external = AuthManager::new(daemon.home.path().to_path_buf(), None);
+    assert!(external.revoke_principal(&principal_id).unwrap());
+
+    paired.expect_close(4401).await;
+    // Owner session unaffected.
+    owner
+        .send(json!({ "type": "agent.list.request", "requestId": "r-owner" }))
+        .await;
+    owner.next_of_type("agent.list.response").await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn session_permissions_attenuate_never_widen() {
     let daemon = start_daemon().await;
     let mut client = Client::connect(&daemon.url).await;
