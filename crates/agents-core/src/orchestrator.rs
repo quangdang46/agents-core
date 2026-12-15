@@ -4484,6 +4484,35 @@ impl AgentsCore {
     ///
     /// A direct human prompt runs immediately by itself and does
     /// not sweep the queue; agent messages default to `steer`.
+    /// Spawn the queue drain for `id` under the agent op lock.
+    fn spawn_queue_drain(&self, id: &str) -> tokio::task::JoinHandle<Result<()>> {
+        let core = self.clone();
+        let agent_id = id.to_string();
+        tokio::spawn(async move {
+            let lock = core.agent_op_lock(&agent_id).await;
+            let _guard = lock.lock().await;
+            core.drain_queue_locked(&agent_id).await.map(|_| ())
+        })
+    }
+
+    async fn agent_is_running(&self, id: &str) -> bool {
+        self.inner
+            .registry
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|r| r.last_status == AgentStatus::Running)
+    }
+
+    async fn queue_is_held(&self, id: &str) -> bool {
+        self.inner
+            .queues
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|q| q.is_held())
+    }
+
     pub async fn admit_message(
         &self,
         id: &str,
@@ -4625,13 +4654,7 @@ impl AgentsCore {
                 )
                 .await;
             }
-            let core = self.clone();
-            let agent_id = id.to_string();
-            let dispatch = tokio::spawn(async move {
-                let lock = core.agent_op_lock(&agent_id).await;
-                let _guard = lock.lock().await;
-                core.drain_queue_locked(&agent_id).await.map(|_| ())
-            });
+            let dispatch = self.spawn_queue_drain(id);
             return Ok(MessageAdmission {
                 receipt: receipt(SendMessageStatus::Dispatched),
                 dispatch: Some(dispatch),
@@ -4791,6 +4814,17 @@ impl AgentsCore {
                             )
                             .await;
                         }
+                        // Race: the turn may have settled while
+                        // the steer was attempted, so no drain
+                        // will ever be triggered for this row.
+                        // Recheck and drain ourselves; the
+                        // receipt then honestly says dispatched.
+                        if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
+                            return Ok(MessageAdmission {
+                                receipt: receipt(SendMessageStatus::Dispatched),
+                                dispatch: Some(self.spawn_queue_drain(id)),
+                            });
+                        }
                         Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Queued),
                             dispatch: None,
@@ -4840,6 +4874,16 @@ impl AgentsCore {
                     return Err(e);
                 }
                 self.publish_queue_changed(id);
+                // Race: status was Running at snapshot, but the
+                // turn may have settled before this admit, after
+                // its settle-drain already passed — the row
+                // would sit queued forever. Recheck and drain.
+                if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
+                    return Ok(MessageAdmission {
+                        receipt: receipt(SendMessageStatus::Dispatched),
+                        dispatch: Some(self.spawn_queue_drain(id)),
+                    });
+                }
                 Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
                     dispatch: None,
