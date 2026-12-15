@@ -1103,6 +1103,44 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": request_id, "result": result})
 "#;
 
+/// Stable CLI error surface: machine `code` for `--json` plus a
+/// process exit code scripts can branch on. 0 success, 1 generic
+/// failure, 2 usage (clap), 3 not found, 124 timeout (GNU
+/// timeout convention), 130 canceled (128+SIGINT convention).
+/// Routed daemon errors arrive flattened as `code: message`
+/// strings; the known wire codes map back to the same exits.
+fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
+    use agents_core::AgentsError as E;
+    match e {
+        E::AgentNotFound(_) => ("agent_not_found", 3),
+        E::WorkspaceNotFound(_) => ("workspace_not_found", 3),
+        E::ProjectNotFound(_) => ("project_not_found", 3),
+        E::ScheduleNotFound(_) => ("schedule_not_found", 3),
+        E::PermissionRequestNotFound(_) => ("permission_request_not_found", 3),
+        E::Timeout { .. } => ("timeout", 124),
+        E::TurnStartCanceled | E::WorkspaceArchiveCanceled => ("canceled", 130),
+        E::InvalidConfig(_) => ("invalid_config", 2),
+        E::PermissionDenied(_) => ("permission_denied", 1),
+        E::Provider { .. } | E::ProviderUnavailable(_) => ("provider_error", 1),
+        E::Other(message) => {
+            // Routed RPC errors keep their wire code as a prefix.
+            for (wire, code, exit) in [
+                ("agent_not_found", "agent_not_found", 3),
+                ("workspace_not_found", "workspace_not_found", 3),
+                ("schedule_not_found", "schedule_not_found", 3),
+                ("permission_denied", "permission_denied", 1),
+                ("invalid_request", "invalid_request", 2),
+            ] {
+                if message.contains(wire) {
+                    return (code, exit);
+                }
+            }
+            ("error", 1)
+        }
+        _ => ("error", 1),
+    }
+}
+
 fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
     if json_mode {
         println!("{}", serde_json::to_string_pretty(value).unwrap());
@@ -1143,12 +1181,16 @@ async fn main() {
     let home = cli.home.clone().unwrap_or_else(CoreConfig::default_home);
     let json_mode = cli.json;
     if let Err(e) = run(cli, home).await {
+        let (code, exit) = error_code_exit(&e);
         if json_mode {
-            println!("{}", serde_json::json!({ "error": e.to_string() }));
+            println!(
+                "{}",
+                serde_json::json!({ "error": e.to_string(), "code": code })
+            );
         } else {
             eprintln!("agents: error: {e}");
         }
-        std::process::exit(1);
+        std::process::exit(exit);
     }
 }
 
@@ -1247,6 +1289,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if payload["canceled"].as_bool() == Some(true) {
                         println!("(turn canceled)");
                     }
+                }
+                if payload["canceled"].as_bool() == Some(true) {
+                    std::process::exit(130);
                 }
                 return Ok(());
             }
@@ -1362,6 +1407,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "canceled": r.canceled,
                             }),
                         );
+                    }
+                    if r.canceled {
+                        std::process::exit(130);
                     }
                     Ok(())
                 }
@@ -1493,7 +1541,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             )
             .await?
             {
-                if payload["interrupted"].as_bool() == Some(true) {
+                let interrupted = payload["interrupted"].as_bool() == Some(true);
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({"agentId": agent_id, "interrupted": interrupted})
+                    );
+                } else if interrupted {
                     println!("interrupted agent {agent_id}");
                 } else {
                     println!("agent {agent_id} is not running");
@@ -1510,7 +1564,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .ok()
                     .and_then(|text| parse_worker_pid(&text));
                 let Some(pid) = pid.filter(|pid| pid_is_worker(*pid, &agent_id)) else {
-                    println!("stale worker pid file for agent {agent_id}; not signalling");
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({"agentId": agent_id, "interrupted": false, "stalePidFile": true})
+                        );
+                    } else {
+                        println!("stale worker pid file for agent {agent_id}; not signalling");
+                    }
                     let _ = std::fs::remove_file(&pid_file);
                     return Ok(());
                 };
@@ -1519,19 +1580,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .arg(pid.to_string())
                     .status()
                     .await;
-                match status {
-                    Ok(s) if s.success() => {
-                        println!("stopped worker {pid} for agent {agent_id}");
-                    }
-                    _ => println!("could not signal worker {pid} (it may already be gone)"),
+                let signaled = matches!(&status, Ok(s) if s.success());
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({"agentId": agent_id, "interrupted": signaled, "pid": pid})
+                    );
+                } else if signaled {
+                    println!("stopped worker {pid} for agent {agent_id}");
+                } else {
+                    println!("could not signal worker {pid} (it may already be gone)");
                 }
                 let _ = std::fs::remove_file(&pid_file);
+                if !signaled {
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             // No worker: try the in-process interrupt path.
             let core = build_core(home, StartMode::Secondary).await?;
             let stopped = core.interrupt_agent(&agent_id).await?;
-            if stopped {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({"agentId": agent_id, "interrupted": stopped})
+                );
+            } else if stopped {
                 println!("interrupted agent {agent_id}");
             } else {
                 println!("agent {agent_id} is not running");
@@ -1910,6 +1984,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         } else {
                             println!("agent {agent_id} settled: {s}");
                         }
+                        // Settled in error/closed is a failed wait,
+                        // not success (scripts gate on this).
+                        if matches!(
+                            s,
+                            agents_core::AgentStatus::Error | agents_core::AgentStatus::Closed
+                        ) {
+                            std::process::exit(1);
+                        }
                         return Ok(());
                     }
                     _ => {
@@ -1982,7 +2064,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 HostCommands::Remove { registration_id } => {
                     let removed = registry.remove(&registration_id)?;
-                    println!("{}", if removed { "removed" } else { "not found" });
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({"registrationId": registration_id, "removed": removed})
+                        );
+                    } else {
+                        println!("{}", if removed { "removed" } else { "not found" });
+                    }
+                    if !removed {
+                        std::process::exit(3);
+                    }
                     Ok(())
                 }
             }

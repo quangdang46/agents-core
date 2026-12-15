@@ -4179,6 +4179,12 @@ impl AgentsCore {
     pub async fn interrupt_agent(&self, id: &str) -> Result<bool> {
         self.require_started()?;
         self.require_writable("interrupt_agent")?;
+        // Unknown agent is an error, not a silent "not running":
+        // stop/cancel callers must distinguish a typo'd id from a
+        // known idle agent (real-dogfood loop 25).
+        if self.snapshot(id).is_none() {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
         let session = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = session {
             session.interrupt().await?;
