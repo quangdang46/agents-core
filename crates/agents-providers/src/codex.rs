@@ -771,10 +771,7 @@ impl AgentSession for CodexSession {
                                     break;
                                 }
                                 Some(JsonRpcIncoming::Request { id, .. }) => {
-                                    let _ = self
-                                        .transport
-                                        .respond(&id, json!({ "decision": "decline" }))
-                                        .await;
+                                    self.transport.respond_detached(id, json!({ "decision": "decline" }));
                                 }
                                 Some(_) => {}
                                 None => break,
@@ -797,10 +794,8 @@ impl AgentSession for CodexSession {
                             break;
                         }
                         Ok(Some(JsonRpcIncoming::Request { id, .. })) => {
-                            let _ = self
-                                .transport
-                                .respond(&id, json!({ "decision": "decline" }))
-                                .await;
+                            self.transport
+                                .respond_detached(id, json!({ "decision": "decline" }));
                         }
                         Ok(None) => break,
                         _ if tokio::time::Instant::now() >= drain_deadline => break,
@@ -1005,16 +1000,15 @@ impl AgentSession for CodexSession {
                                 turn_id: Some(turn_id.clone()),
                             });
                         } else {
-                            let _ = self
-                                .transport
-                                .respond(&id, json!({ "decision": "decline" }))
-                                .await;
+                            self.transport
+                                .respond_detached(id, json!({ "decision": "decline" }));
                         }
                     } else {
-                        let _ = self
-                            .transport
-                            .respond_error(&id, -32601, "method not supported by agents-core")
-                            .await;
+                        self.transport.respond_error_detached(
+                            id,
+                            -32601,
+                            "method not supported by agents-core",
+                        );
                     }
                 }
                 Ok(None) => {
