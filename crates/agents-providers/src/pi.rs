@@ -42,14 +42,15 @@
 //! as the persistence handle. NOT ported: session import from
 //! `~/.pi/agent/sessions`, extension UI dialogs (auto-cancelled),
 //! per-session MCP injection (Pi reads `mcp.json` from the agent
-//! dir / trusted project, no per-session flag), usage polling,
+//! dir / trusted project, no per-session flag), usage polling (usage is accumulated from
+//! `message_end` instead),
 //! and the `rpc-ui` mode (not in official Pi; OMP fork only).
 
 use crate::process::find_binary;
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
     AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
-    AgentSessionConfig, AgentStreamEvent, ProviderCatalog, RewindTarget,
+    AgentSessionConfig, AgentStreamEvent, AgentUsage, ProviderCatalog, RewindTarget,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -647,6 +648,43 @@ impl PiSession {
         result
     }
 
+    fn accumulate_usage(event: &Value, usage: &mut Option<AgentUsage>) {
+        if event.get("type").and_then(|v| v.as_str()) != Some("message_end") {
+            return;
+        }
+        let Some(message) = event.get("message") else {
+            return;
+        };
+        if message.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            return;
+        }
+        let Some(u) = message.get("usage") else {
+            return;
+        };
+        let get = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        let cost = u
+            .get("cost")
+            .and_then(|c| c.get("total"))
+            .and_then(|v| v.as_f64());
+        let entry = usage.get_or_insert_with(Default::default);
+        entry.input_tokens = Some(entry.input_tokens.unwrap_or(0).saturating_add(get("input")));
+        entry.cached_input_tokens = Some(
+            entry
+                .cached_input_tokens
+                .unwrap_or(0)
+                .saturating_add(get("cacheRead").saturating_add(get("cacheWrite"))),
+        );
+        entry.output_tokens = Some(
+            entry
+                .output_tokens
+                .unwrap_or(0)
+                .saturating_add(get("output")),
+        );
+        if let Some(cost) = cost {
+            entry.total_cost_usd = Some(entry.total_cost_usd.unwrap_or(0.0) + cost);
+        }
+    }
+
     /// Handle one turn event frame; returns true on
     /// `agent_settled` (the turn is over). Shared by the prompt-ack
     /// wait and the main turn loop so events arriving before the
@@ -659,7 +697,9 @@ impl PiSession {
         events: &AgentEventSink,
         final_text: &mut String,
         turn_error: &mut Option<String>,
+        usage: &mut Option<AgentUsage>,
     ) -> bool {
+        Self::accumulate_usage(event, usage);
         match event.get("type").and_then(|t| t.as_str()) {
             Some("agent_settled") => {
                 if event.get("aborted").and_then(|a| a.as_bool()) == Some(true)
@@ -852,6 +892,7 @@ impl AgentSession for PiSession {
         // fill the queue and strand the ack response behind it.
         let mut final_text = String::new();
         let mut turn_error: Option<String> = None;
+        let mut usage: Option<AgentUsage> = None;
         let mut settled = false;
         let ack_fut = self.transport.request(
             json!({ "type": "prompt", "message": prompt }),
@@ -871,6 +912,7 @@ impl AgentSession for PiSession {
                                     events,
                                     &mut final_text,
                                     &mut turn_error,
+                                    &mut usage,
                                 )
                                 .await
                             {
@@ -940,6 +982,7 @@ impl AgentSession for PiSession {
                                             events,
                                             &mut final_text,
                                             &mut turn_error,
+                                            &mut usage,
                                         )
                                         .await
                                     {
@@ -960,6 +1003,7 @@ impl AgentSession for PiSession {
                 }
                 // Drain events queued just before agent_settled.
                 while let Ok(event) = incoming.try_recv() {
+                    Self::accumulate_usage(&event, &mut usage);
                     self.map_event(&event, &turn_id, events, &mut final_text);
                 }
                 match turn_error {
@@ -988,14 +1032,14 @@ impl AgentSession for PiSession {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
                     provider: self.provider_id.clone(),
-                    usage: None,
+                    usage: usage.clone(),
                     turn_id: Some(turn_id),
                     metrics: None,
                 });
                 Ok(AgentRunResult {
                     session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
                     final_text,
-                    usage: None,
+                    usage,
                     timeline: Vec::new(),
                     canceled: false,
                 })
@@ -1206,6 +1250,23 @@ mod tests {
         );
         spec.rpc_timeout_ms = Some(0);
         assert_eq!(PiClient::from_spec(spec).rpc_timeout, DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn usage_accumulates_message_end_only() {
+        let mut usage = None;
+        for event in [
+            json!({"type":"message_end","message":{"role":"assistant","usage":{"input":10,"output":3,"cacheRead":2,"cacheWrite":1,"cost":{"total":0.5}}}}),
+            json!({"type":"turn_end","message":{"role":"assistant","usage":{"input":99,"output":99}}}),
+            json!({"type":"message_end","message":{"role":"assistant","usage":{"input":5,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}}}),
+        ] {
+            PiSession::accumulate_usage(&event, &mut usage);
+        }
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(15));
+        assert_eq!(usage.cached_input_tokens, Some(3));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.total_cost_usd, Some(0.75));
     }
 
     #[test]
