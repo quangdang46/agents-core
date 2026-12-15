@@ -627,7 +627,10 @@ impl CliSession {
         }
         let final_text = mapper.final_text().to_string();
         let usage = mapper.usage();
-        let result_error = mapper.error().map(str::to_string);
+        let result_error = mapper
+            .error()
+            .map(str::to_string)
+            .or_else(|| mapper.permission_blocked_error());
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
             let _ = events.send(AgentStreamEvent::TurnCanceled {

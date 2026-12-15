@@ -77,6 +77,10 @@ pub enum ClaudeStreamEvent {
         num_turns: Option<u64>,
         total_cost_usd: Option<f64>,
         usage: Option<AgentUsage>,
+        /// Tool names Claude blocked on permission this turn
+        /// (`result.permission_denials`); the result itself is
+        /// often `is_error: false`, which read as fake success.
+        permission_denials: Vec<String>,
     },
 }
 
@@ -142,6 +146,20 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
             num_turns: value.get("num_turns").and_then(|v| v.as_u64()),
             total_cost_usd: value.get("total_cost_usd").and_then(|v| v.as_f64()),
             usage: parse_usage(&value),
+            permission_denials: value
+                .get("permission_denials")
+                .and_then(|v| v.as_array())
+                .map(|denials| {
+                    denials
+                        .iter()
+                        .filter_map(|d| {
+                            d.get("tool_name")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }],
         "stream_event" => parse_partial_event(&value),
         _ => Vec::new(),
@@ -403,6 +421,7 @@ pub struct ClaudeLineMapper {
     usage: Option<AgentUsage>,
     is_error: bool,
     error_text: Option<String>,
+    permission_denials: Vec<String>,
     saw_result: bool,
     tasks: ClaudeTaskState,
 }
@@ -415,6 +434,7 @@ impl ClaudeLineMapper {
             usage: None,
             is_error: false,
             error_text: None,
+            permission_denials: Vec::new(),
             saw_result: false,
             tasks: ClaudeTaskState::default(),
         }
@@ -445,6 +465,7 @@ impl ClaudeLineMapper {
         self.final_text.clear();
         self.is_error = false;
         self.error_text = None;
+        self.permission_denials.clear();
         self.saw_result = false;
     }
 
@@ -467,6 +488,21 @@ impl ClaudeLineMapper {
             Some(self.error_text.as_deref().unwrap_or("claude result error"))
         } else {
             None
+        }
+    }
+
+    /// Permission-blocked surface: tools Claude denied this
+    /// turn. Non-empty means the turn did not do what was
+    /// asked even when the result claims success; callers fail
+    /// the turn with this instead of reporting fake success.
+    pub fn permission_blocked_error(&self) -> Option<String> {
+        if self.permission_denials.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "permission blocked: Claude denied tool use ({}) —                  rerun with a mode/permissionMode that allows it, or                  grant the tool via allowedTools",
+                self.permission_denials.join(", ")
+            ))
         }
     }
 
@@ -570,8 +606,10 @@ impl ClaudeLineMapper {
                     text,
                     is_error,
                     usage,
+                    permission_denials,
                     ..
                 } => {
+                    self.permission_denials = permission_denials;
                     self.saw_result = true;
                     if session_id.is_some() {
                         self.session_id = session_id;
@@ -1340,7 +1378,11 @@ impl AgentSession for ClaudeSession {
                 canceled: true,
             });
         }
-        if let Some(error) = mapper.error().map(str::to_string) {
+        if let Some(error) = mapper
+            .error()
+            .map(str::to_string)
+            .or_else(|| mapper.permission_blocked_error())
+        {
             let _ = events.send(AgentStreamEvent::TurnFailed {
                 provider: self.provider_id.clone(),
                 error: error.clone(),
@@ -1524,6 +1566,7 @@ mod tests {
                 num_turns: Some(2),
                 total_cost_usd: Some(0.01),
                 usage: None,
+                permission_denials: Vec::new(),
             }]
         );
     }
@@ -1557,6 +1600,17 @@ mod tests {
             "t-1",
         );
         assert_eq!(mapper.error(), Some("boom"));
+        // Permission denials with is_error:false are not success.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"Bash","tool_use_id":"t1"}]}"#,
+            "claude",
+            "turn-1",
+        );
+        assert!(mapper.error().is_none());
+        let blocked = mapper.permission_blocked_error().unwrap();
+        assert!(blocked.contains("permission blocked"), "{blocked}");
+        assert!(blocked.contains("Bash"), "{blocked}");
     }
 
     #[test]
