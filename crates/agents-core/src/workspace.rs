@@ -8,7 +8,7 @@
 
 use crate::error::{AgentsError, Result};
 use crate::ids::{new_project_id, new_workspace_id};
-use crate::registry::write_json_atomic;
+use crate::registry::{write_json_atomic, write_json_atomic_capped};
 use agents_workspace::workspace_labels::{
     normalize_workspace_label_name, workspace_label_key, WORKSPACE_LABEL_COLORS,
 };
@@ -621,7 +621,11 @@ impl WorkspaceRegistry {
         let attempt = (|| -> Result<()> {
             #[cfg(test)]
             self.fail_at(LabelFault::PreparedMarker)?;
-            write_json_atomic(&self.label_transaction_path(), &txn)?;
+            write_json_atomic_capped(
+                &self.label_transaction_path(),
+                &txn,
+                4 * crate::MAX_STATE_FILE_BYTES,
+            )?;
             #[cfg(test)]
             self.fail_at(LabelFault::Catalog)?;
             write_json_atomic(&self.labels_path(), &txn.after.labels)?;
@@ -634,7 +638,11 @@ impl WorkspaceRegistry {
                 phase: "committed".to_string(),
                 ..txn.clone()
             };
-            write_json_atomic(&self.label_transaction_path(), &committed)?;
+            write_json_atomic_capped(
+                &self.label_transaction_path(),
+                &committed,
+                4 * crate::MAX_STATE_FILE_BYTES,
+            )?;
             Ok(())
         })();
         if let Err(e) = attempt {

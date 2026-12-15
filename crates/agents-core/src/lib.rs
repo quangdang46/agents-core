@@ -100,7 +100,7 @@ pub use provider::{
 };
 pub use schedule::{
     schedule_wire_json, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus,
-    ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS,
+    ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS, MAX_SCHEDULE_PROMPT_BYTES,
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};
