@@ -14,7 +14,7 @@ This is a Cargo workspace at the repo root (`Cargo.toml`, `crates/`):
 
 - `crates/agents-core` — Orchestration library: agent lifecycle, registry, events, tasks, timeline, workspaces, tools, schedules
 - `crates/agents-providers` — Provider adapters: mock, CLI providers, ACP, Codex AppServer, OpenCode server, Pi RPC, Muse MSP
-- `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel|validate|init`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr|issue ...`
+- `crates/agents-cli` — Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue list|withdraw|promote/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog|doctor`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|probe|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|stop|tunnel|validate|init`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr view|facts|merge|checkout|poll / issue create|close` (full table: docs/cli.md)
 - `crates/agents-store` — SQLite timeline + message-queue store (`agents-core.db`, legacy `paseo.db` migrated on open)
 - `crates/agents-daemon` — WebSocket daemon: session layer, dotted-namespace RPCs over the core
 - `crates/agents-mcp` — MCP server over the tool catalog (stdio JSON-RPC)
@@ -71,6 +71,8 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/docker.md](docs/docker.md) | Headless Docker image, /data volume, daemon auth in containers |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                                           |
 | [docs/rpc-index.md](docs/rpc-index.md)                               | Every daemon `.request` method: permission gate, host-forwardable mark, detail doc; drift-tested against dispatch            |
+| [docs/cli.md](docs/cli.md) | CLI command paths (drift-tested against clap), daemon routing classes, `--json` shape, exit-code matrix |
+| [docs/mcp.md](docs/mcp.md) | MCP stdio server: methods, error codes, tool table with required args + `serverId` marks (drift-tested against `list_tools`) |
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                                 |
 | [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                                          |
 | [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                                   |

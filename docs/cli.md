@@ -1,0 +1,182 @@
+# CLI
+
+`agents` is the thin headless CLI over the core
+(`crates/agents-cli`). Global flags work on every command:
+`--home <dir>` (or `$AGENTS_CORE_HOME`, default `~/.agents-core`),
+`--json`, and `--daemon-url <ws-url>` (or `$AGENTS_DAEMON_URL`,
+loopback only — the local credential it uses is owner-equivalent).
+No command starts the core primary: reads load read-only, mutations
+load secondary, so the CLI never repairs, resumes, or dispatches
+against a running daemon (see
+[architecture.md](architecture.md#core-start-modes)).
+
+## Routing
+
+Three routing classes:
+
+- **in-process** — runs in this process against the home (read-only
+  or secondary). Works with or without a daemon.
+- **daemon if it holds home** — when a daemon holds the home flock,
+  the command routes through that daemon's RPCs
+  (`features.cliAgentRouting`, loopback local credential) instead
+  of running a second session in a secondary core; an unreachable
+  daemon fails closed, never a secondary fallback. Without a
+  daemon it runs in-process.
+- **daemon required** — acts on state only the running daemon owns
+  (live queue, plugin manager); without `agents daemon start` it
+  errors.
+
+Routed commands resolve the daemon URL as `--daemon-url`/env, then
+the `<home>/daemon-listen.json` discovery file (trusted only while
+the home flock is held and its pid matches the pid-file record),
+then `daemon.listen` config, then `127.0.0.1:6767` — so `--port 0`
+and port overrides are found without flags.
+
+The command table is kept honest by a drift test in
+`crates/agents-cli/src/main.rs`: it walks the clap command tree
+and fails if the table's command paths diverge. The routing column
+is maintained by hand against the `routed()` call sites — update
+it in the same change that moves a command between classes.
+`agents forge <github|gitlab|gitea> pr|issue ...` takes the forge
+as a positional, so its paths below omit it; see
+[forge-providers.md](forge-providers.md) for the forge matrix.
+
+<!-- cli-commands:begin -->
+| Command | Routing |
+| --- | --- |
+| `archive` | daemon if it holds home |
+| `create` | daemon if it holds home |
+| `daemon pair` | in-process |
+| `daemon principals` | in-process |
+| `daemon revoke` | in-process |
+| `daemon start` | in-process |
+| `delete` | daemon if it holds home |
+| `forge issue close` | in-process |
+| `forge issue create` | in-process |
+| `forge pr checkout` | in-process |
+| `forge pr facts` | in-process |
+| `forge pr merge` | in-process |
+| `forge pr poll` | in-process |
+| `forge pr view` | in-process |
+| `fork` | daemon if it holds home |
+| `host add` | in-process |
+| `host ls` | in-process |
+| `host probe` | daemon if it holds home |
+| `host remove` | in-process |
+| `inspect` | in-process |
+| `logs` | in-process |
+| `ls` | in-process |
+| `plugin call` | daemon if it holds home |
+| `plugin init` | in-process |
+| `plugin logs` | daemon required |
+| `plugin ls` | daemon if it holds home |
+| `plugin provider catalog` | daemon if it holds home |
+| `plugin provider session-run` | daemon if it holds home |
+| `plugin provider status` | daemon if it holds home |
+| `plugin restart` | daemon required |
+| `plugin settings get` | daemon if it holds home |
+| `plugin settings set` | daemon if it holds home |
+| `plugin stop` | daemon required |
+| `plugin tunnel close` | daemon required |
+| `plugin tunnel open` | daemon required |
+| `plugin tunnel status` | daemon required |
+| `plugin usage check` | daemon if it holds home |
+| `plugin usage reports` | daemon if it holds home |
+| `plugin validate` | in-process |
+| `plugin worktree create` | daemon if it holds home |
+| `plugin worktree remove` | daemon if it holds home |
+| `plugin worktree restore` | daemon if it holds home |
+| `provider catalog` | in-process |
+| `provider doctor` | in-process |
+| `provider ls` | in-process |
+| `queue list` | daemon required |
+| `queue promote` | daemon required |
+| `queue withdraw` | daemon required |
+| `rewind` | daemon if it holds home |
+| `run` | daemon if it holds home |
+| `schedule create` | in-process |
+| `schedule delete` | in-process |
+| `schedule ls` | in-process |
+| `schedule pause` | in-process |
+| `schedule resume` | in-process |
+| `schedule update` | in-process |
+| `skills import-legacy` | in-process |
+| `skills reconcile` | in-process |
+| `skills select` | in-process |
+| `skills status` | in-process |
+| `skills uninstall` | in-process |
+| `status` | in-process |
+| `stop` | daemon if it holds home |
+| `switch` | daemon if it holds home |
+| `wait` | in-process |
+| `workspace archive` | daemon if it holds home |
+| `workspace create` | daemon if it holds home |
+| `workspace inspect` | in-process |
+| `workspace labels create` | in-process |
+| `workspace labels delete` | in-process |
+| `workspace labels ls` | in-process |
+| `workspace labels set` | in-process |
+| `workspace labels update` | in-process |
+| `workspace ls` | in-process |
+| `workspace pin` | in-process |
+| `workspace restore` | daemon if it holds home |
+| `workspace unpin` | in-process |
+<!-- cli-commands:end -->
+
+## `--json`
+
+`--json` prints one machine-readable JSON document on stdout
+instead of human text. Foreground `run --json` suppresses the text
+stream so stdout is pure JSON, and `schedule pause|resume|delete
+--json` print the schedule (or `{scheduleId, deleted: true}`)
+instead of the text line. Two exceptions: `daemon start` prints
+plain text regardless, and `workspace inspect` always prints
+pretty JSON. Forge commands print their JSON payload with or
+without `--json`.
+
+Errors under `--json` are one JSON document on stdout:
+`{"error": "<message>", "code": "<machine code>"}` — never a report
+document followed by a second error document. Without `--json`
+the error goes to stderr as `agents: error: <message>`. Branch on
+`code` and the exit code, not on the message text.
+
+## Exit codes
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | success (including bare/group commands printing help) |
+| `1` | generic failure |
+| `2` | usage / invalid config |
+| `3` | not found |
+| `124` | timeout (GNU `timeout` convention) |
+| `130` | canceled turn (128+SIGINT convention) |
+
+The matrix in detail:
+
+- A turn that settles in error is `1` (canceled: `130`) on every
+  foreground path: `run`, a dispatched `switch`, and a dispatched
+  `queue promote`, local and daemon-routed alike; their `--json`
+  results carry `error` plus a machine `code` such as
+  `permission_blocked` or `turn_failed` (the daemon switch/promote
+  payloads carry `error`/`code`/`canceled` too). A switch/promote
+  that is still queued is accepted success (`0`).
+- `wait` settling in `error`/`closed` is `1`; its `--json` result
+  is `{agentId, status, error, code}` (error/code null when idle).
+  `wait` past `--timeout-secs` is `124`.
+- Not found is `3`: agent, workspace, project, schedule, host
+  remove, daemon revoke of an unknown/already-revoked
+  principal/credential, workspace label, queued message, and
+  rewind target message — local and routed (the routed wire code
+  prefix, e.g. `queue_message_not_found`, maps back to `3`).
+- CLI validation is `2`: clap usage errors plus empty
+  `switch` prompt/provider, unparseable plugin JSON arguments
+  (`plugin call`/`settings set`/`provider session-run`/`worktree`
+  requests, routed or local), `daemon pair` permission/kind/ttl
+  validation, forge repo/host/number trust-gate refusals, and
+  `host add --credential-env` naming an unset/empty variable.
+- `provider doctor <id>` for one bad provider prints its one
+  report document and exits `1`; `provider doctor` with no id is
+  a survey of all providers and exits `0`, each row carrying its
+  own status.
+- `stop` on a known idle agent is idempotent success
+  (`interrupted: false`); an unknown agent is `3`.

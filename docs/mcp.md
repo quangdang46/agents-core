@@ -1,0 +1,95 @@
+# MCP server
+
+`agents-mcp` is the stdio MCP server over the core tool catalog
+(`crates/agents-mcp`, catalog in `crates/agents-core/src/tools.rs`).
+It speaks newline-delimited JSON-RPC 2.0 on stdin/stdout — no
+HTTP/SSE transport. Usage:
+`agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`.
+The daemon injects one per agent session with `--caller-agent`, so
+agent-scoped identity (parent stamping, message attribution, finish
+notifications) comes from the injection argv, never from
+model-supplied arguments. The injected server starts secondary
+against the home (see [architecture.md](architecture.md)); it never
+owns the home the way the daemon does.
+
+Methods: `initialize` (protocol versions `2025-06-18`,
+`2025-03-26`, `2024-11-05`; the client's version is echoed when
+known, otherwise the newest supported is negotiated), `ping`,
+`tools/list`, `tools/call`. Notifications (no `id`, e.g.
+`notifications/initialized`) get no reply. A line over the 100 MiB
+stdio cap is refused with a parse error and discarded to the next
+newline.
+
+Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
+method, `-32602` invalid params (unknown tool, or arguments that
+fail the tool's schema validation — missing/empty required
+arguments are refused before the executor runs), `-32603` internal
+error. A tool that runs and fails is not a JSON-RPC error: it
+answers a normal result with `isError: true` and the message as
+text content. Successful results carry the JSON value both as text
+content and as `structuredContent`.
+
+Tool policy (`daemon.tools` ∩ provider `paseoTools`) filters the
+catalog per session: a disabled tool is absent from `tools/list`
+and rejected by `tools/call` as unknown. The table below is the
+unfiltered builtin catalog.
+
+## Tools
+
+`Required` is the input schema's required arguments (`a|b` means
+exactly one of the two). `serverId` marks tools that accept a
+connected-host `serverId` (from `list_hosts`) and route to that
+host; omission — or this daemon's own id — selects local
+execution, and an unknown id errors, never falls back to local.
+See [connected-hosts.md](connected-hosts.md) for routing semantics
+(forwarded RPCs, grant intersection, finish notifications).
+
+This table is kept honest by a drift test in
+`crates/agents-mcp/src/lib.rs`: it builds the server over the
+builtin catalog, reads `list_tools()` and each tool's input
+schema, and fails if the table's tool set, required arguments, or
+`serverId` marks diverge.
+
+<!-- mcp-tools:begin -->
+| Tool | Required | `serverId` |
+| --- | --- | --- |
+| `archive_agent` | `agentId` | yes |
+| `cancel_agent` | `agentId` | yes |
+| `create_agent` | `provider`, `cwd` | yes |
+| `create_workspace` | `cwd` | yes |
+| `fork_agent` | `agentId` | yes |
+| `list_agent_queue` | `agentId` | yes |
+| `list_agents` | — | yes |
+| `list_hosts` | — | no |
+| `list_workspaces` | — | yes |
+| `promote_queued_message` | `agentId`, `messageId` | yes |
+| `respond_to_permission` | `agentId`, `requestId`, `behavior` | no |
+| `rewind_agent` | `agentId`, `messageId` | yes |
+| `run_script` | `workspaceId`, `script` | no |
+| `schedule_create` | `prompt` | yes |
+| `schedule_delete` | `scheduleId` | yes |
+| `schedule_list` | — | yes |
+| `schedule_pause` | `scheduleId` | yes |
+| `schedule_resume` | `scheduleId` | yes |
+| `schedule_update` | `scheduleId` | yes |
+| `send_agent_message` | `agentId`, `message` | yes |
+| `switch_provider` | `agentId`, `provider`, `prompt\|message` | yes |
+| `withdraw_queued_message` | `agentId`, `messageId` | yes |
+| `workspace_status` | `cwd` | yes |
+<!-- mcp-tools:end -->
+
+Notes on individual tools:
+
+- `create_agent` / `send_agent_message` accept `notifyAgentId`
+  for durable finish notification of a remote child; it requires
+  a remote `serverId` and is refused (not ignored) without one.
+  With `--caller-agent` injection it defaults to the caller.
+- `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
+  discovery surface for `serverId` values.
+- `run_script` runs a named `package.json` script in a workspace
+  (`sh -c`, 120s bound, capped output); the script name must exist
+  in the manifest before anything executes.
+- `respond_to_permission` requires an explicit `behavior`
+  (`allow`/`deny`); omission is never consent.
+- `images` / `attachments` arguments exist in some schemas for
+  compatibility but non-empty values are rejected as unsupported.

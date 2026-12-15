@@ -3,20 +3,20 @@
 > **Status: registry slice landed (issue #3).** Persistent server
 > identity (`<core-home>/server-id`), the `hosts.json` registration
 > store (0600, safe read views, producer/source-key semantics,
-> identity pinning), `host.list/add/update/remove` RPCs behind
-> `server_info.features.hostRegistry`, and `agents host ls|add|remove`
-> run today. The physical link slice also landed: one WebSocket per
+> identity pinning), `host.list/add/update/remove/probe` RPCs behind
+> `server_info.features.hostRegistry`, and `agents host ls|add|probe|remove`
+> run today (add takes `--auth-kind credential|password|localCredential`
+> for the credential read from `--credential-env`). The physical link slice also landed: one WebSocket per
 > registration, hello/auth, capability + pinned-identity + self
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
-> `list_agents`, `create_agent`, `cancel_agent`, `archive_agent`,
-> `switch_provider`, `rewind_agent`, `list_workspaces`, and `create_workspace` accept `serverId` and
-> forward the mapped allowlisted RPC (`workspace.list` /
-> `workspace.create` on the destination; omitting `projectId` opens
-> the project rooted at `cwd` there) to the host whose identity was
+> the 20 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
+> forward the mapped allowlisted RPC to the host whose identity was
 > pinned by `host.probe` (discover ids with `list_hosts`); an
-> unknown id errors, never falls back to local. Remote
+> unknown id errors, never falls back to local. For
+> `create_workspace`, omitting `projectId` opens the project rooted
+> at `cwd` on the destination. Remote
 > `send_agent_message` forwards `agent.prompt`, which acknowledges
 > acceptance at once (unknown agent errors before acceptance);
 > `switch_provider` forwards `agent.provider.switch` and answers
@@ -60,8 +60,23 @@
 > the intent. Relay below remains a later slice.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
-Connect A to B with `agents host add` on A (or the `host.add.request` RPC; `agents host ls|remove` manage registrations). Consumers select B by its learned `serverId`; management uses the stable
+Connect A to B with `agents host add` on A (or the `host.add.request` RPC), then `agents host probe` to connect and pin B's identity; `agents host ls|remove` manage registrations. Consumers select B by its learned `serverId`; management uses the stable
 `registrationId` created before B is reachable.
+
+## CLI
+
+`agents host add <source-key> <url> [--label <label>]
+[--credential-env <VAR>] [--auth-kind credential|password|localCredential]
+[--update]` registers a direct host (credential read from the named
+environment variable, never argv; `--auth-kind` says how that
+credential authenticates at the destination and is inert without
+one). `--update` replaces a changed registration for the same
+source key; there is no separate host update command.
+`agents host probe <registration-id>` connects, pins the
+destination server identity, and reports status, link permissions,
+and multiplexing — through the running daemon when it holds the
+home, otherwise directly. `agents host ls|remove` list and remove
+registrations; `--json` works on all four (see [cli.md](cli.md)).
 
 ## Ownership and authority
 
@@ -90,12 +105,15 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 
 ## Delegating agents
 
-Agent MCP discovers destination IDs with `list_hosts`. `create_workspace`, `list_workspaces`,
-`create_agent`, `send_agent_message`, and `list_agents`
-accept `serverId`; omission selects the calling daemon. Remote creation requires a
-destination workspace and explicit provider/model. Caller filesystem defaults apply only on the
+Agent MCP discovers destination IDs with `list_hosts`. The 20 tools marked `serverId`
+in [mcp.md](mcp.md) — agent create/list/cancel/archive/prompt/switch/queue/rewind/fork,
+workspace create/list/status, and the six schedule tools — accept `serverId`; omission
+selects the calling daemon. Remote `create_agent` requires `provider` and a `cwd` on the
+destination (`model`/`modeId` are optional and take destination defaults; `workspaceId`,
+when given, is a destination workspace). Caller filesystem defaults apply only on the
 calling daemon. Prompting a remote child acknowledges acceptance and uses the existing idle wait for
-finish notifications. Remote agent lists have no caller-directory default; pass `cwd` to filter them.
+finish notifications. Remote `list_agents` has no caller-directory default and no `cwd`
+filter; it lists the destination's agents (archived/background only when asked).
 
 The parent’s Subagents track shows qualified children across connected hosts. Opening a child uses
 the ordinary conversation on the destination's session. The runtime selects among that host's
@@ -156,14 +174,3 @@ are text JSON under the 100 MiB message limit.
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
 and queued outbound frames/bytes. An overflowing channel closes without closing siblings or the
 saved link. Routed sessions release resources on disconnect.
-
-
-
-CLI: `agents host add <source-key> <url> [--label <label>]
-[--credential-env <VAR>] [--auth-kind credential|password|localCredential]
-[--update]` registers a direct host (credential read from the named
-environment variable, never argv). `agents host probe <registration-id>`
-connects, pins the destination server identity, and reports status,
-link permissions, and multiplexing — through the running daemon when
-it holds the home, otherwise directly. `agents host ls|remove` list
-and remove registrations; `--json` works on all four.

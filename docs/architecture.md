@@ -22,7 +22,8 @@ provider CLIs / servers          agents-providers          agents-core
                    + JSON records                        agents-cli (`agents`)
 ```
 
-The core owns agent state. Every surface — CLI, daemon RPCs, MCP tools — is a
+The core owns agent state. Every surface — CLI ([cli.md](cli.md)), daemon RPCs
+([rpc-index.md](rpc-index.md)), MCP tools ([mcp.md](mcp.md)) — is a
 thin translation layer over `AgentsCore` in `crates/agents-core`; none of them
 owns business logic.
 
@@ -37,7 +38,7 @@ owns business logic.
 | `crates/agents-mcp` | MCP server over the core tool catalog (stdio JSON-RPC) |
 | `crates/agents-plugins` | Any-language process plugin runtime (stdio JSON-RPC) |
 | `crates/agents-host-link` | Connected-host physical link manager below the daemon, shared by daemon RPCs and MCP `serverId` routing |
-| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue list|withdraw|promote/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|tunnel|validate|init`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr view|facts|merge|checkout|poll / issue create|close` |
+| `crates/agents-cli` | Thin headless CLI: `agents run/create/ls/logs/wait/stop/archive/switch/queue list|withdraw|promote/rewind/fork/delete/inspect/status`, `agents daemon start|pair|principals|revoke`, `agents provider ls|catalog|doctor`, `agents workspace ls|create|archive|restore|inspect|pin|unpin|labels`, `agents schedule ls|create|update|pause|resume|delete`, `agents host ls|add|probe|remove`, `agents plugin ls|call|settings|usage|provider|worktree|logs|restart|stop|tunnel|validate|init`, `agents skills status|select|reconcile|uninstall|import-legacy`, `agents forge github|gitlab|gitea pr view|facts|merge|checkout|poll / issue create|close` |
 | `crates/agents-<domain>` | Contract-tested pure kernel domains, one crate per domain (timeline, host, fs, forge, tasks, schedule, js, tools, plugin-contract, cli-format, hub, provider-model, checkout, terminal, highlight, workspace, git, agent-model, frame, collection, text, activity, session, config, media, identity, compat) |
 | `crates/agents-protocol` | Re-export shim over the domain crates (split complete, no modules of its own); hosts the contract tests |
 
