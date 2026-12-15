@@ -59,9 +59,16 @@ pub fn kill_child_group(child: &mut tokio::process::Child) {
 /// auth failures) report the real error only on stderr, and
 /// discarding it left callers with an opaque exit status
 /// (dogfood 2026-12-13).
-pub fn drain_child_stderr(child: &mut tokio::process::Child) -> tokio::task::JoinHandle<String> {
+pub fn drain_child_stderr(
+    child: &mut tokio::process::Child,
+) -> (
+    tokio::task::JoinHandle<String>,
+    std::sync::Arc<std::sync::Mutex<String>>,
+) {
     let stderr = child.stderr.take();
-    tokio::spawn(async move {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let shared_task = shared.clone();
+    let handle = tokio::spawn(async move {
         let mut tail = String::new();
         if let Some(stderr) = stderr {
             let mut reader = tokio::io::BufReader::new(stderr);
@@ -76,14 +83,36 @@ pub fn drain_child_stderr(child: &mut tokio::process::Child) -> tokio::task::Joi
                         tail.push_str(&line);
                         tail.push('\n');
                         trim_stderr_tail(&mut tail);
+                        *shared_task.lock().unwrap() = tail.clone();
                     }
-                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {}
-                    _ => break,
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        // Resync to the next line; the remainder
+                        // is not tail material.
+                        if agents_core::line_reader::discard_until_newline(&mut reader)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::Eof) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        // Invalid UTF-8 line: the line was
+                        // consumed, keep draining — stopping here
+                        // fills the stderr pipe and deadlocks a
+                        // chatty child. Lossy placeholder keeps
+                        // the tail honest about the gap.
+                        tail.push_str("[invalid utf-8 line]\n");
+                        trim_stderr_tail(&mut tail);
+                        *shared_task.lock().unwrap() = tail.clone();
+                    }
+                    Err(_) => break,
                 }
             }
         }
         tail.trim().to_string()
-    })
+    });
+    (handle, shared)
 }
 
 /// Keep only the last ~4 KiB of stderr. The cut must land on a
@@ -166,6 +195,30 @@ pub async fn run_one_shot(
     env: &HashMap<String, String>,
     prompt: &str,
     cancelled: &std::sync::atomic::AtomicBool,
+    on_line: impl FnMut(String),
+) -> Result<std::process::ExitStatus, AgentsError> {
+    run_one_shot_with_exit_grace(
+        binary,
+        args,
+        cwd,
+        env,
+        prompt,
+        cancelled,
+        std::time::Duration::from_secs(5),
+        on_line,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_shot_with_exit_grace(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    prompt: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    exit_grace: std::time::Duration,
     mut on_line: impl FnMut(String),
 ) -> Result<std::process::ExitStatus, AgentsError> {
     let mut child = spawn_retrying_etxtbsy(|| {
@@ -184,7 +237,7 @@ pub async fn run_one_shot(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    let stderr_tail = drain_child_stderr(&mut child);
+    let (mut stderr_tail, stderr_shared) = drain_child_stderr(&mut child);
     // Writer task, concurrent with the stdout reader below: a
     // prompt larger than the pipe buffer deadlocked against a
     // child flooding stdout before consuming stdin, and cancel
@@ -227,7 +280,20 @@ pub async fn run_one_shot(
                 }
             }
         });
+        let mut child_exited_at: Option<tokio::time::Instant> = None;
         loop {
+            // Child exited but a grandchild inherits stdout:
+            // EOF may never come. Drain briefly for in-flight
+            // lines, then stop instead of hanging on the
+            // grandchild's lifetime.
+            if child_exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+                child_exited_at = Some(tokio::time::Instant::now());
+            }
+            if let Some(exited_at) = child_exited_at {
+                if exited_at.elapsed() > std::time::Duration::from_millis(200) {
+                    break;
+                }
+            }
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Some(writer) = &writer {
                     writer.abort();
@@ -268,12 +334,56 @@ pub async fn run_one_shot(
     if let Some(writer) = &writer {
         writer.abort();
     }
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
+    // Bounded exit wait: stdout EOF (or an invalid stdout
+    // line) does not mean the child exited — it may wedge or
+    // keep running, and cancel must still be honoured here.
+    // Past the grace, kill the group instead of hanging the
+    // turn (and the session behind it) forever.
+    let deadline = tokio::time::Instant::now() + exit_grace;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    kill_child_group(&mut child);
+                    let _ = child.wait().await;
+                    stderr_tail.abort();
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        "interrupted",
+                    ));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    kill_child_group(&mut child);
+                    let _ = child.wait().await;
+                    stderr_tail.abort();
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        "provider did not exit after stdout ended; killed",
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(AgentsError::provider(
+                    binary.to_string_lossy(),
+                    e.to_string(),
+                ));
+            }
+        }
+    };
     if !status.success() {
-        let tail = stderr_tail.await.unwrap_or_default();
+        // Bounded tail wait: a grandchild inheriting stderr
+        // keeps the pipe open after the child exits; awaiting
+        // EOF would hang on the grandchild's lifetime.
+        let tail =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_tail).await {
+                Ok(joined) => joined.unwrap_or_default(),
+                Err(_) => {
+                    stderr_tail.abort();
+                    stderr_shared.lock().unwrap().trim().to_string()
+                }
+            };
         if !tail.is_empty() {
             return Err(AgentsError::provider(
                 binary.to_string_lossy(),
@@ -281,6 +391,7 @@ pub async fn run_one_shot(
             ));
         }
     }
+    stderr_tail.abort();
     Ok(status)
 }
 
@@ -316,7 +427,7 @@ pub async fn spawn_piped(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    drain_child_stderr(&mut child);
+    let _ = drain_child_stderr(&mut child);
     let stdin = child.stdin.take().ok_or_else(|| {
         AgentsError::provider(binary.to_string_lossy(), format!("no stdin on {noun}"))
     })?;
@@ -569,6 +680,111 @@ mod tests {
         explicit_result.unwrap();
         assert_eq!(inherited, vec!["paseo=absent gh=absent"]);
         assert_eq!(explicit, vec!["paseo=absent gh=explicit"]);
+    }
+
+    #[tokio::test]
+    async fn one_shot_invalid_utf8_stderr_keeps_draining() {
+        // Invalid UTF-8 stderr lines must not stop the drain:
+        // a flood past the pipe buffer would deadlock the child
+        // and lose the real error tail after it.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &[
+                    "-c".to_string(),
+                    r#"python3 -c 'import sys; [sys.stderr.buffer.write(b"\xff\xfe bad\n") for _ in range(20000)]; sys.stderr.write("real-error\n")'; exit 3"#
+                        .to_string(),
+                ],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("invalid utf-8 stderr flood deadlocked")
+        .unwrap_err();
+        assert!(err.to_string().contains("real-error"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_shot_stdout_eof_without_exit_is_bounded_and_cancelable() {
+        // Child closes stdout but keeps running: the exit wait
+        // is bounded (kill past grace) and cancel is honoured
+        // during it, instead of hanging forever.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot_with_exit_grace(
+                &sh,
+                &["-c".to_string(), "exec 1>&-; sleep 30".to_string()],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Duration::from_millis(300),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("stdout EOF wait hung")
+        .unwrap_err();
+        assert!(err.to_string().contains("did not exit"), "{err}");
+
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &["-c".to_string(), "exec 1>&-; sleep 30".to_string()],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &cancelled,
+                |_| {},
+            ),
+        )
+        .await
+        .expect("cancel during exit wait hung")
+        .unwrap_err();
+        assert!(err.to_string().contains("interrupted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_shot_grandchild_stderr_does_not_hang_tail() {
+        // Grandchild inherits stderr and outlives the child:
+        // the tail wait is bounded instead of awaiting EOF on
+        // the grandchild's lifetime.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &[
+                    "-c".to_string(),
+                    "(sleep 5; echo late >&2) & echo early-error >&2; exit 3".to_string(),
+                ],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("grandchild stderr hung the tail")
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert!(err.to_string().contains("status"), "{err}");
     }
 
     #[test]
