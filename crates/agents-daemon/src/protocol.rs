@@ -118,18 +118,24 @@ impl HelloMessage {
 }
 
 /// Capability flags advertised in `server_info.features`. Every flag is
-/// optional on read; a flag an old client does not know is ignored.
+/// optional on read (`serde(default)`: a missing flag reads `false`,
+/// so an old daemon's smaller `features` object still parses); a flag
+/// an old client does not know is ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerFeatures {
     /// Clients may subscribe per agent and receive `agent.stream.update`
     /// messages (source-owned subscriptions, `docs/protocol-compatibility.md`).
+    #[serde(default)]
     pub owned_subscriptions: bool,
     /// Dotted-namespace RPCs (`agent.list.request`, …) are available.
+    #[serde(default)]
     pub dotted_rpc: bool,
     /// Live agent stream events are forwarded to subscribers.
+    #[serde(default)]
     pub agent_stream: bool,
     /// This daemon is the Rust port (not the TS daemon).
+    #[serde(default)]
     pub rust_daemon: bool,
     /// `daemon.auth.password.set.request` is available (TS feature flag).
     #[serde(default)]
@@ -655,6 +661,25 @@ mod tests {
         let hello: HelloMessage =
             serde_json::from_value(json!({"clientId": "c", "futureField": 1})).unwrap();
         assert_eq!(hello.client_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn server_features_old_json_parses_with_missing_flags_false() {
+        // An old daemon's features object: only the flags it knew,
+        // plus a flag this build does not know (ignored on read).
+        let features: ServerFeatures = serde_json::from_value(json!({
+            "dottedRpc": true,
+            "futureFlag": true,
+        }))
+        .unwrap();
+        assert!(features.dotted_rpc);
+        assert!(!features.owned_subscriptions);
+        assert!(!features.agent_stream);
+        assert!(!features.rust_daemon);
+        assert!(!features.plugin_runtime);
+        // The empty object (a daemon predating every flag) parses too.
+        let empty: ServerFeatures = serde_json::from_value(json!({})).unwrap();
+        assert!(!empty.dotted_rpc && !empty.rust_daemon);
     }
 
     #[test]

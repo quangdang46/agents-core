@@ -33,7 +33,7 @@ here. UI labels belong to UI consumers and are not defined in this repo.
   a provider, a workspace, a timeline, and a lifecycle state
   (`initializing`, `idle`, `running`, `error`, `closed`). Forbidden:
   "Task", "Job", "Run" for the agent itself (a run is one turn).
-- **Subagent** — An agent with a parent agent. Paseo subagents are full
+- **Subagent** — An agent with a parent agent. agents-core subagents are full
   managed agents; provider-managed children are tracked inside the
   parent's timeline. See [agent-lifecycle.md](agent-lifecycle.md).
 - **Daemon** — The local core server process (`crates/agents-daemon`);

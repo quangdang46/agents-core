@@ -26,7 +26,7 @@ checkout root. They intentionally differ for an exact subproject inside a worktr
 restore, branch auto-name, and descriptor flows consume those persisted facts rather than
 rediscovering ownership from a directory that may already be gone. Reconciliation may refresh
 mutable placement facts, but never changes `projectId`, `cwd`, `displayName`, or `baseBranch`.
-An explicit base selection is stored in the checkout's Git-directory Paseo metadata and
+An explicit base selection is stored in the checkout's Git-directory agents-core metadata and
 mirrored to `baseBranch` in every workspace record sharing that checkout. The record keeps
 recovery possible after the checkout metadata is deleted. A newly opened workspace inherits
 the checkout's selected base; separate worktrees keep separate bases.
@@ -98,7 +98,7 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `lastActivityAt`     | `string?` (ISO 8601)                     | Last activity timestamp                                                                                                                                                                                                                                                                                                                                                             |
 | `lastUserMessageAt`  | `string?` (ISO 8601)                     | Last user message timestamp                                                                                                                                                                                                                                                                                                                                                         |
 | `title`              | `string?`                                | User-visible title                                                                                                                                                                                                                                                                                                                                                                  |
-| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `agents.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
+| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). The core uses `agents.parent-agent-id` for parentage (dual-written with the legacy `paseo.parent-agent-id` alias, read primary-first) and client-scoped `agents.open-agent-tab.*` labels (legacy `paseo.open-agent-tab.*` still read) while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
 | `metadata`           | `Record<string, JsonValue>`              | Plugin-owned data (default `{}`). The core stores and forwards it and never reads a key. Persisted, default `{}`. Set by `agent.metadata.update.request` (`workspace.write|hub.execute`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap; exposed as `metadata` (with `labels`) on agent JSON                                                                                                                                                                                                   |
 | `lastStatus`         | `AgentStatus`                            | One of: `"initializing"`, `"idle"`, `"running"`, `"error"`, `"closed"`. `closed` means the record is resumable but has no live provider runtime; archive remains represented separately by `archivedAt`.                                                                                                                                                                            |
 | `lastModeId`         | `string?`                                | Last active mode ID                                                                                                                                                                                                                                                                                                                                                                 |
@@ -409,7 +409,7 @@ Each entry may include a core-tool policy:
         "label": "My Claude",
         "agentsTools": {
           "enabled": true,
-          "disabledTools": ["browser_evaluate"]
+          "disabledTools": ["create_agent"]
         }
       }
     }
@@ -417,20 +417,55 @@ Each entry may include a core-tool policy:
 }
 ```
 
-Absent `agentsTools`, or absent fields within it, means core tools are enabled and all tools are
-allowed. `enabled: false` disables the provider's core catalog; `disabledTools` lists exact tool
-IDs to omit. The policy covers the core tool catalog. The browser tool group and voice `speak` tool were removed in the paseo-core extraction; their config keys are still parsed and ignored.
-This policy controls the catalog presented to an agent. It is not an authorization boundary for
-agents that can access the host through a shell.
+Absent `agentsTools`, or absent fields within it, means core tools are
+enabled and all tools are allowed. `enabled: false` disables the
+provider's core catalog; `disabledTools` lists exact tool IDs to omit
+(`create_agent` above). Unknown IDs in `disabledTools` are a silent
+no-op — nothing validates them against the catalog, so a typo disables
+nothing and reports nothing. The legacy spelling `paseoTools` is
+accepted as an alias on read; `agentsTools` is the primary key and the
+one written back. Do not set both spellings on one provider entry.
+The browser tool group and voice `speak` tool were removed in the
+extraction; their config keys are still parsed and ignored.
+This policy controls the catalog presented to an agent. It is not an
+authorization boundary for agents that can access the host through a shell.
 
-`daemon.tools` is the global override. When `enabled` is `false`, no provider receives core or
-plugin tools; otherwise each group in `daemon.tools.groups` and then the provider policy applies.
-`daemon.mcp.enabled: false` disables core-tool injection even when `daemon.tools` is present.
-When `daemon.tools` is absent, the daemon also reads the legacy `daemon.mcp.injectIntoAgents`
-field. `daemon.browserTools` is parsed and ignored (stored-no-consumer); no browser tools ship. `daemon.tools.groups.browser: false` filters the browser
-group; the headless core ships no browser tools, so the group is empty today. Provider and global policy are resolved when a
-session is created, resumed, imported, or reloaded, so configuration changes affect the next
-session rather than an already-running one.
+`daemon.tools` is the global override. When `enabled` is `false`, no
+provider receives the core catalog; otherwise each group in
+`daemon.tools.groups` and then the provider policy applies. Only two
+groups have tools today — `orchestration` and `schedules`.
+`changeRequests` and `browser` are parsed and recorded as disabled
+groups when set `false`, but the catalog contains no tool in either
+group, so both flags currently filter nothing. Plugin tools are not
+part of this catalog at all: they are operator-only
+(`plugin.tool.call.request` or `agents plugin call`), agents never
+receive them, and neither `daemon.tools` nor a provider policy gates
+them. `daemon.mcp.enabled: false` disables core-tool injection even
+when `daemon.tools` is present. When `daemon.tools` is absent, the
+daemon also reads the legacy `daemon.mcp.injectIntoAgents` field.
+`daemon.browserTools` is parsed and ignored (stored-no-consumer); no
+browser tools ship.
+
+Injection also has opt-outs the policy does not express: a provider
+entry with `options.supportsMcpServers: false`, a provider client
+that cannot consume per-session MCP servers, the `mock` provider, an
+agent record that already carries an `agents-core` (or legacy
+`paseo`) MCP server, a missing `agents-mcp` binary, or a config that
+fails to load. Operator-configured `mcpServers` on the agent record
+are passed through regardless of this policy; the policy governs only
+the injected core catalog.
+
+The policy is resolved twice, at two different times. When a session
+is created, resumed, imported, or reloaded, the core resolves it to
+decide whether to inject the `agents-mcp` server at all (only the
+enabled/opt-out outcome matters there). The injected `agents-mcp`
+process then re-resolves the full policy — global groups plus the
+provider's `disabledTools`, for the exact provider ID it was launched
+with — once at its own startup, and that catalog is fixed for the
+process's life. A config change between session creation and MCP
+startup can therefore make the two resolutions disagree, and a change
+after MCP startup affects neither until the next session. A standalone
+`agents-mcp` without `--provider` resolves the global policy only.
 
 Target contract (stored-no-consumer today): `agents.metadataGeneration.providers` selects the models for daemon-side metadata tasks: commit messages, PR text, branch names, and generated titles. An empty list is Automatic; a non-empty list is Manual and only those models are tried. `agents.metadataGeneration.instructions` adds host-wide guidance to every metadata generation prompt alongside the built-in or per-project style.
 
@@ -452,17 +487,30 @@ second, and the concurrency limit defaults to `8`:
 
 `maxProcessesPerSecond` limits Git process starts in any one-second interval. The allowance can
 start as a burst; it does not wait for earlier processes to exit. `maxProcessConcurrency` limits
-the number of Git processes that have started but not exited. Every Git command uses both limits,
-including initial workspace reads, filesystem-triggered refreshes, background checks, and explicit
-requests.
+the number of Git processes that have started but not exited. Which
+commands the limits cover is stated below; it is not every `git`
+process on the machine.
 
-Commands wait in one of three lanes, drained in order: `high` (worktree creation and archive),
-`normal` (everything a caller waits for, including diffs and explicit refreshes), and `background`
-(workspace reconciliation, refreshes triggered by watchers, polls and fetches, and the fetches
-themselves). Daemon-initiated fan-out must run in the background lane: one rescan over ~90 worktrees
-queues over 1,000 commands, and in the normal lane every command a cold diff runs waited behind
-them. Set the lane on the runner with `createRunGitCommand(provenance, { priority })`, or around a
-whole operation with `runWithGitCommandPriority`.
+Commands wait in one of three lanes (`GitPriority` in
+`crates/agents-core/src/subprocess.rs`), drained high, then normal,
+then background, FIFO within a lane:
+
+- `High` — the orchestrator's `git_text` path only: native worktree
+  create/remove/prune and the archive/restore worktree operations.
+- `Background` — file-observer work only: watcher-triggered status
+  refreshes, git-directory discovery, and ignored-root scans.
+- `Normal` — everything else that runs `git` through the bounded
+  runner, including explicit `workspace.git.status` reads, plugin git
+  clone/fetch/checkout, and reconciliation reads. There is no
+  background fetch/poll lane today; work that is not listed above is
+  normal-lane, however periodic it is.
+
+Only a direct `git` program through the shared bounded runner takes a
+permit. Forge CLIs (`gh`/`glab`/`tea`) do not count against either
+limit — including any `git` they spawn as a grandchild, which the
+limiter never sees — and neither does a `git` invoked outside the
+runner. Workspace-git reads, the file observer, and plugin git all
+count, in their lanes above.
 
 Environment variables override `config.json`:
 
@@ -472,11 +520,12 @@ Environment variables override `config.json`:
 | `AGENTS_CORE_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency`  |
 | `AGENTS_CORE_GIT_CONCURRENCY`              | Legacy concurrency alias |
 
-`AGENTS_CORE_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. The Rust
-daemon resolves env over `config.json` once at core start (through the shared bounded subprocess
-runner, so workspace-git, observer, forge, and plugin git all count; watcher refreshes run in the
-background lane). There is no `paseo reload` yet: config and environment changes require a daemon
-restart.
+Each name also accepts its legacy `PASEO_*` spelling (the
+`AGENTS_CORE_*` name wins). `AGENTS_CORE_GIT_MAX_PROCESS_CONCURRENCY`
+wins when it and the legacy concurrency alias are both set. The Rust
+daemon resolves env over `config.json` once at core start. There is
+no reload command yet: config and environment changes require a
+daemon restart.
 
 `features.dictation` and `features.voiceMode` are persisted compat-only since the speech runtime was excised: the daemon config store still merges and re-saves them, and no runtime reads them.
 

@@ -29,7 +29,7 @@ answers a normal result with `isError: true` and the message as
 text content. Successful results carry the JSON value both as text
 content and as `structuredContent`.
 
-Tool policy (`daemon.tools` ∩ provider `paseoTools`) filters the
+Tool policy (`daemon.tools` ∩ provider `agentsTools`, legacy alias `paseoTools`) filters the
 catalog per session: a disabled tool is absent from `tools/list`
 and rejected by `tools/call` as unknown. The table below is the
 unfiltered builtin catalog.

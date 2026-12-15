@@ -494,13 +494,18 @@ also the projected call ID, so a provider echo cannot create a second row. Sende
 do not imply local ownership or authorization. Capture the sender title at delivery: archived or
 removed senders must remain understandable without a live directory lookup.
 
-Each delivered message keeps its text first and ends with a `<paseo-message … length="N"/>` marker.
-Text at character 0 stays the sender's, so a provider still reads a slash command there, and bodies
-are never escaped. `length` bounds the text before the marker, so marker syntax inside a body cannot
-split it, and a batch splits back into rows by reading markers from the end. A person's prompt gets a
-marker only when it shares a provider turn with other deliveries or contains `<paseo-message` or
-`<paseo-system`. Transcripts written before markers open with a `<paseo-system>` envelope; the
-projection still reads those (`COMPAT(leadingPaseoSystemEnvelope)`).
+Stale target contract, not current behavior: the upstream design
+ends each delivered message with a `<paseo-message … length="N"/>`
+marker (text first, bodies never escaped, `length` bounding the text
+before the marker so a batch splits back into rows from the end, a
+person's prompt marked only when it shares a provider turn with other
+deliveries or contains marker syntax, and pre-marker transcripts
+opening with a `<paseo-system>` envelope the projection still reads).
+No marker is written or read by this Rust core today — delivered
+messages carry no `<paseo-message>`/`<paseo-system>` markup — so do
+not build a consumer that parses for one. The paragraph stays as the
+record of the unported design until the delivery encoding is ported
+or the design is dropped.
 
 The daemon decides whether a delivery is a message or a tool call, and clients render what it sends:
 

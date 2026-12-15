@@ -11,25 +11,46 @@ principal -> grants
     `-- opens a session with equal or narrower authority
 ```
 
-A principal is the durable identity the daemon authorizes. A credential proves that a device or service represents it. Keep them separate so you can rotate credentials, attach more than one device, and revoke a Hub user without inventing daemon user accounts.
+A principal is the durable identity the daemon authorizes. A credential proves that a device or service represents it. Keep them separate so you can rotate credentials, attach more than one device, and revoke one credential without inventing daemon user accounts.
 
 A pairing invitation is neither. It is an expiring, single-use exchange that creates a principal and credential with the permissions selected by its issuer.
 
 ## Permissions
 
-| Permission          | Authority                                                                  |
+| Permission          | Authority in this daemon today                                             |
 | ------------------- | -------------------------------------------------------------------------- |
-| `daemon.read`       | Daemon status, diagnostics, configuration, and provider information        |
-| `daemon.manage`     | Restart, update, configuration changes, providers, skills, and plugins     |
-| `tunnel.manage`     | Relay, Hub, service tunnel, and public endpoint relationships              |
-| `access.manage`     | Pairing invitations, principals, credentials, grants, and revocation       |
-| `workspace.read`    | Projects, workspaces, agents, timelines, files, diffs, and terminal output |
-| `workspace.write`   | Prompts, agent control, files, terminals, git operations, and scripts      |
-| `workspace.manage`  | Create, rename, archive, and remove projects and workspaces; pin workspaces and manage the shared label catalog/assignments |
-| `automation.manage` | Schedules, heartbeats, and loops                                           |
-| `hub.execute`       | Agent lifecycle, workspace titling, observation, and recovery              |
+| `daemon.read`       | `ping`, `server.info`, redacted `daemon.config.get`, `provider.list`, skills status, `host.list`, plugin list/logs, and the read-side plugin contribution checks (usage/tunnel status/provider status+catalog, each plus the contribution's own permissions) |
+| `daemon.manage`     | `daemon.config.update`, skills selection/reconcile/uninstall/import, plugin tool/settings/restart/stop and the mutating plugin contribution calls (tunnel open/close, worktree manager, provider session run, each plus the contribution's own permissions), forge pull/merge-request checkout and merge, and — together with `access.manage` — setting the daemon password |
+| `tunnel.manage`     | Connected-host registrations: `host.add/update/remove/probe/call` (but not `host.list`, which is `daemon.read`) |
+| `access.manage`     | Pairing invitations, principal listing/revocation, and credential revocation (self-revoke excepted, below) |
+| `workspace.read`    | Agent/workspace listing, agent logs and queue listing, timeline subscriptions, workspace git status, label listing, workspace recovery inspection, schedule listing (as one alternative), and forge pull/merge-request reads, facts, and polling |
+| `workspace.write`   | Agent create/prompt/control/queue mutation/rewind/fork/delete, agent metadata update, `workspace.create` (see the owner note below), and forge issue create/close |
+| `workspace.manage`  | Workspace archive/unarchive/recovery restore, title, pin, metadata, and the shared label catalog/assignments |
+| `automation.manage` | Schedule create/update/pause/resume/delete, and schedule listing (as one alternative) |
+| `hub.execute`       | An alternative grant for ordinary agent/workspace/schedule operations (create/prompt/control, workspace create/archive/title/recovery, schedule list/mutation). It is not a Hub relationship: no Hub enrollment or wire connection exists in this core today (see [hub.md](hub.md)) |
 
-Agents and terminals use workspace authority. Both can execute code and mutate the workspace, so separate write permissions would claim an isolation boundary the daemon cannot enforce.
+The table is the whole surface: [rpc-index.md](rpc-index.md) lists every
+method and its gate. There is no daemon restart or update RPC, no file
+RPC, and no terminal RPC in this daemon, so no permission grants those;
+relay and Hub relationships are likewise not ported, and neither
+`tunnel.manage` nor `hub.execute` creates one. Forge gates split by
+effect: reads/facts/poll are `workspace.read`, issue create/close are
+`workspace.write`, and checkout/merge are `daemon.manage` (they mutate
+a checkout / land code through the operator's forge CLI). Plugin gates
+split the same way: list/logs and read-side contribution checks are
+`daemon.read`; tool calls, settings, restart/stop, and mutating
+contribution calls are `daemon.manage` — in every contribution case
+the caller and the plugin grant must also both hold the contribution's
+declared `requiredPermissions` (see [plugins.md](plugins.md)).
+
+Agents use workspace authority. An agent can execute code and mutate
+the workspace through its provider, so separate write permissions
+would claim an isolation boundary the daemon cannot enforce.
+
+`workspace.create.request` is gated `workspace.write|hub.execute`
+(plus `daemon.manage` when `worktreeManagerPluginId` is set), not
+`workspace.manage`. That split is an owner decision still to confirm;
+this doc records the current gate and does not change it.
 
 Schedules are automation, not workspace writes: `schedule.list` needs
 `workspace.read|automation.manage|hub.execute`, and
@@ -51,9 +72,19 @@ routed `schedule.*` calls require `automation.manage` in both the
 caller session and the link principal (see
 [Connected hosts](connected-hosts.md)).
 
-Connected-host management uses `tunnel.manage`; source-owned connection and metadata replacement
-requires the producer or `access.manage`. Routed operations retain both caller and link authority,
-see [Connected hosts](connected-hosts.md#ownership-and-authority).
+Connected-host management uses `tunnel.manage`, except `host.list`,
+which needs only `daemon.read`. Producer ownership is narrower than
+that gate today, and the gap is known: `host.add` registers under the
+caller's producer identity, so one producer cannot replace another
+producer's source key through `host.add` — but `host.update`,
+`host.remove`, `host.probe`, and `host.call` check only
+`tunnel.manage` and act on any registration, whoever produced it.
+There is no producer-or-`access.manage` check on those paths. Whether
+`tunnel.manage` should manage every registration or only its own
+producer's is an owner decision still to confirm; until then, grant
+`tunnel.manage` as authority over all registrations on the daemon.
+Routed operations retain both caller and link authority, see
+[Connected hosts](connected-hosts.md#ownership-and-authority).
 
 Daemon configuration follows the table directly: `daemon.config.get` needs `daemon.read` and
 returns the stored config with the auth password and provider `env` values redacted;
@@ -103,15 +134,26 @@ only its hash is stored.
 
 Permissions are additive allows. Missing authority denies the operation. Do not add deny precedence.
 
+One exception: a device session may revoke its own credential
+(`daemon.auth.credential.revoke.request` naming itself) without
+`access.manage` — signing yourself out needs no grant. Revoking any
+other credential, or any principal, needs `access.manage`, and a
+service session cannot self-revoke at all (see Principal kinds).
+
 ## Resources
 
 Permissions are daemon-wide today. Future grants may select workspaces or agents, but operation classification remains inside the authorization module:
 
-```ts
-type Grant = {
-  permission: Permission;
-  resource: { kind: "daemon" } | { kind: "workspace"; ids: string[] };
-};
+```rust
+struct Grant {
+    permission: Permission,
+    resource: Resource,
+}
+
+enum Resource {
+    Daemon,
+    Workspace { ids: Vec<String> },
+}
 ```
 
 A delegating principal can grant only authority it already possesses. A session may attenuate its principal's grants but cannot widen them.
@@ -124,12 +166,27 @@ A principal is typed `device` or `service`, fixed when its pairing invitation is
 
 Pairing labels are capped at 256 bytes (no control characters) before anything is persisted; live invitations are capped, and used/expired invitations are pruned after a 24-hour retention window (inside it, a repeat redeem still answers `invitation_used`/`invitation_expired`).
 
-A service session cannot manage its own access, even with `access.manage`: it cannot revoke its own principal or credential, and it cannot mint another service principal, grant `access.manage` to a device principal it could self-redeem, revoke any service principal/credential, or set the daemon password (that would let it replace itself). It may create and revoke linked device principals with lesser grants when granted `access.manage`. Only a normal device or owner session mints or revokes a service principal. The guard follows the principal kind onto virtual channels, so a routed session cannot bypass it.
+A service session cannot manage its own access, even with `access.manage`: it cannot revoke its own principal or credential, and it cannot mint another service principal, grant `access.manage` to a device principal it could self-redeem, revoke any service principal/credential, or set the daemon password (that would let it replace itself). It may create and revoke device principals with lesser grants when granted `access.manage`. Those principals are not linked to the service principal in any stored record — there is no linkage to follow, so any `access.manage` holder can revoke them, and revoking the service principal does not revoke them. Only a normal device or owner session mints or revokes a service principal. The guard follows the principal kind onto virtual channels, so a routed session cannot bypass it.
 
 ## Hub
 
-The Hub authenticates as a service principal. Its locally selected grants decide whether it may execute agents, manage the daemon, manage tunnels, or manage access.
+No Hub relationship runs in this core today: [hub.md](hub.md) is the
+design contract for the follow-up port, not a description of a live
+connection. Nothing enrolls, logs in, or dials a Hub, and granting
+`hub.execute` does not create a relationship — it only widens which
+ordinary agent/workspace/schedule RPCs that session may call (see the
+table above).
 
-Hub user and role identifiers remain opaque external subjects. The Hub may create and revoke linked daemon principals when granted `access.manage`; the daemon does not interpret accounts, organizations, or roles.
+What does run is the principal shape that contract would authenticate
+as: typed service principals with an opaque `externalSubject`, minted
+through pairing invitations. A service principal holding
+`access.manage` may create and revoke device principals with lesser
+grants; as noted above, no stored linkage ties those device
+principals to the service principal, and the daemon does not interpret
+accounts, organizations, or roles.
 
-Hub enrollment and permission updates exchange these semantic permissions directly. Legacy persisted Hub relationships that contain `hub.execution.*` migrate once to `hub.execute` when the daemon loads them; new relationships never persist or emit transport scopes as authority.
+Legacy persisted Hub relationships that contain `hub.execution.*`
+migrate once to `hub.execute` when the daemon loads them; new
+relationships never persist or emit transport scopes as authority.
+That migration is for stored records only — it does not imply a Hub
+connection exists.

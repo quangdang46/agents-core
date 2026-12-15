@@ -84,11 +84,19 @@ A direct `ws://` registration with a credential is refused at connect time when 
 target description. Replacement inputs never come back through a read API. Keep this file private
 when collecting diagnostics or backing up daemon state.
 
-The authenticated producer owns its source key. Repeating an unchanged add returns the saved entry,
-including a user's disabled state. Changed input requires an explicit update. Display labels and
-access can be changed by users with `tunnel.manage`; connection and metadata changes require the
-producer or `access.manage`. Removing a producer-managed entry allows that producer to add it again.
-Disabling retains the opt-out. Registration fields are length-capped before save (source key/label/server id 256 bytes, producer 1024 to fit the qualified routed form below, URL 2048, credential 4096). Host add/update/remove/disable invalidates the cached physical link, and a cached link is only reused while the saved registration is still enabled and unchanged, so an edit made behind the link manager's back never rides a stale connection.
+The authenticated producer owns its source key for `host.add`:
+repeating an unchanged add returns the saved entry, including a
+user's disabled state, changed input requires an explicit update,
+and one producer cannot replace another producer's source key
+through `host.add`. That ownership does not extend to the other
+management RPCs today — a known gap, pending owner confirmation:
+`host.update` (label/enabled/identity replacement), `host.remove`,
+`host.probe`, and `host.call` check only `tunnel.manage` and act on
+any registration, whoever produced it; there is no
+producer-or-`access.manage` check on those paths, so grant
+`tunnel.manage` as authority over all registrations (see
+[permissions.md](permissions.md)). Removing an entry allows its
+producer to add it again. Disabling retains the opt-out. Registration fields are length-capped before save (source key/label/server id 256 bytes, producer 1024 to fit the qualified routed form below, URL 2048, credential 4096). Host add/update/remove/disable invalidates the cached physical link, and a cached link is only reused while the saved registration is still enabled and unchanged, so an edit made behind the link manager's back never rides a stale connection.
 
 Each enabled registration owns one physical daemon link, shared by status monitoring and every
 routed API scope. Each scope owns an isolated virtual session on B. A derives its identity from the
