@@ -1224,19 +1224,45 @@ async fn reject_hello(
     hello: &HelloMessage,
     reason: &str,
 ) {
+    reject_hello_close(ctx, session, out, hello, reason, close_code::AUTH_FAILED).await
+}
+
+async fn reject_hello_close(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    hello: &HelloMessage,
+    reason: &str,
+    close: u16,
+) {
     let evolvable = hello.has_capability("evolvable_hello_rejection");
     let legacy = hello.has_capability("hello_rejection");
     if evolvable {
+        // Message must match the reason: "authentication
+        // required" for a wrong password/credential sent
+        // operators hunting a missing-auth bug that did not
+        // exist (real dogfood).
+        let message = match reason {
+            "password_required" => "password required",
+            "credential_required" => "credential required",
+            "incorrect_password" => "incorrect password",
+            "invalid_credential" => "invalid credential",
+            "invalid_hello" => "invalid hello",
+            "throttled" => "too many auth attempts",
+            _ => "authentication required",
+        };
         send(
             out,
             json!({
                 "type": "hello.rejected",
                 "reason": reason,
                 "accepts": accepts(ctx),
-                "message": "authentication required",
+                "message": message,
             }),
         );
-    } else if legacy || hello.auth.is_some() {
+    } else if (legacy || hello.auth.is_some()) && reason != "invalid_hello" {
+        // invalid_hello is evolvable-only vocabulary; legacy
+        // clients get the close code alone, as before.
         // COMPAT(helloRejectionDowngrade): added in v0.1 (Rust daemon),
         // remove after clients advertising only `hello_rejection` are
         // gone. Those clients accept only the legacy reason/accepts
@@ -1260,13 +1286,7 @@ async fn reject_hello(
     }
     // Clients with neither capability nor hello.auth get only the close
     // code, so their validator never sees an unknown envelope.
-    close_session(
-        session,
-        out,
-        close_code::AUTH_FAILED,
-        "authentication failed",
-    )
-    .await;
+    close_session(session, out, close, "authentication failed").await;
 }
 
 async fn admit_and_greet(
@@ -1397,11 +1417,13 @@ async fn handle_hello(
     match kind {
         "password" => {
             let Some(password) = auth_value.get("password").and_then(|v| v.as_str()) else {
-                close_session(
+                reject_hello_close(
+                    ctx,
                     session,
                     out,
+                    &hello,
+                    "invalid_hello",
                     close_code::INVALID_HELLO,
-                    "hello.auth.password is required",
                 )
                 .await;
                 return;
@@ -1438,11 +1460,13 @@ async fn handle_hello(
         }
         "localCredential" => {
             let Some(token) = auth_value.get("token").and_then(|v| v.as_str()) else {
-                close_session(
+                reject_hello_close(
+                    ctx,
                     session,
                     out,
+                    &hello,
+                    "invalid_hello",
                     close_code::INVALID_HELLO,
-                    "hello.auth.token is required",
                 )
                 .await;
                 return;
@@ -1462,11 +1486,13 @@ async fn handle_hello(
         }
         "credential" => {
             let Some(token) = auth_value.get("token").and_then(|v| v.as_str()) else {
-                close_session(
+                reject_hello_close(
+                    ctx,
                     session,
                     out,
+                    &hello,
+                    "invalid_hello",
                     close_code::INVALID_HELLO,
-                    "hello.auth.token is required",
                 )
                 .await;
                 return;
@@ -1525,11 +1551,13 @@ async fn handle_hello(
             }
         }
         _ => {
-            close_session(
+            reject_hello_close(
+                ctx,
                 session,
                 out,
+                &hello,
+                "invalid_hello",
                 close_code::INVALID_HELLO,
-                "unknown hello.auth kind",
             )
             .await;
         }
