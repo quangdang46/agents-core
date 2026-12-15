@@ -44,7 +44,14 @@ are one JSON document on stdout: `{"error": "<message>", "code":
 `124` timeout, `130` canceled turn. `stop` on a known idle agent is
 idempotent success (`interrupted: false`); an unknown agent is `3`.
 
-The daemon binds loopback by default and authentication is required:
+The daemon binds loopback by default and authentication is required.
+On bind it records the actually-bound address in
+`<home>/daemon-listen.json` (removed on shutdown); routed CLI
+commands resolve the daemon URL as `--daemon-url`/env, then that
+discovery file (trusted only while the home flock is held and its
+pid matches the pid-file record), then `daemon.listen` config, then
+`127.0.0.1:6767` — so `--port 0` and port overrides are found
+without flags.
 same-user clients use the per-run `local-credential` file (0600) in the
 core home, remote clients use a paired credential or the daemon password
 (`--password-env <VAR>`, else `AGENTS_CORE_PASSWORD`, then

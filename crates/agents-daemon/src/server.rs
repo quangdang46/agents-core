@@ -208,6 +208,10 @@ impl Daemon {
         self.auth
             .write_local_credential()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Record the actually-bound address so routed CLI
+        // commands find this daemon even on --port 0 / overrides
+        // that appear nowhere in config.
+        let _ = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id);
         Ok(listener)
     }
 
@@ -316,6 +320,7 @@ impl Daemon {
             // Embedder supplied its own listener without bind().
             let _ = self.auth.write_local_credential();
         }
+        let _ = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id);
         let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plugins = Arc::new(agents_plugins::PluginManager::new(
             Some(Arc::new(DaemonPluginHost {
@@ -440,6 +445,7 @@ impl Daemon {
         revalidate.abort();
         let _ = revalidate.await;
         self.auth.remove_local_credential();
+        crate::discovery::remove_discovery_if_own(self.core.home());
         plugins.shutdown_all().await;
         host_links.disconnect_all().await;
         let _ = self.core.stop().await;

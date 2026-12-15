@@ -793,11 +793,36 @@ fn daemon_holds_home(home: &std::path::Path) -> bool {
         .any(|name| agents_fs::file_lock::is_exclusively_locked(&home.join(name)).unwrap_or(false))
 }
 
-/// Resolve daemon URL: flag/env > `daemon.listen` config >
-/// loopback default. Wildcard listen maps to loopback.
+/// Resolve daemon URL: flag/env > trusted discovery file >
+/// `daemon.listen` config > loopback default. Wildcard listen
+/// maps to loopback. Discovery is trusted only while the home
+/// flock is held and its pid matches the pid-file record, so a
+/// stale file from a crashed daemon is never followed.
 fn resolve_daemon_url(home: &std::path::Path, flag: Option<String>) -> String {
     if let Some(url) = flag {
         return url;
+    }
+    if daemon_holds_home(home) {
+        if let Some(found) = agents_daemon::discovery::read_discovery(home) {
+            let pid_record = ["agents-core.pid", "paseo.pid"].iter().find_map(|name| {
+                let text = agents_core::read_to_string_capped(&home.join(name), 4096).ok()?;
+                let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+                record.get("pid").and_then(|pid| pid.as_u64())
+            });
+            if pid_record == Some(u64::from(found.pid)) {
+                let ip = found.listen.ip();
+                if ip.is_unspecified() || ip.is_loopback() {
+                    let host = if ip.is_unspecified() {
+                        "127.0.0.1".to_string()
+                    } else if ip.is_ipv6() {
+                        format!("[{ip}]")
+                    } else {
+                        ip.to_string()
+                    };
+                    return format!("ws://{host}:{}", found.listen.port());
+                }
+            }
+        }
     }
     let listen = AgentsCore::new(CoreConfig::new(home.to_path_buf()))
         .load_daemon_config()
