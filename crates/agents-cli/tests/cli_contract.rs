@@ -183,15 +183,40 @@ fn create_rejects_missing_cwd_and_unknown_mode() {
     let home = TempHome::new();
     let out = agents(
         home.path(),
-        &["--json", "run", "--provider", "mock", "--cwd", "/definitely/not/here-xyz", "hi"],
+        &[
+            "--json",
+            "run",
+            "--provider",
+            "mock",
+            "--cwd",
+            "/definitely/not/here-xyz",
+            "hi",
+        ],
     );
-    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["error"].as_str().unwrap().contains("does not exist"), "{doc}");
+    assert!(
+        doc["error"].as_str().unwrap().contains("does not exist"),
+        "{doc}"
+    );
     let cwd = home.path().to_str().unwrap().to_string();
     let out = agents(
         home.path(),
-        &["--json", "create", "--provider", "mock", "--cwd", &cwd, "--mode", "nope-mode"],
+        &[
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--mode",
+            "nope-mode",
+        ],
     );
     // Mock declares no modes in some builds: either rejected as
     // unknown mode, or created. When rejected it must be exit 2
@@ -200,6 +225,9 @@ fn create_rejects_missing_cwd_and_unknown_mode() {
     if !out.status.success() {
         assert_eq!(out.status.code(), Some(2));
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert!(doc["error"].as_str().unwrap().contains("nope-mode"), "{doc}");
+        assert!(
+            doc["error"].as_str().unwrap().contains("nope-mode"),
+            "{doc}"
+        );
     }
 }
