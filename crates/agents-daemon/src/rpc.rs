@@ -2788,6 +2788,7 @@ async fn dispatch_admitted_inner(
                                 "agentId": agent_id,
                                 "finalText": result.final_text,
                                 "canceled": result.canceled,
+                                "usage": result.usage,
                                 "timelineCount": result.timeline.len(),
                             }),
                         ),

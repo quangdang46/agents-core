@@ -518,7 +518,7 @@ impl AgentClient for PiClient {
             // surface, so paseo MCP is not offered to Pi sessions.
             supports_mcp_servers: false,
             supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(false),
+            supports_fork_current: Some(true),
             ..Default::default()
         })
     }
@@ -861,7 +861,7 @@ impl AgentSession for PiSession {
             supports_reasoning_stream: true,
             supports_mcp_servers: false,
             supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(false),
+            supports_fork_current: Some(true),
             ..Default::default()
         })
     }
@@ -1158,6 +1158,49 @@ impl AgentSession for PiSession {
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         self.persistence.lock().unwrap().clone()
+    }
+
+    async fn fork_current(&self) -> Result<PersistenceHandle> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider("pi", "session is closed"));
+        }
+        // Pi RPC `clone` duplicates the active branch into a new
+        // session at the current position and switches this
+        // process to the clone. Capture the parent handle first,
+        // read the clone's handle, then switch back so the
+        // parent agent keeps its own session file.
+        let parent = self.persistence.lock().unwrap().clone();
+        let cloned = self
+            .request_draining(json!({ "type": "clone" }), Some(self.rpc_timeout))
+            .await?;
+        if cloned.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
+            return Err(AgentsError::RewindNotApplied);
+        }
+        let state = self
+            .request_draining(json!({ "type": "get_state" }), Some(self.rpc_timeout))
+            .await?;
+        let fork = persistence_from_state(&self.provider_id, &state)
+            .ok_or_else(|| AgentsError::provider("pi", "Pi clone gave no session handle"))?;
+        if let Some(parent_path) = parent
+            .as_ref()
+            .and_then(|handle| handle.native_handle.clone())
+        {
+            let switched = self
+                .request_draining(
+                    json!({ "type": "switch_session", "sessionPath": parent_path }),
+                    Some(self.rpc_timeout),
+                )
+                .await;
+            match switched {
+                Ok(data) if data.get("cancelled").and_then(|c| c.as_bool()) != Some(true) => {}
+                _ => {
+                    eprintln!(
+                        "warning: Pi clone applied but switching back to the parent session failed"
+                    );
+                }
+            }
+        }
+        Ok(fork)
     }
 
     async fn rewind_conversation(

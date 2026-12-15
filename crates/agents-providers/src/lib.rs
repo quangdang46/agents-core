@@ -109,3 +109,16 @@ pub(crate) fn write_mock_script(
     std::fs::rename(&tmp, &script).unwrap();
     script
 }
+
+#[cfg(test)]
+mod turn_id_tests {
+    #[test]
+    fn turn_ids_unique_across_restart_counter_reset() {
+        // Same provider + same counter (session resumed in a new
+        // process) must still mint distinct timeline fold keys.
+        let a = super::unique_turn_id("pi", 1);
+        let b = super::unique_turn_id("pi", 1);
+        assert_ne!(a, b);
+        assert!(a.starts_with("pi-turn-1-"));
+    }
+}
