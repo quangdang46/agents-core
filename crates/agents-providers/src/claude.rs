@@ -882,7 +882,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, Command};
 
 fn claude_caps() -> &'static AgentCapabilityFlags {
@@ -1185,14 +1185,18 @@ impl ClaudeSession {
         let stdin = guard.as_mut().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "Claude process not running")
         })?;
-        stdin
-            .write_all(format!("{value}\n").as_bytes())
-            .await
-            .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))
+        // No-progress deadline (see process.rs): a child that
+        // stops reading stdin parks every sender behind this
+        // lock. Callers kill the child on error — a timed-out
+        // write may leave a partial line, so the stream must
+        // not be reused.
+        crate::process::write_with_progress_deadline(
+            stdin,
+            format!("{value}\n").as_bytes(),
+            crate::process::SEND_PROGRESS_DEADLINE,
+        )
+        .await
+        .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))
     }
 
     fn user_message(prompt: &str) -> serde_json::Value {
@@ -1507,6 +1511,11 @@ impl AgentSession for ClaudeSession {
             Ok(()) => Ok(true),
             Err(_) => {
                 self.pending_steers.fetch_sub(1, Ordering::SeqCst);
+                // A failed/timed-out steer write may have left a
+                // partial line in the pipe; kill so the next
+                // turn respawns instead of appending to it. The
+                // running turn settles via lines EOF.
+                self.kill_child().await;
                 Ok(false)
             }
         }

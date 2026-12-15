@@ -116,6 +116,47 @@ pub fn strip_child_secret_env(cmd: &mut Command) {
 
 pub use agents_core::subprocess::spawn_retrying_etxtbsy;
 
+/// No-progress deadline for one chunk of a provider stdin
+/// write. A child that stops reading stdin (wedged tool,
+/// deadlock) otherwise parks the sender forever on a full pipe
+/// — and every later sender behind the stdin lock, including
+/// interrupt/close. The deadline is per chunk, not per frame:
+/// a multi-MiB prompt to a child that keeps reading makes
+/// progress and never trips it. On `TimedOut` the frame may be
+/// partially written, so the caller must kill the child rather
+/// than reuse the stream (the next frame would append to the
+/// partial line and both would be lost).
+pub(crate) const SEND_PROGRESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) async fn write_with_progress_deadline<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    chunk_deadline: std::time::Duration,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+    for chunk in bytes.chunks(64 * 1024) {
+        tokio::time::timeout(chunk_deadline, writer.write_all(chunk))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "provider stdin write stalled (child not reading)",
+                )
+            })??;
+    }
+    tokio::time::timeout(chunk_deadline, writer.flush())
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "provider stdin flush stalled (child not reading)",
+            )
+        })?
+}
+
 /// Spawn a provider CLI in one-shot mode, piping the prompt on stdin and
 /// streaming stdout lines to `on_line`. Returns the process exit status.
 pub async fn run_one_shot(
@@ -288,6 +329,50 @@ pub async fn spawn_piped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_progress_deadline_trips_on_stalled_reader_only() {
+        // Nobody reads: a frame larger than the pipe buffer
+        // stalls and the no-progress deadline trips instead of
+        // parking the sender forever.
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let err = write_with_progress_deadline(
+            &mut writer,
+            &vec![b'x'; 256 * 1024],
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        // A reader that keeps draining: the same large frame
+        // makes progress chunk by chunk and completes, even
+        // though the total transfer outlasts one deadline.
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let drain = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if buf.len() >= 256 * 1024 {
+                    break;
+                }
+            }
+            buf.len()
+        });
+        write_with_progress_deadline(
+            &mut writer,
+            &vec![b'y'; 256 * 1024],
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(drain.await.unwrap(), 256 * 1024);
+    }
 
     #[test]
     fn finds_binaries_on_path() {
