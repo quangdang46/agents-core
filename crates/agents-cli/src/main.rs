@@ -1314,7 +1314,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     print_json(
                         true,
                         &serde_json::json!({"agentId": agent_id,
-                        "finalText": payload["finalText"], "canceled": payload["canceled"]}),
+                        "finalText": payload["finalText"], "canceled": payload["canceled"],
+                        "usage": payload["usage"]}),
                     );
                 } else {
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
@@ -1439,6 +1440,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "agentId": agent_id,
                                 "finalText": r.final_text,
                                 "canceled": r.canceled,
+                                "usage": r.usage,
                             }),
                         );
                     }
