@@ -3438,14 +3438,28 @@ async fn write_line(
     };
     match tokio::time::timeout(timeout, write).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(PluginError::Io {
-            plugin: process.id.clone(),
-            message: e.to_string(),
-        }),
-        Err(_) => Err(PluginError::Timeout {
-            plugin: process.id.clone(),
-            millis: timeout.as_millis() as u64,
-        }),
+        Ok(Err(e)) => {
+            // A failed write may leave a partial frame in the
+            // pipe; the next frame would append to it and both
+            // would be lost. Kill the process instead of reusing
+            // a corrupt stream — the reader EOF path settles
+            // status/pending and auto-restart may respawn.
+            kill_process_group(inner.pid);
+            inner.stdin = None;
+            Err(PluginError::Io {
+                plugin: process.id.clone(),
+                message: e.to_string(),
+            })
+        }
+        Err(_) => {
+            // Timed-out write: same partial-frame corruption.
+            kill_process_group(inner.pid);
+            inner.stdin = None;
+            Err(PluginError::Timeout {
+                plugin: process.id.clone(),
+                millis: timeout.as_millis() as u64,
+            })
+        }
     }
 }
 
@@ -4317,6 +4331,22 @@ for line in sys.stdin:
         .unwrap_err();
         assert!(matches!(err, PluginError::Timeout { .. }), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+        // The timed-out write may have left a partial frame:
+        // the plugin is killed rather than reused with a corrupt
+        // stream, so it leaves Running (crash path) instead of
+        // accepting the next frame appended to the partial one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = manager.list().await[0].status;
+            if status != PluginStatus::Running {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deaf plugin still Running after write timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         manager.shutdown_all().await;
     }
 
