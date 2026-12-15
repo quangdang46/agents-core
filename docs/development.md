@@ -34,9 +34,15 @@ agent state:
 
 Most read commands accept the global `--json` flag for machine-readable
 output; foreground `run --json` suppresses the text stream so stdout
-is pure JSON. Exceptions that print plain text regardless: `stop`,
-`host add/remove`, `daemon start`, and `schedule pause|resume|delete`.
-`workspace inspect` always prints pretty JSON.
+is pure JSON. Exceptions that print plain text regardless:
+`host add`, `daemon start`, and `schedule pause|resume|delete`.
+`workspace inspect` always prints pretty JSON. Errors under `--json`
+are one JSON document on stdout: `{"error": "<message>", "code":
+"<machine code>"}`. Exit codes scripts can branch on: `0` success,
+`1` generic failure (including `wait` settling in `error`/`closed`),
+`2` usage/invalid config, `3` not found (agent/workspace/host/...),
+`124` timeout, `130` canceled turn. `stop` on a known idle agent is
+idempotent success (`interrupted: false`); an unknown agent is `3`.
 
 The daemon binds loopback by default and authentication is required:
 same-user clients use the per-run `local-credential` file (0600) in the

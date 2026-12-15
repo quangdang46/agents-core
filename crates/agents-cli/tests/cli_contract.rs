@@ -142,3 +142,38 @@ fn daemon_held_home_routes_or_fails_closed_never_secondary() {
                 .is_none()
     );
 }
+
+#[test]
+fn exit_codes_and_json_error_surface() {
+    let home = TempHome::new();
+    // wait/stop on unknown agent: exit 3, one JSON doc with code.
+    for args in [
+        vec!["--json", "wait", "nope", "--timeout-secs", "0"],
+        vec!["--json", "stop", "nope"],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], "agent_not_found", "{args:?}: {doc}");
+    }
+    // host remove missing: exit 3 with removed:false.
+    let out = agents(home.path(), &["--json", "host", "remove", "nope"]);
+    assert_eq!(out.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["removed"], false);
+    // Known idle agent: stop idempotent 0, wait 0.
+    let out = agents(home.path(), &["--json", "run", "--provider", "mock", "hi"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = doc["agentId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "stop", &id]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["interrupted"], false);
+    let out = agents(home.path(), &["--json", "wait", &id, "--timeout-secs", "5"]);
+    assert_eq!(out.status.code(), Some(0));
+}

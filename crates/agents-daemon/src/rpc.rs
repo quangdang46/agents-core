@@ -2680,6 +2680,9 @@ async fn dispatch_admitted_inner(
                     "agent_request_outcome_unknown",
                     &e.to_string(),
                 ),
+                Err(e @ agents_core::AgentsError::InvalidConfig(_)) => {
+                    err(out, request_id, "invalid_request", &e.to_string())
+                }
                 Err(e) => err(out, request_id, "agent_create_failed", &e.to_string()),
             }
         }
@@ -3613,7 +3616,14 @@ async fn dispatch_admitted_inner(
                         json!({ "agentId": agent_id, "interrupted": interrupted }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "agent_stop_failed", &e.to_string()),
+                Err(e) => {
+                    let code = if matches!(e, agents_core::AgentsError::AgentNotFound(_)) {
+                        "agent_not_found"
+                    } else {
+                        "agent_stop_failed"
+                    };
+                    err(out, request_id, code, &e.to_string())
+                }
             }
         }
         "agent.metadata.update.request" => {
