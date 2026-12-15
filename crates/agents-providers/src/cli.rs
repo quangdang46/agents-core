@@ -853,6 +853,28 @@ impl AgentSession for CliSession {
             },
         )
         .await;
+        if self.cancelled.load(Ordering::SeqCst) {
+            // Interrupt settles canceled, not as a provider error
+            // (the Claude path already does; generic one-shot did not).
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.spec.id.to_string(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            let session_id = captured_id.lock().unwrap().clone().unwrap_or_default();
+            if !session_id.is_empty() {
+                *self.session_id.lock().unwrap() = Some(session_id.clone());
+            }
+            return Ok(AgentRunResult {
+                session_id,
+                final_text: text.trim_end().to_string(),
+                usage: None,
+                timeline: Vec::new(),
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         match status {
             Ok(status) if status.success() => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
