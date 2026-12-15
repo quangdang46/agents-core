@@ -658,6 +658,15 @@ pub struct AgentRunResult {
     pub usage: Option<AgentUsage>,
     pub timeline: Vec<crate::timeline::TimelineItem>,
     pub canceled: bool,
+    /// Set when the turn settled in error (provider `TurnFailed`
+    /// or a provider run error folded into the settled result).
+    /// `run_agent` still returns `Ok` — the turn settled and its
+    /// timeline/status are recorded — so foreground callers must
+    /// check this instead of treating `Ok` as success.
+    pub error: Option<String>,
+    /// Machine code for `error` (`turn_failed` unless the
+    /// provider supplied a more specific code).
+    pub code: Option<String>,
 }
 
 /// Where a conversation rewind cuts: the owned timeline row the

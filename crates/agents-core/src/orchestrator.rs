@@ -3368,6 +3368,7 @@ impl AgentsCore {
         let mut final_message_id: Option<String> = None;
         let mut usage = None;
         let mut failed: Option<String> = None;
+        let mut failed_code: Option<String> = None;
         let mut canceled = false;
         // Kernel stream coalescer, wired into the live path: bursts of
         // assistant/reasoning/tool-call chunks collapse inside the
@@ -3403,6 +3404,7 @@ impl AgentsCore {
                                 &mut final_message_id,
                                 &mut usage,
                                 &mut failed,
+                                &mut failed_code,
                                 &mut canceled,
                             )
                             .await;
@@ -3427,6 +3429,7 @@ impl AgentsCore {
                         &mut final_message_id,
                         &mut usage,
                         &mut failed,
+                        &mut failed_code,
                         &mut canceled,
                     )
                     .await;
@@ -3474,6 +3477,7 @@ impl AgentsCore {
                     &mut final_message_id,
                     &mut usage,
                     &mut failed,
+                    &mut failed_code,
                     &mut canceled,
                 )
                 .await;
@@ -3487,6 +3491,7 @@ impl AgentsCore {
             &mut final_message_id,
             &mut usage,
             &mut failed,
+            &mut failed_code,
             &mut canceled,
         )
         .await;
@@ -3504,6 +3509,7 @@ impl AgentsCore {
             // the turn fails with the budget error rather than
             // settling as a clean completion. The session itself
             // finished its turn and stays reusable.
+            failed_code = Some("turn_event_budget_exceeded".into());
             failed = Some(format!(
                 "turn event budget exceeded ({} queued events / {} queued bytes); event stream truncated",
                 crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
@@ -3519,6 +3525,10 @@ impl AgentsCore {
                     usage = r.usage;
                 }
                 canceled = canceled || r.canceled;
+                if failed.is_none() && r.error.is_some() {
+                    failed = r.error;
+                    failed_code = r.code;
+                }
             }
             Some(Err(e)) if failed.is_none() => {
                 failed = Some(e.to_string());
@@ -3548,6 +3558,7 @@ impl AgentsCore {
                 &mut final_message_id,
                 &mut usage,
                 &mut failed,
+                &mut failed_code,
                 &mut canceled,
             )
             .await;
@@ -3599,6 +3610,12 @@ impl AgentsCore {
             usage,
             timeline: self.timeline_snapshot(id).await,
             canceled,
+            code: if failed.is_some() {
+                Some(failed_code.unwrap_or_else(|| "turn_failed".into()))
+            } else {
+                None
+            },
+            error: failed,
         })
     }
 
@@ -3614,14 +3631,16 @@ impl AgentsCore {
         final_message_id: &mut Option<String>,
         usage: &mut Option<crate::provider::AgentUsage>,
         failed: &mut Option<String>,
+        failed_code: &mut Option<String>,
         canceled: &mut bool,
     ) {
         for event in &outputs {
             self.handle_stream_event(agent_id, event, final_text, final_message_id, usage)
                 .await;
-            if let AgentStreamEvent::TurnFailed { error, .. } = event {
+            if let AgentStreamEvent::TurnFailed { error, code, .. } = event {
                 if failed.is_none() {
                     *failed = Some(error.clone());
+                    *failed_code = code.clone();
                 }
             }
             if let AgentStreamEvent::TurnCanceled { .. } = event {
@@ -7569,6 +7588,8 @@ mod idle_collection_tests {
                 usage: None,
                 timeline: vec![],
                 canceled: false,
+                error: None,
+                code: None,
             })
         }
         async fn start_turn(&self, _p: &str) -> Result<String> {
@@ -8590,6 +8611,8 @@ mod start_mode_tests {
                 usage: None,
                 timeline: vec![],
                 canceled: false,
+                error: None,
+                code: None,
             })
         }
         async fn start_turn(&self, _p: &str) -> Result<String> {
@@ -9141,6 +9164,8 @@ mod provider_options_tests {
                 usage: None,
                 timeline: vec![],
                 canceled: false,
+                error: None,
+                code: None,
             })
         }
         async fn start_turn(&self, _p: &str) -> Result<String> {
@@ -9683,6 +9708,8 @@ mod turn_event_budget_tests {
                 usage: None,
                 timeline: vec![],
                 canceled: false,
+                error: None,
+                code: None,
             })
         }
         async fn start_turn(&self, _p: &str) -> Result<String> {
@@ -9921,6 +9948,8 @@ mod queue_track_tests {
                 usage: None,
                 timeline: vec![],
                 canceled: false,
+                error: None,
+                code: None,
             })
         }
         async fn start_turn(&self, _p: &str) -> Result<String> {

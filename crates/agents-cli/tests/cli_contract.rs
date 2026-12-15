@@ -231,3 +231,146 @@ fn create_rejects_missing_cwd_and_unknown_mode() {
         );
     }
 }
+
+/// Regression (real dogfood 2026-12-15): a turn that settles in
+/// error — Claude permission-blocked, Codex bad model — made
+/// `agents run` exit 0 on both the secondary and daemon-routed
+/// paths, so scripts read failure as success. Both paths must
+/// exit nonzero and carry `error` + machine `code` in `--json`.
+#[test]
+fn run_turn_error_exits_nonzero_secondary_and_routed() {
+    let home = TempHome::new();
+    let script = home.path().join("fake-claude.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"blocked\",\"session_id\":\"sess-1\",\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\"}]}'\ndone\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({"agents": {"providers": {"fakeclaude": {
+            "extends": "claude",
+            "command": [script.to_str().unwrap()],
+            "models": ["xxx"],
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let cwd = home.path().to_str().unwrap().to_string();
+
+    // Secondary (no daemon): --json and human forms.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "write a file",
+            "--provider",
+            "fakeclaude",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "permission_blocked", "{doc}");
+    assert!(
+        doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission blocked"),
+        "{doc}"
+    );
+    assert!(doc["agentId"].as_str().is_some(), "{doc}");
+    let out = agents(
+        home.path(),
+        &[
+            "run",
+            "write a file",
+            "--provider",
+            "fakeclaude",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("permission blocked"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Routed (daemon holds the home): same contract.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["daemon", "start", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut routed = None;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Only once the daemon accepts connections (and holds
+        // the home flock) is `run` the routed path under test.
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            routed = Some(
+                Command::new(env!("CARGO_BIN_EXE_agents"))
+                    .arg("--home")
+                    .arg(home.path())
+                    .arg("--daemon-url")
+                    .arg(&url)
+                    .args([
+                        "--json",
+                        "run",
+                        "write a file",
+                        "--provider",
+                        "fakeclaude",
+                        "--cwd",
+                        &cwd,
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            break;
+        }
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let out = routed.expect("daemon came up");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "permission_blocked", "{doc}");
+    assert!(
+        doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission blocked"),
+        "{doc}"
+    );
+}

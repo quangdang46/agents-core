@@ -1692,6 +1692,8 @@ impl AgentSession for OpenCodeSession {
                     usage,
                     timeline: Vec::new(),
                     canceled: false,
+                    error: None,
+                    code: None,
                 })
             }
             Err(e) => {

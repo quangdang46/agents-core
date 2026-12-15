@@ -39,7 +39,11 @@ is pure JSON. Exceptions that print plain text regardless:
 `workspace inspect` always prints pretty JSON. Errors under `--json`
 are one JSON document on stdout: `{"error": "<message>", "code":
 "<machine code>"}`. Exit codes scripts can branch on: `0` success,
-`1` generic failure (including `wait` settling in `error`/`closed`),
+`1` generic failure (including `wait` settling in `error`/`closed`
+and a foreground `run` whose turn settles in error — its `--json`
+result then carries `error` plus a machine `code` such as
+`permission_blocked` or `turn_failed`, on both the secondary and
+daemon-routed paths),
 `2` usage/invalid config, `3` not found (agent/workspace/host/...),
 `124` timeout, `130` canceled turn. `stop` on a known idle agent is
 idempotent success (`interrupted: false`); an unknown agent is `3`.
