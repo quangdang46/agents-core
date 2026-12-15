@@ -898,7 +898,16 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
 
 /// Interactive Claude Code client: one persistent
 /// `--input-format stream-json` process per session.
+/// How long an interrupted turn may take to produce its result
+/// before the child is killed and respawned on the next turn
+/// (Codex's interrupt drain uses the same scale). Without it a
+/// wedged Claude that ignores the interrupt control request —
+/// or never reads stdin — hangs the turn forever while the
+/// orchestrator already reported the agent idle.
+const DEFAULT_INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct ClaudeClient {
+    interrupt_grace: std::time::Duration,
     id: String,
     binary: Option<PathBuf>,
     binary_name: String,
@@ -911,6 +920,7 @@ pub struct ClaudeClient {
 impl ClaudeClient {
     pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         ClaudeClient {
+            interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             id: spec.id.to_string(),
             binary: crate::process::find_binary(spec.binary),
             binary_name: spec.binary.to_string(),
@@ -923,6 +933,7 @@ impl ClaudeClient {
 
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         ClaudeClient {
+            interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             id: "claude".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
@@ -950,6 +961,7 @@ impl ClaudeClient {
             ))
         })?;
         Ok(Arc::new(ClaudeSession {
+            interrupt_grace: self.interrupt_grace,
             provider_id: self.id.clone(),
             binary,
             extra_args: self.args.clone(),
@@ -1040,6 +1052,7 @@ impl AgentClient for ClaudeClient {
 }
 
 pub struct ClaudeSession {
+    interrupt_grace: std::time::Duration,
     provider_id: String,
     binary: PathBuf,
     extra_args: Vec<String>,
@@ -1261,11 +1274,27 @@ impl AgentSession for ClaudeSession {
                                 let _ = events.send(event);
                             }
                         }
+                        // A wedged child that never reads stdin
+                        // blocks the send on a full pipe; the
+                        // interrupt must still land. Dropping the
+                        // send may leave a partial line, so the
+                        // Err path kills the child (cancelled
+                        // outcome below) instead of reusing it.
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                            if self.cancelled.load(Ordering::SeqCst) {
+                                return Err(AgentsError::provider(
+                                    self.provider_id.clone(),
+                                    "turn interrupted while sending prompt",
+                                ));
+                            }
+                        }
                     }
                 }
             }
             let mut segments: Vec<String> = Vec::new();
             let mut interrupt_sent = false;
+            let mut interrupt_deadline: Option<tokio::time::Instant> = None;
+            let mut interrupt_expired = false;
             let mut drain_deadline: Option<tokio::time::Instant> = None;
             // Steer messages queue as their own Claude turns; fold
             // their results into this run so the next prompt does
@@ -1274,13 +1303,34 @@ impl AgentSession for ClaudeSession {
             loop {
                 if self.cancelled.load(Ordering::SeqCst) && !interrupt_sent {
                     interrupt_sent = true;
-                    let _ = self
-                        .send_line(serde_json::json!({
+                    interrupt_deadline = Some(tokio::time::Instant::now() + self.interrupt_grace);
+                    // Bounded: a child not reading stdin must not
+                    // park the run loop in the interrupt write
+                    // itself. A timed-out write may be partial;
+                    // the expired path kills the child.
+                    let sent = tokio::time::timeout(
+                        self.interrupt_grace,
+                        self.send_line(serde_json::json!({
                             "type": "control_request",
                             "request_id": format!("interrupt-{turn_no}"),
                             "request": {"subtype": "interrupt"},
-                        }))
-                        .await;
+                        })),
+                    )
+                    .await;
+                    if sent.is_err() {
+                        interrupt_expired = true;
+                        break;
+                    }
+                }
+                if interrupt_deadline
+                    .map(|d| tokio::time::Instant::now() >= d)
+                    .unwrap_or(false)
+                {
+                    // Interrupt ignored (wedged tool / deadlocked
+                    // child): settle as canceled and kill below
+                    // instead of hanging the turn forever.
+                    interrupt_expired = true;
+                    break;
                 }
                 tokio::select! {
                     line = lines.recv() => {
@@ -1334,16 +1384,36 @@ impl AgentSession for ClaudeSession {
                     }
                 }
             }
-            Ok::<_, AgentsError>((mapper, segments))
+            Ok::<_, AgentsError>((mapper, segments, interrupt_expired))
         }
         .await;
         self.running.store(false, Ordering::SeqCst);
         *self.lines.lock().unwrap() = Some(lines);
-        let (mapper, segments) = match outcome {
-            Ok(pair) => pair,
+        let (mapper, segments, interrupt_expired) = match outcome {
+            Ok(triple) => triple,
             Err(e) => {
                 // A dead process must not be reused for the next turn.
                 self.kill_child().await;
+                self.pending_steers.store(0, Ordering::SeqCst);
+                if self.cancelled.load(Ordering::SeqCst) {
+                    // The user interrupted and the process then
+                    // died / never took the prompt: a canceled
+                    // turn, not a provider failure.
+                    let _ = events.send(AgentStreamEvent::TurnCanceled {
+                        provider: self.provider_id.clone(),
+                        reason: "cancelled".into(),
+                        turn_id: Some(turn_id),
+                    });
+                    return Ok(AgentRunResult {
+                        session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
+                        final_text: String::new(),
+                        usage: None,
+                        timeline: Vec::new(),
+                        canceled: true,
+                        error: None,
+                        code: None,
+                    });
+                }
                 let _ = events.send(AgentStreamEvent::TurnFailed {
                     provider: self.provider_id.clone(),
                     error: e.to_string(),
@@ -1365,6 +1435,13 @@ impl AgentSession for ClaudeSession {
             .join("\n");
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
+            if interrupt_expired {
+                // The wedged child still owns the old turn; kill
+                // it so the next turn respawns (with --resume)
+                // instead of consuming the stale result.
+                self.kill_child().await;
+                self.pending_steers.store(0, Ordering::SeqCst);
+            }
             let _ = events.send(AgentStreamEvent::TurnCanceled {
                 provider: self.provider_id.clone(),
                 reason: "cancelled".into(),
@@ -1983,6 +2060,66 @@ done
         .expect("turn after idle flood must not hang")
         .unwrap();
         assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_ignored_by_wedged_child_settles_canceled_and_respawns() {
+        // The child never answers the interrupt control request
+        // (wedged tool): the turn must settle canceled after the
+        // grace window, kill the child, and serve the next turn
+        // from a respawn instead of hanging forever.
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-wedged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *slow*)
+      sleep 30
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-wedged"}'
+      ;;
+    *)
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-wedged"}'
+      ;;
+  esac
+done
+"#,
+        );
+        let mut client = ClaudeClient::with_command(script, Vec::new());
+        client.interrupt_grace = std::time::Duration::from_millis(300);
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let int_session = session.clone();
+        let run_fut = session.run("slow please", &tx);
+        let int_fut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            int_session.interrupt().await
+        };
+        let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run_fut, int_fut)
+        })
+        .await
+        .expect("ignored interrupt must not hang the turn");
+        assert!(result.unwrap().canceled);
+        // Next turn respawns and completes normally.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.run("hi", &tx))
+                .await
+                .expect("respawned turn must not hang")
+                .unwrap();
+        assert_eq!(result.final_text, "hello");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
