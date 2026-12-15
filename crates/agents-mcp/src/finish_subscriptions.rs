@@ -92,15 +92,35 @@ fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String>
 
 /// Register intent, coalescing an existing registration for the same
 /// caller/child/host into one watch. Returns the subscription.
-fn store_lock(home: &Path) -> Result<agents_fs::file_lock::FileLock, String> {
+/// Held store lock: in-process mutex first, then the cross-process
+/// flock. Same-process contenders queue on the mutex with no
+/// timeout; only one thread per process ever polls the flock, so a
+/// burst of registrations in one process cannot starve each other
+/// past the flock wait while each holder fsyncs under the lock
+/// (the CI flake this fixes: 16 threads, 5s flock wait, slow disk).
+struct StoreLock {
+    _mutex: std::sync::MutexGuard<'static, ()>,
+    _file: agents_fs::file_lock::FileLock,
+}
+
+fn store_lock(home: &Path) -> Result<StoreLock, String> {
+    static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A panicked holder must not wedge every later registration:
+    // the store file itself is only mutated via atomic rename, so
+    // recovering the guard is safe.
+    let mutex = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // Cross-process RMW lock: several MCP processes plus the daemon
     // observer share this store; unlocked load->save lost intents.
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
-    agents_fs::file_lock::FileLock::acquire(
+    let file = agents_fs::file_lock::FileLock::acquire(
         &agents_fs::file_lock::lock_path_for(&store_path(home)),
-        Duration::from_secs(5),
+        Duration::from_secs(10),
     )
-    .map_err(|e| format!("lock finish-subscriptions store: {e}"))
+    .map_err(|e| format!("lock finish-subscriptions store: {e}"))?;
+    Ok(StoreLock {
+        _mutex: mutex,
+        _file: file,
+    })
 }
 
 pub fn register(
