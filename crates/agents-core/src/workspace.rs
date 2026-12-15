@@ -286,13 +286,20 @@ pub struct WorkspaceRegistry {
     pub projects: Vec<Project>,
     pub workspaces: Vec<Workspace>,
     pub labels: Vec<WorkspaceLabel>,
-    /// A compound label commit could not be determined or rolled
-    /// back (or a prepared/corrupt transaction was found by a
-    /// load that may not recover): every registry write refuses
+    /// A compound label commit in *this* instance could not be
+    /// determined or rolled back: every registry write refuses
     /// with `workspace_label_storage_uncertain` until a primary
     /// restart performs recovery. Reads stay available on the
     /// last acknowledged cache.
     frozen: bool,
+    /// An external cause observed on disk: a prepared/corrupt
+    /// label transaction another process left (or is still
+    /// running), or a semantically invalid label catalog.
+    /// Unlike `frozen`, this clears itself once a refresh under
+    /// the registry flock finds the cause gone — a CLI label
+    /// transaction that merely raced a daemon read-refresh must
+    /// not freeze daemon workspace writes until restart.
+    frozen_external: bool,
     /// Last on-disk state this instance loaded or wrote, per
     /// collection. A save merges against the fresh disk state:
     /// entries changed here since the baseline win, unchanged
@@ -321,6 +328,7 @@ impl WorkspaceRegistry {
             workspaces: Vec::new(),
             labels: Vec::new(),
             frozen: false,
+            frozen_external: false,
             baseline_projects: Vec::new(),
             baseline_workspaces: Vec::new(),
             baseline_labels: Vec::new(),
@@ -350,13 +358,13 @@ impl WorkspaceRegistry {
     }
 
     pub fn is_frozen(&self) -> bool {
-        self.frozen
+        self.frozen || self.frozen_external
     }
 
     /// Gate every registry write on the freeze, checked before any
     /// in-memory mutation so reads never show unacknowledged state.
     pub fn ensure_not_frozen(&self) -> Result<()> {
-        if self.frozen {
+        if self.is_frozen() {
             return Err(AgentsError::WorkspaceLabelStorageUncertain);
         }
         Ok(())
@@ -400,6 +408,7 @@ impl WorkspaceRegistry {
 
     pub fn load(&mut self) -> Result<()> {
         self.frozen = false;
+        self.frozen_external = false;
         match self.read_label_transaction()? {
             Some(Some(txn)) if txn.phase == "prepared" => {
                 let rolled_back = write_json_atomic(&self.labels_path(), &txn.before.labels)
@@ -413,9 +422,9 @@ impl WorkspaceRegistry {
                 if let Err(e) = rolled_back {
                     eprintln!(
                         "warning: workspace label transaction rollback failed ({e}); \
-                         registry writes are frozen until restart"
+                         registry writes are frozen until the transaction is recovered"
                     );
-                    self.frozen = true;
+                    self.frozen_external = true;
                 }
             }
             Some(Some(txn)) if txn.phase == "committed" => {
@@ -426,9 +435,9 @@ impl WorkspaceRegistry {
             Some(_) => {
                 eprintln!(
                     "warning: unreadable workspace label transaction; \
-                     registry writes are frozen until restart"
+                     registry writes are frozen until the transaction is recovered"
                 );
-                self.frozen = true;
+                self.frozen_external = true;
             }
             None => {}
         }
@@ -442,9 +451,10 @@ impl WorkspaceRegistry {
     /// committed marker is inert because the data files are truth.
     pub fn load_read_only(&mut self) -> Result<()> {
         self.frozen = false;
+        self.frozen_external = false;
         match self.read_label_transaction()? {
             Some(Some(txn)) if txn.phase == "committed" => {}
-            Some(_) => self.frozen = true,
+            Some(_) => self.frozen_external = true,
             None => {}
         }
         self.load_files()
@@ -459,9 +469,10 @@ impl WorkspaceRegistry {
         self.baseline_labels = self.labels.clone();
         if !Self::catalog_is_valid(&self.labels) {
             eprintln!(
-                "warning: workspace label catalog is invalid (duplicate names or bad colour);                  registry writes are frozen until restart"
+                "warning: workspace label catalog is invalid (duplicate names or bad colour); \
+                 registry writes are frozen until the catalog is fixed"
             );
-            self.frozen = true;
+            self.frozen_external = true;
         }
         Ok(())
     }
@@ -474,14 +485,21 @@ impl WorkspaceRegistry {
             self.write_depth += 1;
             return Ok(());
         }
-        self.ensure_not_frozen()?;
+        // Only this instance's own uncertain commit blocks
+        // before the flock: an external freeze (another
+        // process's label transaction, a since-fixed catalog)
+        // is re-evaluated by the refresh under the flock below,
+        // which clears it when the cause is gone.
+        if self.frozen {
+            return Err(AgentsError::WorkspaceLabelStorageUncertain);
+        }
         let lock_path = self.home.join("projects").join("registry.lock");
         self.held_lock = Some(agents_fs::file_lock::FileLock::acquire(
             &lock_path,
             std::time::Duration::from_secs(10),
         )?);
         self.write_depth = 1;
-        let refreshed = self.refresh_from_disk();
+        let refreshed = self.refresh_from_disk(true);
         if let Err(e) = refreshed {
             self.end_write();
             return Err(e);
@@ -500,19 +518,23 @@ impl WorkspaceRegistry {
         }
     }
 
-    /// Merge fresh disk collections into memory. A prepared
-    /// or corrupt label transaction freezes writes: its
-    /// outcome belongs to primary recovery, and merging over
-    /// it could resurrect rolled-back assignments.
     /// Public merge-refresh for primary read visibility;
-    /// returns workspace ids that appeared from disk.
+    /// returns workspace ids that appeared from disk. This
+    /// refresh takes no flock, so a prepared label transaction
+    /// it observes may be a CLI rename/delete still in flight:
+    /// the merge is skipped for this pass (reads serve the last
+    /// acknowledged cache) and writes are *not* frozen — the
+    /// next refresh, or the next write's refresh under the
+    /// flock, merges the committed result. Freezing here made
+    /// one raced CLI label edit freeze daemon workspace writes
+    /// until restart.
     pub fn refresh_external(&mut self) -> Result<Vec<String>> {
         let before: std::collections::HashSet<String> = self
             .workspaces
             .iter()
             .map(|w| w.workspace_id.clone())
             .collect();
-        self.refresh_from_disk()?;
+        self.refresh_from_disk(false)?;
         Ok(self
             .workspaces
             .iter()
@@ -521,11 +543,28 @@ impl WorkspaceRegistry {
             .collect())
     }
 
-    fn refresh_from_disk(&mut self) -> Result<()> {
+    /// Merge fresh disk collections into memory.
+    /// `under_lock` is the write path (`begin_write` holds the
+    /// registry flock, so no label transaction can be in
+    /// flight): a prepared/corrupt marker there is a leftover
+    /// whose outcome belongs to primary recovery, merging over
+    /// it could resurrect rolled-back assignments, and writes
+    /// freeze (`frozen_external`) until a later locked refresh
+    /// finds the marker gone. Without the lock the marker may
+    /// be a live transaction: skip the merge, freeze nothing.
+    fn refresh_from_disk(&mut self, under_lock: bool) -> Result<()> {
         match self.read_label_transaction()? {
-            Some(Some(txn)) if txn.phase == "committed" => {}
+            Some(Some(txn)) if txn.phase == "committed" => {
+                if under_lock {
+                    // Data files already hold the commit; only
+                    // marker cleanup remains.
+                    let _ = std::fs::remove_file(self.label_transaction_path());
+                }
+            }
             Some(_) => {
-                self.frozen = true;
+                if under_lock {
+                    self.frozen_external = true;
+                }
                 return Ok(());
             }
             None => {}
@@ -551,9 +590,11 @@ impl WorkspaceRegistry {
         self.baseline_projects = disk_projects;
         self.baseline_workspaces = disk_workspaces;
         self.baseline_labels = disk_labels;
-        if !Self::catalog_is_valid(&self.labels) {
-            self.frozen = true;
-        }
+        // The external freeze tracks the disk cause, not this
+        // instance: a valid catalog with no transaction marker
+        // clears a freeze an earlier pass (or load) recorded,
+        // an invalid catalog (re)freezes until it is fixed.
+        self.frozen_external = !Self::catalog_is_valid(&self.labels);
         Ok(())
     }
 
@@ -1956,5 +1997,110 @@ mod tests {
         primary.load().unwrap();
         assert!(primary.is_frozen());
         assert_eq!(primary.list_labels()[0].name, "Old");
+    }
+
+    #[test]
+    fn refresh_racing_cli_label_transaction_does_not_freeze_writes() {
+        // P1: the daemon's read-refresh takes no flock, so it can
+        // observe a CLI label rename mid-transaction (prepared
+        // marker, after-image catalog). That must skip one merge
+        // pass, never freeze daemon workspace writes until
+        // restart.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: vec![WorkspaceLabel {
+                    name: "New".into(),
+                    color: "sky".into(),
+                    extra: Map::new(),
+                }],
+                workspaces: reg.workspaces.clone(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        write_json_atomic(&reg.labels_path(), &txn.after.labels).unwrap();
+        // Daemon read-refresh races the in-flight transaction.
+        reg.refresh_external().unwrap();
+        assert!(!reg.is_frozen(), "raced refresh must not freeze");
+        assert_eq!(reg.list_labels()[0].name, "Old", "merge skipped");
+        // CLI commits and removes the marker; the next refresh
+        // merges the rename and writes work.
+        std::fs::remove_file(reg.label_transaction_path()).unwrap();
+        reg.refresh_external().unwrap();
+        assert_eq!(reg.list_labels()[0].name, "New");
+        reg.set_workspace_pinned(&wid, true).unwrap();
+    }
+
+    #[test]
+    fn leftover_label_transaction_freezes_until_recovered_then_unfreezes() {
+        // A prepared marker still present under the flock is a
+        // leftover (its writer is gone): writes freeze. Once
+        // recovery removes it, the next write unfreezes itself
+        // instead of staying frozen until restart.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: Vec::new(),
+                workspaces: Vec::new(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        assert!(matches!(
+            reg.set_workspace_pinned(&wid, true),
+            Err(AgentsError::WorkspaceLabelStorageUncertain)
+        ));
+        assert!(reg.is_frozen());
+        // Primary recovery: rollback + marker removal.
+        std::fs::remove_file(reg.label_transaction_path()).unwrap();
+        reg.set_workspace_pinned(&wid, true).unwrap();
+        assert!(!reg.is_frozen());
+        // Corrupt marker: same freeze-while-present contract.
+        std::fs::write(reg.label_transaction_path(), "{not json").unwrap();
+        assert!(reg.set_workspace_pinned(&wid, false).is_err());
+        std::fs::remove_file(reg.label_transaction_path()).unwrap();
+        reg.set_workspace_pinned(&wid, false).unwrap();
+        assert!(!reg.is_frozen());
+    }
+
+    #[test]
+    fn invalid_label_catalog_unfreezes_when_fixed_on_disk() {
+        // A hand-edited catalog typo (bad colour) freezes writes
+        // while present; fixing the file unfreezes on the next
+        // refresh/write instead of requiring a daemon restart.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        let bad = vec![WorkspaceLabel {
+            name: "Old".into(),
+            color: "chartreuse".into(),
+            extra: Map::new(),
+        }];
+        write_json_atomic(&reg.labels_path(), &bad).unwrap();
+        reg.refresh_external().unwrap();
+        assert!(reg.is_frozen());
+        assert!(reg.create_label("Other", "red").is_err());
+        let fixed = vec![WorkspaceLabel {
+            name: "Old".into(),
+            color: "sky".into(),
+            extra: Map::new(),
+        }];
+        write_json_atomic(&reg.labels_path(), &fixed).unwrap();
+        reg.create_label("Other", "red").unwrap();
+        assert!(!reg.is_frozen());
+        assert_eq!(reg.list_labels().len(), 2);
     }
 }

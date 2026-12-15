@@ -706,7 +706,10 @@ onto an existing name fails with `workspace_label_already_exists`; an empty name
 outside the ten fails with `workspace_label_invalid`. The CLI mirrors this as
 `agents workspace labels ls|create|update|delete|set`. Secondary/read-only loads never perform
 transaction recovery: a prepared or corrupt marker freezes their writes with the same uncertain
-error until the primary daemon restarts and recovers.
+error while the marker is present. A daemon read-refresh that merely races a CLI
+label transaction in flight skips that merge pass and freezes nothing; an external
+freeze (leftover marker, invalid catalog) clears on the next refresh/write once the
+cause is gone, instead of lasting until restart.
 
 Pinning is `workspace.pin.set.request` (`{workspaceId, pinned}`, `workspace.manage` only — no
 `hub.execute` widening — feature `workspacePinSet`; CLI `agents workspace pin|unpin`): pin stamps
