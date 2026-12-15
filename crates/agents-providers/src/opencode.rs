@@ -1115,6 +1115,32 @@ impl OpenCodeSession {
         }
     }
 
+    /// Permission asked with no request id: it cannot be
+    /// surfaced or answered by id, and dropping it hangs the
+    /// turn with the tool neither allowed nor denied. Deny:
+    /// best-effort reject reply, then abort the asking session
+    /// so the tool cannot proceed.
+    async fn deny_unidentifiable_permission(&self, session_id: &str) {
+        let _ = self
+            .http
+            .request(
+                "POST",
+                "/permission//reply",
+                Some(json!({ "reply": "reject" })),
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+        let _ = self
+            .http
+            .request(
+                "POST",
+                &session_path(session_id, "/abort"),
+                None,
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+    }
+
     /// Map one bus event to core events, accumulating assistant text.
     /// Returns true when the turn is over (`session.idle` for this
     /// session).
@@ -1159,9 +1185,12 @@ impl OpenCodeSession {
                     .properties
                     .get("id")
                     .and_then(|v| v.as_str())
+                    .or_else(|| event.properties.get("requestID").and_then(|v| v.as_str()))
                     .unwrap_or("")
                     .to_string();
-                if !request_id.is_empty() {
+                if request_id.is_empty() {
+                    self.deny_unidentifiable_permission(child_id).await;
+                } else {
                     let request = AgentPermissionRequest {
                         id: request_id,
                         provider: self.provider_id.clone(),
@@ -1448,6 +1477,9 @@ impl OpenCodeSession {
                         detail: None,
                     };
                     self.admit_permission(request, turn_id, events).await;
+                } else {
+                    let session_id = self.session_id.clone();
+                    self.deny_unidentifiable_permission(&session_id).await;
                 }
                 false
             }
@@ -1690,6 +1722,26 @@ impl AgentSession for OpenCodeSession {
         // a silent stream after cancel/idle exits.
         reader.abort();
         self.active.store(false, Ordering::SeqCst);
+        // Turn over: stale pending permissions clear (rejected
+        // best-effort) so they cannot veto idle collection or
+        // be answered into a later turn.
+        let stale: Vec<AgentPermissionRequest> =
+            self.pending_permissions.lock().unwrap().drain(..).collect();
+        for request in stale {
+            let path = format!(
+                "/permission/{}/reply",
+                agents_js::js_text::encode_uri_component(&request.id)
+            );
+            let _ = self
+                .http
+                .request(
+                    "POST",
+                    &path,
+                    Some(json!({ "reply": "reject" })),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+        }
         if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
             // Interrupt settles canceled, not as a provider error.
             let _ = events.send(AgentStreamEvent::TurnCanceled {
@@ -1924,6 +1976,67 @@ mod tests {
             });
         assert!(!session.can_stop_runtime().await.unwrap());
     }
+    #[tokio::test]
+    async fn empty_id_permission_is_denied_not_dropped() {
+        // permission.asked with no id cannot be surfaced or
+        // answered by id; dropping it hangs the turn. It must
+        // be denied (reject attempt + session abort).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = paths.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(path) = text.split_whitespace().nth(1) {
+                        paths_task.lock().unwrap().push(path.to_string());
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                }
+            }
+        });
+        let session = OpenCodeSession {
+            provider_id: "opencode".into(),
+            modes: Vec::new(),
+            session_id: "ses_1".into(),
+            http: OpenCodeHttp::new("127.0.0.1", port),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new("build".into()),
+            provider_options: None,
+            pending_permissions: Mutex::new(Vec::new()),
+            assistant_messages: Mutex::new(std::collections::HashSet::new()),
+            part_seen: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
+        };
+        let event = OpenCodeEvent {
+            event_type: "permission.asked".into(),
+            session_id: Some("ses_1".into()),
+            properties: json!({ "sessionID": "ses_1", "permission": "bash" }),
+            directory: None,
+        };
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let mut final_text = String::new();
+        session
+            .map_event(&event, "turn-1", &tx, &mut final_text)
+            .await;
+        let paths = paths.lock().unwrap().clone();
+        assert!(
+            paths.iter().any(|p| p.contains("/abort")),
+            "empty-id permission must abort (deny), paths: {paths:?}"
+        );
+        assert!(session.get_pending_permissions().is_empty());
+    }
+
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[test]

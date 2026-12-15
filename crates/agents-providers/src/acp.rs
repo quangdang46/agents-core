@@ -999,6 +999,15 @@ impl AcpSession {
                         self.transport
                             .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
                     }
+                } else {
+                    // Unknown server request: answer -32601
+                    // instead of dropping it — the agent blocks
+                    // awaiting a response that never comes.
+                    self.transport.respond_error_detached(
+                        id,
+                        -32601,
+                        "method not supported by agents-core",
+                    );
                 }
             }
         }
@@ -1175,6 +1184,14 @@ impl AgentSession for AcpSession {
         }
         // Return the receiver so the next turn can listen again.
         *self.incoming.lock().unwrap() = Some(incoming);
+        // Turn over: stale pending permissions clear (answered
+        // cancelled detached) so they cannot veto idle
+        // collection or leak into the next turn.
+        self.pending_permissions.lock().unwrap().clear();
+        for (_, (id, _)) in self.server_requests.lock().unwrap().drain() {
+            self.transport
+                .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
+        }
         match outcome.expect("every loop exit sets an outcome") {
             Ok(result) => {
                 let stop = result
@@ -1543,6 +1560,52 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(session.is_dead(), "grace expiry must kill the child");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_server_request_answered_method_not_found() {
+        // Agent sends an unknown server request and waits for
+        // the answer before resolving the prompt: dropping it
+        // hangs the turn. It must get -32601.
+        let dir = std::env::temp_dir().join(format!("agents-acp-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "mock.py",
+            "#!/usr/bin/env python3\nimport sys, json\nfor line in sys.stdin:\n    msg=json.loads(line)\n    if msg.get('method')=='session/prompt':\n        print(json.dumps({'jsonrpc':'2.0','id':77,'method':'fs/read_text_file','params':{}}), flush=True)\n        answer=json.loads(sys.stdin.readline())\n        assert answer.get('id')==77 and answer.get('error',{}).get('code')==-32601, answer\n        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'stopReason':'end_turn'}}), flush=True)\n",
+        );
+        let (transport, incoming) =
+            AcpTransport::spawn_with_env(&script, &[], "/tmp", &HashMap::new())
+                .await
+                .unwrap();
+        let session = AcpSession {
+            provider: "cursor".into(),
+            session_id: "ses_1".into(),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            supports_close: false,
+            supports_fork: false,
+            config_options: Mutex::new(Vec::new()),
+            catalog_cache: Arc::new(Mutex::new(None)),
+            capabilities: acp_capabilities(),
+            pending_permissions: Mutex::new(Vec::new()),
+            cancel_grace: std::time::Duration::from_secs(5),
+            server_requests: Mutex::new(HashMap::new()),
+            turn_counter: AtomicU64::new(0),
+        };
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.run("hi", &tx))
+                .await
+                .expect("unknown server request hung the turn")
+                .unwrap();
+        assert!(!result.canceled);
+        assert!(session.get_pending_permissions().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2111,24 +2174,23 @@ done
             }
         }
         assert_eq!(requested, agents_core::MAX_PENDING_PERMISSIONS);
-        assert_eq!(
-            session.get_pending_permissions().len(),
-            agents_core::MAX_PENDING_PERMISSIONS
-        );
-        // Excess (70 - cap) were answered cancelled; poll briefly
-        // for the script to log them.
-        let excess = 70 - agents_core::MAX_PENDING_PERMISSIONS;
+        // Turn end clears stale pending permissions and answers
+        // them cancelled, so none remain answerable afterwards.
+        assert!(session.get_pending_permissions().is_empty());
+        // All 70 were answered cancelled: the excess over the
+        // cap immediately, the stored cap at turn end. Poll
+        // briefly for the script to log them.
         let mut cancelled = 0usize;
         for _ in 0..50 {
             cancelled = std::fs::read_to_string(&answers)
                 .map(|text| text.lines().count())
                 .unwrap_or(0);
-            if cancelled >= excess {
+            if cancelled >= 70 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        assert_eq!(cancelled, excess);
+        assert_eq!(cancelled, 70);
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
