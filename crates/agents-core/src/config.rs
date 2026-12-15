@@ -229,6 +229,21 @@ pub struct ProviderOverride {
     /// Extra environment for the provider process.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+    /// Names of daemon-environment variables to pass through to
+    /// this provider's child process only (`envPassThrough`).
+    /// Secret-looking names (`*_API_KEY`, `*_TOKEN`, ...) are
+    /// stripped from provider children by default; declaring a
+    /// name here is the operator opting that one variable into
+    /// this one provider, so the secret itself never has to be
+    /// written into config.json. Daemon secrets
+    /// (`SECRET_ENV_KEYS`: daemon password, forge tokens) are
+    /// refused even when declared.
+    #[serde(
+        default,
+        rename = "envPassThrough",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub env_pass_through: Vec<String>,
     /// `enabled: false` hides the provider (custom or built-in
     /// override) from the registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -999,7 +999,7 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
                     check_string_list(value, &format!("{base}.command"))?;
                 }
             }
-            "args" => check_string_list(value, &format!("{base}.args"))?,
+            "args" | "envPassThrough" => check_string_list(value, &format!("{base}.{key}"))?,
             "enabled" => check_bool(value, &format!("{base}.enabled"))?,
             "env" => {
                 if let Some(env) = check_object(value, &format!("{base}.env"))? {
