@@ -3587,6 +3587,8 @@ impl AgentsCore {
             let mut registry = self.inner.registry.write().await;
             if let Some(record) = registry.get_mut(id) {
                 record.last_error = Some(err.clone());
+                record.last_error_code =
+                    Some(failed_code.clone().unwrap_or_else(|| "turn_failed".into()));
                 let snapshot = record.clone();
                 let _ = registry.save(&snapshot);
             }
@@ -6962,9 +6964,7 @@ impl AgentsCore {
             Some(schedule) => schedule,
             None => {
                 self.inner.schedules.lock().await.remove(id);
-                return Err(AgentsError::InvalidConfig(format!(
-                    "schedule '{id}' not found"
-                )));
+                return Err(AgentsError::ScheduleNotFound(id.to_string()));
             }
         };
         mutate(&mut stored)?;
@@ -7041,9 +7041,7 @@ impl AgentsCore {
         let path = self.schedule_file(id);
         if !path.exists() {
             self.inner.schedules.lock().await.remove(id);
-            return Err(AgentsError::InvalidConfig(format!(
-                "schedule '{id}' not found"
-            )));
+            return Err(AgentsError::ScheduleNotFound(id.to_string()));
         }
         std::fs::remove_file(&path)?;
         self.inner.schedules.lock().await.remove(id);

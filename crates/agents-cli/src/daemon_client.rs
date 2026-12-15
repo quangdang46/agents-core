@@ -75,16 +75,6 @@ fn read_local_credential(home: &Path) -> Result<String, agents_core::AgentsError
     }
 }
 
-/// Call one daemon RPC and return its response payload.
-pub async fn call_daemon(
-    home: &Path,
-    url: &str,
-    rpc: &str,
-    params: Value,
-) -> Result<Value, agents_core::AgentsError> {
-    call_daemon_gated(home, url, rpc, params, "pluginRuntime", 40).await
-}
-
 /// [`call_daemon`] with the `server_info.features` flag the RPC
 /// needs and a response deadline in seconds (a queue promote that
 /// dispatches synchronously waits for its turn, so 40s is not
@@ -97,6 +87,24 @@ pub async fn call_daemon_gated(
     feature: &str,
     response_timeout_secs: u64,
 ) -> Result<Value, agents_core::AgentsError> {
+    call_daemon_gated_with_updates(home, url, rpc, params, feature, response_timeout_secs)
+        .await
+        .map(|(payload, _updates)| payload)
+}
+
+/// [`call_daemon_gated`] plus the finite-stream `.update`
+/// payloads that arrived before the terminal response
+/// (`usage.list_reports`: one update per settled report, then
+/// a terminal response carrying only `error: null` — collecting
+/// the updates is the whole result).
+pub async fn call_daemon_gated_with_updates(
+    home: &Path,
+    url: &str,
+    rpc: &str,
+    params: Value,
+    feature: &str,
+    response_timeout_secs: u64,
+) -> Result<(Value, Vec<Value>), agents_core::AgentsError> {
     validate_loopback_ws_url(url)?;
     let token = read_local_credential(home)?;
     let (mut ws, _) = tokio::time::timeout(
@@ -149,6 +157,7 @@ pub async fn call_daemon_gated(
         .await
         .map_err(|e| err(format!("daemon request send failed: {e}")))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(response_timeout_secs);
+    let mut updates = Vec::new();
     loop {
         let frame = next_frame(&mut ws, deadline).await?;
         let inner = if frame["type"] == "session" {
@@ -166,8 +175,12 @@ pub async fn call_daemon_gated(
                 inner["error"]["message"].as_str().unwrap_or("")
             )));
         }
+        if inner["type"] == format!("{rpc}.update") {
+            updates.push(inner["payload"].clone());
+            continue;
+        }
         if inner["type"] == format!("{rpc}.response") {
-            return Ok(inner["payload"].clone());
+            return Ok((inner["payload"].clone(), updates));
         }
     }
 }

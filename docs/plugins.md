@@ -96,12 +96,15 @@ Check the setup without the daemon:
 ```bash
 agents plugin ls
 agents plugin call echo-python echo '{"hello":"world"}'
-
-When a daemon holds the home, `plugin ls|call|settings|logs|restart|stop`
-route through that daemon's plugin manager — the CLI never spawns a
-second copy of your plugins beside it. Without a daemon, `ls|call|settings`
-start a local manager for the one command.
 ```
+
+When a daemon holds the home,
+`plugin ls|call|settings|usage|provider|worktree|logs|restart|stop`
+route through that daemon's plugin manager — the CLI never spawns a
+second copy of your plugins beside it, and an unreachable daemon is
+a clear error, not a local fallback (usage reports collect the
+`usage.list_reports` update stream). Without a daemon, `ls|call|settings`
+start a local manager for the one command.
 
 Without a daemon, `ls|call|settings|usage|provider|worktree`
 start the configured plugins in a local manager inside the CLI

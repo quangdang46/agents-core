@@ -1089,10 +1089,12 @@ async fn pairing_create_defaults_and_strict_grant_parsing() {
             .extend(extra.as_object().unwrap().clone());
         owner.send(request).await;
         let err = owner.next_of_type("rpc_error").await;
-        assert_eq!(
-            err["error"]["code"], "invalid_request",
-            "{request_id}: {err}"
-        );
+        let expected = if request_id == "s-missing-agent" {
+            "agent_not_found"
+        } else {
+            "invalid_request"
+        };
+        assert_eq!(err["error"]["code"], expected, "{request_id}: {err}");
     }
 
     // Explicitly empty permissions reject by decision (omission is
@@ -3725,6 +3727,10 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
     assert_eq!(switched["payload"]["accepted"], true);
     assert_eq!(switched["payload"]["queued"], false);
     assert_eq!(switched["payload"]["provider"], "mock2");
+    // Settled outcome rides the payload (CLI exit matrix).
+    assert!(switched["payload"]["error"].is_null(), "{switched}");
+    assert!(switched["payload"]["code"].is_null(), "{switched}");
+    assert_eq!(switched["payload"]["canceled"], false, "{switched}");
     let message_id = switched["payload"]["messageId"].as_str().unwrap();
     assert!(message_id.starts_with("switch-"), "{message_id}");
     assert_ne!(message_id, "client-supplied-id");
@@ -5036,6 +5042,9 @@ async fn queue_track_rpc_permissions_and_roundtrip() {
     assert_eq!(promoted["payload"]["accepted"], true, "{promoted}");
     assert_eq!(promoted["payload"]["queued"], false, "{promoted}");
     assert_eq!(promoted["payload"]["status"], "dispatched");
+    assert!(promoted["payload"]["error"].is_null(), "{promoted}");
+    assert!(promoted["payload"]["code"].is_null(), "{promoted}");
+    assert_eq!(promoted["payload"]["canceled"], false, "{promoted}");
     let changed = owner.next_of_type("agent.queue.changed").await;
     assert_eq!(changed["payload"]["agentId"], agent_id);
 
@@ -5184,7 +5193,7 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
     );
 
     // Validation: empty prompt/provider/cwd and a missing target
-    // agent are schedule_error, never persisted.
+    // agent are invalid_request/agent_not_found, never persisted.
     for (request_id, mut frame) in [
         (
             "s-empty-prompt",
@@ -5220,10 +5229,12 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
         }
         owner.send(frame).await;
         let err = owner.next_of_type("rpc_error").await;
-        assert_eq!(
-            err["error"]["code"], "schedule_error",
-            "{request_id}: {err}"
-        );
+        let expected = if request_id == "s-missing-agent" {
+            "agent_not_found"
+        } else {
+            "invalid_request"
+        };
+        assert_eq!(err["error"]["code"], expected, "{request_id}: {err}");
     }
 
     // workspace.read: list only.
