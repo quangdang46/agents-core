@@ -1235,6 +1235,10 @@ impl AgentSession for ClaudeSession {
         }
         self.ensure_process().await?;
         self.cancelled.store(false, Ordering::SeqCst);
+        // A steer count left over from a previous turn (e.g.
+        // interrupt settle) must not make this turn wait for
+        // results that will never arrive.
+        self.pending_steers.store(0, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id(&self.provider_id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
@@ -1439,12 +1443,13 @@ impl AgentSession for ClaudeSession {
             .join("\n");
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
+            // Steers queued into the interrupted turn are stale.
+            self.pending_steers.store(0, Ordering::SeqCst);
             if interrupt_expired {
                 // The wedged child still owns the old turn; kill
                 // it so the next turn respawns (with --resume)
                 // instead of consuming the stale result.
                 self.kill_child().await;
-                self.pending_steers.store(0, Ordering::SeqCst);
             }
             let _ = events.send(AgentStreamEvent::TurnCanceled {
                 provider: self.provider_id.clone(),
@@ -1501,7 +1506,7 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        if !self.running.load(Ordering::SeqCst) {
+        if !self.running.load(Ordering::SeqCst) || self.cancelled.load(Ordering::SeqCst) {
             return Ok(false);
         }
         // Claude queues a user message sent mid-turn as the next

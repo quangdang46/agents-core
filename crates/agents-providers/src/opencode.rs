@@ -1057,12 +1057,50 @@ pub struct OpenCodeSession {
     provider_options: Option<HashMap<String, Value>>,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     assistant_messages: Mutex<std::collections::HashSet<String>>,
-    part_seen: Mutex<HashMap<String, usize>>,
+    /// Cumulative part text already emitted, by part id. The
+    /// full text (not a byte count): a replaced/shrunk part
+    /// makes a stored byte offset land inside a multi-byte
+    /// character of the new text and slicing panics.
+    part_seen: Mutex<HashMap<String, String>>,
     /// Admitted child sessions: child id -> (parent subagent id,
     /// title). Admission requires `session.created` linkage
     /// (`info.parentID` is this session or an admitted child);
     /// foreign sessions on the shared server are never admitted.
     children: Mutex<ChildSessions>,
+}
+
+/// Unseen suffix of a cumulative part text. Normal growth:
+/// previous text is a prefix, emit the rest. Replacement /
+/// shrink (server rewrote the part): emit only past the
+/// common prefix, on a char boundary — never slice at a stale
+/// byte offset. Identical/shorter-with-prefix emits nothing.
+fn cumulative_suffix(
+    seen: &mut HashMap<String, String>,
+    part_id: &str,
+    text: &str,
+) -> Option<String> {
+    let previous = seen.get(part_id).cloned().unwrap_or_default();
+    if text == previous {
+        return None;
+    }
+    let suffix = if let Some(rest) = text.strip_prefix(&previous) {
+        rest.to_string()
+    } else {
+        let mut common = 0;
+        for (a, b) in previous.char_indices().zip(text.char_indices()) {
+            if a.1 != b.1 {
+                break;
+            }
+            common = a.0 + a.1.len_utf8();
+        }
+        text[common..].to_string()
+    };
+    seen.insert(part_id.to_string(), text.to_string());
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix)
+    }
 }
 
 impl OpenCodeSession {
@@ -1218,12 +1256,11 @@ impl OpenCodeSession {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let mut seen = self.part_seen.lock().unwrap();
-                        let already = seen.get(&part_id).copied().unwrap_or(0);
-                        if text.len() > already {
-                            let suffix = text[already..].to_string();
-                            seen.insert(part_id.clone(), text.len());
-                            drop(seen);
+                        let suffix = {
+                            let mut seen = self.part_seen.lock().unwrap();
+                            cumulative_suffix(&mut seen, &part_id, text)
+                        };
+                        if let Some(suffix) = suffix {
                             let _ = events.send(AgentStreamEvent::ProviderSubagent {
                                 provider: self.provider_id.clone(),
                                 event: serde_json::json!({
@@ -1342,12 +1379,11 @@ impl OpenCodeSession {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                let mut seen = self.part_seen.lock().unwrap();
-                                let already = seen.get(&part_id).copied().unwrap_or(0);
-                                if text.len() > already {
-                                    let suffix = text[already..].to_string();
-                                    seen.insert(part_id.clone(), text.len());
-                                    drop(seen);
+                                let suffix = {
+                                    let mut seen = self.part_seen.lock().unwrap();
+                                    cumulative_suffix(&mut seen, &part_id, text)
+                                };
+                                if let Some(suffix) = suffix {
                                     if part_type == Some("text") {
                                         final_text.push_str(&suffix);
                                         let _ = events.send(self.timeline_event(
@@ -1528,6 +1564,10 @@ impl AgentSession for OpenCodeSession {
             ));
         }
         self.cancelled.store(false, Ordering::SeqCst);
+        // Per-turn part/message tracking must not leak across
+        // turns (stale ids suppress or mis-slice new text).
+        self.part_seen.lock().unwrap().clear();
+        self.assistant_messages.lock().unwrap().clear();
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("opencode", turn_no);
         self.active.store(true, Ordering::SeqCst);
@@ -2038,6 +2078,30 @@ mod tests {
     }
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[test]
+    fn cumulative_suffix_never_slices_stale_offset() {
+        let mut seen = HashMap::new();
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p1", "héllo").as_deref(),
+            Some("héllo")
+        );
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p1", "héllo wörld").as_deref(),
+            Some(" wörld")
+        );
+        assert_eq!(cumulative_suffix(&mut seen, "p1", "héllo wörld"), None);
+        // Replacement with multi-byte chars where the old byte
+        // length lands inside a character: must not panic.
+        let out = cumulative_suffix(&mut seen, "p1", "héllo wörl€€€");
+        assert!(out.is_some());
+        // Shrink, then regrow past the old length.
+        assert_eq!(cumulative_suffix(&mut seen, "p1", "hé"), None);
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p1", "héllo again").as_deref(),
+            Some("llo again")
+        );
+    }
 
     #[test]
     fn base64_matches_known_vectors() {
