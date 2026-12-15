@@ -181,6 +181,18 @@ impl ToolPolicy {
         if mcp_enabled == Some(false) {
             policy.enabled = false;
         }
+        // Fail closed on malformed legacy gating: present but
+        // non-bool enabled/injectIntoAgents is an operator typo,
+        // not "unconfigured".
+        if let Some(legacy) = legacy {
+            for field in ["enabled", "injectIntoAgents"] {
+                if let Some(value) = legacy.get(field) {
+                    if !value.is_boolean() {
+                        policy.enabled = false;
+                    }
+                }
+            }
+        }
         policy
     }
 

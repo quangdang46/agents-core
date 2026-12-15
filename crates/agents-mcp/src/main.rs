@@ -38,7 +38,9 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(CoreConfig::default_home);
     let core = AgentsCore::new(CoreConfig::new(home));
-    let config = core.load_daemon_config().unwrap_or_default();
+    let config = core.load_daemon_config().map_err(|e| {
+        std::io::Error::other(format!("config load failed, refusing to serve tools: {e}"))
+    })?;
     let policy = agents_core::tools::ToolPolicy::resolve_daemon(
         &config.daemon,
         cli.provider
