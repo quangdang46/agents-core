@@ -1315,6 +1315,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         true,
                         &serde_json::json!({"agentId": agent_id,
                         "finalText": payload["finalText"], "canceled": payload["canceled"],
+                        "error": payload["error"], "code": payload["code"],
                         "usage": payload["usage"]}),
                     );
                 } else {
@@ -1324,9 +1325,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if payload["canceled"].as_bool() == Some(true) {
                         println!("(turn canceled)");
                     }
+                    if let Some(e) = payload["error"].as_str() {
+                        eprintln!("agents: error: {e}");
+                    }
                 }
                 if payload["canceled"].as_bool() == Some(true) {
                     std::process::exit(130);
+                }
+                // A turn that settled in error is not a successful
+                // run, even though agent.run answered normally.
+                if payload["error"].as_str().is_some() {
+                    std::process::exit(1);
                 }
                 return Ok(());
             }
@@ -1433,6 +1442,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         if r.canceled {
                             println!("(turn canceled)");
                         }
+                        if let Some(e) = &r.error {
+                            eprintln!("agents: error: {e}");
+                        }
                     } else {
                         print_json(
                             true,
@@ -1440,12 +1452,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "agentId": agent_id,
                                 "finalText": r.final_text,
                                 "canceled": r.canceled,
+                                "error": r.error,
+                                "code": r.code,
                                 "usage": r.usage,
                             }),
                         );
                     }
                     if r.canceled {
                         std::process::exit(130);
+                    }
+                    // A turn that settled in error is not a
+                    // successful run, even though run_agent
+                    // returned Ok with the settled result.
+                    if r.error.is_some() {
+                        std::process::exit(1);
                     }
                     Ok(())
                 }
@@ -3799,7 +3819,13 @@ async fn run_worker(
     if let Some(pid_file) = &pid_file {
         let _ = std::fs::remove_file(pid_file);
     }
-    result.map(|_| ())
+    match result {
+        Ok(r) => match r.error {
+            Some(e) => Err(agents_core::AgentsError::Other(e)),
+            None => Ok(()),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

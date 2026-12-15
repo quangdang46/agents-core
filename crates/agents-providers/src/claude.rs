@@ -500,7 +500,7 @@ impl ClaudeLineMapper {
             None
         } else {
             Some(format!(
-                "permission blocked: Claude denied tool use ({}) —                  rerun with a mode/permissionMode that allows it, or                  grant the tool via allowedTools",
+                "permission blocked: Claude denied tool use ({}) — rerun with a mode/permissionMode that allows it, or grant the tool via allowedTools",
                 self.permission_denials.join(", ")
             ))
         }
@@ -1376,6 +1376,8 @@ impl AgentSession for ClaudeSession {
                 usage: mapper.usage(),
                 timeline: Vec::new(),
                 canceled: true,
+                error: None,
+                code: None,
             });
         }
         if let Some(error) = mapper
@@ -1386,7 +1388,9 @@ impl AgentSession for ClaudeSession {
             let _ = events.send(AgentStreamEvent::TurnFailed {
                 provider: self.provider_id.clone(),
                 error: error.clone(),
-                code: None,
+                code: error
+                    .starts_with("permission blocked:")
+                    .then(|| "permission_blocked".to_string()),
                 turn_id: Some(turn_id),
             });
             return Err(AgentsError::provider(self.provider_id.clone(), error));
@@ -1403,6 +1407,8 @@ impl AgentSession for ClaudeSession {
             usage: mapper.usage(),
             timeline: Vec::new(),
             canceled: false,
+            error: None,
+            code: None,
         })
     }
 

@@ -644,6 +644,8 @@ impl CliSession {
                 usage,
                 timeline: Vec::new(),
                 canceled: true,
+                error: None,
+                code: None,
             });
         }
         // A terminal result with is_error fails the turn even
@@ -653,7 +655,9 @@ impl CliSession {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
                     provider: self.spec.id.to_string(),
                     error: error.clone(),
-                    code: None,
+                    code: error
+                        .starts_with("permission blocked:")
+                        .then(|| "permission_blocked".to_string()),
                     turn_id: Some(turn_id),
                 });
                 return Err(AgentsError::provider(self.spec.id, error));
@@ -674,6 +678,8 @@ impl CliSession {
                     usage,
                     timeline: Vec::new(),
                     canceled: false,
+                    error: None,
+                    code: None,
                 })
             }
             Ok(status) => {
@@ -865,6 +871,8 @@ impl AgentSession for CliSession {
                     usage: None,
                     timeline: Vec::new(),
                     canceled: false,
+                    error: None,
+                    code: None,
                 })
             }
             Ok(status) => {

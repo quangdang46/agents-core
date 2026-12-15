@@ -1165,6 +1165,8 @@ impl AgentSession for AcpSession {
                         usage,
                         timeline: Vec::new(),
                         canceled: true,
+                        error: None,
+                        code: None,
                     })
                 } else {
                     let _ = events.send(AgentStreamEvent::TurnCompleted {
@@ -1179,6 +1181,8 @@ impl AgentSession for AcpSession {
                         usage,
                         timeline: Vec::new(),
                         canceled: false,
+                        error: None,
+                        code: None,
                     })
                 }
             }
@@ -1196,6 +1200,8 @@ impl AgentSession for AcpSession {
                     usage: None,
                     timeline: Vec::new(),
                     canceled: true,
+                    error: None,
+                    code: None,
                 })
             }
             Err(e) => {

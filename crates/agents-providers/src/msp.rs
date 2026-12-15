@@ -903,6 +903,8 @@ impl AgentSession for MspSession {
                     usage: None,
                     timeline: Vec::new(),
                     canceled: false,
+                    error: None,
+                    code: None,
                 })
             }
             Err(e) => {

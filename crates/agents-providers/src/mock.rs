@@ -358,6 +358,8 @@ impl AgentSession for MockSession {
                     usage: None,
                     timeline: Vec::new(),
                     canceled: true,
+                    error: None,
+                    code: None,
                 });
             }
             let _ = events.send(AgentStreamEvent::Timeline {
@@ -388,6 +390,8 @@ impl AgentSession for MockSession {
                 usage: None,
                 timeline: Vec::new(),
                 canceled: true,
+                error: None,
+                code: None,
             });
         }
         let _ = events.send(AgentStreamEvent::TurnCompleted {
@@ -406,6 +410,8 @@ impl AgentSession for MockSession {
             usage: None,
             timeline: Vec::new(),
             canceled: false,
+            error: None,
+            code: None,
         })
     }
 
