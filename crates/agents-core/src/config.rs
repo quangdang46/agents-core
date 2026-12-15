@@ -88,6 +88,33 @@ impl CoreConfig {
         )
     }
 
+    /// Resolve a `--home` flag value (or its env spelling) for
+    /// every binary. An empty/whitespace value is a usage
+    /// error, never a relative home in the current directory:
+    /// `AGENTS_CORE_HOME=` exported empty, or `--home ""` from a
+    /// script, otherwise scatters state into the cwd and
+    /// bypasses daemon-home detection. A quoted `~/...` is the
+    /// same class of typo — no shell expanded it, and creating
+    /// a literal `~` directory is never what was meant.
+    pub fn resolve_home_arg(home: Option<PathBuf>) -> Result<PathBuf, String> {
+        let Some(home) = home else {
+            return Ok(Self::default_home());
+        };
+        let text = home.to_string_lossy();
+        if text.trim().is_empty() {
+            return Err("--home must not be empty (check AGENTS_CORE_HOME); \
+                 omit it for the default ~/.agents-core"
+                .to_string());
+        }
+        if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+            return Err(format!(
+                "--home {text:?} is not expanded by agents; \
+                 pass an absolute path or omit --home for ~/.agents-core"
+            ));
+        }
+        Ok(home)
+    }
+
     #[allow(deprecated)] // constructs the deprecated no-op fields at their defaults
     pub fn new(home: impl Into<PathBuf>) -> Self {
         CoreConfig {
@@ -157,7 +184,7 @@ fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> Path
 
 #[cfg(test)]
 mod home_tests {
-    use super::{ensure_core_home, home_from_env};
+    use super::{ensure_core_home, home_from_env, CoreConfig};
     use std::path::PathBuf;
 
     #[test]
@@ -174,6 +201,24 @@ mod home_tests {
         assert_eq!(
             home_from_env(Some(String::new()), Some("/home/u".into())),
             PathBuf::from("/home/u/.agents-core")
+        );
+    }
+
+    #[test]
+    fn home_arg_empty_or_tilde_is_usage_error_not_cwd_state() {
+        for bad in ["", "   ", "~", "~/agents", "~\\agents"] {
+            assert!(
+                CoreConfig::resolve_home_arg(Some(PathBuf::from(bad))).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            CoreConfig::resolve_home_arg(Some(PathBuf::from("/tmp/x"))).unwrap(),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(
+            CoreConfig::resolve_home_arg(Some(PathBuf::from("relative-home"))).unwrap(),
+            PathBuf::from("relative-home")
         );
     }
 
@@ -844,8 +889,19 @@ pub fn resolve_listen(
         ),
         _ => None,
     };
+    let cli_host = match cli_host {
+        Some(host) => {
+            let host = host.trim();
+            if host.is_empty() || host.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "invalid --host {host:?}: expected a hostname or IP address"
+                ));
+            }
+            Some(host.to_string())
+        }
+        None => None,
+    };
     let host = cli_host
-        .map(str::to_string)
         .or_else(|| configured.as_ref().map(|(h, _)| h.clone()))
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let port = cli_port
@@ -1173,6 +1229,15 @@ mod tests {
             ("127.0.0.1".into(), 6767)
         );
         assert!(resolve_listen(None, None, Some("bogus")).is_err());
+        // Empty/whitespace --host is a usage error, not a bind
+        // to a nonsense address.
+        assert!(resolve_listen(Some(""), None, None).is_err());
+        assert!(resolve_listen(Some("  "), None, None).is_err());
+        assert!(resolve_listen(Some("ho st"), None, None).is_err());
+        assert_eq!(
+            resolve_listen(Some(" 127.0.0.4 "), None, None).unwrap().0,
+            "127.0.0.4"
+        );
     }
 
     #[test]
