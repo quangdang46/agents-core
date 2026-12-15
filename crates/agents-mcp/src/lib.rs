@@ -2163,8 +2163,13 @@ mod tests {
 
     #[tokio::test]
     async fn durable_finish_intent_observes_remote_child_and_dispatches() {
-        // Fake destination: hello -> server_info, agent.list ->
-        // one settled child. The caller daemon owns the intent on
+        // Fake destination: hello -> server_info, then a multiplexed
+        // agent.list poll -> one settled child. Observation never
+        // forwards agent.subscribe (not forwardable: a plain
+        // subscription would pollute the shared physical session);
+        // it polls agent.list on a virtual channel attenuated to
+        // workspace.read even though the link principal also holds
+        // workspace.write. The caller daemon owns the intent on
         // disk; observation dispatches into the parent queue and
         // consumes the stored subscription.
         use futures_util::{SinkExt, StreamExt};
@@ -2182,7 +2187,7 @@ mod tests {
                         "message": { "payload": {
                             "status": "server_info",
                             "serverId": "dest-server",
-                            "features": { "dottedRpc": true },
+                            "features": { "dottedRpc": true, "hostMultiplexing": true },
                             "permissions": ["workspace.read", "workspace.write"],
                         }},
                     });
@@ -2194,13 +2199,24 @@ mod tests {
                     while let Some(Ok(frame)) = ws.next().await {
                         if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                             let value: Value = serde_json::from_str(&text).unwrap();
-                            if value["type"] == "agent.list.request" {
+                            // Only answer a channel envelope scoped to
+                            // exactly workspace.read; a plain frame (or
+                            // a wider scope) gets no reply, so the
+                            // dispatch assertion below fails.
+                            if value["type"] == "session"
+                                && value["sessionPermissions"] == json!(["workspace.read"])
+                                && value["message"]["type"] == "agent.list.request"
+                            {
                                 let response = json!({
-                                    "type": "agent.list.response",
-                                    "requestId": value["requestId"],
-                                    "payload": { "agents": [
-                                        { "id": "child-1", "status": "idle" }
-                                    ]},
+                                    "type": "session",
+                                    "channelId": value["channelId"],
+                                    "message": {
+                                        "type": "agent.list.response",
+                                        "requestId": value["message"]["requestId"],
+                                        "payload": { "agents": [
+                                            { "id": "child-1", "status": "idle" }
+                                        ]},
+                                    },
                                 });
                                 let _ = ws
                                     .send(tokio_tungstenite::tungstenite::Message::Text(

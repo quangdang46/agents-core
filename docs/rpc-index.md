@@ -88,7 +88,7 @@ a `.request` method and so is not in the table.
 | `agent.skills.save_selection.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
 | `agent.skills.uninstall.request` | `daemon.manage` | no | [agent-lifecycle.md](agent-lifecycle.md) |
 | `agent.stop.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [agent-lifecycle.md](agent-lifecycle.md) |
-| `agent.subscribe.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [timeline-sync.md](timeline-sync.md) |
+| `agent.subscribe.request` | `workspace.read` or `hub.execute` | no | [timeline-sync.md](timeline-sync.md) |
 | `agent.timeline.rewind.request` | `workspace.write` or `hub.execute` | yes — needs `workspace.write` | [timeline-sync.md](timeline-sync.md) |
 | `agent.timeline.set_subscription.request` | `workspace.read` or `hub.execute` | no | [timeline-sync.md](timeline-sync.md) |
 | `agent.unsubscribe.request` | none (admission only) | no | [agent-lifecycle.md](agent-lifecycle.md) |

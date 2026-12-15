@@ -161,7 +161,6 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         "agent.list"
         | "agent.queue.list"
         | "agent.logs"
-        | "agent.subscribe"
         | "workspace.list"
         | "workspace.git.status"
         | "workspace.recovery.inspect" => Some("workspace.read"),
@@ -502,7 +501,7 @@ impl HostLinkManager {
             // The link forwards explicit behaviors and inclusive
             // lists as sent; it is not an older client whose
             // agent-sender steer means queue.
-            "capabilities": ["agent_active_turn_behaviors", "background_agents"],
+            "capabilities": ["agent_active_turn_behaviors", "background_agents", "evolvable_hello_rejection"],
             "auth": auth,
         });
         write
@@ -525,7 +524,10 @@ impl HostLinkManager {
                         if value["type"] == "hello.rejected" {
                             return Err(ConnectError::Fatal(format!(
                                 "host rejected hello: {}",
-                                value["payload"]["reason"].as_str().unwrap_or("unknown")
+                                value["reason"]
+                                    .as_str()
+                                    .or_else(|| value["payload"]["reason"].as_str())
+                                    .unwrap_or("unknown")
                             )));
                         }
                     }
@@ -652,12 +654,12 @@ impl HostLinkManager {
                         };
                         // Virtual-session channel envelope: the
                         // correlated reply is the inner message.
-                        let value =
-                            if value["type"] == "session" && value.get("channelId").is_some() {
-                                value["message"].clone()
-                            } else {
-                                value
-                            };
+                        let value = if value["type"] == "session" && value.get("message").is_some()
+                        {
+                            value["message"].clone()
+                        } else {
+                            value
+                        };
                         let Some(request_id) = value["requestId"].as_str().map(str::to_string)
                         else {
                             continue;
@@ -846,6 +848,7 @@ impl HostLinkManager {
             "serverId": link.server_id,
             "permissions": link.permissions,
             "status": "connected",
+            "multiplexing": link.multiplexing,
         }))
     }
 
@@ -880,6 +883,18 @@ impl HostLinkManager {
                     effective.join(", ")
                 }
             ));
+        }
+        if !link.multiplexing {
+            let mut link_sorted = link.permissions.clone();
+            link_sorted.sort();
+            link_sorted.dedup();
+            if effective != link_sorted {
+                return Err(
+                    "permission_denied: destination does not support host multiplexing; \
+                     plain forwarding would widen caller grants to the full link principal"
+                        .to_string(),
+                );
+            }
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
@@ -1146,6 +1161,9 @@ mod tests {
         RejectHello,
         Keepalive,
         Multiplex,
+        /// No multiplexing, link principal wider than a narrow
+        /// caller: plain forwarding must fail closed.
+        PlainWideLink,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -1180,7 +1198,7 @@ mod tests {
                     if mode == FakeMode::RejectHello {
                         let _ = ws
                             .send(Message::Text(
-                                json!({"type":"hello.rejected","payload":{"reason":"bad credential"}})
+                                json!({"type":"hello.rejected","reason":"bad credential"})
                                     .to_string()
                                     .into(),
                             ))
@@ -1197,7 +1215,11 @@ mod tests {
                                 "dottedRpc": true,
                                 "hostMultiplexing": mode == FakeMode::Multiplex,
                             },
-                            "permissions": ["workspace.read"],
+                            "permissions": if mode == FakeMode::PlainWideLink {
+                                json!(["workspace.read", "workspace.write"])
+                            } else {
+                                json!(["workspace.read"])
+                            },
                         }}
                     });
                     if ws
@@ -1577,6 +1599,69 @@ pump(sock, sys.stdout.buffer)
         links.disconnect_all().await;
     }
 
+    #[tokio::test]
+    async fn plain_forwarding_fails_closed_when_caller_narrower_than_link() {
+        // Destination without hostMultiplexing, link principal
+        // read+write. A caller holding only one of those grants
+        // must not borrow the rest through a plain frame on the
+        // physical session — the call is refused locally and zero
+        // RPC frames reach the destination. A caller covering the
+        // whole link grant set widens nothing and forwards plain.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, mut events) = fake_host(FakeMode::PlainWideLink).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let probe = links.probe(&registration_id).await.unwrap();
+        assert_eq!(probe["multiplexing"], false);
+        for (rpc, grants) in [
+            ("agent.list", vec!["workspace.read"]),
+            ("workspace.archive", vec!["workspace.write"]),
+        ] {
+            let caller: HashSet<String> = grants.iter().map(|s| s.to_string()).collect();
+            let err = links
+                .call(&registration_id, rpc, json!({}), &caller, "agent:caller-1")
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("permission_denied"), "{rpc}: {err}");
+            assert!(err.contains("host multiplexing"), "{rpc}: {err}");
+        }
+        // agent.subscribe is never forwardable, plain or otherwise.
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = links
+            .call(
+                &registration_id,
+                "agent.subscribe",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("not forwardable"), "unexpected: {err}");
+        let mut rpc_frames = 0;
+        while let Ok(event) = events.try_recv() {
+            if event == "rpc" || event == "channel" {
+                rpc_frames += 1;
+            }
+        }
+        assert_eq!(rpc_frames, 0, "refused calls must not reach the wire");
+        // Caller covering every link grant: plain frame is safe.
+        let result = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
+        links.disconnect_all().await;
+    }
+
     #[test]
     fn routed_producer_qualification_cannot_collide() {
         // Separator/escape bytes inside a component encode away, so
@@ -1643,6 +1728,7 @@ pump(sock, sys.stdout.buffer)
 
     #[test]
     fn forwarded_rpc_allowlist_refuses_second_hop() {
+        assert_eq!(forwarded_rpc_permission("agent.subscribe"), None);
         assert_eq!(
             forwarded_rpc_permission("agent.list"),
             Some("workspace.read")
