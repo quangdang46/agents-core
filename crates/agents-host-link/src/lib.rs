@@ -887,9 +887,11 @@ impl HostLinkManager {
         if !link.multiplexing {
             let mut link_sorted = link.permissions.clone();
             link_sorted.sort();
+            link_sorted.dedup();
             if effective != link_sorted {
                 return Err(
-                    "permission_denied: destination does not support host multiplexing;                      plain forwarding would widen caller grants to the full link principal"
+                    "permission_denied: destination does not support host multiplexing; \
+                     plain forwarding would widen caller grants to the full link principal"
                         .to_string(),
                 );
             }
@@ -1159,6 +1161,9 @@ mod tests {
         RejectHello,
         Keepalive,
         Multiplex,
+        /// No multiplexing, link principal wider than a narrow
+        /// caller: plain forwarding must fail closed.
+        PlainWideLink,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -1210,7 +1215,11 @@ mod tests {
                                 "dottedRpc": true,
                                 "hostMultiplexing": mode == FakeMode::Multiplex,
                             },
-                            "permissions": ["workspace.read"],
+                            "permissions": if mode == FakeMode::PlainWideLink {
+                                json!(["workspace.read", "workspace.write"])
+                            } else {
+                                json!(["workspace.read"])
+                            },
                         }}
                     });
                     if ws
@@ -1587,6 +1596,69 @@ pump(sock, sys.stdout.buffer)
             }
         }
         assert!(saw_channel, "call must ride a virtual channel");
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn plain_forwarding_fails_closed_when_caller_narrower_than_link() {
+        // Destination without hostMultiplexing, link principal
+        // read+write. A caller holding only one of those grants
+        // must not borrow the rest through a plain frame on the
+        // physical session — the call is refused locally and zero
+        // RPC frames reach the destination. A caller covering the
+        // whole link grant set widens nothing and forwards plain.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, mut events) = fake_host(FakeMode::PlainWideLink).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let probe = links.probe(&registration_id).await.unwrap();
+        assert_eq!(probe["multiplexing"], false);
+        for (rpc, grants) in [
+            ("agent.list", vec!["workspace.read"]),
+            ("workspace.archive", vec!["workspace.write"]),
+        ] {
+            let caller: HashSet<String> = grants.iter().map(|s| s.to_string()).collect();
+            let err = links
+                .call(&registration_id, rpc, json!({}), &caller, "agent:caller-1")
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("permission_denied"), "{rpc}: {err}");
+            assert!(err.contains("host multiplexing"), "{rpc}: {err}");
+        }
+        // agent.subscribe is never forwardable, plain or otherwise.
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = links
+            .call(
+                &registration_id,
+                "agent.subscribe",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("not forwardable"), "unexpected: {err}");
+        let mut rpc_frames = 0;
+        while let Ok(event) = events.try_recv() {
+            if event == "rpc" || event == "channel" {
+                rpc_frames += 1;
+            }
+        }
+        assert_eq!(rpc_frames, 0, "refused calls must not reach the wire");
+        // Caller covering every link grant: plain frame is safe.
+        let result = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
         links.disconnect_all().await;
     }
 

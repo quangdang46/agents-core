@@ -131,10 +131,13 @@ already running daemon. The link manager owns physical reconnect and keepalive; 
 retains configuration, identity acceptance, and recovery status. Unreachable registrations remain saved. Identity is pinned when discovered. Self and duplicate
 registrations remain inspectable; a changed destination requires explicit identity replacement.
 
-Both daemons advertise `connectedHosts`. The link requires `dottedRpc` from the destination;
-`hostMultiplexing` is not required — when the destination advertises it, forwarded calls ride
-virtual-session channels, and older destinations receive plain frames on the physical session
-(no per-producer qualification or grant attenuation beyond the link principal there).
+Both daemons advertise `connectedHosts`. The link requires `dottedRpc` from the destination.
+When the destination advertises `hostMultiplexing`, forwarded calls ride virtual-session
+channels scoped to caller ∩ link grants. A destination without it cannot attenuate, so a
+plain frame is sent only when the caller already covers every link-principal grant (nothing
+widens); otherwise the call fails locally with `permission_denied` and no frame is sent.
+`agent.subscribe` is never forwardable — remote finish observation polls `agent.list`
+instead of subscribing on the shared physical session.
 A completes capability and pinned-identity checks on each physical recovery before forwarding. There is no local fallback. An older daemon continues to serve existing local
 operations; a destination without `dottedRpc` is retried with capped backoff, so it comes online once updated. Self, duplicate, changed-identity, and
 authentication failures stay in `error` until an update changes the connection, `enabled`, or
