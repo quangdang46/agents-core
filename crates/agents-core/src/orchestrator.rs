@@ -657,6 +657,14 @@ struct Inner {
     /// durable queue (the write itself was already serialized by
     /// the sqlite lock; the snapshot was not).
     queue_persist_lock: Mutex<()>,
+    /// Set when the durable queue store was expected (writable
+    /// start) but could not be opened, or persisted queues could
+    /// not be loaded (corrupt row/db). While set, queue
+    /// persistence is frozen/fail-closed: admission must not ack
+    /// a volatile-only queued message, and an empty in-memory
+    /// mirror must never overwrite the persisted rows we failed
+    /// to read. Timeline JSONL fallback is unaffected.
+    queue_store_error: Mutex<Option<String>>,
     /// Batches currently dispatching to the provider, by agent.
     /// `take_dispatch_batch` removes a batch from the queue before
     /// dispatch, so this is what keeps dispatching rows visible in
@@ -769,6 +777,7 @@ impl AgentsCore {
                 sessions: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 queue_persist_lock: Mutex::new(()),
+                queue_store_error: Mutex::new(None),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
@@ -1109,18 +1118,41 @@ impl AgentsCore {
             // keep the handle: it is the durable write path from
             // here on. Read-only: open the existing file read-only
             // (absent reads as no timeline) and migrate nothing.
-            // Non-fatal either way: if the database cannot be
-            // opened, the core keeps running on the JSONL fallback
-            // (see `append_timeline_item`) and the migration can be
-            // retried on the next primary/secondary start.
+            // Timeline-non-fatal either way: if the database
+            // cannot be opened, timelines keep running on the
+            // JSONL fallback (see `append_timeline_item`) and the
+            // migration can be retried on the next start. But it
+            // is never silent, and queues have no JSONL fallback:
+            // a writable start that expected the durable store
+            // freezes queue admission (see `queue_store_error`)
+            // instead of acking volatile-only queued messages.
             let opened = if mode.is_read_only() {
-                crate::store::open_sqlite_store_read_only(&home)
-                    .ok()
-                    .flatten()
+                match crate::store::open_sqlite_store_read_only(&home) {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        eprintln!(
+                            "error: durable store in {} could not be opened read-only: {e}; \
+                             timelines/queues read as empty",
+                            home.display()
+                        );
+                        None
+                    }
+                }
             } else {
-                crate::store::ensure_sqlite_store(&home)
-                    .ok()
-                    .map(|ensured| ensured.store)
+                match crate::store::ensure_sqlite_store(&home) {
+                    Ok(ensured) => Some(ensured.store),
+                    Err(e) => {
+                        eprintln!(
+                            "error: durable store in {} could not be opened: {e}; \
+                             timelines fall back to JSONL, queue admission is refused \
+                             until the store is repaired and the daemon restarted",
+                            home.display()
+                        );
+                        *self.inner.queue_store_error.lock().await =
+                            Some(format!("durable queue store unavailable: {e}"));
+                        None
+                    }
+                }
             };
             if let Some(store) = opened {
                 *self.inner.sqlite_timeline.lock().await =
@@ -2265,7 +2297,22 @@ impl AgentsCore {
             let grouped = {
                 let guard = self.inner.sqlite_timeline.lock().await;
                 match guard.as_ref() {
-                    Some(sqlite) => sqlite.load_queues().unwrap_or_default(),
+                    Some(sqlite) => match sqlite.load_queues() {
+                        Ok(grouped) => grouped,
+                        Err(e) => {
+                            // A corrupt row/db must not read as an
+                            // empty queue: freeze persistence so
+                            // the in-memory mirror can never
+                            // overwrite rows we failed to load.
+                            eprintln!(
+                                "error: persisted queues could not be loaded: {e}; \
+                                 queue persistence frozen, persisted rows preserved"
+                            );
+                            *self.inner.queue_store_error.lock().await =
+                                Some(format!("persisted queues could not be loaded: {e}"));
+                            return Vec::new();
+                        }
+                    },
                     None => Vec::new(),
                 }
             };
@@ -2287,17 +2334,31 @@ impl AgentsCore {
                     if item.has_receipt {
                         let state = {
                             let guard = self.inner.sqlite_timeline.lock().await;
-                            guard.as_ref().and_then(|sqlite| {
-                                sqlite
-                                    .get_receipt(
-                                        PROMPT_RECEIPT_NAMESPACE,
-                                        &agent_id,
-                                        &item.message_id,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .map(|r| r.state)
-                            })
+                            match guard.as_ref().map(|sqlite| {
+                                sqlite.get_receipt(
+                                    PROMPT_RECEIPT_NAMESPACE,
+                                    &agent_id,
+                                    &item.message_id,
+                                )
+                            }) {
+                                Some(Ok(record)) => record.map(|r| r.state),
+                                Some(Err(e)) => {
+                                    // Unknown receipt state: neither
+                                    // resubmit (could duplicate) nor
+                                    // drop-and-overwrite. Freeze
+                                    // persistence and hold the row
+                                    // out of dispatch this start.
+                                    eprintln!(
+                                        "error: receipt lookup for queued {} failed: {e}; \
+                                         queue persistence frozen",
+                                        item.message_id
+                                    );
+                                    *self.inner.queue_store_error.lock().await =
+                                        Some(format!("receipt lookup failed: {e}"));
+                                    continue;
+                                }
+                                None => None,
+                            }
                         };
                         if state == Some(agents_store::ReceiptState::Dispatching)
                             || state == Some(agents_store::ReceiptState::Completed)
@@ -2350,6 +2411,11 @@ impl AgentsCore {
         }
         #[cfg(feature = "sqlite")]
         {
+            if let Some(error) = self.inner.queue_store_error.lock().await.clone() {
+                return Err(AgentsError::storage(format!(
+                    "{error}; queued message not acknowledged as durable"
+                )));
+            }
             let _persist_guard = self.inner.queue_persist_lock.lock().await;
             let (items, held) = {
                 let queues = self.inner.queues.lock().await;
@@ -2362,8 +2428,17 @@ impl AgentsCore {
                 }
             };
             let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                sqlite.sync_queue(id, &items, held)?;
+            match guard.as_ref() {
+                Some(sqlite) => sqlite.sync_queue(id, &items, held)?,
+                // Writable primary with no store open and no
+                // recorded open error should not happen (start
+                // records it); refuse rather than ack volatile.
+                None if matches!(self.start_mode(), Some(StartMode::Primary)) => {
+                    return Err(AgentsError::storage(
+                        "durable queue store is not open; queued message not acknowledged",
+                    ));
+                }
+                None => {}
             }
             Ok(())
         }
@@ -8897,6 +8972,63 @@ mod start_mode_tests {
             .filter(|(id, _, _)| id == agent_id)
             .map(|(_, items, _)| items.len())
             .sum()
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn corrupt_db_refuses_queue_admission_instead_of_acking_volatile() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("agents-core.db"), b"not a sqlite db").unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let err = core.persist_queue("agent-x").await.unwrap_err();
+        assert!(
+            err.to_string().contains("durable queue store"),
+            "queue admission must fail closed, got: {err}"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn corrupt_queue_row_freezes_persistence_and_preserves_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        // A row whose providerSwitch cannot deserialize: load_queues
+        // errors instead of returning the seeded queue.
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            ensured
+                .store
+                .queue_store()
+                .enqueue(agents_store::EnqueueStoreInput {
+                    id: "corrupt-row".into(),
+                    recipient_id: seeded.agent_id.clone(),
+                    enqueued_at: Utc::now().to_rfc3339(),
+                    text: "keep me".into(),
+                    attachments: serde_json::json!([]),
+                    source: None,
+                    session_mode: None,
+                    provider_switch: Some(serde_json::json!(123)),
+                    unarchive: false,
+                    clear_pending_permissions: false,
+                    urgency: None,
+                    held: true,
+                    fingerprint: None,
+                    insert_before_id: None,
+                })
+                .unwrap();
+        }
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        // Persistence is frozen: the empty in-memory mirror must
+        // not overwrite the rows that failed to load.
+        assert!(core.persist_queue(&seeded.agent_id).await.is_err());
+        core.stop().await.unwrap();
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        let rows = ensured.store.queue_store().list_all().unwrap();
+        assert_eq!(rows.len(), 2, "persisted rows preserved: {rows:?}");
+        assert!(rows.iter().any(|r| r.id == "corrupt-row"));
     }
 
     #[tokio::test]
