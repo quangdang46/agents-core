@@ -361,6 +361,10 @@ pub struct RpcContext {
     /// Shared account-wide GitHub GraphQL poll budget
     /// (docs/forge-providers.md); retained across poll waves.
     pub forge_poll_budget: Arc<std::sync::Mutex<agents_core::forge_github::PollBudget>>,
+    /// Serializes config patch + provider live reload: two
+    /// concurrent updates must not reload the registry from a
+    /// stale read or classify against each other's snapshot.
+    pub config_update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -2481,6 +2485,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            let _config_guard = ctx.config_update_lock.lock().await;
             match ctx.core.update_daemon_config(patch) {
                 Ok(mut result) => {
                     // Provider registry live reload: a patch
@@ -2489,15 +2494,19 @@ async fn dispatch_admitted_inner(
                     // restart (real dogfood: new custom provider
                     // invisible until restart). Those paths move
                     // from restartRequired to applied.
-                    let touches_providers = patch
-                        .get("agents")
-                        .and_then(|agents| agents.get("providers"))
-                        .is_some();
+                    // `agents: null` removes the whole section
+                    // (providers included) and must reload too.
+                    let touches_providers = match patch.get("agents") {
+                        Some(Value::Null) => true,
+                        Some(agents) => agents.get("providers").is_some(),
+                        None => false,
+                    };
                     if touches_providers {
                         if let Ok(config) = ctx.core.load_daemon_config() {
                             let registry =
                                 agents_providers::registry_with_overrides(&config.agents.providers);
                             ctx.core.replace_provider_registry(registry).await;
+                            let _ = ctx.core.mark_provider_config_live_applied();
                             let (provider_paths, rest): (Vec<String>, Vec<String>) = result
                                 .restart_required
                                 .drain(..)

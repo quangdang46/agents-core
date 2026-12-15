@@ -101,8 +101,10 @@ pub struct DaemonConfigStore {
     /// Raw config as read at store creation (daemon launch).
     /// A missing or malformed file snapshots as `{}`: launch
     /// consumers fall back to defaults in both cases, so the
-    /// effective launch config is the default one.
-    launch: Value,
+    /// effective launch config is the default one. Mutex: a
+    /// live provider-registry reload advances the providers
+    /// subtree so `get` stops reporting it restart-required.
+    launch: Mutex<Value>,
     /// Serializes this instance; the flock in
     /// `update_json_atomic` serializes across processes (and
     /// across store instances in one process, e.g. the core's
@@ -116,7 +118,7 @@ impl DaemonConfigStore {
         let launch = read_raw_file(&path).unwrap_or_else(|_| Value::Object(Map::new()));
         DaemonConfigStore {
             path,
-            launch,
+            launch: Mutex::new(launch),
             lock: Mutex::new(()),
         }
     }
@@ -135,10 +137,39 @@ impl DaemonConfigStore {
     pub fn get(&self) -> Result<ConfigView> {
         let raw = self.read_raw()?;
         Ok(ConfigView {
-            restart_required: restart_required_paths(&self.launch, &raw),
+            restart_required: restart_required_paths(&self.launch.lock().unwrap(), &raw),
             stored_no_consumer: stored_no_consumer_paths(&raw),
             config: read_view(&raw),
         })
+    }
+
+    /// Advance the launch snapshot's `agents.providers`
+    /// subtree to the stored value after a live registry
+    /// reload applied it: `get`/later patches must not keep
+    /// reporting those paths restart-required.
+    pub fn mark_providers_live_applied(&self) -> Result<()> {
+        let raw = self.read_raw()?;
+        let providers = raw
+            .get("agents")
+            .and_then(|agents| agents.get("providers"))
+            .cloned();
+        let mut launch = self.launch.lock().unwrap();
+        if let Some(launch_map) = launch.as_object_mut() {
+            let agents = launch_map
+                .entry("agents".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(agents) = agents.as_object_mut() {
+                match providers {
+                    Some(providers) => {
+                        agents.insert("providers".to_string(), providers);
+                    }
+                    None => {
+                        agents.remove("providers");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whole-file typed save under the same instance mutex +
@@ -162,7 +193,7 @@ impl DaemonConfigStore {
         let patch = normalize_patch(patch)?;
         validate_patch(&patch)?;
         let _guard = self.lock.lock().unwrap();
-        let launch = self.launch.clone();
+        let launch = self.launch.lock().unwrap().clone();
         agents_fs::file_lock::update_json_atomic(
             &self.path,
             crate::MAX_STATE_FILE_BYTES,
@@ -473,6 +504,126 @@ fn merge_patch(
     }
 }
 
+/// Known keys per config section. A near-miss key in a known
+/// section is rejected at patch time (e.g.
+/// `plugins.<id>.permission` would silently leave permissions
+/// ungranted/unrestricted as written); a far-unknown key in a
+/// known section is stored for forward compatibility but
+/// classified stored-no-consumer — never applied, never
+/// restart-required, because no consumer in this binary reads
+/// it and a restart would not change that.
+const TOP_KEYS: &[&str] = &[
+    "version",
+    "daemon",
+    "agents",
+    "pluginsEnabled",
+    "plugins",
+    "worktrees",
+    "app",
+    "providers",
+    "features",
+    "log",
+];
+const DAEMON_KEYS: &[&str] = &[
+    "listen",
+    "hostnames",
+    "trustedProxies",
+    "appendSystemPrompt",
+    "git",
+    "cors",
+    "tools",
+    "mcp",
+    "browserTools",
+    "relay",
+    "auth",
+    "terminalProfiles",
+    "agentProfiles",
+];
+const AGENTS_KEYS: &[&str] = &[
+    "skills",
+    "providers",
+    "resumeOnStartup",
+    "idleRuntimeCleanup",
+    "resumePrompt",
+    "catalogRefreshTimeoutMs",
+    "metadataGeneration",
+];
+const PLUGIN_KEYS: &[&str] = &[
+    "source",
+    "path",
+    "url",
+    "ref",
+    "revision",
+    "subdir",
+    "enabled",
+    "permissions",
+    "settings",
+];
+
+fn is_unknown_in_known_section(path: &[String]) -> bool {
+    // Specific (longer) prefixes first: a general arm would
+    // match and return before the sub-section check runs.
+    let s: Vec<&str> = path.iter().map(String::as_str).collect();
+    let unknown = |key: &str, known: &[&str]| !known.contains(&key);
+    match s.as_slice() {
+        ["daemon", "git", key, ..] => {
+            unknown(key, &["maxProcessesPerSecond", "maxProcessConcurrency"])
+        }
+        ["daemon", "cors", key, ..] => unknown(key, &["allowedOrigins"]),
+        ["daemon", "tools", "groups", key, ..] => unknown(
+            key,
+            &["orchestration", "schedules", "changeRequests", "browser"],
+        ),
+        ["daemon", "tools", key, ..] => unknown(key, &["enabled", "groups"]),
+        ["daemon", "mcp", key, ..] => unknown(key, &["enabled", "injectIntoAgents"]),
+        ["daemon", "browserTools", key, ..] => unknown(key, &["enabled"]),
+        ["daemon", "relay", key, ..] => unknown(
+            key,
+            &[
+                "enabled",
+                "useTls",
+                "publicUseTls",
+                "requireProtectedSecurity",
+                "endpoint",
+                "publicEndpoint",
+            ],
+        ),
+        ["daemon", key, ..] => unknown(key, DAEMON_KEYS),
+        ["agents", "skills", "selection", key, ..] => unknown(key, &["mode", "skills"]),
+        ["agents", "skills", key, ..] => unknown(key, &["selection"]),
+        ["agents", "metadataGeneration", key, ..] => unknown(key, &["providers", "instructions"]),
+        ["agents", "providers", _, "paseoTools" | "agentsTools", key, ..] => {
+            unknown(key, &["enabled", "disabledTools"])
+        }
+        ["agents", key, ..] => unknown(key, AGENTS_KEYS),
+        ["plugins", _, key, ..] => unknown(key, PLUGIN_KEYS),
+        ["worktrees", "servicePorts", key, ..] => unknown(key, &["range", "portScript"]),
+        ["worktrees", key, ..] => unknown(key, &["root", "servicePorts"]),
+        ["app", key, ..] => unknown(key, &["baseUrl"]),
+        ["providers", "local", key, ..] => unknown(key, &["modelsDir"]),
+        ["providers", key, ..] => unknown(key, &["local"]),
+        ["features", key, ..] => unknown(key, &["dictation", "voiceMode"]),
+        ["log", "console" | "file", "rotate", key, ..] => unknown(key, &["maxSize", "maxFiles"]),
+        ["log", "console" | "file", key, ..] => {
+            unknown(key, &["level", "format", "path", "rotate"])
+        }
+        ["log", key, ..] => unknown(key, &["level", "format", "console", "file"]),
+        _ => false,
+    }
+}
+
+/// Reject a near-miss key in a known section, naming the
+/// likely intended key. Far-unknown keys pass (stored).
+fn reject_near_miss(key: &str, known: &[&str], path: &str) -> Result<()> {
+    if let Some(suggested) = near_miss_config_key(key, known) {
+        return Err(invalid(
+            path,
+            &format!("unknown key; did you mean '{suggested}'?"),
+        ));
+    }
+    Ok(())
+}
+
 /// Fields whose consumers re-read config per session/operation,
 /// so a patch applies without a restart. Everything else —
 /// including unknown fields, which have no live consumer — is
@@ -509,13 +660,19 @@ fn is_live_path(path: &[String]) -> bool {
                 "orchestration" | "schedules" | "changeRequests" | "browser"
             ]
             | ["daemon", "mcp", "enabled" | "injectIntoAgents"]
-            | ["agents", "skills", "selection", ..]
+            | ["agents", "skills", "selection"]
+            | ["agents", "skills", "selection", "mode" | "skills"]
             | ["agents", "idleRuntimeCleanup"]
             | ["agents", "catalogRefreshTimeoutMs"]
             | ["agents", "providers", _, "options", ..]
-            | ["agents", "providers", _, "disallowedTools", ..]
-            | ["agents", "providers", _, "paseoTools", ..]
-            | ["agents", "providers", _, "agentsTools", ..]
+            | ["agents", "providers", _, "disallowedTools"]
+            | [
+                "agents",
+                "providers",
+                _,
+                "paseoTools" | "agentsTools",
+                "enabled" | "disabledTools"
+            ]
             | ["worktrees", "root"]
     )
 }
@@ -529,6 +686,9 @@ fn is_live_path(path: &[String]) -> bool {
 /// a newer binary may consume them at startup, so they stay
 /// startup-only.
 fn is_stored_no_consumer_path(path: &[String]) -> bool {
+    if is_unknown_in_known_section(path) {
+        return true;
+    }
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
     matches!(
         segments.as_slice(),
@@ -732,11 +892,25 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
             "plugins" => validate_plugins_patch(value)?,
             "worktrees" => {
                 if let Some(worktrees) = check_object(value, "worktrees")? {
+                    for key in worktrees.keys() {
+                        reject_near_miss(
+                            key,
+                            &["root", "servicePorts"],
+                            &format!("worktrees.{key}"),
+                        )?;
+                    }
                     if let Some(root) = worktrees.get("root") {
                         check_string(root, "worktrees.root")?;
                     }
                     if let Some(ports) = worktrees.get("servicePorts") {
                         if let Some(ports) = check_object(ports, "worktrees.servicePorts")? {
+                            for key in ports.keys() {
+                                reject_near_miss(
+                                    key,
+                                    &["range", "portScript"],
+                                    &format!("worktrees.servicePorts.{key}"),
+                                )?;
+                            }
                             if let Some(range) = ports.get("range") {
                                 check_string(range, "worktrees.servicePorts.range")?;
                             }
@@ -749,6 +923,9 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
             }
             "app" => {
                 if let Some(app) = check_object(value, "app")? {
+                    for key in app.keys() {
+                        reject_near_miss(key, &["baseUrl"], &format!("app.{key}"))?;
+                    }
                     if let Some(base_url) = app.get("baseUrl") {
                         check_string(base_url, "app.baseUrl")?;
                     }
@@ -756,8 +933,18 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
             }
             "providers" => {
                 if let Some(providers) = check_object(value, "providers")? {
+                    for key in providers.keys() {
+                        reject_near_miss(key, &["local"], &format!("providers.{key}"))?;
+                    }
                     if let Some(local) = providers.get("local") {
                         if let Some(local) = check_object(local, "providers.local")? {
+                            for key in local.keys() {
+                                reject_near_miss(
+                                    key,
+                                    &["modelsDir"],
+                                    &format!("providers.local.{key}"),
+                                )?;
+                            }
                             if let Some(dir) = local.get("modelsDir") {
                                 check_string(dir, "providers.local.modelsDir")?;
                             }
@@ -767,6 +954,13 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
             }
             "features" => {
                 if let Some(features) = check_object(value, "features")? {
+                    for key in features.keys() {
+                        reject_near_miss(
+                            key,
+                            &["dictation", "voiceMode"],
+                            &format!("features.{key}"),
+                        )?;
+                    }
                     for name in ["dictation", "voiceMode"] {
                         if let Some(feature) = features.get(name) {
                             check_object(feature, &format!("features.{name}"))?;
@@ -775,8 +969,10 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
                 }
             }
             "log" => validate_log_patch(value)?,
-            // Unknown top-level sections pass through raw.
-            _ => {}
+            // Unknown top-level sections pass through raw, but
+            // a near-miss of a known section is a typo, not a
+            // future section.
+            _ => reject_near_miss(key, TOP_KEYS, key)?,
         }
     }
     Ok(())
@@ -811,6 +1007,13 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             "appendSystemPrompt" => check_string(value, "daemon.appendSystemPrompt")?,
             "git" => {
                 if let Some(git) = check_object(value, "daemon.git")? {
+                    for key in git.keys() {
+                        reject_near_miss(
+                            key,
+                            &["maxProcessesPerSecond", "maxProcessConcurrency"],
+                            &format!("daemon.git.{key}"),
+                        )?;
+                    }
                     for name in ["maxProcessesPerSecond", "maxProcessConcurrency"] {
                         if let Some(limit) = git.get(name) {
                             if !limit.is_null()
@@ -829,6 +1032,9 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             }
             "cors" => {
                 if let Some(cors) = check_object(value, "daemon.cors")? {
+                    for key in cors.keys() {
+                        reject_near_miss(key, &["allowedOrigins"], &format!("daemon.cors.{key}"))?;
+                    }
                     if let Some(origins) = cors.get("allowedOrigins") {
                         check_string_list(origins, "daemon.cors.allowedOrigins")?;
                     }
@@ -836,11 +1042,25 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             }
             "tools" => {
                 if let Some(tools) = check_object(value, "daemon.tools")? {
+                    for key in tools.keys() {
+                        reject_near_miss(
+                            key,
+                            &["enabled", "groups"],
+                            &format!("daemon.tools.{key}"),
+                        )?;
+                    }
                     if let Some(enabled) = tools.get("enabled") {
                         check_bool(enabled, "daemon.tools.enabled")?;
                     }
                     if let Some(groups) = tools.get("groups") {
                         if let Some(groups) = check_object(groups, "daemon.tools.groups")? {
+                            for name in groups.keys() {
+                                reject_near_miss(
+                                    name,
+                                    &["orchestration", "schedules", "changeRequests", "browser"],
+                                    &format!("daemon.tools.groups.{name}"),
+                                )?;
+                            }
                             for (name, group) in groups {
                                 check_bool(group, &format!("daemon.tools.groups.{name}"))?;
                             }
@@ -850,6 +1070,13 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             }
             "mcp" => {
                 if let Some(mcp) = check_object(value, "daemon.mcp")? {
+                    for key in mcp.keys() {
+                        reject_near_miss(
+                            key,
+                            &["enabled", "injectIntoAgents"],
+                            &format!("daemon.mcp.{key}"),
+                        )?;
+                    }
                     for name in ["enabled", "injectIntoAgents"] {
                         if let Some(flag) = mcp.get(name) {
                             check_bool(flag, &format!("daemon.mcp.{name}"))?;
@@ -859,6 +1086,9 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             }
             "browserTools" => {
                 if let Some(browser) = check_object(value, "daemon.browserTools")? {
+                    for key in browser.keys() {
+                        reject_near_miss(key, &["enabled"], &format!("daemon.browserTools.{key}"))?;
+                    }
                     if let Some(enabled) = browser.get("enabled") {
                         check_bool(enabled, "daemon.browserTools.enabled")?;
                     }
@@ -866,6 +1096,20 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
             }
             "relay" => {
                 if let Some(relay) = check_object(value, "daemon.relay")? {
+                    for key in relay.keys() {
+                        reject_near_miss(
+                            key,
+                            &[
+                                "enabled",
+                                "useTls",
+                                "publicUseTls",
+                                "requireProtectedSecurity",
+                                "endpoint",
+                                "publicEndpoint",
+                            ],
+                            &format!("daemon.relay.{key}"),
+                        )?;
+                    }
                     for name in [
                         "enabled",
                         "useTls",
@@ -906,7 +1150,7 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
                     ));
                 }
             }
-            _ => {}
+            _ => reject_near_miss(key, DAEMON_KEYS, &format!("daemon.{key}"))?,
         }
     }
     Ok(())
@@ -920,6 +1164,9 @@ fn validate_agents_patch(value: &Value) -> Result<()> {
         match key.as_str() {
             "skills" => {
                 if let Some(skills) = check_object(value, "agents.skills")? {
+                    for key in skills.keys() {
+                        reject_near_miss(key, &["selection"], &format!("agents.skills.{key}"))?;
+                    }
                     if let Some(selection) = skills.get("selection") {
                         validate_skill_selection(selection)?;
                     }
@@ -949,6 +1196,13 @@ fn validate_agents_patch(value: &Value) -> Result<()> {
             }
             "metadataGeneration" => {
                 if let Some(generation) = check_object(value, "agents.metadataGeneration")? {
+                    for key in generation.keys() {
+                        reject_near_miss(
+                            key,
+                            &["providers", "instructions"],
+                            &format!("agents.metadataGeneration.{key}"),
+                        )?;
+                    }
                     if let Some(providers) = generation.get("providers") {
                         if !providers.is_null() && !providers.is_array() {
                             return Err(invalid(
@@ -962,7 +1216,7 @@ fn validate_agents_patch(value: &Value) -> Result<()> {
                     }
                 }
             }
-            _ => {}
+            _ => reject_near_miss(key, AGENTS_KEYS, &format!("agents.{key}"))?,
         }
     }
     Ok(())
@@ -978,6 +1232,13 @@ fn validate_skill_selection(selection: &Value) -> Result<()> {
             "{mode:\"all\"} | {mode:\"custom\",skills:string[]} or null",
         ));
     };
+    for key in selection.keys() {
+        reject_near_miss(
+            key,
+            &["mode", "skills"],
+            &format!("agents.skills.selection.{key}"),
+        )?;
+    }
     match selection.get("mode").and_then(Value::as_str) {
         Some("all") => Ok(()),
         Some("custom") => match selection.get("skills") {
@@ -1051,6 +1312,13 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
             }
             "paseoTools" | "agentsTools" => {
                 if let Some(tools) = check_object(value, &format!("{base}.paseoTools"))? {
+                    for key in tools.keys() {
+                        reject_near_miss(
+                            key,
+                            &["enabled", "disabledTools"],
+                            &format!("{base}.paseoTools.{key}"),
+                        )?;
+                    }
                     if let Some(enabled) = tools.get("enabled") {
                         check_bool(enabled, &format!("{base}.paseoTools.enabled"))?;
                     }
@@ -1094,6 +1362,9 @@ fn validate_plugins_patch(value: &Value) -> Result<()> {
         let Some(plugin) = check_object(plugin, &base)? else {
             continue;
         };
+        for key in plugin.keys() {
+            reject_near_miss(key, PLUGIN_KEYS, &format!("{base}.{key}"))?;
+        }
         for name in ["source", "path", "url", "ref", "revision", "subdir"] {
             if let Some(field) = plugin.get(name) {
                 check_string(field, &format!("{base}.{name}"))?;
@@ -1113,6 +1384,13 @@ fn validate_log_patch(value: &Value) -> Result<()> {
     let Some(log) = check_object(value, "log")? else {
         return Ok(());
     };
+    for key in log.keys() {
+        reject_near_miss(
+            key,
+            &["level", "format", "console", "file"],
+            &format!("log.{key}"),
+        )?;
+    }
     for name in ["level", "format"] {
         if let Some(field) = log.get(name) {
             check_string(field, &format!("log.{name}"))?;
@@ -1121,6 +1399,13 @@ fn validate_log_patch(value: &Value) -> Result<()> {
     for section in ["console", "file"] {
         if let Some(section_value) = log.get(section) {
             if let Some(section_map) = check_object(section_value, &format!("log.{section}"))? {
+                for key in section_map.keys() {
+                    reject_near_miss(
+                        key,
+                        &["level", "format", "path", "rotate"],
+                        &format!("log.{section}.{key}"),
+                    )?;
+                }
                 for name in ["level", "format", "path"] {
                     if let Some(field) = section_map.get(name) {
                         check_string(field, &format!("log.{section}.{name}"))?;
@@ -1128,6 +1413,13 @@ fn validate_log_patch(value: &Value) -> Result<()> {
                 }
                 if let Some(rotate) = section_map.get("rotate") {
                     if let Some(rotate) = check_object(rotate, &format!("log.{section}.rotate"))? {
+                        for key in rotate.keys() {
+                            reject_near_miss(
+                                key,
+                                &["maxSize", "maxFiles"],
+                                &format!("log.{section}.rotate.{key}"),
+                            )?;
+                        }
                         for name in ["maxSize", "maxFiles"] {
                             if let Some(field) = rotate.get(name) {
                                 if !field.is_null() && !field.is_number() && !field.is_string() {
@@ -1185,6 +1477,70 @@ mod tests {
         drop(held);
         saver.join().unwrap().unwrap();
         assert_eq!(stored(home.path())["daemon"]["listen"], "127.0.0.1:6767");
+    }
+
+    #[test]
+    fn near_miss_in_known_sections_rejected_far_unknown_stored_no_consumer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        // Security: singular `permission` must not silently
+        // store while the operator believes grants changed.
+        let err = store
+            .apply_patch(&json!({"plugins": {"p1": {"permission": ["tools"]}}}))
+            .unwrap_err();
+        assert!(err.to_string().contains("permissions"), "{err}");
+        // Near-miss in other known sections likewise.
+        for patch in [
+            json!({"daemon": {"listn": "127.0.0.1:1"}}),
+            json!({"agents": {"idleRuntimeCleanp": true}}),
+            json!({"daemon": {"tools": {"groups": {"orchestrations": false}}}}),
+            json!({"pluginEnabled": true}),
+        ] {
+            assert!(store.apply_patch(&patch).is_err(), "{patch}");
+        }
+        // Far-unknown key in a known section: stored, but
+        // neither applied nor restart-required.
+        let result = store
+            .apply_patch(&json!({"daemon": {"futureKnob": 3}}))
+            .unwrap();
+        assert!(result.applied.is_empty(), "{:?}", result.applied);
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+        assert_eq!(result.stored_no_consumer, ["daemon.futureKnob"]);
+        let view = store.get().unwrap();
+        assert!(view.restart_required.is_empty());
+        assert_eq!(view.stored_no_consumer, ["daemon.futureKnob"]);
+    }
+
+    #[test]
+    fn mark_providers_live_applied_clears_restart_required() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let result = store
+            .apply_patch(&json!({"agents": {"providers": {"mine": {"extends": "codex"}}}}))
+            .unwrap();
+        assert!(
+            result
+                .restart_required
+                .iter()
+                .any(|p| p.starts_with("agents.providers.")),
+            "{:?}",
+            result.restart_required
+        );
+        store.mark_providers_live_applied().unwrap();
+        let view = store.get().unwrap();
+        assert!(
+            view.restart_required.is_empty(),
+            "live-reloaded providers must not stay restart-required: {:?}",
+            view.restart_required
+        );
+        // agents:null removal also advances cleanly.
+        store.apply_patch(&json!({"agents": null})).unwrap();
+        store.mark_providers_live_applied().unwrap();
+        assert!(store.get().unwrap().restart_required.is_empty());
     }
 
     #[test]

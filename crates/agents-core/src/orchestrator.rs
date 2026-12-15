@@ -7579,6 +7579,14 @@ impl AgentsCore {
         self.require_writable("update_daemon_config")?;
         self.inner.config_store.apply_patch(patch)
     }
+
+    /// After a live provider-registry reload applied the
+    /// stored `agents.providers`, advance the config store's
+    /// launch snapshot so `daemon.config.get` stops reporting
+    /// those paths restart-required.
+    pub fn mark_provider_config_live_applied(&self) -> Result<()> {
+        self.inner.config_store.mark_providers_live_applied()
+    }
 }
 
 /// Schedule ids become file names under `schedules/`, so an id
