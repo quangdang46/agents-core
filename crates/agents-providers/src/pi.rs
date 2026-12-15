@@ -330,6 +330,16 @@ impl PiTransport {
         self.send_frame(&frame).await
     }
 
+    /// Spawned `send`: the turn loop must not await the stdin
+    /// lock inline while a large write is pending and the
+    /// child floods stdout (self-deadlock, see jsonrpc.rs).
+    pub fn send_detached(self: &Arc<Self>, frame: Value) {
+        let transport = self.clone();
+        tokio::spawn(async move {
+            let _ = transport.send(frame).await;
+        });
+    }
+
     async fn send_frame(&self, frame: &Value) -> Result<()> {
         let mut line = serde_json::to_string(frame).map_err(AgentsError::Serde)?;
         line.push('\n');
@@ -762,14 +772,11 @@ impl PiSession {
                 // No UI surface in the core: cancel the dialog
                 // instead of leaving Pi blocked.
                 if let Some(id) = event.get("id").and_then(|v| v.as_str()) {
-                    let _ = self
-                        .transport
-                        .send(json!({
-                            "type": "extension_ui_response",
-                            "id": id,
-                            "cancelled": true,
-                        }))
-                        .await;
+                    self.transport.send_detached(json!({
+                        "type": "extension_ui_response",
+                        "id": id,
+                        "cancelled": true,
+                    }));
                 }
                 false
             }

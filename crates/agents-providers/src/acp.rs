@@ -430,6 +430,18 @@ impl AcpTransport {
         self.inner.notify(method, params).await
     }
 
+    pub fn respond_detached(&self, id: Value, result: Value) {
+        self.inner.respond_detached(id, result);
+    }
+
+    pub fn respond_error_detached(&self, id: Value, code: i64, message: &str) {
+        self.inner.respond_error_detached(id, code, message);
+    }
+
+    pub fn notify_detached(&self, method: &str, params: Value) {
+        self.inner.notify_detached(method, params);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
@@ -877,12 +889,13 @@ impl AcpSession {
     }
 
     /// Send `session/cancel` as a notification, once per turn.
-    async fn notify_cancel_once(&self) {
+    /// Detached: awaiting the stdin lock inline (behind a large
+    /// prompt write, child flooding stdout) self-deadlocks the
+    /// turn loop that must drain incoming.
+    fn notify_cancel_once(&self) {
         if !self.cancel_notified.swap(true, Ordering::SeqCst) {
-            let _ = self
-                .transport
-                .notify("session/cancel", json!({ "sessionId": self.session_id }))
-                .await;
+            self.transport
+                .notify_detached("session/cancel", json!({ "sessionId": self.session_id }));
         }
     }
 }
@@ -979,10 +992,8 @@ impl AcpSession {
                             turn_id: Some(turn_id.to_string()),
                         });
                     } else {
-                        let _ = self
-                            .transport
-                            .respond(&id, json!({ "outcome": { "outcome": "cancelled" } }))
-                            .await;
+                        self.transport
+                            .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
                     }
                 }
             }
@@ -1140,7 +1151,7 @@ impl AgentSession for AcpSession {
                 // resolves with stopReason "cancelled". Give the agent
                 // a grace window to answer before synthesizing the
                 // canceled outcome ourselves.
-                self.notify_cancel_once().await;
+                self.notify_cancel_once();
                 let sent = *cancel_sent_at.get_or_insert_with(std::time::Instant::now);
                 if sent.elapsed() > std::time::Duration::from_secs(5) {
                     outcome = Some(Ok(json!({ "stopReason": "cancelled" })));
@@ -1243,12 +1254,10 @@ impl AgentSession for AcpSession {
             .collect();
         self.pending_permissions.lock().unwrap().clear();
         for id in pending {
-            let _ = self
-                .transport
-                .respond(&id, json!({ "outcome": { "outcome": "cancelled" } }))
-                .await;
+            self.transport
+                .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
         }
-        self.notify_cancel_once().await;
+        self.notify_cancel_once();
         Ok(())
     }
 

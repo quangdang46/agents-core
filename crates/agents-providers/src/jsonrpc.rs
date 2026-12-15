@@ -383,6 +383,38 @@ impl JsonRpcTransport {
         self.send_line(&message).await
     }
 
+    /// Answer a server request from a spawned task instead of
+    /// inline. The turn loop is the only incoming consumer; if
+    /// it awaits `respond` while a large write (steer/prompt)
+    /// holds the stdin lock and the child is blocked flooding
+    /// stdout, neither side moves — the loop cannot drain, the
+    /// child cannot read stdin, the large write never finishes
+    /// (self-deadlock until the send deadline kills the child).
+    /// Spawning frees the loop to drain; the respond frame
+    /// queues behind the large write on the stdin lock.
+    pub fn respond_detached(self: &Arc<Self>, id: Value, result: Value) {
+        let transport = self.clone();
+        tokio::spawn(async move {
+            let _ = transport.respond(&id, result).await;
+        });
+    }
+
+    pub fn respond_error_detached(self: &Arc<Self>, id: Value, code: i64, message: &str) {
+        let transport = self.clone();
+        let message = message.to_string();
+        tokio::spawn(async move {
+            let _ = transport.respond_error(&id, code, &message).await;
+        });
+    }
+
+    pub fn notify_detached(self: &Arc<Self>, method: &str, params: Value) {
+        let transport = self.clone();
+        let method = method.to_string();
+        tokio::spawn(async move {
+            let _ = transport.notify(&method, params).await;
+        });
+    }
+
     /// Fire-and-forget notification.
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
@@ -532,6 +564,50 @@ done
         assert!(transport.is_closed());
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "grandchild survived EOF kill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn respond_detached_does_not_deadlock_behind_large_write() {
+        // Child floods notifications before reading stdin; a
+        // large request write parks on the full stdin pipe
+        // holding the stdin lock. An inline respond would park
+        // the only incoming consumer behind that lock while the
+        // child blocks on its stdout pipe — self-deadlock.
+        // respond_detached returns at once; draining incoming
+        // unblocks the child, the large write lands, and the
+        // request resolves.
+        let dir =
+            std::env::temp_dir().join(format!("agents-jsonrpc-detached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "flood.py",
+            "#!/usr/bin/env python3\nimport sys, json\nfor i in range(3000):\n    print(json.dumps({'jsonrpc':'2.0','method':'tick','params':{'pad':'x'*200}}), flush=True)\nfor line in sys.stdin:\n    msg=json.loads(line)\n    if 'method' in msg:\n        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'ok':True}}), flush=True)\n",
+        );
+        let (transport, mut incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let big = "y".repeat(2 * 1024 * 1024);
+        let request = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request("echo", json!({ "pad": big })).await })
+        };
+        // Let the large write park on the stdin lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Detached respond must not wait for the lock.
+        transport.respond_detached(json!(999), json!({ "decision": "decline" }));
+        // Drain the flood; the child then reads stdin.
+        let drain = tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), request)
+            .await
+            .expect("large request deadlocked behind flood")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        transport.kill_child();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), drain).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
