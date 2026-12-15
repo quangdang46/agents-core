@@ -5,8 +5,13 @@ the permission gate checked in `crates/agents-daemon/src/rpc.rs`
 (any-of unless the row says otherwise), whether the method is
 forwardable to a connected host through `host.call.request`
 (the allowlist in `crates/agents-host-link/src/lib.rs`
-`forwarded_rpc_permission`, with the canonical grant both the
-caller session and the link principal must hold — see
+`forwarded_rpc_permission`; a `yes — needs <grant>` cell means
+**both** the caller session **and** the link principal must hold
+that canonical grant — the forwarded call runs under their
+intersection, and a grant only one side holds fails locally with
+`permission_denied` before any frame is sent, even when the
+method's own permission column admits the caller through an
+alternative such as `hub.execute` — see
 [connected-hosts.md](connected-hosts.md)), and the doc that
 covers the method in detail. Naming rules live in
 [rpc-namespacing.md](rpc-namespacing.md); the permission model
@@ -172,22 +177,31 @@ Fan-out messages the daemon pushes to admitted, subscribed
 sessions (permission-gated per session; see
 [timeline-sync.md](timeline-sync.md) and
 [permissions.md](permissions.md)). They are not requests and
-carry no `requestId` correlation:
+carry no `requestId` correlation. The drift test also covers this
+list against the fan-out frame types in
+`crates/agents-daemon/src/server.rs`:
 
-- `agent.stream.update`, `agent.update`, `agent.removed` —
-  live agent output and snapshot changes.
+<!-- server-events:begin -->
+
+- `agent.stream.update` — live agent output.
+- `agent.update` — agent snapshot changes.
+- `agent.removed` — agent removed.
 - `agent.queue.changed` — held-queue changes for a subscribed
   agent.
-- `agent.timeline.rewind`, `agent.timeline.retired` — timeline
-  rows retired by a rewind or retirement.
-- `agent.attention`, `agent.provider_subagent`,
-  `agent.background_work` — attention requests and
-  provider-reported child/background activity.
+- `agent.timeline.rewind` — timeline rows retired by a rewind
+  (ranged).
+- `agent.timeline.retired` — range-less retirement notice for
+  clients without the rewind feature; refetch on receipt.
+- `agent.attention` — attention requests.
+- `agent.provider_subagent` — provider-reported child activity.
+- `agent.background_work` — provider-reported background
+  activity.
 - `workspace.git.status.update` — workspace git status changes
   (see [file-observation.md](file-observation.md)).
 - `plugin.notification` — plugin-originated notifications for
-  sessions holding the plugin's declared permissions (see
+  admitted sessions holding `daemon.read` (see
   [plugins.md](plugins.md)).
+<!-- server-events:end -->
 
 ## Errors
 

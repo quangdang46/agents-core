@@ -4311,3 +4311,65 @@ mod worker_pid_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cli_doc_tests {
+    use super::*;
+
+    /// Drift test for docs/cli.md: the marker table must list
+    /// exactly the leaf command paths in the clap tree (the forge
+    /// positional is not a subcommand, so `forge pr view` covers
+    /// all three forges).
+    #[test]
+    fn cli_doc_table_matches_clap_tree() {
+        fn walk(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+            let subcommands: Vec<&clap::Command> = command
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+                .collect();
+            if subcommands.is_empty() {
+                if !prefix.is_empty() {
+                    out.push(prefix.to_string());
+                }
+                return;
+            }
+            for sub in subcommands {
+                let path = if prefix.is_empty() {
+                    sub.get_name().to_string()
+                } else {
+                    format!("{prefix} {}", sub.get_name())
+                };
+                walk(sub, &path, out);
+            }
+        }
+        let mut expected = Vec::new();
+        walk(&Cli::command(), "", &mut expected);
+        expected.sort();
+
+        let doc = include_str!("../../../docs/cli.md");
+        let begin = doc
+            .find("<!-- cli-commands:begin -->")
+            .expect("cli-commands:begin marker");
+        let end = doc
+            .find("<!-- cli-commands:end -->")
+            .expect("cli-commands:end marker");
+        assert!(begin < end, "cli-commands markers out of order");
+        let rows: Vec<String> = doc[begin..end]
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .map(|line| {
+                let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+                assert_eq!(cells.len(), 4, "malformed cli doc row: {line}");
+                assert!(
+                    matches!(
+                        cells[2],
+                        "in-process" | "daemon if it holds home" | "daemon required"
+                    ),
+                    "unknown routing class in cli doc row: {line}"
+                );
+                cells[1].trim_matches('`').to_string()
+            })
+            .collect();
+        assert_eq!(rows, expected, "docs/cli.md table drifted from clap tree");
+    }
+}

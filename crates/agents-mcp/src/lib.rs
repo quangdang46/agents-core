@@ -3112,4 +3112,88 @@ mod tests {
         )
         .is_err());
     }
+
+    /// Drift test for docs/mcp.md: the marker table must list
+    /// exactly the builtin catalog (via `list_tools`), with each
+    /// tool's required arguments and `serverId` mark matching its
+    /// input schema.
+    #[test]
+    fn mcp_doc_table_matches_catalog_and_schemas() {
+        let doc = include_str!("../../../docs/mcp.md");
+        let begin = doc
+            .find("<!-- mcp-tools:begin -->")
+            .expect("mcp-tools:begin marker");
+        let end = doc
+            .find("<!-- mcp-tools:end -->")
+            .expect("mcp-tools:end marker");
+        assert!(begin < end, "mcp-tools markers out of order");
+        let rows: Vec<(String, String, String)> = doc[begin..end]
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .map(|line| {
+                // `\|` inside a cell is an escaped pipe, not a
+                // column separator.
+                let unescaped = line.replace("\\|", "\u{1}");
+                let cells: Vec<&str> = unescaped.split('|').map(str::trim).collect();
+                assert_eq!(cells.len(), 5, "malformed mcp doc row: {line}");
+                (
+                    cells[1].trim_matches('`').to_string(),
+                    cells[2].replace('\u{1}', "\\|"),
+                    cells[3].to_string(),
+                )
+            })
+            .collect();
+
+        let tools = mock_server().list_tools();
+        let mut expected: Vec<(String, String, String)> = tools
+            .iter()
+            .map(|tool| {
+                let name = tool["name"].as_str().unwrap().to_string();
+                let schema = &tool["inputSchema"];
+                let mut required: Vec<String> = schema["required"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| format!("`{}`", item.as_str().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // One-of groups (switch_provider prompt|message)
+                // render as a single `a|b` entry, escaped for the
+                // Markdown table.
+                if let Some(groups) = schema["anyOf"].as_array() {
+                    let names: Vec<&str> = groups
+                        .iter()
+                        .flat_map(|group| {
+                            group["required"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|item| item.as_str().unwrap())
+                        })
+                        .collect();
+                    if !names.is_empty() {
+                        required.push(format!("`{}`", names.join("\\|")));
+                    }
+                }
+                let required = if required.is_empty() {
+                    "—".to_string()
+                } else {
+                    required.join(", ")
+                };
+                let server_id = if schema["properties"].get("serverId").is_some() {
+                    "yes"
+                } else {
+                    "no"
+                };
+                (name, required, server_id.to_string())
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            rows, expected,
+            "docs/mcp.md table drifted from list_tools/schemas"
+        );
+    }
 }

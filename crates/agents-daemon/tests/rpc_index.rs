@@ -7,7 +7,10 @@
 //! `agents-host-link`'s `forwarded_rpc_permission`. The permission
 //! column is hand-maintained against the `require_any` /
 //! `require_all` gates; this test only checks it is present, and
-//! that each row's detail-doc link target exists.
+//! that each row's detail-doc link target exists. The server-events
+//! list between the `server-events:begin` / `server-events:end`
+//! markers must name exactly the fan-out frame types constructed
+//! in `src/server.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -197,4 +200,80 @@ fn rpc_index_matches_dispatch_and_forwardable_allowlist() {
             row.method
         );
     }
+}
+
+/// Server-event frame types the daemon constructs: every
+/// `"type": "<dotted>"` literal in `server.rs` (fan-out loop plus
+/// the plugin-notification dispatcher; admission/response frames
+/// live in other modules).
+fn server_event_types() -> BTreeSet<String> {
+    let source = read("crates/agents-daemon/src/server.rs");
+    let mut out = BTreeSet::new();
+    let mut rest = source.as_str();
+    while let Some(start) = rest.find("\"type\": \"") {
+        rest = &rest[start + "\"type\": \"".len()..];
+        let Some(end) = rest.find('"') else { break };
+        let name = &rest[..end];
+        if name.contains('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_')
+        {
+            out.insert(name.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+#[test]
+fn rpc_index_server_events_match_fanout_frames() {
+    let doc = read("docs/rpc-index.md");
+    let begin = doc
+        .find("<!-- server-events:begin -->")
+        .expect("server-events:begin marker missing from docs/rpc-index.md");
+    let end = doc
+        .find("<!-- server-events:end -->")
+        .expect("server-events:end marker missing from docs/rpc-index.md");
+    assert!(begin < end, "server-events markers out of order");
+    // Event names are the backticked dotted names at the start of
+    // each bullet, before the " — " description (which may name
+    // permissions like `daemon.read`).
+    let mut listed: Vec<String> = Vec::new();
+    for line in doc[begin..end]
+        .lines()
+        .filter(|line| line.starts_with("- `"))
+    {
+        let head = line.split(" — ").next().unwrap_or(line);
+        for token in head.split('`') {
+            if token.contains('.')
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_')
+            {
+                listed.push(token.to_string());
+            }
+        }
+    }
+    let listed_set: BTreeSet<String> = listed.iter().cloned().collect();
+    assert_eq!(
+        listed.len(),
+        listed_set.len(),
+        "duplicate server events in docs/rpc-index.md: {listed:?}"
+    );
+    let constructed = server_event_types();
+    assert_eq!(
+        listed_set,
+        constructed,
+        "server-events drift: only in doc {:?}, only in server.rs {:?}",
+        listed_set.difference(&constructed).collect::<Vec<_>>(),
+        constructed.difference(&listed_set).collect::<Vec<_>>()
+    );
+    // The notification gate is daemon.read on the receiving
+    // session, not the plugin's declared permissions.
+    assert!(
+        doc[begin..end].contains("`plugin.notification`")
+            && doc[begin..end].contains("`daemon.read`"),
+        "plugin.notification row must name the daemon.read gate"
+    );
 }

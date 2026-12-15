@@ -223,6 +223,8 @@ cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p ag
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md) | Protocol vs feature contract |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md) | RPC naming convention |
 | [docs/rpc-index.md](docs/rpc-index.md) | Every daemon `.request` method: permission, host-forwardable, detail doc |
+| [docs/cli.md](docs/cli.md) | CLI command paths, daemon routing, `--json` and exit-code matrix |
+| [docs/mcp.md](docs/mcp.md) | MCP server: methods, tool table, required args, `serverId` routing |
 | [docs/file-observation.md](docs/file-observation.md) | Workspace file watcher |
 | [docs/glossary.md](docs/glossary.md) | Core terminology |
 | [docs/development.md](docs/development.md) | Build, run, debug |
