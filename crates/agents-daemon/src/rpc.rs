@@ -6090,6 +6090,31 @@ async fn dispatch_admitted(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+        "plugin.stop.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.stop requires 'pluginId'",
+                );
+                return;
+            };
+            match ctx.plugins.stop(&plugin_id).await {
+                Ok(info) => send(
+                    out,
+                    rpc_response(
+                        "plugin.stop",
+                        request_id,
+                        json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "plugin.restart.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
