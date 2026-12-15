@@ -7099,6 +7099,11 @@ impl AgentsCore {
                 };
                 let from = fresh.last_run_at.unwrap_or(fresh.created_at);
                 let Some(scheduled_for) = fresh.next_run_after(from) else {
+                    // Cap reached / expired: settle status to
+                    // completed instead of leaving it active.
+                    let mut fresh = fresh;
+                    fresh.refresh_completion(now);
+                    let _ = self.persist_schedule(&fresh);
                     self.inner
                         .schedules
                         .lock()
@@ -7147,6 +7152,7 @@ impl AgentsCore {
                     let excess = stored.runs.len() + 1 - MAX_SCHEDULE_RUNS_KEPT;
                     stored.runs.drain(..excess);
                 }
+                stored.refresh_completion(now);
                 stored.runs.push(ScheduleRun {
                     id: run_id.clone(),
                     scheduled_for,
@@ -7245,6 +7251,7 @@ impl AgentsCore {
                                     }
                                 }
                                 stored.updated_at = Utc::now();
+                                stored.refresh_completion(stored.updated_at);
                                 if let Err(e) = core.persist_schedule(&stored) {
                                     eprintln!(
                                         "warning: schedule {} persist failed: {e}",

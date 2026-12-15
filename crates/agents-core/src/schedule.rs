@@ -434,6 +434,25 @@ impl Schedule {
         })
     }
 
+    /// Mark completed when the run cap is reached and refresh
+    /// `next_run_at` from `from`. Without this a maxRuns schedule
+    /// stayed `active` forever with a stale nextRunAt even
+    /// though it would never fire again (real dogfood).
+    pub fn refresh_completion(&mut self, from: DateTime<Utc>) {
+        if self.status == ScheduleStatus::Active {
+            if let Some(max) = self.max_runs {
+                if self.runs.len() as u32 >= max {
+                    self.status = ScheduleStatus::Completed;
+                }
+            }
+        }
+        self.next_run_at = if self.status == ScheduleStatus::Active {
+            self.next_run_after(from)
+        } else {
+            None
+        };
+    }
+
     /// Compute the next run after `from` (None when expired / completed).
     pub fn next_run_after(&self, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
         if self.status != ScheduleStatus::Active {
