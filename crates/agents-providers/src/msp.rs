@@ -246,6 +246,10 @@ impl MspTransport {
         Ok(())
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     pub fn fingerprint_mismatch(&self) -> bool {
         self.fingerprint_mismatch.load(Ordering::SeqCst)
     }
@@ -1024,6 +1028,10 @@ impl AgentSession for MspSession {
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.transport.is_closed()
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {

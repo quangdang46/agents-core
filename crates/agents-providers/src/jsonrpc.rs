@@ -111,7 +111,15 @@ impl JsonRpcTransport {
                         kill_weak_child(&child_weak);
                         break;
                     }
-                    Ok(_) => break, // EOF: process ended
+                    Ok(_) => {
+                        // EOF: stdout closed but the child (or a
+                        // grandchild holding the group) may still
+                        // be alive; kill the group so death does
+                        // not leak a live process behind a dead
+                        // transport.
+                        kill_weak_child(&child_weak);
+                        break;
+                    }
                     Err(_) => {
                         kill_weak_child(&child_weak);
                         break;
@@ -129,6 +137,12 @@ impl JsonRpcTransport {
 
     /// Kill the child process group (session close). Pending
     /// requests fail via the reader task's EOF path.
+    /// Reader exited (EOF / too-long / IO error): no request
+    /// will ever be answered on this transport again.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     pub fn kill_child(&self) {
         if let Some(child) = self._child.lock().unwrap().as_mut() {
             crate::process::kill_child_group(child);
@@ -488,6 +502,36 @@ done
         .expect("request after death must not hang")
         .unwrap_err();
         assert!(err.to_string().contains("process ended"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stdout_eof_kills_live_child_group() {
+        // Child closes stdout but keeps running (grandchild
+        // would touch a marker): EOF must kill the group, not
+        // leak a live process behind a dead transport.
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("survived");
+        let script = crate::write_mock_script(
+            &dir,
+            "eof.sh",
+            &format!(
+                "#!/bin/sh\nexec 1>&-\n(sleep 1; touch {}) &\nsleep 30\n",
+                marker.display()
+            ),
+        );
+        let (transport, mut incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.recv())
+            .await
+            .expect("channel must close on stdout EOF");
+        assert!(closed.is_none());
+        assert!(transport.is_closed());
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived EOF kill");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

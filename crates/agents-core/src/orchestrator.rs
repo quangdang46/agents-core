@@ -2086,8 +2086,39 @@ impl AgentsCore {
     /// Ensure a live provider session exists for the agent (create or
     /// resume from its persistence handle).
     async fn ensure_session(&self, id: &str) -> Result<Arc<dyn AgentSession>> {
-        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
-            return Ok(session);
+        // Provider death mid-turn (stdout EOF, server death,
+        // grace-expiry kill) bricks the cached session: every
+        // later turn would fail on the dead transport forever.
+        // Evict it and respawn below via resume/create. The
+        // dead session's own persistence handle wins over the
+        // record's — it is the freshest (e.g. Pi's session file
+        // only exists after the first turn).
+        let mut dead_handle = None;
+        // Bind first: a lock guard temporary in an `if let`
+        // scrutinee would live for the whole block and deadlock
+        // the eviction re-lock below.
+        let cached = self.inner.sessions.lock().await.get(id).cloned();
+        if let Some(session) = cached {
+            if !session.is_dead() {
+                return Ok(session);
+            }
+            dead_handle = session.describe_persistence();
+            let removed = {
+                let mut sessions = self.inner.sessions.lock().await;
+                match sessions.get(id) {
+                    Some(existing) if Arc::ptr_eq(existing, &session) => sessions.remove(id),
+                    _ => None,
+                }
+            };
+            if let Some(dead) = removed {
+                let _ = dead.close().await;
+            } else if let Some(current) = self.inner.sessions.lock().await.get(id).cloned() {
+                // Swapped concurrently; the replacement is the
+                // live session unless it too is dead.
+                if !current.is_dead() {
+                    return Ok(current);
+                }
+            }
         }
         let record = self
             .inner
@@ -2105,7 +2136,8 @@ impl AgentsCore {
             .get(&record.provider)
             .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?;
         let config = self.session_config_for(&record);
-        let session = if let Some(handle) = &record.persistence {
+        let handle = dead_handle.or_else(|| record.persistence.clone());
+        let session = if let Some(handle) = &handle {
             match client.resume_session(handle, &config).await {
                 Ok(session) => session,
                 Err(_) => client.create_session(&config).await?,
@@ -8756,11 +8788,15 @@ mod start_mode_tests {
         sessions: Arc<AtomicUsize>,
         turns: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
+        /// First created session reports `is_dead` (provider
+        /// death); replacements are alive.
+        dead_first: bool,
     }
 
     struct CountingSession {
         turns: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
+        dead: bool,
     }
 
     #[async_trait::async_trait]
@@ -8837,6 +8873,10 @@ mod start_mode_tests {
         fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
             None
         }
+        fn is_dead(&self) -> bool {
+            // Dies after its first turn (mid-turn death).
+            self.dead && self.turns.load(Ordering::SeqCst) > 0
+        }
     }
 
     #[async_trait::async_trait]
@@ -8848,10 +8888,11 @@ mod start_mode_tests {
             &self.flags
         }
         async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-            self.sessions.fetch_add(1, Ordering::SeqCst);
+            let generation = self.sessions.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(CountingSession {
                 turns: self.turns.clone(),
                 flags: self.flags.clone(),
+                dead: self.dead_first && generation == 0,
             }))
         }
         async fn resume_session(
@@ -8951,6 +8992,7 @@ mod start_mode_tests {
             sessions: sessions.clone(),
             turns: turns.clone(),
             flags: Default::default(),
+            dead_first: false,
         }))
         .await;
         (core, sessions, turns)
@@ -9037,6 +9079,45 @@ mod start_mode_tests {
         let rows = ensured.store.queue_store().list_all().unwrap();
         assert_eq!(rows.len(), 2, "persisted rows preserved: {rows:?}");
         assert!(rows.iter().any(|r| r.id == "corrupt-row"));
+    }
+
+    #[tokio::test]
+    async fn dead_cached_session_is_evicted_and_respawned() {
+        // Provider death mid-turn bricks the cached session;
+        // the next turn must evict it and respawn instead of
+        // failing on the dead transport forever.
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: sessions.clone(),
+            turns: turns.clone(),
+            flags: Default::default(),
+            dead_first: true,
+        }))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = core.run_agent(&record.id, "hello").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        assert_eq!(sessions.load(Ordering::SeqCst), 1);
+        // The cached session is now dead; the next turn evicts
+        // and respawns instead of reusing the brick.
+        core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(sessions.load(Ordering::SeqCst), 2, "dead session respawned");
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+        // The replacement is cached and reused.
+        core.run_agent(&record.id, "third").await.unwrap();
+        assert_eq!(sessions.load(Ordering::SeqCst), 2);
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
