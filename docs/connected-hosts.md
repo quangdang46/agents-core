@@ -157,3 +157,13 @@ Host links cap saved registrations, simultaneous channels, handshake lifetime, i
 and queued outbound frames/bytes. An overflowing channel closes without closing siblings or the
 saved link. Routed sessions release resources on disconnect.
 
+
+
+CLI: `agents host add <source-key> <url> [--label <label>]
+[--credential-env <VAR>] [--auth-kind credential|password|localCredential]
+[--update]` registers a direct host (credential read from the named
+environment variable, never argv). `agents host probe <registration-id>`
+connects, pins the destination server identity, and reports status,
+link permissions, and multiplexing — through the running daemon when
+it holds the home, otherwise directly. `agents host ls|remove` list
+and remove registrations; `--json` works on all four.

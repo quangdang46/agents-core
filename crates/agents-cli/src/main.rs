@@ -364,9 +364,18 @@ enum HostCommands {
         /// credential (never pass the credential itself).
         #[arg(long)]
         credential_env: Option<String>,
+        /// How the credential authenticates at the destination:
+        /// credential (paired token), password, or
+        /// localCredential. Defaults to credential when a
+        /// credential is given.
+        #[arg(long, value_parser = ["credential", "password", "localCredential"])]
+        auth_kind: Option<String>,
         #[arg(long)]
         update: bool,
     },
+    /// Probe a registered host: connect, pin its server
+    /// identity, and report link grants + multiplexing.
+    Probe { registration_id: String },
     /// Remove a registration by id.
     Remove { registration_id: String },
 }
@@ -2055,6 +2064,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     url,
                     label,
                     credential_env,
+                    auth_kind,
                     update,
                 } => {
                     let credential = match &credential_env {
@@ -2077,14 +2087,57 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             kind: "direct".to_string(),
                             url,
                             credential,
-                            auth_kind: None,
+                            auth_kind,
                         },
                         update,
                     )?;
-                    println!(
-                        "{}  {}  {}",
-                        host.registration_id, host.source_key, host.status
-                    );
+                    if json_mode {
+                        print_json(true, &host);
+                    } else {
+                        println!(
+                            "{}  {}  {}",
+                            host.registration_id, host.source_key, host.status
+                        );
+                    }
+                    Ok(())
+                }
+                HostCommands::Probe { registration_id } => {
+                    // Through the daemon when it holds the home
+                    // (its link manager pins identity for routed
+                    // calls); otherwise probe directly here.
+                    let payload = match routed(
+                        &home,
+                        &daemon_url,
+                        "host.probe",
+                        serde_json::json!({ "registrationId": registration_id }),
+                        40,
+                    )
+                    .await?
+                    {
+                        Some(payload) => payload,
+                        None => {
+                            let server_id =
+                                agents_core::load_or_create_server_id(&home).unwrap_or_default();
+                            let links = agents_daemon::host_link::HostLinkManager::new(
+                                std::sync::Arc::new(agents_core::HostRegistry::new(&home)),
+                                server_id,
+                            );
+                            links.probe(&registration_id).await.map_err(|e| {
+                                agents_core::AgentsError::Other(format!("host probe failed: {e}"))
+                            })?
+                        }
+                    };
+                    if json_mode {
+                        print_json(true, &payload);
+                    } else {
+                        println!(
+                            "{}  {}  {}  multiplexing={}",
+                            payload["registrationId"].as_str().unwrap_or_default(),
+                            payload["serverId"].as_str().unwrap_or_default(),
+                            payload["status"].as_str().unwrap_or_default(),
+                            payload["multiplexing"].as_bool().unwrap_or(false)
+                        );
+                    }
                     Ok(())
                 }
                 HostCommands::Remove { registration_id } => {
