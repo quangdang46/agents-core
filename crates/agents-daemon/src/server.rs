@@ -1112,6 +1112,22 @@ impl DaemonPluginHost {
     }
 }
 
+/// `host.agent.list` params: `includeArchived` is optional
+/// (default `false`); a present non-boolean is `-32602`, never a
+/// silent `false`. Background agents are never included.
+fn parse_include_archived(plugin_id: &str, params: &Value) -> agents_plugins::Result<bool> {
+    match params.get("includeArchived") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| agents_plugins::PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: "host.agent.list 'includeArchived' must be a boolean".to_string(),
+            }),
+    }
+}
+
 #[async_trait::async_trait]
 impl agents_plugins::PluginHost for DaemonPluginHost {
     async fn handle(
@@ -1127,10 +1143,7 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
                 "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             })),
             "host.agent.list" => {
-                let include_archived = params
-                    .get("includeArchived")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let include_archived = parse_include_archived(_plugin_id, &params)?;
                 let agents: Vec<Value> = self
                     .core
                     .list_snapshots(include_archived, false)
@@ -1300,6 +1313,20 @@ mod bind_policy_tests {
         assert!(daemon
             .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
             .is_ok());
+    }
+
+    #[test]
+    fn host_agent_list_include_archived_must_be_bool() {
+        assert!(!parse_include_archived("p", &json!({})).unwrap());
+        assert!(parse_include_archived("p", &json!({"includeArchived": true})).unwrap());
+        for bad in [
+            json!({"includeArchived": "yes"}),
+            json!({"includeArchived": null}),
+            json!({"includeArchived": 1}),
+        ] {
+            let err = parse_include_archived("p", &bad).unwrap_err();
+            assert!(err.to_string().contains("-32602"), "{err}");
+        }
     }
 
     #[test]

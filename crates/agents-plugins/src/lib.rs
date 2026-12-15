@@ -11,7 +11,9 @@
 //! `plugin.tunnel.close`, `plugin.worktree.create`,
 //! `plugin.worktree.remove`, `plugin.worktree.restore`,
 //! `plugin.provider.status`, `plugin.provider.catalog`,
-//! `plugin.provider.session.run`, `plugin.ping`; notification `shutdown`.
+//! `plugin.provider.session.run`; notification `shutdown`.
+//! `plugin.ping` is reserved: the host never sends it today, so a
+//! handler for it is dead code (harmless, but not a health check).
 //! A plugin may contribute usage sources, tunnel providers, and
 //! agent providers in its `initialize` result; checking a usage
 //! source returns one settled usage report object
@@ -379,15 +381,35 @@ fn validate_git_url(plugin_id: &str, url: &str) -> Result<()> {
         // scp-like `git@host:path` or a local path (tests, mirrors).
         || url.contains('@') && url.contains(':')
         || url.starts_with('/') || url.starts_with("./") || url.starts_with("../");
-    // Embedded credentials in an https URL would persist in the
-    // checkout's git config; refuse them.
-    let authority = url.split("://").nth(1).unwrap_or("");
-    let embedded_credentials =
-        (url.starts_with("https://") || url.starts_with("http://")) && authority.contains('@');
+    // Embedded credentials would persist in the checkout's git
+    // config; refuse them. http(s) refuses any userinfo (a bare
+    // token counts); every other scheme refuses a password in the
+    // userinfo (`ssh://git@host` stays valid, `ssh://git:pw@host`
+    // does not), as does scp-like `user:pw@host:path`. The error
+    // never echoes the URL: it may carry the password.
+    let authority = url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
+    let embedded_credentials = match userinfo {
+        Some(_) if url.starts_with("https://") || url.starts_with("http://") => true,
+        Some(user) => user.contains(':'),
+        None => {
+            !url.contains("://")
+                && !url.starts_with(['/', '.'])
+                && url
+                    .split_once('@')
+                    .is_some_and(|(user, _)| user.contains(':'))
+        }
+    };
     if bad || !scheme_ok || embedded_credentials {
         return Err(install_error(
             plugin_id,
-            format!("invalid git plugin url '{url}'"),
+            "invalid git plugin url (unsupported scheme or embedded credentials)".to_string(),
         ));
     }
     Ok(())
@@ -1178,6 +1200,16 @@ impl PluginManager {
             inner.declarations = DeclaredSet::default();
             inner.status = PluginStatus::Stopped;
         }
+        // Resolve settings before spawning: a corrupt settings
+        // file fails the start (visible `Failed` entry) instead of
+        // initializing the plugin with a silent seed/`{}` fallback.
+        let settings_value = match self.current_settings(process) {
+            Ok(value) => value,
+            Err(e) => {
+                process.mark_failed(&e.to_string()).await;
+                return Err(e);
+            }
+        };
         let command = manifest.command.clone().unwrap_or_default();
         // A just-installed plugin executable can hit ETXTBSY; retry
         // briefly via the shared spawner (command rebuilt per attempt).
@@ -1327,7 +1359,7 @@ impl PluginManager {
                 "pluginDirectory": process.directory.display().to_string(),
                 "capabilities": ["tools", "hooks", "usage", "tunnel", "worktree", "provider", "host.daemon.info", "host.agent.list", "host.notification.send", "host.settings.get", "host.settings.set"],
                 "permissions": granted,
-                "settings": self.current_settings(process),
+                "settings": settings_value,
             }),
             self.initialize_timeout,
             self.write_timeout,
@@ -1345,16 +1377,8 @@ impl PluginManager {
             Ok(value) => value,
             Err(e) => return Err(fail(e).await),
         };
-        let version = value
-            .get("protocolVersion")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if version == 0 || version > PLUGIN_PROTOCOL_VERSION as u64 {
-            return Err(fail(PluginError::Manifest(format!(
-                "plugin '{}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})",
-                process.id
-            )))
-            .await);
+        if let Err(message) = validate_protocol_version(&process.id, &value) {
+            return Err(fail(PluginError::Manifest(message)).await);
         }
         let requested: HashSet<String> = manifest
             .permissions
@@ -1432,25 +1456,30 @@ impl PluginManager {
         Ok(lines)
     }
 
-    fn current_settings(&self, process: &Arc<PluginProcess>) -> Value {
+    /// Current settings for initialize / operator read. A stored
+    /// file that is corrupt, non-object, or over the read cap is an
+    /// error on every surface (initialize fails the start, the
+    /// operator read fails, `host.settings.get` fails) — never a
+    /// silent fallback to the seed or `{}`. An operator
+    /// `settings.set` replace repairs the file without reading it.
+    fn current_settings(&self, process: &Arc<PluginProcess>) -> Result<Value> {
         if let Some(store) = &self.settings {
-            if let Ok(value) = store.get(&process.id) {
-                if value.as_object().is_some_and(|o| !o.is_empty()) || store.exists(&process.id) {
-                    return value;
-                }
+            let value = store.get(&process.id)?;
+            if value.as_object().is_some_and(|o| !o.is_empty()) || store.exists(&process.id) {
+                return Ok(value);
             }
         }
-        process
+        Ok(process
             .initial_settings
             .clone()
             .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({}))
+            .unwrap_or_else(|| json!({})))
     }
 
     /// Operator view of a known plugin's settings (daemon RPC).
     pub async fn settings(&self, plugin_id: &str) -> Result<Value> {
         let process = self.get(plugin_id).await?;
-        Ok(self.current_settings(&process))
+        self.current_settings(&process)
     }
 
     /// Operator replace of a known plugin's settings (daemon RPC).
@@ -2514,6 +2543,28 @@ fn kill_process_group(pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// `initialize` result `protocolVersion`: required, and exactly the
+/// integer [`PLUGIN_PROTOCOL_VERSION`]. Missing and wrong-typed
+/// (string, float, null, negative) are distinguished from an
+/// integer this host does not speak, so a plugin author can tell a
+/// malformed result from a version skew.
+fn validate_protocol_version(plugin_id: &str, value: &Value) -> std::result::Result<(), String> {
+    match value.get("protocolVersion") {
+        None => Err(format!(
+            "plugin '{plugin_id}' initialize result is missing required 'protocolVersion' (integer {PLUGIN_PROTOCOL_VERSION})"
+        )),
+        Some(raw) => match raw.as_u64() {
+            Some(version) if version == PLUGIN_PROTOCOL_VERSION as u64 => Ok(()),
+            Some(version) => Err(format!(
+                "plugin '{plugin_id}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})"
+            )),
+            None => Err(format!(
+                "plugin '{plugin_id}' protocolVersion must be the integer {PLUGIN_PROTOCOL_VERSION}, got {raw}"
+            )),
+        },
+    }
 }
 
 /// Caps on one plugin's `initialize` declarations. A declaration
@@ -3770,6 +3821,79 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(result["set"]["error"]["code"], -32003);
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn protocol_version_missing_invalid_unsupported_distinguished() {
+        assert!(validate_protocol_version("p", &json!({"protocolVersion": 1})).is_ok());
+        let missing = validate_protocol_version("p", &json!({})).unwrap_err();
+        assert!(missing.contains("missing required"), "{missing}");
+        for bad in [json!("1"), json!(1.0), json!(null), json!(-1), json!(true)] {
+            let err = validate_protocol_version("p", &json!({"protocolVersion": bad})).unwrap_err();
+            assert!(err.contains("must be the integer 1"), "{err}");
+        }
+        for version in [0, 2] {
+            let err =
+                validate_protocol_version("p", &json!({"protocolVersion": version})).unwrap_err();
+            assert!(err.contains("unsupported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn git_url_password_rejected_every_scheme_without_echo() {
+        for url in [
+            "https://user:pw123@example.com/r.git",
+            "https://token123@example.com/r.git",
+            "http://user:pw123@example.com/r.git",
+            "ssh://git:pw123@example.com/r.git",
+            "git://user:pw123@example.com/r.git",
+            "file://user:pw123@example.com/r.git",
+            "user:pw123@example.com:r.git",
+        ] {
+            let err = validate_git_url("p", url).unwrap_err().to_string();
+            assert!(!err.contains("pw123"), "password echoed: {err}");
+            assert!(!err.contains("token123"), "token echoed: {err}");
+        }
+        for url in [
+            "https://example.com/r.git",
+            "ssh://git@example.com/r.git",
+            "git@example.com:r.git",
+            "file:///tmp/r.git",
+            "/tmp/r.git",
+            "./r.git",
+        ] {
+            assert!(validate_git_url("p", url).is_ok(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_settings_fail_start_and_operator_read_until_repaired() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let settings_dir = home.path().join("plugin-settings");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        std::fs::write(settings_dir.join("test-plugin.json"), "{not json").unwrap();
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        let err = manager
+            .start_plugin_with_settings(dir.path(), None, Some(json!({"theme": "dark"})))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+        // Visible failed entry; operator read surfaces the same error.
+        assert_eq!(manager.list().await[0].status, PluginStatus::Failed);
+        assert!(manager.settings("test-plugin").await.is_err());
+        // Operator replace repairs without reading the corrupt file,
+        // then restart initializes with the repaired object.
+        manager
+            .set_settings("test-plugin", json!({"theme": "repaired"}))
+            .await
+            .unwrap();
+        manager.restart("test-plugin").await.unwrap();
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "repaired"
+        );
         manager.shutdown_all().await;
     }
 

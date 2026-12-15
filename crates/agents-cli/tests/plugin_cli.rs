@@ -87,6 +87,9 @@ fn plugin_init_then_validate_round_trip() {
     assert!(ok, "{out}");
     assert!(dir.join("agents-plugin.json").is_file());
     assert!(dir.join("plugin.py").is_file());
+    // plugin.ping is reserved/not sent: the scaffold has no handler.
+    let scaffold = std::fs::read_to_string(dir.join("plugin.py")).unwrap();
+    assert!(!scaffold.contains("plugin.ping"), "{scaffold}");
     // Second init refuses to overwrite.
     let (ok, _) = run(&home, &["plugin", "init", dir.to_str().unwrap()]);
     assert!(!ok);
@@ -100,6 +103,14 @@ fn plugin_init_then_validate_round_trip() {
     assert_eq!(
         value["configSnippet"]["plugins"]["my-plugin"]["source"],
         "directory"
+    );
+    // Grant-all warning: omitting config permissions grants the manifest.
+    assert!(
+        value["warnings"]
+            .to_string()
+            .contains("omitting 'permissions'"),
+        "{}",
+        value["warnings"]
     );
     // Broken manifest fails validate.
     std::fs::write(dir.join("agents-plugin.json"), "{\"id\":\"Bad Id\"}").unwrap();
