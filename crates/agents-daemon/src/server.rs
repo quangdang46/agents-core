@@ -179,6 +179,15 @@ impl Daemon {
         self.auth.local_credential()
     }
 
+    /// Undo `bind`'s on-disk effects when startup fails after a
+    /// successful bind but before `serve`: remove the local
+    /// credential and this run's discovery record so nothing
+    /// points at a port that will never serve.
+    pub fn abort_bound_start(&self) {
+        self.auth.remove_local_credential();
+        crate::discovery::remove_discovery_if_own(self.core.home());
+    }
+
     /// Bind the listener, enforcing the bind policy and writing the
     /// local-credential file. The caller picks the port (`0` = ephemeral,
     /// used by tests); `listener.local_addr()` reports the bound port.

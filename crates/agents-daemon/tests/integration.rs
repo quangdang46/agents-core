@@ -5551,3 +5551,64 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
     owner.close().await;
     let _ = daemon.shutdown.send(());
 }
+
+/// A refused bind (policy or port) happens before Primary
+/// recovery/dispatch: no running-record repair, no local
+/// credential, no discovery record. Real binary.
+#[cfg(unix)]
+#[test]
+fn refused_bind_has_no_primary_side_effects() {
+    use agents_core::registry::AgentRegistry;
+    use agents_core::{AgentRecord, AgentStatus};
+    use std::process::{Command, Stdio};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let mut seeded = AgentRecord::new(
+        "seeded-running".to_string(),
+        "mock".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    seeded.last_status = AgentStatus::Running;
+    let mut registry = AgentRegistry::new(home.path().to_path_buf());
+    let seeded = registry.insert(seeded).unwrap();
+    let record_path = registry.path_for(&seeded);
+    let record_bytes = std::fs::read(&record_path).unwrap();
+
+    // Occupy a port, then ask the daemon for it.
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port().to_string();
+    for args in [
+        vec!["--host", "127.0.0.1", "--port", port.as_str()],
+        vec!["--host", "0.0.0.0", "--port", "0", "--unsafe-disable-auth"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
+            .arg("--home")
+            .arg(home.path())
+            .args(&args)
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .env_remove("AGENTS_CORE_PASSWORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run agents-daemon");
+        assert!(
+            !output.status.success(),
+            "daemon unexpectedly started with {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&record_path).unwrap(),
+            record_bytes,
+            "refused bind must not run Primary recovery ({args:?})"
+        );
+        assert!(
+            !home.path().join("local-credential").exists(),
+            "refused bind must not write a local credential ({args:?})"
+        );
+        assert!(
+            !home.path().join("daemon-listen.json").exists(),
+            "refused bind must not write discovery ({args:?})"
+        );
+    }
+}

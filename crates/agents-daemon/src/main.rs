@@ -94,6 +94,30 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     };
+    if cli.unsafe_disable_auth {
+        eprintln!(
+            "agents-daemon: WARNING --unsafe-disable-auth: admission auth is OFF. \
+             Anything that can reach this socket controls the daemon. Loopback only."
+        );
+    }
+    let daemon = Daemon::new(
+        core.clone(),
+        DaemonConfig {
+            host,
+            port,
+            server_id: String::new(), // persistent identity from core home
+            auth_required: !cli.unsafe_disable_auth,
+            password,
+            ..Default::default()
+        },
+    );
+    // Bind first: bind policy (non-loopback/auth), port
+    // availability, and the local credential are all settled
+    // before Primary recovery/dispatch. A refused start must
+    // have no provider side effects — no queue dispatch, no
+    // schedule firing, no running-record repair.
+    let listener = daemon.bind().await?;
+    let addr = listener.local_addr()?;
     let overrides = daemon_config.agents.providers;
     let registry = registry_with_overrides(&overrides);
     // Config entries that could not register as written are
@@ -108,29 +132,12 @@ async fn main() -> std::io::Result<()> {
     core.register_provider_registry(registry).await;
     // The daemon is the home's primary owner: recovery, queue
     // dispatch, schedule ticker, observers, idle collection.
-    core.start_with_mode(StartMode::Primary)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-    if cli.unsafe_disable_auth {
-        eprintln!(
-            "agents-daemon: WARNING --unsafe-disable-auth: admission auth is OFF. \
-             Anything that can reach this socket controls the daemon. Loopback only."
-        );
+    if let Err(e) = core.start_with_mode(StartMode::Primary).await {
+        // Bound but never served: do not leave a live local
+        // credential / discovery record pointing at a dead port.
+        daemon.abort_bound_start();
+        return Err(std::io::Error::other(e.to_string()));
     }
-    let daemon = Daemon::new(
-        core,
-        DaemonConfig {
-            host,
-            port,
-            server_id: String::new(), // persistent identity from core home
-            auth_required: !cli.unsafe_disable_auth,
-            password,
-            ..Default::default()
-        },
-    );
-    let listener = daemon.bind().await?;
-    let addr = listener.local_addr()?;
     eprintln!(
         "agents-daemon {} listening on ws://{} (server_id={})",
         agents_daemon::DAEMON_VERSION,
