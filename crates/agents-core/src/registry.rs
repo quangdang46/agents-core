@@ -400,10 +400,31 @@ fn legacy_project_dir_name_from_cwd(cwd: &str) -> String {
 /// pid only, so concurrent same-process writes to one file collided)
 /// and rename retries on Windows sharing violations.
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json_atomic_capped(path, value, crate::MAX_STATE_FILE_BYTES)
+}
+
+/// [`write_json_atomic`] with an explicit cap matching the
+/// reader's cap for that file. State readers cap at
+/// [`crate::MAX_STATE_FILE_BYTES`]; writing past it would
+/// produce a file the next start skips/refuses — accepted
+/// now, silently lost on restart. Refuse at write time with
+/// the limit named, leaving the previous file untouched.
+pub fn write_json_atomic_capped<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    cap: u64,
+) -> Result<()> {
     if path.parent().is_none() {
         return Err(AgentsError::storage("path has no parent directory"));
     }
     let text = serde_json::to_string_pretty(value)?;
+    if text.len() as u64 > cap {
+        return Err(AgentsError::storage(format!(
+            "{} would be {} bytes, over the {cap} byte state-file limit; not written",
+            path.display(),
+            text.len()
+        )));
+    }
     // Records (agent/project/workspace/schedule/config) are private:
     // temp file is 0600 from creation, rename preserves it.
     agents_fs::atomic_file::write_file_atomic_private(path, text.as_bytes())?;
@@ -450,6 +471,24 @@ mod tests {
 
     fn tmp_home() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn write_json_atomic_refuses_over_state_cap_and_preserves_previous() {
+        let dir = tmp_home();
+        let path = dir.path().join("state.json");
+        write_json_atomic(&path, &serde_json::json!({"ok": true})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let big = serde_json::json!({ "blob": "x".repeat(crate::MAX_STATE_FILE_BYTES as usize) });
+        let err = write_json_atomic(&path, &big).unwrap_err();
+        assert!(err.to_string().contains("state-file limit"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "previous file untouched"
+        );
+        // Explicit larger cap (label transaction) still writes.
+        write_json_atomic_capped(&path, &big, 4 * crate::MAX_STATE_FILE_BYTES).unwrap();
     }
 
     #[test]

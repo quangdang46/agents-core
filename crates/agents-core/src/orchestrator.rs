@@ -23,8 +23,8 @@ use crate::provider::{
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{
-    Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus, ScheduleTarget,
-    ScheduleUpdate,
+    validate_schedule_prompt, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus,
+    ScheduleStatus, ScheduleTarget, ScheduleUpdate,
 };
 use crate::session::{IdleCollectionPolicy, ManagedAgent};
 use crate::stream_coalescer::StreamCoalescerHost;
@@ -6963,11 +6963,7 @@ impl AgentsCore {
         max_runs: Option<u32>,
     ) -> Result<Schedule> {
         self.require_writable("create_schedule")?;
-        if prompt.trim().is_empty() {
-            return Err(AgentsError::InvalidConfig(
-                "schedule prompt must not be empty".into(),
-            ));
-        }
+        validate_schedule_prompt(&prompt)?;
         target.validate()?;
         // An `agent` target must name an existing agent now, not
         // fail every run later. A secondary/unstarted core may
@@ -7084,14 +7080,8 @@ impl AgentsCore {
         if let Some(cadence) = &update.cadence {
             cadence.validate()?;
         }
-        if update
-            .prompt
-            .as_deref()
-            .is_some_and(|p| p.trim().is_empty())
-        {
-            return Err(AgentsError::InvalidConfig(
-                "schedule prompt must not be empty".into(),
-            ));
+        if let Some(prompt) = update.prompt.as_deref() {
+            validate_schedule_prompt(prompt)?;
         }
         self.mutate_schedule(id, |s| {
             if let Some(name) = update.name {

@@ -21,6 +21,30 @@ use std::collections::HashMap;
 /// the `as i64` cast / date addition in `next_after`.
 pub const MAX_EVERY_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 
+/// Largest accepted schedule prompt. The schedule record is a
+/// state file read back capped at
+/// [`crate::MAX_STATE_FILE_BYTES`]; a prompt near/over that
+/// was accepted, then the whole schedule was skipped as
+/// oversized on restart. Leave headroom for the rest of the
+/// record (target, run history) and refuse at admission.
+pub const MAX_SCHEDULE_PROMPT_BYTES: usize = (crate::MAX_STATE_FILE_BYTES as usize) - 64 * 1024;
+
+/// Admission check shared by create/update.
+pub fn validate_schedule_prompt(prompt: &str) -> Result<()> {
+    if prompt.trim().is_empty() {
+        return Err(AgentsError::InvalidConfig(
+            "schedule prompt must not be empty".into(),
+        ));
+    }
+    if prompt.len() > MAX_SCHEDULE_PROMPT_BYTES {
+        return Err(AgentsError::InvalidConfig(format!(
+            "schedule prompt is {} bytes, over the {MAX_SCHEDULE_PROMPT_BYTES} byte limit",
+            prompt.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Schedule cadence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -408,11 +432,7 @@ pub struct ScheduleUpdate {
 
 impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
-        if prompt.trim().is_empty() {
-            return Err(AgentsError::InvalidConfig(
-                "schedule prompt must not be empty".into(),
-            ));
-        }
+        validate_schedule_prompt(&prompt)?;
         target.validate()?;
         cadence.validate()?;
         let now = Utc::now();
@@ -588,6 +608,22 @@ mod tests {
             cadence.next_after(from2).unwrap(),
             Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn schedule_prompt_over_cap_refused_at_admission() {
+        let big = "x".repeat(MAX_SCHEDULE_PROMPT_BYTES + 1);
+        let err = validate_schedule_prompt(&big).unwrap_err();
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        assert!(validate_schedule_prompt(&"x".repeat(MAX_SCHEDULE_PROMPT_BYTES)).is_ok());
+        assert!(Schedule::new(
+            big,
+            ScheduleCadence::Every { every_ms: 1_000 },
+            ScheduleTarget::Agent {
+                agent_id: "a1".into()
+            },
+        )
+        .is_err());
     }
 
     #[test]
