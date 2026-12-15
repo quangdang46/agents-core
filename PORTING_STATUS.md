@@ -283,6 +283,21 @@ this file keeps only facts that are still load-bearing.
   `disallowedTools` live, typo subkeys not applied); plugin
   settings require `daemon.manage` and config seeds redact;
   non-UTC schedule timezone rejected instead of ignored.
+- Loop 24 (resumed 2026-12-15): external (CLI) revoke evicts
+  live sessions via 1s auth revalidation poll; service-principal
+  guard closed (no device access.manage mint/self-redeem, no
+  revoking other service principals, no password.set); host-link
+  plain forwarding fail-closed when effective grants differ from
+  link grants, probe reports `multiplexing`, `agent.subscribe`
+  no longer forwardable; forge strict field gate + poll target
+  validation + 8-slot concurrency cap; `plugin.stop` RPC/CLI
+  (restart revives); long RPCs spawned with per-connection cap
+  16; Pi usage accumulated from `message_end`; ACP kiro/trae
+  argv corrected, builtins marked unproven except opencode-acp;
+  MCP send_agent_message activeTurnBehavior/messageId/receipt,
+  workspace `local_checkout` alias, gating fail-closed on
+  malformed config; `agents provider doctor` version probe;
+  `scripts/smoke.sh` daemon+mock+plugin+MCP.
   Residuals: service-principal self-management guard, CLI
   revocation evicting live sessions, host-link plain-frame
   nested-permission bypass, forge read scoping, plugin

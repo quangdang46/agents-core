@@ -1,8 +1,7 @@
 # Remaining work
 
-Paused 2026-12-14 at maintainer request. Resume from here; do not
-re-audit from scratch without checking this file and
-`PORTING_STATUS.md` first.
+Resumed 2026-12-15 (loop 24). Check this file and
+`PORTING_STATUS.md` before re-auditing from scratch.
 
 ## Current state
 
@@ -40,15 +39,10 @@ re-audit from scratch without checking this file and
 
 From loop 23 residual audit, in roughly this order:
 
-1. Service-principal guard audit.
-2. CLI revoke evicting live daemon sessions.
-3. Host-link plain-frame handling audit.
-4. Forge read scoping audit.
-5. Plugin stop/reload surface.
-6. Long-RPC serialization audit.
-7. `workspace.create` gate vs permissions table — needs owner
+1. `workspace.create` gate vs permissions table — needs owner
    confirmation of intent before changing (see below).
-8. Continue new-angle audits (docs-vs-code, security, dogfood)
+2. Plugin reload (config/manifest re-read) and boot-fail retry.
+3. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
 
 ## Owner / design decisions (do not invent)
