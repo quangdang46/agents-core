@@ -5612,3 +5612,48 @@ fn refused_bind_has_no_primary_side_effects() {
         );
     }
 }
+
+/// Corrupt persisted identity / config refuse daemon start
+/// instead of silently rotating the server id or defaulting
+/// the config. Real binary.
+#[cfg(unix)]
+#[test]
+fn corrupt_identity_or_config_refuses_daemon_start() {
+    use std::process::{Command, Stdio};
+    for (file, contents, needle) in [
+        ("server-id", "bad id with spaces\n", "server identity"),
+        ("config.json", "{not json", "config.json"),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        std::fs::write(home.path().join(file), contents).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .env_remove("AGENTS_CORE_PASSWORD")
+            .env_remove("AGENTS_SERVER_ID")
+            .env_remove("PASEO_SERVER_ID")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run agents-daemon");
+        assert!(
+            !output.status.success(),
+            "daemon started with corrupt {file}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(needle),
+            "stderr must name the problem ({file}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Identity file is never rewritten/rotated.
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(file)).unwrap(),
+            contents
+        );
+        assert!(!home.path().join("local-credential").exists());
+    }
+}

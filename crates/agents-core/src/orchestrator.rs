@@ -1102,7 +1102,16 @@ impl AgentsCore {
             crate::config::ensure_core_home(&home)?;
             // Daemon-global git process limits from persisted config
             // (env overrides win inside the limiter resolution).
-            let git = self.load_daemon_config().unwrap_or_default().daemon.git;
+            let git = match self.load_daemon_config() {
+                Ok(config) => config.daemon.git,
+                Err(e) => {
+                    eprintln!(
+                        "error: daemon config could not be loaded: {e}; \
+                         git process limits use defaults"
+                    );
+                    Default::default()
+                }
+            };
             crate::subprocess::configure_git_limits(
                 git.max_processes_per_second,
                 git.max_process_concurrency,
@@ -1265,7 +1274,16 @@ impl AgentsCore {
         // (`agents.resumePrompt` overrides the text, default
         // `Resume working.`). Archived/background agents are not
         // resumed.
-        let config = self.load_daemon_config().unwrap_or_default();
+        let config = match self.load_daemon_config() {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!(
+                    "error: daemon config could not be loaded: {e}; \
+                     resume-on-startup disabled this start"
+                );
+                Default::default()
+            }
+        };
         if config.agents.resume_on_startup.unwrap_or(false) {
             let prompt = config
                 .agents

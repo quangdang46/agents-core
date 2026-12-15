@@ -140,7 +140,11 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(core: AgentsCore, config: DaemonConfig) -> Self {
+    /// Fallible construction: a corrupt/unreadable persisted
+    /// server identity is an error, never a silently rotated
+    /// fresh UUID (peers pin this identity; rotating it per run
+    /// breaks pinning and looks like a different host).
+    pub fn try_new(core: AgentsCore, config: DaemonConfig) -> std::io::Result<Self> {
         let home = core.home().clone();
         let auth = Arc::new(match &config.password {
             Some(password) => AuthManager::new(home.clone(), Some(password.clone())),
@@ -149,16 +153,23 @@ impl Daemon {
         // Empty server_id means persistent identity from the core home.
         let server_id = if config.server_id.is_empty() {
             agents_core::load_or_create_server_id(&home)
-                .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+                .map_err(|e| std::io::Error::other(e.to_string()))?
         } else {
             config.server_id.clone()
         };
-        Daemon {
+        Ok(Daemon {
             core,
             config,
             auth,
             server_id,
-        }
+        })
+    }
+
+    /// Infallible wrapper for embedders/tests with a known-good
+    /// home; panics on a corrupt persisted identity rather than
+    /// rotating it. Prefer [`Daemon::try_new`].
+    pub fn new(core: AgentsCore, config: DaemonConfig) -> Self {
+        Self::try_new(core, config).expect("daemon identity must load; use Daemon::try_new")
     }
 
     pub fn server_id(&self) -> &str {
@@ -271,7 +282,18 @@ impl Daemon {
     /// changing it requires a restart (docs/data-model.md: env and
     /// startup fields are launch snapshots).
     fn handshake_policy(&self) -> HandshakePolicy {
-        let file = self.core.load_daemon_config().unwrap_or_default();
+        let file = match self.core.load_daemon_config() {
+            Ok(file) => file,
+            Err(e) => {
+                // Explicit degraded mode, never silent: config
+                // hostnames/origins are ignored this serve.
+                eprintln!(
+                    "error: daemon config could not be loaded: {e}; \
+                     handshake host/origin policy uses env/defaults only"
+                );
+                Default::default()
+            }
+        };
         let file_hostnames = file
             .daemon
             .hostnames
