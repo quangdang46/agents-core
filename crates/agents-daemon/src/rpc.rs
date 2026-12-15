@@ -2470,19 +2470,46 @@ async fn dispatch_admitted_inner(
                 return;
             };
             match ctx.core.update_daemon_config(patch) {
-                Ok(result) => send(
-                    out,
-                    rpc_response(
-                        "daemon.config.update",
-                        request_id,
-                        json!({
-                            "config": result.config,
-                            "applied": result.applied,
-                            "restartRequired": result.restart_required,
-                            "storedNoConsumer": result.stored_no_consumer,
-                        }),
-                    ),
-                ),
+                Ok(mut result) => {
+                    // Provider registry live reload: a patch
+                    // touching agents.providers rebuilds the
+                    // registry now instead of requiring a daemon
+                    // restart (real dogfood: new custom provider
+                    // invisible until restart). Those paths move
+                    // from restartRequired to applied.
+                    let touches_providers = patch
+                        .get("agents")
+                        .and_then(|agents| agents.get("providers"))
+                        .is_some();
+                    if touches_providers {
+                        if let Ok(config) = ctx.core.load_daemon_config() {
+                            let registry =
+                                agents_providers::registry_with_overrides(&config.agents.providers);
+                            ctx.core.replace_provider_registry(registry).await;
+                            let (provider_paths, rest): (Vec<String>, Vec<String>) = result
+                                .restart_required
+                                .drain(..)
+                                .partition(|path| path.starts_with("agents.providers."));
+                            result.restart_required = rest;
+                            result.applied.extend(provider_paths);
+                            result.applied.sort();
+                            result.applied.dedup();
+                        }
+                    }
+                    send(
+                        out,
+                        rpc_response(
+                            "daemon.config.update",
+                            request_id,
+                            json!({
+                                "config": result.config,
+                                "applied": result.applied,
+                                "restartRequired": result.restart_required,
+                                "storedNoConsumer": result.stored_no_consumer,
+                            }),
+                        ),
+                    );
+                }
                 Err(agents_core::AgentsError::InvalidConfig(message)) => {
                     err(out, request_id, "invalid_request", &message)
                 }

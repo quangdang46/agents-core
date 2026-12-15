@@ -841,6 +841,15 @@ impl AgentsCore {
         self.inner.providers.write().await.absorb(registry);
     }
 
+    /// Replace the whole provider registry (config live reload):
+    /// providers removed/disabled in config disappear instead of
+    /// lingering from the launch registry. Live sessions keep
+    /// their already-spawned provider processes; the new
+    /// registry governs new sessions and catalogs.
+    pub async fn replace_provider_registry(&self, registry: ProviderRegistry) {
+        *self.inner.providers.write().await = registry;
+    }
+
     pub async fn providers(&self) -> Vec<String> {
         self.inner.providers.read().await.providers()
     }
