@@ -437,7 +437,127 @@ impl ProviderCommand {
     }
 }
 
+/// Known `agents.providers.<id>` keys (docs/custom-providers.md),
+/// including the legacy `paseoTools` alias.
+pub const PROVIDER_OVERRIDE_KEYS: &[&str] = &[
+    "extends",
+    "label",
+    "description",
+    "order",
+    "command",
+    "args",
+    "env",
+    "envPassThrough",
+    "enabled",
+    "models",
+    "additionalModels",
+    "agentsTools",
+    "paseoTools",
+    "disallowedTools",
+    "options",
+];
+
+/// Known keys of one detailed model / thinking-option object.
+const PROVIDER_MODEL_KEYS: &[&str] =
+    &["id", "label", "description", "isDefault", "thinkingOptions"];
+
+fn normalize_config_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + usize::from(ca != cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The known key `key` most likely meant, when `key` is not
+/// itself known but is a near miss of one: same letters ignoring
+/// case/`_`/`-` (`env_pass_through`, `envPassthrough`), or edit
+/// distance <= 2 (`extend`, `comand`, `enable`, `modles`).
+/// Unknown keys that are not near misses return `None`: they
+/// are preserved for forward compatibility, never an error.
+pub fn near_miss_config_key<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
+    if known.contains(&key) {
+        return None;
+    }
+    let normalized = normalize_config_key(key);
+    known
+        .iter()
+        .filter_map(|candidate| {
+            let candidate_normalized = normalize_config_key(candidate);
+            if normalized == candidate_normalized {
+                return Some((0, *candidate));
+            }
+            let distance = edit_distance(&normalized, &candidate_normalized);
+            (distance <= 2).then_some((distance, *candidate))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, candidate)| candidate)
+}
+
 impl ProviderOverride {
+    /// Near-miss unknown keys in this entry, as
+    /// `(written, suggested)` pairs in written order: top-level
+    /// keys against [`PROVIDER_OVERRIDE_KEYS`], detailed-model
+    /// keys (prefixed `models[].` / `additionalModels[].`)
+    /// against the model shape. A typo'd key is silently
+    /// preserved in `extra` and otherwise ignored — `extend`
+    /// registers nothing useful, `enable: false` leaves the
+    /// provider enabled — so the registry reports these as a
+    /// diagnostic instead of registering the entry as written.
+    pub fn typo_keys(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .extra
+            .keys()
+            .filter_map(|key| {
+                near_miss_config_key(key, PROVIDER_OVERRIDE_KEYS)
+                    .map(|suggested| (key.clone(), suggested.to_string()))
+            })
+            .collect();
+        for (field, models) in [
+            ("models", &self.models),
+            ("additionalModels", &self.additional_models),
+        ] {
+            for model in models {
+                let ProviderModel::Detailed(detailed) = model else {
+                    continue;
+                };
+                for key in detailed.extra.keys() {
+                    if let Some(suggested) = near_miss_config_key(key, PROVIDER_MODEL_KEYS) {
+                        out.push((format!("{field}[].{key}"), suggested.to_string()));
+                    }
+                }
+                for option in &detailed.thinking_options {
+                    for key in option.extra.keys() {
+                        if let Some(suggested) = near_miss_config_key(key, PROVIDER_MODEL_KEYS) {
+                            out.push((
+                                format!("{field}[].thinkingOptions[].{key}"),
+                                suggested.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// `options.supportsMcpServers: false` opts this provider out
     /// of injected MCP servers (some ACP adapters cannot create
     /// sessions with a non-empty `mcpServers` list).

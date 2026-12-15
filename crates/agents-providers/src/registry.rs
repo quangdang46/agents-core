@@ -425,6 +425,30 @@ fn registry_with_discovered_claude_models(
             registry.unregister(id);
             continue;
         }
+        let typo_keys = over.typo_keys();
+        if !typo_keys.is_empty() {
+            // A near-miss key (`extend`, `enable: false`,
+            // `envPassthrough`) is preserved in `extra` and
+            // ignored: registering as written would run the
+            // wrong command/env, or stay enabled. Report it
+            // instead; far unknown keys stay forward-compatible.
+            let listed = typo_keys
+                .iter()
+                .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            diagnostic(
+                &mut registry,
+                id,
+                over,
+                format!(
+                    "provider '{id}': unknown config key {listed}; \
+                     the entry is not registered as written — fix or \
+                     remove the key (docs/custom-providers.md)"
+                ),
+            );
+            continue;
+        }
         let extends = over.extends.as_deref().unwrap_or(id.as_str());
         if over.command.as_ref().is_some_and(|c| c.is_empty()) {
             diagnostic(
@@ -757,6 +781,43 @@ mod tests {
 
     fn overrides_from_json(json: serde_json::Value) -> HashMap<String, ProviderOverride> {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn typo_config_keys_diagnose_instead_of_registering_as_written() {
+        // `extend` / `enable: false` / `envPassthrough` would
+        // otherwise be preserved-and-ignored: the provider runs
+        // with the wrong base, stays enabled, or never receives
+        // its key. Near misses diagnose and do not register; a
+        // far unknown key stays forward-compatible.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "typo-extend": { "extend": "claude", "models": ["xxx"] },
+            "typo-enable": { "extends": "claude", "enable": false },
+            "typo-env": { "extends": "claude", "envPassthrough": ["ULTRA_API_KEY"] },
+            "typo-model": { "extends": "claude", "models": [{ "id": "xxx", "isdefault": true }] },
+            "future": { "extends": "claude", "futureKnob": { "x": 1 }, "models": ["xxx"] }
+        })));
+        for id in ["typo-extend", "typo-enable", "typo-env", "typo-model"] {
+            assert!(registry.get(id).is_none(), "{id} must not register");
+        }
+        assert!(registry.get("future").is_some());
+        let diagnostics: HashMap<&str, &str> = registry
+            .diagnostics()
+            .iter()
+            .map(|d| (d.provider.as_str(), d.error.as_str()))
+            .collect();
+        assert!(
+            diagnostics["typo-extend"].contains("'extend' (did you mean 'extends'?)"),
+            "{diagnostics:?}"
+        );
+        assert!(diagnostics["typo-enable"].contains("'enable' (did you mean 'enabled'?)"));
+        assert!(
+            diagnostics["typo-env"].contains("'envPassthrough' (did you mean 'envPassThrough'?)")
+        );
+        assert!(
+            diagnostics["typo-model"].contains("'models[].isdefault' (did you mean 'isDefault'?)")
+        );
+        assert!(!diagnostics.contains_key("future"));
     }
 
     #[test]

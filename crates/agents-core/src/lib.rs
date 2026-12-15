@@ -71,10 +71,11 @@ pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
 pub use config::{
-    parse_listen, resolve_catalog_refresh_timeout, resolve_listen, AgentsSettings, CoreConfig,
-    CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig, PluginSourceConfig,
-    ProviderCommand, ProviderModel, ProviderModelDetailed, ProviderOverride,
+    near_miss_config_key, parse_listen, resolve_catalog_refresh_timeout, resolve_listen,
+    AgentsSettings, CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig,
+    PluginSourceConfig, ProviderCommand, ProviderModel, ProviderModelDetailed, ProviderOverride,
     ProviderThinkingOption, RelaySettings, SkillsSettings, ToolPolicyConfig,
+    PROVIDER_OVERRIDE_KEYS,
 };
 pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 pub use error::{AgentsError, Result};
