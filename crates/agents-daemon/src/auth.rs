@@ -850,6 +850,22 @@ impl AuthManager {
         })
     }
 
+    pub fn principal_kind_of(&self, id: &str) -> Option<PrincipalKind> {
+        self.read_store(|s| s.principals.iter().find(|p| p.id == id).map(|p| p.kind))
+            .ok()
+            .flatten()
+    }
+
+    pub fn credential_owner(&self, id: &str) -> Option<(String, PrincipalKind)> {
+        self.read_store(|s| {
+            let cred = s.credentials.iter().find(|c| c.id == id)?;
+            let principal = s.principals.iter().find(|p| p.id == cred.principal_id)?;
+            Some((principal.id.clone(), principal.kind))
+        })
+        .ok()
+        .flatten()
+    }
+
     // -- pairing --------------------------------------------------------------
 
     /// Create a pairing invitation. `requested` must be a subset of the

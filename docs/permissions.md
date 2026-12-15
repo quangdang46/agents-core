@@ -124,7 +124,7 @@ A principal is typed `device` or `service`, fixed when its pairing invitation is
 
 Pairing labels are capped at 256 bytes (no control characters) before anything is persisted; live invitations are capped, and used/expired invitations are pruned after a 24-hour retention window (inside it, a repeat redeem still answers `invitation_used`/`invitation_expired`).
 
-A service session cannot manage its own access, even with `access.manage`: it cannot revoke its own principal or credential, and it cannot mint another service principal (that would let it replace itself). It may create and revoke linked device principals when granted `access.manage`. Only a normal device or owner session mints or revokes a service principal. The guard follows the principal kind onto virtual channels, so a routed session cannot bypass it.
+A service session cannot manage its own access, even with `access.manage`: it cannot revoke its own principal or credential, and it cannot mint another service principal, grant `access.manage` to a device principal it could self-redeem, revoke any service principal/credential, or set the daemon password (that would let it replace itself). It may create and revoke linked device principals with lesser grants when granted `access.manage`. Only a normal device or owner session mints or revokes a service principal. The guard follows the principal kind onto virtual channels, so a routed session cannot bypass it.
 
 ## Hub
 

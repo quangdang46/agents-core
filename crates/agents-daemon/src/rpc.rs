@@ -1722,20 +1722,22 @@ async fn handle_pairing_create(
             }
         },
     };
-    // A service session cannot mint another service principal: that
-    // would let it replace itself and revoke the old one, bypassing
-    // the self-management guard (docs/hub.md). Minting linked device
-    // principals with access.manage stays allowed.
+    // A service session cannot mint another service principal, nor a
+    // device principal carrying access.manage it could self-redeem to
+    // escape the self-management guard (docs/permissions.md).
     {
         let s = session.lock().await;
         if s.principal_kind == Some(PrincipalKind::Service)
-            && principal_kind == PrincipalKind::Service
+            && (principal_kind == PrincipalKind::Service
+                || requested
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|x| x == PERM_ACCESS_MANAGE)))
         {
             err(
                 out,
                 request_id,
                 "permission_denied",
-                "service principals cannot create service principals",
+                "service principals cannot create service principals or grant access.manage",
             );
             return;
         }
@@ -1786,21 +1788,26 @@ async fn handle_credential_revoke(
     // Self-revoke of one's own credential needs no access.manage —
     // except for service principals, which cannot manage their own
     // access (docs/hub.md); a normal session revokes them.
-    let (is_self, is_service) = {
+    let (is_self, is_service, caller_principal) = {
         let s = session.lock().await;
         (
             s.credential_id.as_deref() == Some(credential_id.as_str()),
             s.principal_kind == Some(PrincipalKind::Service),
+            s.principal_id.clone(),
         )
     };
-    if is_self && is_service {
-        err(
-            out,
-            request_id,
-            "permission_denied",
-            "service principals cannot revoke their own credential",
-        );
-        return;
+    if is_service {
+        if let Some((owner, kind)) = ctx.auth.credential_owner(&credential_id) {
+            if kind == PrincipalKind::Service || Some(&owner) == caller_principal.as_ref() {
+                err(
+                    out,
+                    request_id,
+                    "permission_denied",
+                    "service principals cannot revoke service credentials",
+                );
+                return;
+            }
+        }
     }
     if !is_self && !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
@@ -1853,13 +1860,13 @@ async fn handle_principal_revoke(
     {
         let s = session.lock().await;
         if s.principal_kind == Some(PrincipalKind::Service)
-            && s.principal_id.as_deref() == Some(principal_id.as_str())
+            && ctx.auth.principal_kind_of(&principal_id) == Some(PrincipalKind::Service)
         {
             err(
                 out,
                 request_id,
                 "permission_denied",
-                "service principals cannot revoke themselves",
+                "service principals cannot revoke service principals",
             );
             return;
         }
@@ -1917,6 +1924,15 @@ async fn handle_password_set(
     request_id: Option<&str>,
     body: &Value,
 ) {
+    if session.lock().await.principal_kind == Some(PrincipalKind::Service) {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            "service principals cannot set the daemon password",
+        );
+        return;
+    }
     if !require_all(
         session,
         out,

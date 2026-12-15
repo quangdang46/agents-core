@@ -794,7 +794,7 @@ async fn service_principal_cannot_manage_its_own_access() {
         .send(json!({
             "type": "daemon.auth.pairing.create.request",
             "requestId": "r-svc-create",
-            "permissions": ["access.manage", "hub.execute", "daemon.read", "workspace.read"],
+            "permissions": ["access.manage", "daemon.manage", "hub.execute", "daemon.read", "workspace.read"],
             "principalKind": "service",
             "externalSubject": "org_123",
             "label": "hub",
@@ -878,6 +878,17 @@ async fn service_principal_cannot_manage_its_own_access() {
         .await;
     let err = service.next_of_type("rpc_error").await;
     assert_eq!(err["error"]["code"], "permission_denied");
+
+    // Mint-and-self-redeem escape and password escalation denied.
+    for req in [
+        json!({"type":"daemon.auth.pairing.create.request","requestId":"r-mint-device-admin","permissions":["access.manage"]}),
+        json!({"type":"daemon.auth.pairing.create.request","requestId":"r-mint-owner","preset":"owner"}),
+        json!({"type":"daemon.auth.password.set.request","requestId":"r-password","password":"hunter2hunter2"}),
+    ] {
+        service.send(req).await;
+        let err = service.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "permission_denied", "{err}");
+    }
 
     // Linked device principals are the allowed path: create + revoke.
     let (_device_token, device_principal_id, _device_credential_id) = pair_via_rpc(
