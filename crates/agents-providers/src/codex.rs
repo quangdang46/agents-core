@@ -1098,6 +1098,14 @@ impl AgentSession for CodexSession {
             }
         }
         *self.incoming.lock().unwrap() = Some(incoming);
+        // Turn over (completed/interrupted/dead): pending
+        // approvals are stale — clear them so they cannot veto
+        // idle collection or be answered into a later turn, and
+        // decline outstanding server requests detached.
+        for (_, (id, _)) in self.pending_permissions.lock().unwrap().drain() {
+            self.transport
+                .respond_detached(id, json!({ "decision": "decline" }));
+        }
         *self.active_turn_id.lock().unwrap() = None;
         *self.native_turn_id.lock().unwrap() = None;
         if interrupted {
