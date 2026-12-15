@@ -2091,6 +2091,14 @@ async fn skills_rpc<F>(
     }
 }
 
+static FORGE_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+fn forge_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    FORGE_SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+        .try_acquire_owned()
+        .ok()
+}
 async fn forge_rpc<F>(
     out: &Out,
     request_id: Option<&str>,
@@ -2102,6 +2110,15 @@ async fn forge_rpc<F>(
         + Send
         + 'static,
 {
+    let Some(_slot) = forge_slot() else {
+        err(
+            out,
+            request_id,
+            "resource_limit",
+            "too many concurrent forge operations",
+        );
+        return;
+    };
     match tokio::task::spawn_blocking(move || {
         let client = match &host {
             Some(host) => agents_core::forge_github::GitHubClient::with_host(host),
@@ -2123,6 +2140,15 @@ where
         + Send
         + 'static,
 {
+    let Some(_slot) = forge_slot() else {
+        err(
+            out,
+            request_id,
+            "resource_limit",
+            "too many concurrent forge operations",
+        );
+        return;
+    };
     match tokio::task::spawn_blocking(move || {
         operation(&agents_core::forge_gitlab::GitLabClient::new())
     })
@@ -2140,6 +2166,15 @@ where
         + Send
         + 'static,
 {
+    let Some(_slot) = forge_slot() else {
+        err(
+            out,
+            request_id,
+            "resource_limit",
+            "too many concurrent forge operations",
+        );
+        return;
+    };
     match tokio::task::spawn_blocking(move || {
         operation(&agents_core::forge_gitea::GiteaClient::new())
     })
@@ -2215,6 +2250,20 @@ async fn dispatch_admitted(
         .and_then(|rest| rest.split('.').next())
     {
         let gate = (|| -> Result<(), String> {
+            for field in ["repo", "host", "method", "title", "body"] {
+                if let Some(value) = body.get(field) {
+                    if !value.is_string() {
+                        return Err(format!("forge '{field}' must be a string"));
+                    }
+                }
+            }
+            for field in ["deleteBranch", "squash"] {
+                if let Some(value) = body.get(field) {
+                    if !value.is_boolean() {
+                        return Err(format!("forge '{field}' must be a boolean"));
+                    }
+                }
+            }
             if let Some(repo) = req_str(body, "repo") {
                 agents_core::forge::validate_forge_repo(forge, &repo)?;
             }
@@ -2225,6 +2274,25 @@ async fn dispatch_admitted(
             }
             if let Some(host) = req_str(body, "host") {
                 agents_core::forge::validate_forge_host(forge, &host)?;
+            }
+            if let Some(targets) = body.get("targets") {
+                let Some(targets) = targets.as_array() else {
+                    return Err("forge 'targets' must be an array".to_string());
+                };
+                if targets.len() > 200 {
+                    return Err("forge 'targets' exceeds 200 entries".to_string());
+                }
+                for raw in targets {
+                    let repo = raw
+                        .get("repo")
+                        .and_then(|v| v.as_str())
+                        .ok_or("forge poll targets need string 'repo'")?;
+                    agents_core::forge::validate_forge_repo(forge, repo)?;
+                    match raw.get("number").and_then(|v| v.as_u64()) {
+                        Some(n) if n > 0 => {}
+                        _ => return Err("forge poll target 'number' must be positive".into()),
+                    }
+                }
             }
             Ok(())
         })();
