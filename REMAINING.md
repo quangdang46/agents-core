@@ -1,14 +1,30 @@
 # Remaining work
 
-Resumed 2026-12-15 (loop 24). Check this file and
+Resumed 2026-12-15 (loop 24 shipped PR #377-#388, main
+`4f22401`; loop 25 stacked fixes below). Check this file and
 `PORTING_STATUS.md` before re-auditing from scratch.
 
 ## Current state
 
-- `main` at `cc28d40` (PR #376), remote only `main`.
+- Loop 25 (2026-12-15): envPassThrough for custom providers,
+  CLI exit-code/json-error taxonomy, daemon listen discovery
+  file, create cwd/mode validation, queue admission race,
+  schedule maxRuns completion, accurate hello.rejected reasons,
+  host add --auth-kind + host probe CLI, plugin CLI daemon
+  routing, provider doctor custom resolution, live provider
+  registry reload on config update, Claude permission-denied
+  turns fail honestly, Pi fork via clone + usage surface.
+  Tests 1028 passed / 0 failed / 2 ignored measured at stack
+  head. Real checks without provider key: daemon discovery
+  file + routed mock run with usage, bad-cwd exit 2, stop/wait
+  not-found exit 3, plugin ls/call/settings/stop via daemon,
+  schedule maxRuns=1 completed, host probe hello reason,
+  provider doctor custom ok. Provider turns (Claude/Codex/
+  OpenCode/Pi via custom endpoint) still need re-dogfood with
+  the endpoint key before claiming loop-25 provider proof.
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1020 passed / 0 failed / 2 ignored (measured, loop 23).
+- Tests: 1028 passed / 0 failed / 2 ignored (measured, loop 25 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
