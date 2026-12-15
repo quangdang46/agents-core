@@ -583,6 +583,7 @@ impl AcpClient {
                 caps
             },
             pending_permissions: Mutex::new(Vec::new()),
+            cancel_grace: std::time::Duration::from_secs(5),
             server_requests: Mutex::new(HashMap::new()),
             turn_counter: AtomicU64::new(0),
         });
@@ -783,6 +784,9 @@ pub struct AcpSession {
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
     capabilities: AgentCapabilityFlags,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
+    /// Grace for `session/cancel` to resolve the prompt before
+    /// the child is killed (never reused with a live turn).
+    cancel_grace: std::time::Duration,
     /// Permission request id (stringified JSON-RPC id) -> the raw id
     /// value to answer plus the options the agent offered.
     server_requests: Mutex<HashMap<String, (Value, Vec<PermissionOption>)>>,
@@ -1148,12 +1152,22 @@ impl AgentSession for AcpSession {
             }
             if self.cancelled.load(Ordering::SeqCst) {
                 // `session/cancel` is a notification; the prompt then
-                // resolves with stopReason "cancelled". Give the agent
-                // a grace window to answer before synthesizing the
-                // canceled outcome ourselves.
-                self.notify_cancel_once();
+                // resolves with stopReason "cancelled". The grace
+                // clock starts BEFORE the notify attempt: a notify
+                // stuck behind a large stdin write must not defer
+                // the deadline forever.
                 let sent = *cancel_sent_at.get_or_insert_with(std::time::Instant::now);
-                if sent.elapsed() > std::time::Duration::from_secs(5) {
+                self.notify_cancel_once();
+                if sent.elapsed() > self.cancel_grace {
+                    // Grace expired with the prompt still live:
+                    // kill the child instead of synthesizing a
+                    // canceled outcome and reusing the session —
+                    // the late prompt response / stale updates
+                    // would pollute the next turn. is_dead evicts
+                    // and respawns via session/load.
+                    self.transport.kill_child();
+                    self.pending_permissions.lock().unwrap().clear();
+                    self.server_requests.lock().unwrap().clear();
                     outcome = Some(Ok(json!({ "stopReason": "cancelled" })));
                     break;
                 }
@@ -1446,6 +1460,7 @@ mod tests {
             catalog_cache: Arc::new(Mutex::new(None)),
             capabilities: acp_capabilities(),
             pending_permissions: Mutex::new(Vec::new()),
+            cancel_grace: std::time::Duration::from_millis(300),
             server_requests: Mutex::new(HashMap::new()),
             turn_counter: AtomicU64::new(0),
         };
@@ -1469,6 +1484,66 @@ mod tests {
                 detail: None,
             });
         assert!(!session.can_stop_runtime().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_grace_expiry_kills_child_and_settles_canceled() {
+        // Agent never answers session/prompt and ignores
+        // session/cancel: grace expiry must kill the child
+        // (session dead, evicted/respawned next turn) instead
+        // of reusing it with a live prompt. (Not /bin/cat: its
+        // echo of the prompt request is an unknown server
+        // request, answered -32601, whose echo would resolve
+        // the prompt as an error.)
+        let dir = std::env::temp_dir().join(format!("agents-acp-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "mock.py",
+            "#!/usr/bin/env python3\nimport sys\nfor line in sys.stdin:\n    pass\n",
+        );
+        let (transport, incoming) =
+            AcpTransport::spawn_with_env(&script, &[], "/tmp", &HashMap::new())
+                .await
+                .unwrap();
+        let session = Arc::new(AcpSession {
+            provider: "cursor".into(),
+            session_id: "ses_1".into(),
+            transport,
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            supports_close: false,
+            supports_fork: false,
+            config_options: Mutex::new(Vec::new()),
+            catalog_cache: Arc::new(Mutex::new(None)),
+            capabilities: acp_capabilities(),
+            pending_permissions: Mutex::new(Vec::new()),
+            cancel_grace: std::time::Duration::from_millis(300),
+            server_requests: Mutex::new(HashMap::new()),
+            turn_counter: AtomicU64::new(0),
+        });
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("cancel grace hung")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled);
+        for _ in 0..50 {
+            if session.is_dead() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(session.is_dead(), "grace expiry must kill the child");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

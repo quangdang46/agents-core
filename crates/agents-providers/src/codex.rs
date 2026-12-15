@@ -347,6 +347,23 @@ pub fn native_turn_id(params: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Does a `turn/completed` belong to this turn? A stale
+/// completion from a previous (interrupted) turn must never
+/// settle the next turn: when both the expected native id and
+/// the completion's id are known they must match, and the
+/// thread must be ours when present.
+pub fn completion_matches(params: &Value, thread_id: &str, native: Option<&str>) -> bool {
+    if let Some(thread) = params.get("threadId").and_then(|v| v.as_str()) {
+        if thread != thread_id {
+            return false;
+        }
+    }
+    match (native, native_turn_id(params)) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    }
+}
+
 /// Error message when a turn/completed notification reports a failed
 /// turn (`{ turn: { status: "failed", error: { message } } }`), else None.
 pub fn turn_failure(params: &Value) -> Option<String> {
@@ -737,11 +754,27 @@ impl AgentSession for CodexSession {
             ),
         )));
         let mut accepted = false;
-        let mut completed_before_acceptance = false;
+        let mut completed_before_acceptance: Option<Option<String>> = None;
+        let mut interrupted = false;
+        let mut cancel_seen_at: Option<tokio::time::Instant> = None;
         let mut final_text = String::new();
         let mut usage: Option<AgentUsage> = None;
         let mut outcome: Result<()> = Ok(());
         loop {
+            if !accepted && self.cancelled.load(Ordering::SeqCst) {
+                // Interrupt before turn/start acceptance: honour
+                // it once acceptance lands (the accepted branch
+                // below sends turn/interrupt), but never wait
+                // forever on a wedged acceptance — kill the
+                // child so the session is evicted, not reused
+                // with a turn possibly starting behind us.
+                let seen = *cancel_seen_at.get_or_insert_with(tokio::time::Instant::now);
+                if seen.elapsed() > Duration::from_secs(10) {
+                    self.transport.kill_child();
+                    interrupted = true;
+                    break;
+                }
+            }
             if accepted && self.cancelled.load(Ordering::SeqCst) {
                 let native = self.native_turn_id.lock().unwrap().clone();
                 // Consume incoming while awaiting the ack:
@@ -754,7 +787,7 @@ impl AgentSession for CodexSession {
                 if let Some(native) = native {
                     let mut ack = Box::pin(self.transport.request_timeout(
                         "turn/interrupt",
-                        json!({ "threadId": thread_id, "turnId": native }),
+                        json!({ "threadId": thread_id, "turnId": native.clone() }),
                         Duration::from_secs(5),
                     ));
                     loop {
@@ -764,8 +797,11 @@ impl AgentSession for CodexSession {
                             msg = incoming.recv() => match msg {
                                 Some(JsonRpcIncoming::Notification { method, params })
                                     if method == "turn/completed"
-                                        && params.get("threadId").and_then(|v| v.as_str())
-                                            == Some(thread_id.as_str()) =>
+                                        && completion_matches(
+                                            &params,
+                                            &thread_id,
+                                            Some(native.as_str()),
+                                        ) =>
                                 {
                                     saw_completed = true;
                                     break;
@@ -780,16 +816,22 @@ impl AgentSession for CodexSession {
                     }
                 }
                 if saw_completed {
-                    outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
+                    interrupted = true;
                     break;
                 }
                 // Drain until the interrupted turn's turn/completed
                 // so it cannot terminate the *next* turn early.
                 let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let drain_native = self.native_turn_id.lock().unwrap().clone();
                 loop {
                     match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
-                        Ok(Some(JsonRpcIncoming::Notification { method, .. }))
-                            if method == "turn/completed" =>
+                        Ok(Some(JsonRpcIncoming::Notification { method, params }))
+                            if method == "turn/completed"
+                                && completion_matches(
+                                    &params,
+                                    &thread_id,
+                                    drain_native.as_deref(),
+                                ) =>
                         {
                             break;
                         }
@@ -798,11 +840,18 @@ impl AgentSession for CodexSession {
                                 .respond_detached(id, json!({ "decision": "decline" }));
                         }
                         Ok(None) => break,
-                        _ if tokio::time::Instant::now() >= drain_deadline => break,
+                        _ if tokio::time::Instant::now() >= drain_deadline => {
+                            // The interrupted turn never completed:
+                            // reusing this session would let its
+                            // stale completion settle the next
+                            // turn. Kill; is_dead evicts/respawns.
+                            self.transport.kill_child();
+                            break;
+                        }
                         _ => {}
                     }
                 }
-                outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
+                interrupted = true;
                 break;
             }
             let recv = tokio::select! {
@@ -817,15 +866,34 @@ impl AgentSession for CodexSession {
                     match started {
                         Ok(started) => {
                             accepted = true;
-                            if let Some(native) = native_turn_id(&started) {
-                                *self.native_turn_id.lock().unwrap() = Some(native);
+                            let native = native_turn_id(&started);
+                            if let Some(native) = &native {
+                                *self.native_turn_id.lock().unwrap() =
+                                    Some(native.clone());
                             }
-                            if completed_before_acceptance {
-                                break;
+                            if let Some(early_id) = &completed_before_acceptance {
+                                match (early_id, &native) {
+                                    (Some(early), Some(native)) if early != native => {
+                                        // Stale completion from a
+                                        // previous turn arrived
+                                        // before acceptance: it
+                                        // does not settle this
+                                        // turn, and its text /
+                                        // failure are not ours.
+                                        completed_before_acceptance = None;
+                                        final_text.clear();
+                                        outcome = Ok(());
+                                    }
+                                    _ => break,
+                                }
                             }
                         }
                         Err(e) => {
-                            outcome = Err(e);
+                            if self.cancelled.load(Ordering::SeqCst) {
+                                interrupted = true;
+                            } else {
+                                outcome = Err(e);
+                            }
                             break;
                         }
                     }
@@ -925,6 +993,14 @@ impl AgentSession for CodexSession {
                             }
                         }
                         "turn/completed" => {
+                            // Stale completion (previous turn's
+                            // id) never settles this turn.
+                            let native = self.native_turn_id.lock().unwrap().clone();
+                            if accepted
+                                && !completion_matches(&params, &thread_id, native.as_deref())
+                            {
+                                continue;
+                            }
                             if final_text.is_empty() {
                                 final_text = completed_turn_text(&params);
                             }
@@ -934,7 +1010,7 @@ impl AgentSession for CodexSession {
                             if accepted {
                                 break;
                             }
-                            completed_before_acceptance = true;
+                            completed_before_acceptance = Some(native_turn_id(&params));
                         }
                         "thread/tokenUsage/updated" => {
                             if let Some(u) = usage_from_token_notification(&params) {
@@ -1024,6 +1100,23 @@ impl AgentSession for CodexSession {
         *self.incoming.lock().unwrap() = Some(incoming);
         *self.active_turn_id.lock().unwrap() = None;
         *self.native_turn_id.lock().unwrap() = None;
+        if interrupted {
+            // Interrupt settles canceled, not as a provider error.
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: thread_id,
+                final_text,
+                usage,
+                timeline: Vec::new(),
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         match outcome {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
@@ -1837,6 +1930,27 @@ done
             Some("t2")
         );
         assert_eq!(native_turn_id(&json!({})), None);
+        // Stale completion from a previous turn never matches.
+        assert!(completion_matches(
+            &json!({"threadId":"th","turn":{"id":"t1"}}),
+            "th",
+            Some("t1")
+        ));
+        assert!(!completion_matches(
+            &json!({"threadId":"th","turn":{"id":"old"}}),
+            "th",
+            Some("t1")
+        ));
+        assert!(!completion_matches(
+            &json!({"threadId":"other","turn":{"id":"t1"}}),
+            "th",
+            Some("t1")
+        ));
+        assert!(completion_matches(
+            &json!({"threadId":"th"}),
+            "th",
+            Some("t1")
+        ));
         assert_eq!(
             turn_failure(&json!({"turn": {"id": "t1", "status": "completed"}})),
             None
@@ -2003,6 +2117,72 @@ done
             .unwrap());
         let handle = session.describe_persistence().unwrap();
         assert_eq!(handle.session_id, "thread-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_settles_canceled_and_stale_completion_ignored() {
+        // Turn 1 is interrupted (completed arrives in the drain);
+        // turn 2 first receives a stale completion for turn 1's
+        // native id, which must not settle it, then its own
+        // delta + completion. Interrupt settles canceled.
+        const MOCK: &str = r#"#!/usr/bin/env python3
+import sys, json
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    def send(obj):
+        print(json.dumps(obj), flush=True)
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "thread/start":
+        send({"jsonrpc":"2.0","id":mid,"result":{"thread":{"id":"thread-1"}}})
+    elif method == "turn/start":
+        turns += 1
+        send({"jsonrpc":"2.0","id":mid,"result":{"turn":{"id":f"native-{turns}"}}})
+        send({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thread-1","turn":{"id":f"native-{turns}"}}})
+        if turns == 2:
+            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1"}}})
+            send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m2","delta":"second"}})
+            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-2"}}})
+    elif method == "turn/interrupt":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1"}}})
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-codex-int-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock.py", MOCK);
+        let client = CodexClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("interrupt hung")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled, "interrupt must settle canceled");
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.run("again", &tx),
+        )
+        .await
+        .expect("second turn hung")
+        .unwrap();
+        assert!(!result.canceled);
+        assert_eq!(result.final_text, "second");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

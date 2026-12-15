@@ -1690,6 +1690,23 @@ impl AgentSession for OpenCodeSession {
         // a silent stream after cancel/idle exits.
         reader.abort();
         self.active.store(false, Ordering::SeqCst);
+        if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
+            // Interrupt settles canceled, not as a provider error.
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: session_id.clone(),
+                final_text,
+                usage,
+                timeline: Vec::new(),
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         match outcome {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {

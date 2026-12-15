@@ -539,6 +539,7 @@ impl PiClient {
             session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),
             rpc_timeout: self.rpc_timeout,
+            abort_grace: Duration::from_secs(5),
         }))
     }
 }
@@ -639,6 +640,9 @@ pub struct PiSession {
     /// turn (the session file exists once Pi has messages).
     persistence: Mutex<Option<PersistenceHandle>>,
     rpc_timeout: Duration,
+    /// Grace for `agent_settled` after abort before the child
+    /// is killed (never reused with a live turn).
+    abort_grace: Duration,
 }
 
 /// Resolve a `set_model` argument to Pi's `(provider, modelId)`
@@ -723,6 +727,37 @@ impl PiSession {
         );
         if let Some(cost) = cost {
             entry.total_cost_usd = Some(entry.total_cost_usd.unwrap_or(0.0) + cost);
+        }
+    }
+
+    /// Control request while draining incoming, tracking
+    /// whether `agent_settled` passed during the drain (the
+    /// generic drain_while would discard it and the abort path
+    /// would wait for a second settled that never comes).
+    async fn request_tracking_settled(
+        &self,
+        incoming: &mut crate::transport_channel::ByteBoundedReceiver<PiEvent>,
+        command: Value,
+        wait: Duration,
+        settled: &mut bool,
+    ) {
+        let request = self.transport.request(command, Some(wait));
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut request => break,
+                msg = incoming.recv() => match msg {
+                    Some(event) => {
+                        if event.get("type").and_then(|v| v.as_str())
+                            == Some("agent_settled")
+                        {
+                            *settled = true;
+                        }
+                    }
+                    None => break,
+                },
+            }
         }
     }
 
@@ -992,20 +1027,44 @@ impl AgentSession for PiSession {
                         // strand the ack behind it until timeout.
                         // Events during abort belong to the turn
                         // being torn down.
-                        let _ = crate::jsonrpc::drain_while(
+                        self.request_tracking_settled(
                             &mut incoming,
-                            self.transport.request(
-                                json!({ "type": "clear_queue" }),
-                                Some(Duration::from_secs(5)),
-                            ),
+                            json!({ "type": "clear_queue" }),
+                            Duration::from_secs(5),
+                            &mut settled,
                         )
                         .await;
-                        let _ = crate::jsonrpc::drain_while(
+                        self.request_tracking_settled(
                             &mut incoming,
-                            self.transport
-                                .request(json!({ "type": "abort" }), Some(Duration::from_secs(30))),
+                            json!({ "type": "abort" }),
+                            Duration::from_secs(30),
+                            &mut settled,
                         )
                         .await;
+                        // Wait (bounded) for agent_settled: breaking
+                        // now would let the stale settled terminate
+                        // the NEXT turn early. No settled within the
+                        // grace: kill, never reuse a live turn.
+                        let deadline = tokio::time::Instant::now() + self.abort_grace;
+                        while !settled {
+                            match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv())
+                                .await
+                            {
+                                Ok(Some(event)) => {
+                                    if event.get("type").and_then(|v| v.as_str())
+                                        == Some("agent_settled")
+                                    {
+                                        settled = true;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) if tokio::time::Instant::now() >= deadline => {
+                                    self.transport.kill_child();
+                                    break;
+                                }
+                                Err(_) => {}
+                            }
+                        }
                         turn_error = Some("turn interrupted".to_string());
                         break;
                     }
@@ -1065,6 +1124,23 @@ impl AgentSession for PiSession {
             if let Some(handle) = persistence_from_state(&self.provider_id, &state) {
                 *self.persistence.lock().unwrap() = Some(handle);
             }
+        }
+        if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
+            // Interrupt settles canceled, not as a provider error.
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
+                final_text,
+                usage,
+                timeline: Vec::new(),
+                canceled: true,
+                error: None,
+                code: None,
+            });
         }
         match outcome {
             Ok(()) => {
