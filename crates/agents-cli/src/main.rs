@@ -870,9 +870,20 @@ fn daemon_holds_home(home: &std::path::Path) -> bool {
 /// maps to loopback. Discovery is trusted only while the home
 /// flock is held and its pid matches the pid-file record, so a
 /// stale file from a crashed daemon is never followed.
-fn resolve_daemon_url(home: &std::path::Path, flag: Option<String>) -> String {
+fn resolve_daemon_url(
+    home: &std::path::Path,
+    flag: Option<String>,
+) -> Result<String, agents_core::AgentsError> {
     if let Some(url) = flag {
-        return url;
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(agents_core::AgentsError::InvalidConfig(
+                "--daemon-url must not be empty (check AGENTS_DAEMON_URL); \
+                 omit it to discover the running daemon"
+                    .to_string(),
+            ));
+        }
+        return Ok(url.to_string());
     }
     if daemon_holds_home(home) {
         if let Some(found) = agents_daemon::discovery::read_discovery(home) {
@@ -891,7 +902,7 @@ fn resolve_daemon_url(home: &std::path::Path, flag: Option<String>) -> String {
                     } else {
                         ip.to_string()
                     };
-                    return format!("ws://{host}:{}", found.listen.port());
+                    return Ok(format!("ws://{host}:{}", found.listen.port()));
                 }
             }
         }
@@ -907,7 +918,7 @@ fn resolve_daemon_url(home: &std::path::Path, flag: Option<String>) -> String {
         h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
         h => h.to_string(),
     };
-    format!("ws://{host}:{port}")
+    Ok(format!("ws://{host}:{port}"))
 }
 
 /// Route one RPC through the daemon iff it holds the home.
@@ -1351,8 +1362,21 @@ async fn main() {
         println!();
         return;
     }
-    let home = cli.home.clone().unwrap_or_else(CoreConfig::default_home);
     let json_mode = cli.json;
+    let home = match CoreConfig::resolve_home_arg(cli.home.clone()) {
+        Ok(home) => home,
+        Err(message) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({ "error": message, "code": "invalid_config" })
+                );
+            } else {
+                eprintln!("agents: error: {message}");
+            }
+            std::process::exit(2);
+        }
+    };
     if let Err(e) = run(cli, home).await {
         let (code, exit) = error_code_exit(&e);
         if json_mode {
@@ -1369,7 +1393,7 @@ async fn main() {
 
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
-    let daemon_url = resolve_daemon_url(&home, cli.daemon_url.clone());
+    let daemon_url = resolve_daemon_url(&home, cli.daemon_url.clone())?;
     match cli.command.expect("checked in main") {
         Commands::Run {
             prompt,

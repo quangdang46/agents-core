@@ -36,7 +36,13 @@ struct Cli {
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
-    let home = cli.home.unwrap_or_else(CoreConfig::default_home);
+    let home = match CoreConfig::resolve_home_arg(cli.home) {
+        Ok(home) => home,
+        Err(message) => {
+            eprintln!("agents-mcp: {message}");
+            std::process::exit(2);
+        }
+    };
     let core = AgentsCore::new(CoreConfig::new(home));
     let config = core.load_daemon_config().map_err(|e| {
         std::io::Error::other(format!("config load failed, refusing to serve tools: {e}"))

@@ -731,3 +731,42 @@ fn switch_settled_error_and_wait_error_code() {
     let doc: serde_json::Value = serde_json::from_slice(&promote.stdout).unwrap();
     assert_eq!(doc["code"], "queue_message_not_found", "{doc}");
 }
+
+#[test]
+fn empty_home_and_daemon_url_are_usage_errors() {
+    // `--home ""` (or an empty AGENTS_CORE_HOME from a script)
+    // must not scatter state into the cwd; same for an empty
+    // daemon URL. Both are exit 2 naming the flag.
+    for args in [
+        vec!["--home", "", "ls"],
+        vec!["--home", "   ", "ls"],
+        vec!["--home", "~/agents", "ls"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--home"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let home = TempHome::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["--daemon-url", "", "ls"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--daemon-url"));
+    // Empty env spelling takes the same path.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .env("AGENTS_CORE_HOME", "")
+        .arg("ls")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
