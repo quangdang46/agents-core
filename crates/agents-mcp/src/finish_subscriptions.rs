@@ -246,7 +246,9 @@ pub async fn observe_until_settled(
     subscription: FinishSubscription,
     poll_interval: Duration,
 ) {
-    let caller: HashSet<String> = ["workspace.read".to_string()].into_iter().collect();
+    let caller: HashSet<String> = agents_host::session_authorization::daemon_permissions()
+        .into_iter()
+        .collect();
     let mut failures = 0u32;
     let mut captured: Option<String> = None;
     loop {

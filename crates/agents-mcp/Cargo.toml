@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 agents-fs.workspace = true
 agents-core.workspace = true
+agents-host.workspace = true
 agents-host-link.workspace = true
 agents-providers.workspace = true
 async-trait.workspace = true
