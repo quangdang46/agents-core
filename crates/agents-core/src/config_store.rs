@@ -141,6 +141,21 @@ impl DaemonConfigStore {
         })
     }
 
+    /// Whole-file typed save under the same instance mutex +
+    /// cross-process flock a patch takes. Without the flock a
+    /// typed save racing a daemon/CLI config patch could land
+    /// between the patch's reload and rename and silently
+    /// clobber it (or be clobbered by it) — whole-file vs
+    /// sparse writers must serialize on one lock.
+    pub fn save_typed(&self, config: &DaemonConfig) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let _file_lock = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&self.path),
+            Duration::from_secs(10),
+        )?;
+        crate::registry::write_json_atomic(&self.path, config)
+    }
+
     /// Apply one sparse patch atomically. On any validation
     /// error the file is unchanged.
     pub fn apply_patch(&self, patch: &Value) -> Result<ConfigPatchResult> {
@@ -1145,6 +1160,31 @@ mod tests {
 
     fn stored(home: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn typed_save_serializes_on_the_patch_flock() {
+        // A whole-file typed save must wait for the same flock a
+        // sparse patch holds, not rename over its reload window.
+        let home = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(store_with(
+            home.path(),
+            Some(r#"{"version":1,"daemon":{"listen":"127.0.0.1:6767"}}"#),
+        ));
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let saver = {
+            let store = store.clone();
+            std::thread::spawn(move || store.save_typed(&DaemonConfig::default()))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!saver.is_finished(), "typed save must wait on the flock");
+        drop(held);
+        saver.join().unwrap().unwrap();
+        assert_eq!(stored(home.path())["daemon"]["listen"], "127.0.0.1:6767");
     }
 
     #[test]

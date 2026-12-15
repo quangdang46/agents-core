@@ -7527,7 +7527,7 @@ impl AgentsCore {
     /// (docs/data-model.md §2).
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
         self.require_writable("save_daemon_config")?;
-        write_json_atomic(&self.home().join("config.json"), config)
+        self.inner.config_store.save_typed(config)
     }
 
     /// Redacted config read view (`daemon.config.get`):
