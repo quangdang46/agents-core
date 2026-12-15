@@ -6,6 +6,60 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 28 (2026-12-15, stacked on main `7cf8828`): crash/corrupt
+  honesty units — orphaned schedule run-claim reclaim under the
+  schedule flock + interrupted-run repair on Primary start +
+  persist-failure claim rollback; durable-store open/load failure
+  logged loudly, queue admission fail-closed and queue
+  persistence frozen on corrupt rows instead of acking volatile
+  or overwriting persisted rows (timeline JSONL fallback kept);
+  daemon binds (policy/port/credential) before Primary
+  recovery/dispatch, bind-abort cleanup; legacy `paseo.db`
+  migration propagates lock/rename errors and fails closed on
+  both-present/WAL conflicts instead of orphaning legacy data;
+  state writes capped at the 4 MiB reader cap (label transaction
+  4x variant) and schedule prompts capped at admission; corrupt
+  server identity/config refuse daemon start instead of silent
+  UUID rotation/defaults; plugin git install sweeps dead-pid
+  clone staging and recovers stale `.git/index.lock` (fresh lock
+  is a clear error). Part 2: raced CLI label transaction no
+  longer freezes daemon workspace writes (external freeze
+  self-clears once the marker/catalog cause is gone); Claude
+  interrupt grace deadline (wedged child killed, turn settles
+  canceled, next turn respawns); provider stdin no-progress
+  send deadline + JSON-RPC timeouts bound only the response
+  wait (never drop mid-frame); near-miss provider config keys
+  (`extend`, `enable`, `envPassthrough`) diagnose instead of
+  silently ignoring; empty `--home`/`--daemon-url`/`--host`
+  usage errors; whole-file config save on the patch flock;
+  plugin write timeout kills instead of reusing a partial
+  frame. Part 3: dead cached provider sessions evicted/
+  respawned (child killed on stdout EOF); interrupt/cancel
+  never reuses a live turn and settles canceled (ACP grace
+  expiry kills, Codex/Pi stale completions ignored, Codex
+  pre-acceptance interrupt honoured); detached transport
+  respond/notify (no self-deadlock behind a large stdin
+  write); stderr drain survives invalid UTF-8, one-shot
+  wait bounded/cancelable, grandchild stderr tail bounded;
+  stale permissions cleared/denied at turn end, ACP unknown
+  request -32601, OpenCode empty-id permission denied;
+  config patch near-miss/unknown honesty, live-reload
+  classification, patch lock, `agents: null` reload; CLI
+  routing TOCTOU error not panic, legacy pid contender
+  record kept, MCP secondary reload before
+  list/send/cancel/archive; OpenCode cumulative slicing
+  panic-free, Claude steer count reset. Tests 1089 passed /
+  0 failed / 2 ignored measured at stack head (part 3
+  real-provider dogfood not yet run; parts 1-2 dogfooded
+  exact-reply PASS); clippy clean on touched crates except one
+  pre-existing `items_after_test_module` warning in
+  agents-providers process.rs.
+  Real dogfood: all 4 providers (Claude Code, Codex, OpenCode,
+  Pi) via the custom provider, model `xxx`, exact-reply PASS.
+  Crash/corrupt paths are covered by seeded on-disk state tests
+  and real-binary refused-start tests, not provider turns.
+  Owner items unchanged (see `REMAINING.md`).
+
 - Loop 27 (2026-12-15, on main `8451382`): failed plugin
   entries stay visible (list/logs/restart, SIGPIPE fix);
   `usage.list_reports` respawns crashed/failed plugins;

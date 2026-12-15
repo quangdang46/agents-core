@@ -1,30 +1,63 @@
 # Remaining work
 
-Resumed 2026-12-15 (loop 24 shipped PR #377-#388, main
-`4f22401`; loop 25 stacked fixes below). Check this file and
-`PORTING_STATUS.md` before re-auditing from scratch.
+Resumed 2026-12-15; loop 28 stacked on main `7cf8828`.
+Check this file and `PORTING_STATUS.md` before re-auditing
+from scratch.
 
 ## Current state
 
-- Loop 25 (2026-12-15): envPassThrough for custom providers,
-  CLI exit-code/json-error taxonomy, daemon listen discovery
-  file, create cwd/mode validation, queue admission race,
-  schedule maxRuns completion, accurate hello.rejected reasons,
-  host add --auth-kind + host probe CLI, plugin CLI daemon
-  routing, provider doctor custom resolution, live provider
-  registry reload on config update, Claude permission-denied
-  turns fail honestly, Pi fork via clone + usage surface.
-  Tests 1028 passed / 0 failed / 2 ignored measured at stack
-  head. Real checks without provider key: daemon discovery
-  file + routed mock run with usage, bad-cwd exit 2, stop/wait
-  not-found exit 3, plugin ls/call/settings/stop via daemon,
-  schedule maxRuns=1 completed, host probe hello reason,
-  provider doctor custom ok. Provider turns (Claude/Codex/
-  OpenCode/Pi via custom endpoint) still need re-dogfood with
-  the endpoint key before claiming loop-25 provider proof.
+- Loop 28 (2026-12-15, stacked on main `7cf8828`):
+  crash/corrupt honesty — schedule claim-wedge reclaim +
+  interrupted-run repair, sqlite corrupt fail-closed/frozen
+  queue persistence, daemon bind-before-Primary, legacy db
+  migration fail-closed, state-write/schedule-prompt caps,
+  identity/config refuse-on-corrupt, plugin clone staging
+  sweep + stale index.lock recovery. Part 2 (concurrent
+  CLI+daemon/config typos, long-turn/tool-flood/provider
+  death): raced CLI label transaction no longer freezes
+  daemon workspace writes (external freeze self-clears);
+  Claude interrupt grace deadline kills a wedged child and
+  settles canceled; provider stdin sends have a no-progress
+  deadline and request timeouts never drop mid-frame;
+  near-miss provider config keys diagnose instead of
+  silently ignoring; empty `--home`/`--daemon-url`/`--host`
+  are usage errors; whole-file config save serializes on
+  the patch flock; plugin write timeout kills instead of
+  reusing a partial frame. Part 3 (remaining audit P1/P2
+  non-owner bugs): dead cached provider sessions
+  (Codex/ACP/Pi/OpenCode/MSP) evicted and respawned next
+  turn, child killed on stdout EOF; interrupt/cancel never
+  reuses a live turn (ACP cancel grace starts before notify
+  and expiry kills, Codex/Pi stale completions cannot settle
+  the next turn, Codex pre-acceptance interrupt honoured,
+  interrupt settles canceled not error); transport
+  respond/notify detached so inline answers cannot
+  self-deadlock behind a large stdin write; stderr drain
+  survives invalid UTF-8, CLI one-shot wait bounded and
+  cancelable after stdout EOF, grandchild stderr tail
+  bounded; stale pending permissions cleared/denied at turn
+  end, ACP unknown server request answered -32601, OpenCode
+  empty-id permission denied; config patch honesty
+  (near-miss keys in known sections rejected incl.
+  `plugins.<id>.permission`, far-unknown stored-no-consumer
+  never applied/restart-required, live-reload `get`
+  classification, concurrent patch lock, `agents: null`
+  reloads providers); CLI routing TOCTOU is an error not a
+  panic, legacy pid contender cannot overwrite the holder
+  record, MCP secondary reloads state before
+  list/send/cancel/archive; OpenCode cumulative slicing
+  cannot panic on replacement text, Claude steer count
+  resets per turn. Tests 1089 passed / 0 failed /
+  2 ignored measured at stack head. Real dogfood for
+  parts 1-2: Claude Code, Codex, OpenCode, and Pi via the
+  custom provider (model `xxx`) all exact-reply PASS;
+  part 3 provider paths are unit/mock-proven only so far -
+  real-provider dogfood still to run before claiming them
+  proven. Loops 26-27
+  shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1028 passed / 0 failed / 2 ignored (measured, loop 25 stack).
+- Tests: 1089 passed / 0 failed / 2 ignored (measured, loop 28 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
