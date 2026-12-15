@@ -1524,7 +1524,38 @@ impl AgentsCore {
             })?;
         let merged =
             self.merged_provider_options(&config.provider, config.provider_options.as_ref());
-        client.validate_provider_options(merged.as_ref())
+        client.validate_provider_options(merged.as_ref())?;
+        // cwd must exist as a directory at create time: a typo'd
+        // path previously created the agent happily and only
+        // failed obscurely at first turn spawn (real dogfood).
+        let cwd = normalize_cwd(&config.cwd);
+        if !std::path::Path::new(&cwd).is_dir() {
+            return Err(AgentsError::InvalidConfig(format!(
+                "cwd '{cwd}' does not exist or is not a directory"
+            )));
+        }
+        // Mode must be one the provider catalog offers, same
+        // rule set_mode applies; an empty catalog mode list
+        // means the provider does not declare modes, so any
+        // mode passes through to the provider itself.
+        if let Some(mode_id) = config.mode_id.as_deref() {
+            if mode_id.trim().is_empty() {
+                return Err(AgentsError::InvalidConfig(
+                    "modeId must not be empty".into(),
+                ));
+            }
+            if let Ok(catalog) = client.fetch_catalog().await {
+                let known: Vec<String> = catalog.modes.into_iter().map(|m| m.id).collect();
+                if !known.is_empty() && !known.iter().any(|m| m == mode_id) {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "unknown mode '{mode_id}' for provider '{}' (known: {})",
+                        config.provider,
+                        known.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn create_agent_with_id(
