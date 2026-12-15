@@ -178,7 +178,16 @@ impl CoreToolExecutor {
         self.resume_finish_subscriptions();
         let server_id = arg(args, "serverId")?;
         match self.self_server_id() {
-            Ok(self_id) if self_id == server_id => return None,
+            Ok(self_id) if self_id == server_id => {
+                // A local call has no remote child to observe:
+                // notifyAgentId must not be silently ignored.
+                if arg(args, "notifyAgentId").is_some() {
+                    return Some(Err(ToolCallError(
+                        "'notifyAgentId' requires a remote 'serverId'".to_string(),
+                    )));
+                }
+                return None;
+            }
             Ok(_) => {}
             Err(e) => return Some(Err(e)),
         }
@@ -744,6 +753,77 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             unknown.join(", ")
         )));
     }
+    // Required presence is a protocol-level (-32602) failure,
+    // uniform with unknown/wrong-typed arguments: a missing or
+    // blank required field must never reach the executor and
+    // surface as an isError tool result instead.
+    if let Some(required) = schema["required"].as_array() {
+        for field in required.iter().filter_map(|f| f.as_str()) {
+            match obj.get(field) {
+                None => {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' argument '{field}' is required"
+                    )));
+                }
+                Some(Value::String(v)) if v.trim().is_empty() => {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' argument '{field}' is required and must be non-empty"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if name == "switch_provider" {
+        // prompt/message are a documented one-of (schema anyOf):
+        // exactly one, non-empty. Both present is ambiguous even
+        // when equal; neither leaves the switch without a prompt.
+        match (obj.get("prompt"), obj.get("message")) {
+            (Some(_), Some(_)) => {
+                return Err(ToolCallError(
+                    "tool 'switch_provider' arguments 'prompt' and 'message' are mutually exclusive; provide exactly one"
+                        .to_string(),
+                ));
+            }
+            (None, None) => {
+                return Err(ToolCallError(
+                    "tool 'switch_provider' argument 'prompt' is required (or its 'message' alias)"
+                        .to_string(),
+                ));
+            }
+            (Some(Value::String(v)), None) | (None, Some(Value::String(v)))
+                if v.trim().is_empty() =>
+            {
+                return Err(ToolCallError(
+                    "tool 'switch_provider' argument 'prompt' is required and must be non-empty"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(notify) = obj.get("notifyAgentId") {
+        // Durable finish notification only exists for a remote
+        // child: without serverId the field was silently ignored
+        // by the local executor.
+        let server_id = obj.get("serverId").and_then(|v| v.as_str());
+        if notify.as_str().is_some_and(|v| v.trim().is_empty())
+            || server_id.is_none_or(|v| v.trim().is_empty())
+        {
+            return Err(ToolCallError(format!(
+                "tool '{name}' argument 'notifyAgentId' requires a non-empty 'serverId'"
+            )));
+        }
+    }
+    if obj
+        .get("serverId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v.trim().is_empty())
+    {
+        return Err(ToolCallError(format!(
+            "tool '{name}' argument 'serverId' must be non-empty"
+        )));
+    }
     for (key, value) in obj {
         let Some(spec) = properties.get(key) else {
             continue;
@@ -779,6 +859,30 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                         .collect::<Vec<_>>()
                         .join("|")
                 )));
+            }
+        }
+        // Unsigned fields declare minimum (and maximum) in the
+        // schema; a negative value is invalid params here, not
+        // an executor isError after opt_u64_arg refuses it.
+        for (bound, is_minimum) in [("minimum", true), ("maximum", false)] {
+            if let (Some(limit), Some(actual)) = (
+                spec[bound].as_i64(),
+                value
+                    .as_i64()
+                    .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok())),
+            ) {
+                if (is_minimum && actual < limit) || (!is_minimum && actual > limit) {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' argument '{key}' must be {} {limit}",
+                        if is_minimum { ">=" } else { "<=" }
+                    )));
+                }
+            } else if let (Some(limit), Some(actual)) = (spec[bound].as_u64(), value.as_u64()) {
+                if !is_minimum && actual > limit {
+                    return Err(ToolCallError(format!(
+                        "tool '{name}' argument '{key}' must be <= {limit}"
+                    )));
+                }
             }
         }
     }
@@ -1607,9 +1711,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "name": { "type": ["string", "null"], "description": "Display name; null clears" },
                 "prompt": { "type": "string" },
                 "cron": { "type": "string" },
-                "everyMs": { "type": "integer", "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
                 "timezone": { "type": "string" },
-                "maxRuns": { "type": ["integer", "null"], "description": "Run cap; null clears" },
+                "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
                 "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
             }),
             &["scheduleId"],
@@ -1635,22 +1739,32 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId"],
         ),
-        "switch_provider" => object(
-            json!({
-                "agentId": { "type": "string" },
-                "provider": { "type": "string", "description": "Target provider id" },
-                "prompt": { "type": "string", "description": "Non-empty prompt run on the target provider after the switch" },
-                "model": { "type": "string" },
-                "modeId": { "type": "string" },
-                "thinkingOptionId": { "type": "string" },
-                "activeTurnBehavior": { "type": "string", "enum": ["queue", "direct", "interrupt"], "description": "Absent/direct inserts behind current-provider items; queue appends; interrupt promotes after admission" },
-                "message": { "type": "string", "description": "Alias for prompt" },
-                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
-                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
-                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
-            }),
-            &["agentId", "provider", "prompt"],
-        ),
+        "switch_provider" => {
+            let mut schema = object(
+                json!({
+                    "agentId": { "type": "string" },
+                    "provider": { "type": "string", "description": "Target provider id" },
+                    "prompt": { "type": "string", "description": "Non-empty prompt run on the target provider after the switch; exactly one of prompt/message" },
+                    "model": { "type": "string" },
+                    "modeId": { "type": "string" },
+                    "thinkingOptionId": { "type": "string" },
+                    "activeTurnBehavior": { "type": "string", "enum": ["queue", "direct", "interrupt"], "description": "Absent/direct inserts behind current-provider items; queue appends; interrupt promotes after admission" },
+                    "message": { "type": "string", "description": "Alias for prompt; exactly one of prompt/message" },
+                    "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+                }),
+                &["agentId", "provider"],
+            );
+            // prompt/message one-of: neither is in `required`
+            // alone, exactly one must be present (validator
+            // enforces the same rule, including non-empty).
+            schema["anyOf"] = json!([
+                { "required": ["prompt"] },
+                { "required": ["message"] }
+            ]);
+            schema
+        }
         "list_agent_queue" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -1722,8 +1836,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "prompt": { "type": "string" },
                 "name": { "type": "string" },
                 "cron": { "type": "string", "description": "Five-field cron (xor everyMs)" },
-                "everyMs": { "type": "integer", "description": "Rolling interval cadence in milliseconds (xor cron)" },
-                "maxRuns": { "type": "integer" },
+                "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                "maxRuns": { "type": "integer", "minimum": 0, "maximum": 4294967295u64 },
                 "agentId": { "type": "string" },
                 "provider": { "type": "string" },
                 "cwd": { "type": "string" },
@@ -1750,7 +1864,11 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId", "requestId", "behavior"],
         ),
-        _ => object(json!({}), &[]),
+        // Custom-catalog tools have no schema in this table:
+        // advertise an open object, never a closed empty one
+        // claiming no arguments are accepted. A declared
+        // ToolDefinition.input_schema wins in list_tools.
+        _ => json!({ "type": "object" }),
     }
 }
 
@@ -1781,7 +1899,10 @@ impl McpServer {
                 json!({
                     "name": t.id,
                     "description": t.description,
-                    "inputSchema": tool_input_schema(&t.id),
+                    "inputSchema": t
+                        .input_schema
+                        .clone()
+                        .unwrap_or_else(|| tool_input_schema(&t.id)),
                 })
             })
             .collect()
@@ -2060,10 +2181,13 @@ mod tests {
 
     #[tokio::test]
     async fn executor_error_becomes_is_error_result() {
+        // Valid arguments, failing executor: isError result.
+        // (Missing required arguments are -32602 instead; see
+        // missing_required_arguments_are_invalid_params.)
         let server = mock_server();
         let resp = server
             .handle_request(
-                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"send_agent_message","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"send_agent_message","arguments":{"agentId":"a","message":"hi"}}}"#,
             )
             .await
             .unwrap();
@@ -2476,7 +2600,11 @@ mod tests {
         assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock2");
         // Schema pins the required fields and the behavior enum.
         let schema = tool_input_schema("switch_provider");
-        assert_eq!(schema["required"], json!(["agentId", "provider", "prompt"]));
+        assert_eq!(schema["required"], json!(["agentId", "provider"]));
+        assert_eq!(
+            schema["anyOf"],
+            json!([{ "required": ["prompt"] }, { "required": ["message"] }])
+        );
         assert_eq!(
             schema["properties"]["activeTurnBehavior"]["enum"],
             json!(["queue", "direct", "interrupt"])
@@ -2772,6 +2900,145 @@ mod tests {
             .unwrap();
         assert!(cleared["schedule"]["name"].is_null());
         assert!(cleared["schedule"]["maxRuns"].is_null());
+    }
+
+    #[tokio::test]
+    async fn missing_required_arguments_are_invalid_params() {
+        let server = mock_server();
+        // Missing, blank, and one-of violations are uniform
+        // -32602 invalid params; the executor never runs and no
+        // isError result is produced.
+        for (name, args) in [
+            ("send_agent_message", json!({})),
+            ("send_agent_message", json!({ "agentId": "a" })),
+            (
+                "send_agent_message",
+                json!({ "agentId": "  ", "message": "hi" }),
+            ),
+            ("create_agent", json!({ "provider": "mock" })),
+            ("create_agent", json!({ "provider": "", "cwd": "/tmp" })),
+            ("cancel_agent", json!({})),
+            ("schedule_pause", json!({ "scheduleId": "" })),
+            (
+                "respond_to_permission",
+                json!({ "agentId": "a", "requestId": "r" }),
+            ),
+            // switch_provider prompt/message one-of.
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2" }),
+            ),
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "prompt": "x", "message": "y" }),
+            ),
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "message": "  " }),
+            ),
+            // notifyAgentId without serverId is rejected, not ignored.
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "notifyAgentId": "parent" }),
+            ),
+            (
+                "send_agent_message",
+                json!({ "agentId": "a", "message": "hi", "notifyAgentId": "parent", "serverId": " " }),
+            ),
+            // Negative / zero unsigned fields via schema minimum.
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": -5, "provider": "mock", "cwd": "/tmp" }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 0, "provider": "mock", "cwd": "/tmp" }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "maxRuns": -1, "provider": "mock", "cwd": "/tmp" }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "maxRuns": -2 }),
+            ),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": name, "arguments": args },
+            });
+            let resp = server.handle_request(&req.to_string()).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["error"]["code"], -32602, "{name} {args}: {v}");
+            assert!(v["result"].is_null(), "{name} {args}: {v}");
+        }
+        // The message alias alone satisfies the one-of, and
+        // notifyAgentId with a serverId passes validation.
+        assert!(validate_tool_args(
+            "switch_provider",
+            &json!({ "agentId": "a", "provider": "mock2", "message": "go" })
+        )
+        .is_ok());
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "notifyAgentId": "p", "serverId": "dest" })
+        )
+        .is_ok());
+        assert_eq!(
+            tool_input_schema("schedule_create")["properties"]["everyMs"]["minimum"],
+            1
+        );
+        assert_eq!(
+            tool_input_schema("schedule_create")["properties"]["maxRuns"]["minimum"],
+            0
+        );
+    }
+
+    #[test]
+    fn custom_tool_schema_is_open_or_declared_never_closed_empty() {
+        // No schema in the table: open object, no
+        // additionalProperties:false claiming zero arguments.
+        let schema = tool_input_schema("my_custom_tool");
+        assert_eq!(schema, json!({ "type": "object" }));
+        // A declared catalog schema is advertised as-is.
+        let mut catalog = ToolCatalog::default();
+        catalog.register(agents_core::tools::ToolDefinition {
+            id: "my_custom_tool".to_string(),
+            name: "my_custom_tool".to_string(),
+            description: "custom".to_string(),
+            input_schema: Some(json!({
+                "type": "object",
+                "properties": { "q": { "type": "string" } },
+                "required": ["q"],
+            })),
+            group: None,
+            requires_permission: false,
+        });
+        catalog.register(agents_core::tools::ToolDefinition {
+            id: "bare_custom_tool".to_string(),
+            name: "bare_custom_tool".to_string(),
+            description: "bare".to_string(),
+            input_schema: None,
+            group: None,
+            requires_permission: false,
+        });
+        let server = McpServer::with_catalog(
+            catalog,
+            Arc::new(MockExecutor {
+                results: HashMap::new(),
+            }),
+        );
+        let tools = server.list_tools();
+        let custom = tools
+            .iter()
+            .find(|t| t["name"] == "my_custom_tool")
+            .unwrap();
+        assert_eq!(custom["inputSchema"]["required"], json!(["q"]));
+        let bare = tools
+            .iter()
+            .find(|t| t["name"] == "bare_custom_tool")
+            .unwrap();
+        assert_eq!(bare["inputSchema"], json!({ "type": "object" }));
     }
 
     #[test]
