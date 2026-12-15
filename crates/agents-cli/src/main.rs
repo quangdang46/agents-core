@@ -2246,6 +2246,48 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "exposureId": exposure_id,
                     }),
                 )),
+                // ls/call/settings/usage/provider/worktree route
+                // through the daemon when it holds the home: a
+                // second local manager would spawn duplicate
+                // plugin processes racing the daemon's (settings
+                // files, git installs). Without a daemon the
+                // local manager below is the operator surface.
+                PluginCommands::Ls if daemon_holds_home(&home) => {
+                    Some(("plugin.list", serde_json::json!({})))
+                }
+                PluginCommands::Call {
+                    plugin_id,
+                    tool,
+                    arguments,
+                } if daemon_holds_home(&home) => {
+                    let arguments: serde_json::Value =
+                        serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+                    Some((
+                        "plugin.tool.call",
+                        serde_json::json!({
+                            "pluginId": plugin_id, "tool": tool, "arguments": arguments,
+                        }),
+                    ))
+                }
+                PluginCommands::Settings(PluginSettingsCommands::Get { plugin_id })
+                    if daemon_holds_home(&home) =>
+                {
+                    Some((
+                        "plugin.settings.get",
+                        serde_json::json!({ "pluginId": plugin_id }),
+                    ))
+                }
+                PluginCommands::Settings(PluginSettingsCommands::Set {
+                    plugin_id,
+                    settings,
+                }) if daemon_holds_home(&home) => {
+                    let settings: serde_json::Value =
+                        serde_json::from_str(settings).unwrap_or(serde_json::Value::Null);
+                    Some((
+                        "plugin.settings.set",
+                        serde_json::json!({ "pluginId": plugin_id, "settings": settings }),
+                    ))
+                }
                 _ => None,
             };
             if let Some((rpc, params)) = daemon_call {
@@ -2258,16 +2300,51 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             println!("{}", line.as_str().unwrap_or_default());
                         }
                     }
+                } else if rpc == "plugin.list" {
+                    let plugins = payload["plugins"].as_array().cloned().unwrap_or_default();
+                    if plugins.is_empty() {
+                        println!("no plugins configured");
+                    } else {
+                        for plugin in &plugins {
+                            let tools: Vec<&str> = plugin["tools"]
+                                .as_array()
+                                .map(|tools| {
+                                    tools.iter().filter_map(|t| t["name"].as_str()).collect()
+                                })
+                                .unwrap_or_default();
+                            let hooks: Vec<&str> = plugin["hooks"]
+                                .as_array()
+                                .map(|hooks| hooks.iter().filter_map(|h| h.as_str()).collect())
+                                .unwrap_or_default();
+                            println!(
+                                "{}  {}  tools=[{}]  hooks=[{}]",
+                                plugin["id"].as_str().unwrap_or_default(),
+                                plugin["status"].as_str().unwrap_or_default(),
+                                tools.join(", "),
+                                hooks.join(", ")
+                            );
+                        }
+                    }
+                } else if rpc == "plugin.tool.call" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload["result"]).unwrap()
+                    );
+                } else if rpc == "plugin.settings.get" || rpc == "plugin.settings.set" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload["settings"]).unwrap()
+                    );
                 } else if rpc == "plugin.restart" || rpc == "plugin.stop" {
                     println!(
-                        "{} {} ({:?})",
+                        "{} {} ({})",
                         if rpc == "plugin.stop" {
                             "stopped"
                         } else {
                             "restarted"
                         },
                         payload["plugin"]["id"].as_str().unwrap_or_default(),
-                        payload["plugin"]["status"]
+                        payload["plugin"]["status"].as_str().unwrap_or("unknown")
                     );
                 } else {
                     println!("{}", serde_json::to_string_pretty(&payload).unwrap());
