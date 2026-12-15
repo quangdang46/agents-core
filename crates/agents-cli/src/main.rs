@@ -1205,6 +1205,18 @@ async fn main() {
             std::process::exit(error.exit_code());
         }
     };
+    // Plugin/daemon processes write to plugin stdin: a plugin
+    // that exits before `initialize` must surface as a failed
+    // entry (EPIPE), not kill the CLI/daemon with SIGPIPE.
+    #[cfg(unix)]
+    if matches!(
+        cli.command,
+        Some(Commands::Plugin(_)) | Some(Commands::Daemon(_))
+    ) {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+    }
     if cli.command.is_none() {
         // `agents` / `agents --home <dir>` with no subcommand:
         // help is the successful outcome, not a usage error.
@@ -2338,12 +2350,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .as_array()
                                 .map(|hooks| hooks.iter().filter_map(|h| h.as_str()).collect())
                                 .unwrap_or_default();
+                            let last_error = plugin["lastError"]
+                                .as_str()
+                                .map(|e| format!("  lastError={e}"))
+                                .unwrap_or_default();
                             println!(
-                                "{}  {}  tools=[{}]  hooks=[{}]",
+                                "{}  {}  tools=[{}]  hooks=[{}]{}",
                                 plugin["id"].as_str().unwrap_or_default(),
                                 plugin["status"].as_str().unwrap_or_default(),
                                 tools.join(", "),
-                                hooks.join(", ")
+                                hooks.join(", "),
+                                last_error
                             );
                         }
                     }
@@ -2389,6 +2406,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     Ok(directory) => directory,
                     Err(e) => {
                         eprintln!("plugin '{id}' failed to resolve source: {e}");
+                        manager
+                            .record_failed(
+                                id,
+                                &agents_plugins::plugin_source_directory(&home, id, entry),
+                                &e.to_string(),
+                            )
+                            .await;
                         continue;
                     }
                 };
@@ -2402,6 +2426,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .await
                 {
                     eprintln!("plugin '{id}' failed to start: {e}");
+                    // Manifest errors were never registered;
+                    // spawn/initialize/settings failures already
+                    // kept their entry (never downgraded).
+                    manager.record_failed(id, &directory, &e.to_string()).await;
                 }
             }
             let result = match command {
@@ -2415,12 +2443,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         for plugin in &plugins {
                             let tools: Vec<&str> =
                                 plugin.tools.iter().map(|t| t.name.as_str()).collect();
+                            let last_error = plugin
+                                .last_error
+                                .as_deref()
+                                .map(|e| format!("  lastError={e}"))
+                                .unwrap_or_default();
                             println!(
-                                "{}  {:?}  tools=[{}]  hooks=[{}]",
+                                "{}  {:?}  tools=[{}]  hooks=[{}]{}",
                                 plugin.id,
                                 plugin.status,
                                 tools.join(", "),
-                                plugin.hooks.join(", ")
+                                plugin.hooks.join(", "),
+                                last_error
                             );
                         }
                     }

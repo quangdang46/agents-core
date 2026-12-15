@@ -48,8 +48,10 @@ Plugins are off until enabled. In `$AGENTS_CORE_HOME/config.json`:
 operator grant; the effective grant is its intersection with the
 manifest's requested permissions. Omitting `permissions` grants
 everything the manifest requests. Restart the daemon to pick up config
-changes. A plugin that fails to start is logged and skipped; it never
-blocks the daemon.
+changes. A plugin that fails to start never blocks the daemon, and it
+does not vanish either: it stays in `plugin.list` / `agents plugin ls`
+as a `failed` entry with `lastError`, and `plugin.logs` carries the
+failure line.
 
 A `git` source clones the plugin on start:
 
@@ -399,6 +401,14 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
   between later attempts, after which calls fail fast until the
   window passes or an explicit restart resets the budget.
   `restartCount` is reported in `plugin.list`.
+- A failed start keeps its registration. Spawn, `initialize`, and
+  settings-seed failures keep the validated manifest, so
+  `plugin.restart.request` respawns the plugin. Source-resolution
+  and manifest failures have no manifest to spawn from: restart
+  returns the stored load error until the source/manifest is fixed
+  and the daemon reloads the plugin. `plugin.logs` and
+  `plugin.restart.request` answer for failed entries instead of
+  reporting them not found.
 - Daemon shutdown stops plugins in parallel and wins races with
   respawn/restart: nothing auto-restarts afterwards, and a restart
   issued during shutdown is refused (one issued after shutdown

@@ -445,6 +445,30 @@ pub fn resolve_plugin_source(
     }
 }
 
+/// Best-effort directory for a failed entry whose source
+/// never resolved, so `plugin.list` still points somewhere
+/// meaningful: the configured directory path, or the git
+/// install checkout (plus `subdir`) for other sources.
+pub fn plugin_source_directory(
+    core_home: &Path,
+    plugin_id: &str,
+    entry: &agents_core::PluginSourceConfig,
+) -> PathBuf {
+    if entry.source == "directory" && !entry.path.is_empty() {
+        let path = PathBuf::from(&entry.path);
+        return if path.is_absolute() {
+            path
+        } else {
+            core_home.join(path)
+        };
+    }
+    let checkout = core_home.join("plugin-installs").join(plugin_id);
+    match entry.subdir.as_deref() {
+        Some(subdir) if !subdir.is_empty() => checkout.join(subdir),
+        _ => checkout,
+    }
+}
+
 fn install_git_plugin(
     core_home: &Path,
     plugin_id: &str,
@@ -649,7 +673,13 @@ struct ProcessInner {
 struct PluginProcess {
     id: String,
     directory: PathBuf,
-    manifest: PluginManifest,
+    /// `None` for a failed entry recorded before a manifest
+    /// could be loaded (source resolution or manifest error):
+    /// visible in `list`/`logs` with its stored error, but
+    /// there is nothing to spawn, so restart reports that
+    /// error instead of respawning. `Some` once a manifest
+    /// validated, even if spawn/initialize then failed.
+    manifest: Option<PluginManifest>,
     granted: HashSet<String>,
     inner: Mutex<ProcessInner>,
     /// Serializes lifecycle transitions (initial spawn,
@@ -688,6 +718,18 @@ impl PluginProcess {
         {
             logs.pop_front();
         }
+    }
+    /// Record a start failure on the registration itself:
+    /// status `Failed`, `last_error` for `plugin.list`, and a
+    /// log line for `plugin.logs`. The entry stays registered
+    /// so a failed plugin is visible instead of vanishing.
+    async fn mark_failed(&self, error: &str) {
+        {
+            let mut inner = self.inner.lock().await;
+            inner.status = PluginStatus::Failed;
+            inner.last_error = Some(error.to_string());
+        }
+        self.log(format!("failed to start: {error}"));
     }
     /// Reap-check a running leader: a plugin whose leader
     /// exited while a grandchild holds stdout open never EOFs
@@ -732,8 +774,8 @@ impl PluginProcess {
         granted.sort();
         PluginInfo {
             id: self.id.clone(),
-            name: self.manifest.name.clone(),
-            description: self.manifest.description.clone(),
+            name: self.manifest.as_ref().and_then(|m| m.name.clone()),
+            description: self.manifest.as_ref().and_then(|m| m.description.clone()),
             directory: self.directory.display().to_string(),
             status: inner.status,
             granted_permissions: granted,
@@ -918,7 +960,7 @@ impl PluginManager {
         let process = Arc::new(PluginProcess {
             id: manifest.id.clone(),
             directory: directory.to_path_buf(),
-            manifest,
+            manifest: Some(manifest),
             granted,
             inner: Mutex::new(ProcessInner {
                 child: None,
@@ -946,8 +988,10 @@ impl PluginManager {
         // one lock hold is what stops two concurrent starts of
         // the same id from both spawning. Registering before
         // spawning also means shutdown/hooks always see the
-        // process; a failed start unregisters it again (only
-        // its own registration, never a successor's).
+        // process. A failed start (settings seed, spawn, or
+        // initialize) keeps the registration as a visible
+        // `Failed` entry with `last_error` and logs; only a
+        // shutdown race (below) or a duplicate id unregisters.
         {
             let mut plugins = self.plugins.lock().await;
             if plugins.contains_key(&process.id) {
@@ -958,15 +1002,9 @@ impl PluginManager {
             }
             plugins.insert(process.id.clone(), process.clone());
         }
-        // Seed operator settings once; a stored object (written by
-        // the plugin or operator RPC) is never overwritten by config.
-        if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
-            if !store.exists(&process.id) {
-                if let Err(e) = store.set(&process.id, seed) {
-                    self.unregister(&process).await;
-                    return Err(e);
-                }
-            }
+        if let Err(e) = self.seed_initial_settings(&process) {
+            process.mark_failed(&e.to_string()).await;
+            return Err(e);
         }
         let _lifecycle = process.lifecycle.lock().await;
         if self.shutdown_active.load(Ordering::SeqCst) > 0
@@ -981,10 +1019,11 @@ impl PluginManager {
                 message: "plugin manager is shutting down".to_string(),
             });
         }
-        if let Err(e) = self.spawn_and_initialize_locked(&process).await {
-            self.unregister(&process).await;
-            return Err(e);
-        }
+        // Spawn/initialize failure: `spawn_and_initialize_locked`
+        // already recorded `Failed` + `last_error` + log; keep
+        // the registration so list/logs/restart can see it and
+        // an explicit restart can respawn from the manifest.
+        self.spawn_and_initialize_locked(&process).await?;
         if self.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_entry {
             // Shutdown began during initialize and is queued on
             // this lifecycle lock; stop the new generation here
@@ -1012,6 +1051,94 @@ impl PluginManager {
         }
     }
 
+    /// Seed operator settings once; a stored object (written by
+    /// the plugin or operator RPC) is never overwritten by config.
+    fn seed_initial_settings(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
+            if !store.exists(&process.id) {
+                store.set(&process.id, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a plugin that failed before a manifest could be
+    /// loaded — source resolution (git clone, unknown source)
+    /// or a manifest read/parse/validation error — as a visible
+    /// `Failed` entry, so `plugin.list` shows it and
+    /// `plugin.logs`/`plugin.restart` answer for it instead of
+    /// `NotFound`. Callers that know the config id (daemon
+    /// startup, CLI local manager) call this with the error
+    /// they already logged.
+    ///
+    /// An id that is already registered is never downgraded:
+    /// a spawn/initialize failure already kept its manifest
+    /// entry (restart can respawn it), and a running plugin
+    /// must not be replaced by a stale failure record. A
+    /// manifest-less failed entry is updated in place.
+    pub async fn record_failed(&self, id: &str, directory: &Path, error: &str) -> PluginInfo {
+        let process = {
+            let mut plugins = self.plugins.lock().await;
+            match plugins.get(id) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let process = Arc::new(PluginProcess {
+                        id: id.to_string(),
+                        directory: directory.to_path_buf(),
+                        manifest: None,
+                        granted: HashSet::new(),
+                        inner: Mutex::new(ProcessInner {
+                            child: None,
+                            pid: None,
+                            stdin: None,
+                            pending: HashMap::new(),
+                            next_id: 1,
+                            status: PluginStatus::Failed,
+                            declarations: DeclaredSet::default(),
+                            last_known: None,
+                            auto_restarts: VecDeque::new(),
+                            last_error: Some(error.to_string()),
+                            malformed_lines: 0,
+                        }),
+                        lifecycle: Mutex::new(()),
+                        generation: AtomicU64::new(0),
+                        terminal: AtomicBool::new(false),
+                        logs: StdMutex::new(VecDeque::new()),
+                        restart_count: AtomicU64::new(0),
+                        auto_restart: self.auto_restart,
+                        initial_settings: None,
+                    });
+                    plugins.insert(id.to_string(), process.clone());
+                    process
+                }
+            }
+        };
+        if process.manifest.is_none() {
+            process.mark_failed(error).await;
+        }
+        process.info().await
+    }
+
+    /// Stored-error report for a manifest-less failed entry:
+    /// restart/respawn cannot fix a source or manifest error,
+    /// so name the original failure instead of `NotFound` or a
+    /// generic not-running.
+    async fn load_failure_error(process: &Arc<PluginProcess>) -> PluginError {
+        let stored = process
+            .inner
+            .lock()
+            .await
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "plugin failed to load".to_string());
+        PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: format!(
+                "plugin failed to load and cannot be restarted until its source/manifest is fixed and the daemon reloads it: {stored}"
+            ),
+        }
+    }
+
     /// Spawn one generation and run `initialize`. The caller
     /// must hold `process.lifecycle`; that serialization is
     /// what makes the generation assignment, declaration swap,
@@ -1020,6 +1147,13 @@ impl PluginManager {
     /// status is `Failed` (auto-restart may retry it later,
     /// subject to the restart budget).
     async fn spawn_and_initialize_locked(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        // A manifest-less failed entry has nothing to spawn;
+        // report its stored source/manifest error clearly
+        // instead of a generic not-running (or panicking on an
+        // empty command argv).
+        let Some(manifest) = &process.manifest else {
+            return Err(Self::load_failure_error(process).await);
+        };
         // Tear down any previous generation first: a crashed
         // leader may have left a grandchild in its process
         // group holding stdout open. The teardown bumps the
@@ -1044,12 +1178,12 @@ impl PluginManager {
             inner.declarations = DeclaredSet::default();
             inner.status = PluginStatus::Stopped;
         }
-        let command = process.manifest.command.clone().unwrap_or_default();
+        let command = manifest.command.clone().unwrap_or_default();
         // A just-installed plugin executable can hit ETXTBSY; retry
         // briefly via the shared spawner (command rebuilt per attempt).
         let directory = process.directory.clone();
         let plugin_id = process.id.clone();
-        let manifest_env = process.manifest.env.clone();
+        let manifest_env = manifest.env.clone();
         let core_home = self.core_home.clone();
         let program = resolve_program(&directory, &command[0]);
         let args: Vec<String> = command[1..].to_vec();
@@ -1099,9 +1233,7 @@ impl PluginManager {
                     plugin: process.id.clone(),
                     message: format!("spawn '{}': {e}", command[0]),
                 };
-                let mut inner = process.inner.lock().await;
-                inner.status = PluginStatus::Failed;
-                inner.last_error = Some(error.to_string());
+                process.mark_failed(&error.to_string()).await;
                 return Err(error);
             }
         };
@@ -1206,9 +1338,7 @@ impl PluginManager {
         // records `Failed` (teardown itself reports `Stopped`).
         let fail = |error: PluginError| async move {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
-            let mut inner = process.inner.lock().await;
-            inner.status = PluginStatus::Failed;
-            inner.last_error = Some(error.to_string());
+            process.mark_failed(&error.to_string()).await;
             error
         };
         let value = match result {
@@ -1226,8 +1356,7 @@ impl PluginManager {
             )))
             .await);
         }
-        let requested: HashSet<String> = process
-            .manifest
+        let requested: HashSet<String> = manifest
             .permissions
             .clone()
             .unwrap_or_default()
@@ -1366,6 +1495,9 @@ impl PluginManager {
     }
 
     async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
+        if process.manifest.is_none() {
+            return Err(Self::load_failure_error(process).await);
+        }
         if process.refresh_status().await == PluginStatus::Running
             && !process.terminal.load(Ordering::SeqCst)
         {
@@ -2188,6 +2320,12 @@ impl PluginManager {
     /// resurrecting the plugin past the shutdown.
     pub async fn restart(&self, id: &str) -> Result<PluginInfo> {
         let process = self.get(id).await?;
+        // Failed entry with a manifest: fall through and
+        // respawn it. Source/manifest-failed entry: nothing to
+        // spawn — return the stored error, keep `Failed`.
+        if process.manifest.is_none() {
+            return Err(Self::load_failure_error(&process).await);
+        }
         let terminal_at_entry = process.terminal.load(Ordering::SeqCst);
         if self.shutdown_active.load(Ordering::SeqCst) > 0 {
             return Err(PluginError::NotRunning {
@@ -2207,6 +2345,11 @@ impl PluginManager {
         process.terminal.store(false, Ordering::SeqCst);
         process.inner.lock().await.auto_restarts.clear();
         shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
+        // A settings-seed failure is retryable here too.
+        if let Err(e) = self.seed_initial_settings(&process) {
+            process.mark_failed(&e.to_string()).await;
+            return Err(e);
+        }
         process.restart_count.fetch_add(1, Ordering::SeqCst);
         self.spawn_and_initialize_locked(&process).await?;
         Ok(process.info().await)
@@ -3284,6 +3427,11 @@ for line in sys.stdin:
             subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if mode == "slow-init-v2" and spawn_no >= 2:
             time.sleep(0.8)
+        if mode == "exit-on-init":
+            os._exit(1)
+        if mode == "init-fail-once" and spawn_no == 1:
+            send({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"init boom"}})
+            continue
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
@@ -4092,7 +4240,10 @@ for line in sys.stdin:
             let manager = PluginManager::new(None, None);
             let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
             assert!(matches!(err, PluginError::Manifest(_)), "{mode}: {err}");
-            assert!(manager.list().await.is_empty(), "{mode} stayed registered");
+            let listed = manager.list().await;
+            assert_eq!(listed.len(), 1, "{mode} failed entry must stay visible");
+            assert_eq!(listed[0].status, PluginStatus::Failed, "{mode}");
+            assert!(listed[0].last_error.is_some(), "{mode}");
             manager.shutdown_all().await;
         }
     }
@@ -4111,9 +4262,139 @@ for line in sys.stdin:
             let manager = PluginManager::new(None, None);
             let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
             assert!(matches!(err, PluginError::Manifest(_)), "{mode}: {err}");
-            assert!(manager.list().await.is_empty(), "{mode} stayed registered");
+            let listed = manager.list().await;
+            assert_eq!(listed.len(), 1, "{mode} failed entry must stay visible");
+            assert_eq!(listed[0].status, PluginStatus::Failed, "{mode}");
+            assert!(listed[0].last_error.is_some(), "{mode}");
             manager.shutdown_all().await;
         }
+    }
+
+    #[tokio::test]
+    async fn bad_manifest_recorded_failed_entry_is_visible() {
+        // Manifest error: start alone registers nothing (no id
+        // is trusted yet); the caller that knows the config id
+        // records the failure, and list/logs/restart answer
+        // for the entry instead of NotFound.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST_FILENAME), "{not json").unwrap();
+        let manager = PluginManager::new(None, None);
+        let err = manager
+            .start_plugin_expected(dir.path(), Some("broken-plugin"), None, None)
+            .await
+            .unwrap_err();
+        assert!(manager.list().await.is_empty());
+        let info = manager
+            .record_failed("broken-plugin", dir.path(), &err.to_string())
+            .await;
+        assert_eq!(info.status, PluginStatus::Failed);
+        assert_eq!(info.directory, dir.path().display().to_string());
+        assert!(info.last_error.as_deref().unwrap().contains("manifest"));
+        let listed = manager.list().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, PluginStatus::Failed);
+        let logs = manager.logs("broken-plugin").await.unwrap();
+        assert!(
+            logs.iter().any(|line| line.contains("failed to start")),
+            "{logs:?}"
+        );
+        // Restart cannot respawn a manifest-less entry: it
+        // returns the stored error clearly, not NotFound, and
+        // the entry stays Failed.
+        let err = manager.restart("broken-plugin").await.unwrap_err();
+        assert!(!matches!(err, PluginError::NotFound(_)), "{err}");
+        assert!(err.to_string().contains("failed to load"), "{err}");
+        assert!(err.to_string().contains("manifest"), "{err}");
+        assert_eq!(manager.list().await[0].status, PluginStatus::Failed);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_failure_visible_and_restart_respawns() {
+        let dir = write_plugin("init-fail-once", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+        assert!(err.to_string().contains("init boom"), "{err}");
+        let listed = manager.list().await;
+        assert_eq!(listed.len(), 1, "failed entry must stay visible");
+        assert_eq!(listed[0].status, PluginStatus::Failed);
+        assert!(
+            listed[0]
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("init boom"),
+            "{:?}",
+            listed[0].last_error
+        );
+        let logs = manager.logs("test-plugin").await.unwrap();
+        assert!(
+            logs.iter().any(|line| line.contains("init boom")),
+            "{logs:?}"
+        );
+        // record_failed (the daemon/CLI error path) must not
+        // downgrade the manifest entry restart respawns from.
+        manager
+            .record_failed("test-plugin", dir.path(), &err.to_string())
+            .await;
+        let info = manager.restart("test-plugin").await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 2);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn exit_on_initialize_stays_visible_failed() {
+        let dir = write_plugin("exit-on-init", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap_err();
+        let listed = manager.list().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, PluginStatus::Failed);
+        assert!(listed[0].last_error.is_some());
+        assert!(!manager.logs("test-plugin").await.unwrap().is_empty());
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_and_settings_seed_failures_stay_visible() {
+        // Spawn failure: command binary does not exist.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            json!({"id": "no-binary", "command": ["/nonexistent/plugin-bin"]}).to_string(),
+        )
+        .unwrap();
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap_err();
+        let listed = manager.list().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, PluginStatus::Failed);
+        assert!(listed[0].last_error.as_deref().unwrap().contains("spawn"));
+        assert!(!manager.logs("no-binary").await.unwrap().is_empty());
+        // Restart respawn-attempts (and fails the same way),
+        // never NotFound.
+        let err = manager.restart("no-binary").await.unwrap_err();
+        assert!(!matches!(err, PluginError::NotFound(_)), "{err}");
+        assert_eq!(manager.list().await[0].status, PluginStatus::Failed);
+        manager.shutdown_all().await;
+
+        // Settings-seed failure: non-object seed is refused by
+        // the store before spawn; entry stays Failed + logged.
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        manager
+            .start_plugin_with_settings(dir.path(), None, Some(json!("not-an-object")))
+            .await
+            .unwrap_err();
+        let listed = manager.list().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, PluginStatus::Failed);
+        assert!(listed[0].last_error.is_some());
+        assert!(!manager.logs("test-plugin").await.unwrap().is_empty());
+        assert_eq!(spawn_count(&dir), 0, "seed failure must not spawn");
+        manager.shutdown_all().await;
     }
 
     fn parse_declared(value: &Value) -> Result<InitializeDeclarations> {
