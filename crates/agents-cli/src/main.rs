@@ -2921,27 +2921,69 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             };
             let mut rows = Vec::new();
             let mut any_bad = false;
+            // Custom providers resolve their binary from the
+            // config override: explicit command first, else the
+            // extends chain down to a built-in. Previously every
+            // custom id reported unknown-binary (real dogfood).
+            let resolve_binary = |pid: &str| -> Option<String> {
+                let mut current = pid.to_string();
+                for _ in 0..16 {
+                    if let Some(binary) = binaries.get(current.as_str()) {
+                        // An override command on a built-in id wins.
+                        if current == pid {
+                            if let Some(command) = overrides
+                                .get(pid)
+                                .and_then(|over| over.command.as_ref())
+                                .and_then(|command| command.binary())
+                            {
+                                return Some(command.to_string());
+                            }
+                        }
+                        return Some(binary.to_string());
+                    }
+                    let over = overrides.get(&current)?;
+                    if let Some(command) =
+                        over.command.as_ref().and_then(|command| command.binary())
+                    {
+                        return Some(command.to_string());
+                    }
+                    current = over.extends.clone()?;
+                }
+                None
+            };
             for pid in &ids {
                 let diagnostic = registry.diagnostic(pid).map(|d| d.error.clone());
+                let binary_name = resolve_binary(pid);
                 let (status, version) = if pid == "mock" {
                     ("ok".to_string(), None)
                 } else if diagnostic.is_some() {
                     any_bad = true;
                     ("broken-config".to_string(), None)
                 } else {
-                    match binaries.get(pid.as_str()) {
-                        None => ("unknown-binary".to_string(), None),
+                    match binary_name.as_deref() {
+                        None => {
+                            any_bad = true;
+                            ("unknown-binary".to_string(), None)
+                        }
                         Some(binary) => match agents_providers::process::find_binary(binary) {
                             None => {
                                 any_bad = true;
                                 ("missing".to_string(), None)
                             }
                             Some(path) => {
+                                let mut probe_cmd = tokio::process::Command::new(&path);
+                                probe_cmd.arg("--version");
+                                // Version probe inherits no daemon
+                                // or provider secrets.
+                                for (key, _) in std::env::vars_os() {
+                                    let key = key.to_string_lossy();
+                                    if agents_core::is_secret_env_key(&key) {
+                                        probe_cmd.env_remove(key.as_ref());
+                                    }
+                                }
                                 let probe = tokio::time::timeout(
                                     std::time::Duration::from_secs(5),
-                                    tokio::process::Command::new(&path)
-                                        .arg("--version")
-                                        .output(),
+                                    probe_cmd.output(),
                                 )
                                 .await;
                                 match probe {
@@ -2975,12 +3017,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 };
                 rows.push(serde_json::json!({
                     "provider": pid, "status": status, "version": version,
-                    "binary": binaries.get(pid.as_str()),
+                    "binary": binary_name,
                     "auth": "not checked", "error": diagnostic,
                 }));
             }
             if json_mode {
-                print_json(!any_bad, &rows);
+                print_json(true, &rows);
             } else {
                 for row in &rows {
                     println!(
