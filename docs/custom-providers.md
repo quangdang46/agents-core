@@ -10,7 +10,12 @@
 > Daemon-launched sessions receive an injected paseo MCP server
 > (`--provider <id> --caller-agent <id>`) unless policy or
 > `options.supportsMcpServers: false` opts out. Check
-> `agents provider ls` for what the current build offers.
+> `agents provider ls` for what the current build offers. A
+> `daemon.config.update` patch touching `agents.providers` rebuilds
+> the provider registry live (new/changed/removed providers apply
+> to new sessions and catalogs without a daemon restart; live
+> sessions keep their spawned processes). Editing `config.json`
+> directly still needs a restart to rebuild the registry.
 > `enabled: false` hides a provider; `models` accepts bare ids
 > or `{id, label, description, isDefault, thinkingOptions}`
 > objects, and configured models replace runtime discovery
