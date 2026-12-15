@@ -1063,6 +1063,16 @@ fn validate_plugin_dir(
             warnings.push(format!("manifest asset missing on disk: {asset}"));
         }
     }
+    if manifest
+        .permissions
+        .as_ref()
+        .is_some_and(|permissions| !permissions.is_empty())
+    {
+        warnings.push(
+            "config snippet pins the manifest permissions; omitting 'permissions'              in config instead grants everything the manifest requests"
+                .to_string(),
+        );
+    }
     let canonical = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
@@ -1187,8 +1197,6 @@ for line in sys.stdin:
         print(f"hook {params.get('name')}: {params.get('payload')}",
               file=sys.stderr, flush=True)
         result = {}
-    elif method == "plugin.ping":
-        result = {"ok": True}
     elif method == "shutdown":
         break
     else:

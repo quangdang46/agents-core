@@ -46,8 +46,10 @@ Plugins are off until enabled. In `$AGENTS_CORE_HOME/config.json`:
 
 `path` may be relative to the core home. `permissions` is the
 operator grant; the effective grant is its intersection with the
-manifest's requested permissions. Omitting `permissions` grants
-everything the manifest requests. Restart the daemon to pick up config
+manifest's requested permissions. **Omitting `permissions` grants
+everything the manifest requests** — including permissions a future
+manifest version adds. Pin the list (the `validate` snippet does)
+unless grant-all is intended; `"permissions": []` grants nothing. Restart the daemon to pick up config
 changes. A plugin that fails to start never blocks the daemon, and it
 does not vanish either: it stays in `plugin.list` / `agents plugin ls`
 as a `failed` entry with `lastError`, and `plugin.logs` carries the
@@ -73,11 +75,27 @@ A `git` source clones the plugin on start:
 ```
 
 The checkout lives at `$AGENTS_CORE_HOME/plugin-installs/<id>`.
-`ref` pins a branch, tag, or commit; omitting it tracks the remote
-default branch, fetched and checked out on each start. `subdir`
-names the plugin directory inside the repository. Git runs as argv
-with terminal prompts disabled; URLs with embedded credentials are
-rejected. An install whose origin URL no longer matches config, or
+Resolution runs on every start (daemon start, or a local-manager CLI
+command): a missing checkout is cloned, an existing one is fetched
+(`fetch --tags --prune origin`), then the target is checked out
+detached. `ref` pins a branch, tag, or commit; a name that is both a
+branch and a tag resolves to the branch (`origin/<ref>` is tried
+first), and only a name with no remote branch falls through to the
+tag/commit. Omitting `ref` tracks the remote default branch
+(`origin/HEAD`). A `ref` may contain only letters, digits, `.`, `_`,
+`-`, and `/`, must not be empty, start with `-`, or contain `..`.
+`subdir` names the plugin directory inside the repository (relative,
+no `..`).
+
+Accepted URLs: `https://`, `http://`, `ssh://`, `git://`, and
+`file://`, scp-like `user@host:path`, and local paths (`/…`, `./…`,
+`../…`). Embedded credentials are rejected in every scheme: any
+userinfo in an http(s) URL, and a password in the userinfo of any
+other scheme or scp-like form (`ssh://git@host` is fine,
+`ssh://git:password@host` is not). Use the operator's git credential
+helper or SSH keys instead. Git runs as argv with terminal prompts
+disabled, each git command with a 300s timeout (per command, not per
+resolution). An install whose origin URL no longer matches config, or
 with local modifications, fails to start instead of being reset —
 remove the install directory to reinstall. Registry sources are not
 implemented; unknown `source` values are rejected at startup with a
@@ -87,36 +105,56 @@ Scaffold and validate without the daemon (neither needs
 `pluginsEnabled` nor starts a plugin process):
 
 ```bash
-agents plugin init ./my-plugin      # manifest + plugin.py + README
-agents plugin validate ./my-plugin  # manifest check + config snippet
-```
-
-Check the setup without the daemon:
-
-```bash
+agents plugin init ./my-plugin                 # manifest + plugin.py + README
+agents plugin init ./my-plugin --id my-id      # id defaults to the directory name
+agents plugin init ./my-plugin --force         # overwrite the three scaffold files
+agents plugin validate ./my-plugin             # manifest check + config snippet
 agents plugin ls
 agents plugin call echo-python echo '{"hello":"world"}'
 ```
 
-When a daemon holds the home,
-`plugin ls|call|settings|usage|provider|worktree|logs|restart|stop`
-route through that daemon's plugin manager — the CLI never spawns a
-second copy of your plugins beside it, and an unreachable daemon is
-a clear error, not a local fallback (usage reports collect the
-`usage.list_reports` update stream). Without a daemon, `ls|call|settings`
-start a local manager for the one command.
+`init` refuses to overwrite any of its three scaffold files
+(`agents-plugin.json`, `plugin.py`, `README.md`) unless `--force`;
+`--force` overwrites those three and leaves other files alone. The
+scaffold is a starting point with one echo tool and one hook; it has
+no `plugin.ping` handler, because the host never sends one (below).
 
-Without a daemon, `ls|call|settings|usage|provider|worktree`
-start the configured plugins in a local manager inside the CLI
-process. That manager serves `host.settings.get/set` but has no
-daemon host, so `host.agent.list`, `host.daemon.info`, and
-`host.notification.send` fail there with `-32601`; hooks only
-fire under the daemon. `agents plugin logs|restart|stop|tunnel`
-always talk to the running daemon.
+`validate` is a static check, not proof the plugin starts. It parses
+the manifest (1 MiB cap, below), requires a non-empty `command`,
+checks that a `/`-containing program exists in the directory and is
+executable, that relative script arguments exist, and warns about a
+legacy manifest name, both manifest names present, unknown top-level
+keys, and missing icon/media assets. It does not spawn the plugin,
+run `initialize`, check that a bare program name resolves on `PATH`,
+check interpreter dependencies, validate the declarations the plugin
+would return, or compare the manifest id against your config entry.
+A green validate plus a failing start is normal; `plugin.logs`
+carries the start failure.
+
+Routing: when a daemon holds the home,
+`plugin ls|call|settings|usage|provider|worktree|logs|restart|stop|tunnel`
+all route through that daemon's plugin manager — the CLI never spawns
+a second copy of your plugins beside it, and an unreachable daemon is
+a clear error, not a local fallback (usage reports collect the
+`usage.list_reports` update stream). Without a daemon,
+`ls|call|settings|usage|provider|worktree` start the configured
+plugins in a local manager inside the CLI process. That manager
+serves `host.settings.get/set` but has no daemon host, so
+`host.agent.list`, `host.daemon.info`, and `host.notification.send`
+fail there with `-32601`; hooks only fire under the daemon.
+`logs|restart|stop|tunnel` always talk to the running daemon and
+fail without one.
 
 ## Manifest
 
-`agents-plugin.json` in the plugin directory:
+`agents-plugin.json` in the plugin directory. The legacy name
+`paseo-plugin.json` is still accepted when the new name is absent;
+when both exist the new name wins and the legacy file is ignored
+(`validate` warns). The manifest file is read with a 1 MiB cap.
+Unknown top-level keys are ignored (`validate` warns about them);
+unknown keys inside `requirements` are rejected, because that object
+is strict. Duplicate `permissions` entries are deduplicated silently;
+duplicate `env` keys differing only by case are rejected.
 
 ```json
 {
@@ -139,8 +177,8 @@ always talk to the running daemon.
   [permissions.md](permissions.md). Unknown names fail validation.
 - `env`: extra environment, at most 64 entries; keys match
   `[A-Za-z_][A-Za-z0-9_]*` (at most 128 chars, no
-  case-insensitive duplicates), values at most 8 KiB each and
-  64 KiB in total. Denied keys fail validation, case-insensitively:
+  case-insensitive duplicates), values at most 8 KiB each, and keys
+  plus values together at most 64 KiB. Denied keys fail validation, case-insensitively:
   - secret-bearing names, matched per `_`-separated token
     (`API_KEY`, `DB_PASS`, `CLIENT_SECRET`, `OAUTH2_CALLBACK`;
     `MONKEY`, `TOKENIZER`, and `AUTHOR_NAME` pass) — put secrets
@@ -153,17 +191,28 @@ always talk to the running daemon.
     `SSL_CERT_FILE`, and similar (benign flags such as
     `PYTHONUNBUFFERED`, `NODE_ENV`, and `RUST_LOG` pass);
   - `GIT_*` and forge-CLI redirection (`GH_HOST`, `GH_CONFIG_DIR`).
-  The daemon also strips its own secrets (`AGENTS_CORE_PASSWORD`,
-  tokens) from the child environment and sets `AGENTS_PLUGIN_ID`,
-  `AGENTS_PLUGIN_DIRECTORY`, and `AGENTS_CORE_HOME`.
+  The child environment is built from scratch (`env_clear`), not
+  inherited: only `PATH` (sanitized to absolute entries), `HOME`,
+  `LANG`, `LC_ALL`, `TMPDIR`, and `USER` pass through from the
+  daemon's environment, and only when set there. Manifest `env` is
+  applied next (it may set `LANG`/`LC_ALL`; the other allowlisted
+  names are denied keys above), then the host sets
+  `AGENTS_PLUGIN_ID` and `AGENTS_PLUGIN_DIRECTORY`, and
+  `AGENTS_CORE_HOME` when the manager has a core home (the daemon and
+  local-manager CLI do; an embedder without a home does not). Daemon
+  secrets never reach the child because nothing else is inherited.
 - `icon`, `media`, `requirements`, `build` keep their old validation
   rules; `build` is not executed by this runtime.
 
 ## Protocol
 
-One JSON-RPC 2.0 message per line on stdin/stdout. Log to stderr; the
-daemon keeps the last 200 stderr lines per plugin (`plugin.logs`).
-Malformed stdout lines are counted, logged, and ignored.
+One JSON-RPC 2.0 message per line on stdin/stdout. Log to stderr.
+The per-plugin log buffer (`plugin.logs`) is shared by stderr lines,
+`plugin.log`/`plugin.event` notifications, malformed-line notes, and
+host lifecycle lines, and is capped three ways: the last 200 lines,
+64 KiB per line (longer lines are truncated; an over-long stderr
+line becomes a truncation marker), and 4 MiB total, oldest dropped
+first. Malformed stdout lines are counted, logged, and ignored.
 
 Host → plugin:
 
@@ -182,8 +231,11 @@ Host → plugin:
 | `plugin.provider.status` | `providerId` | one settled status object |
 | `plugin.provider.catalog` | `providerId` | one settled catalog object |
 | `plugin.provider.session.run` | `providerId`, `sessionId`, `request` | one settled session object |
-| `plugin.ping` | `{}` | any JSON |
 | `shutdown` (notification) | `{}` | exit; process group killed after 2s |
+
+`plugin.ping` is reserved and is not sent by the host today. A
+handler for it in an existing plugin is harmless dead code; it is
+not a health check, and no liveness signal should be built on it.
 
 `initialize` result:
 
@@ -201,7 +253,10 @@ Host → plugin:
 }
 ```
 
-A `protocolVersion` above the host's fails startup. Declarations
+`protocolVersion` is required and must be exactly the integer `1`.
+A missing field, a wrong-typed value (`"1"`, `1.0`, `null`, negative),
+and an unsupported integer (`0`, `2`, …) fail startup with distinct
+messages, so malformed results and version skew read differently. Declarations
 are parsed strictly: an absent collection means none, but a
 present-but-invalid one fails startup — nothing is dropped,
 defaulted, deduplicated, or truncated. That covers
@@ -325,7 +380,7 @@ Plugin → host requests (permission in parentheses):
 | Method | Permission | Result |
 | --- | --- | --- |
 | `host.daemon.info` | `daemon.read` | `serverId`, `version`, `protocolVersion` |
-| `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`) |
+| `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`); params `{includeArchived?: boolean}` (default `false`; a present non-boolean is `-32602`; background agents are never included) |
 | `host.notification.send` | `daemon.manage` | `{status, notificationId?, delivered?}` |
 | `host.settings.get` | `daemon.read` | `{settings}` — the plugin's own settings object |
 | `host.settings.set` | `daemon.manage` | `{settings}` — replaces the whole object |
@@ -345,7 +400,18 @@ notifications; they land in the plugin log buffer.
 
 Settings are one JSON object per plugin, persisted at
 `$AGENTS_CORE_HOME/plugin-settings/<plugin-id>.json` (atomic write,
-mode 0600, 64 KiB cap). A plugin only ever reaches its own file.
+mode 0600). A plugin only ever reaches its own file. The write cap is
+64 KiB of pretty-printed JSON, so whitespace counts: an object whose
+compact form fits can still be refused. The read cap is the generic
+4 MiB state-file cap, so a hand-edited file between 64 KiB and 4 MiB
+reads back but cannot be rewritten through `host.settings.set` or the
+operator RPC until it shrinks under the write cap. A corrupt,
+non-object, or over-read-cap file surfaces the same way everywhere:
+`initialize` fails the start (visible `failed` entry),
+`host.settings.get` and the operator settings read error, and nothing
+silently falls back to the config seed or `{}`. An operator settings
+replace repairs the file without reading it; restart then initializes
+with the repaired object.
 The current settings arrive in the `initialize` params as
 `settings`. An operator may seed initial settings with a
 `settings` object in the plugin's `config.json` entry; the seed is
@@ -368,7 +434,12 @@ Checks, all attenuation-only:
    plugin's effective grant. Declaring hooks without that grant is
    allowed at startup, but the hooks are never invoked.
 
-Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
+Daemon RPCs (feature flag `server_info.features.pluginRuntime`).
+The flag means this daemon implements the `plugin.*` RPC surface; it
+is advertised whether or not `pluginsEnabled` is set and whether or
+not any plugin is configured or running. With plugins disabled the
+list is empty, not an error — check `plugin.list`, not the flag, for
+what is actually running.
 
 | RPC | Permission |
 | --- | --- |
@@ -376,6 +447,7 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 | `plugin.logs.request` | `daemon.read` |
 | `plugin.tool.call.request` | `daemon.manage` + tool permissions |
 | `plugin.restart.request` | `daemon.manage` |
+| `plugin.stop.request` | `daemon.manage` |
 | `plugin.settings.get.request` | `daemon.manage` |
 | `plugin.settings.set.request` | `daemon.manage` |
 | `plugin.usage.check.request` | `daemon.read` + source permissions |
@@ -434,14 +506,17 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
 
   | Hook | Payload |
   | --- | --- |
-  | `agent.state` | `{agentId, status, title, cwd, workspaceId, provider, archived}` |
+  | `agent.state` | `{agentId, status, title, cwd, workspaceId, provider, archived}` (`title`/`workspaceId` may be `null`) |
   | `agent.removed` | `{agentId}` (agent already gone) |
   | `agent.attention` | same enriched fields plus `reason` — `Finished`, `Error`, `Permission`, or `""` when attention is acknowledged |
 
   Enrichment is additive: `agentId` (and `reason`) keep their
   original meaning, `status` is the lowercase wire status
-  (`initializing|idle|running|error|closed`), and fields are
-  present only when a snapshot exists. There is still no diff
+  (`initializing|idle|running|error|closed`), and the enriched
+  fields are present only when a snapshot exists. When they are
+  present, `title` and `workspaceId` are nullable (`null` for an
+  untitled agent or one with no workspace); `cwd`/`provider` are
+  strings and `archived` is a boolean. There is still no diff
   (no from/to transition); diff against your own stored state,
   or enrich further through `host.agent.list`. Calling back
   into the host from a hook (or tool) while other host requests
@@ -452,6 +527,9 @@ Daemon RPCs (feature flag `server_info.features.pluginRuntime`):
   logs it rather than blocking fan-out. Plugins are invoked
   concurrently within one event, and one plugin's hook failure
   or slowness does not affect other plugins or client delivery.
+- `plugin.stop.request` stops one plugin terminally: no auto-respawn
+  until an explicit `plugin.restart.request` revives it. Stop is
+  idempotent and daemon-backed from the CLI (`agents plugin stop`).
 - Plugin tools are operator-only: `plugin.tool.call.request`
   or `agents plugin call`. Agents do not call plugin tools.
 
