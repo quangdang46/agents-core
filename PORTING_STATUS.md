@@ -6,6 +6,30 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 27 (2026-12-15, on main `8451382`): failed plugin
+  entries stay visible (list/logs/restart, SIGPIPE fix);
+  `usage.list_reports` respawns crashed/failed plugins;
+  tunnel `--label/--slug` + `plugin-examples/tunnel-ssh`
+  (10 examples); MCP required-arg enforcement `-32602`;
+  CLI `--json`/exit matrix normalized (schedule JSON, doctor
+  single doc, switch/promote settled-error exits, taxonomy,
+  plugin usage/provider/worktree daemon routing);
+  `docs/mcp.md` + `docs/cli.md` drift-tested, connected-hosts/
+  rpc-index drift fixed; forge neutral cwd (temp dir) +
+  host/forge help/matrix (daemon forge cap 8 verified);
+  permissions/protocol/data-model truth + `ServerFeatures`
+  defaults; plugin accuracy bundle (ping reserved,
+  protocolVersion, settings corrupt, git-url password reject).
+  Tests 1053 passed / 0 failed / 2 ignored measured.
+  Real check: daemon scratch home — bad plugin listed
+  `failed` with lastError, tunnel-ssh open label/slug ->
+  curl through forward ok -> close refused; MCP missing-arg
+  `-32602`; provider doctor ok; Claude Code real turn via
+  custom provider model `xxx` file edit ok (permission-blocked
+  default mode exits 1 honestly, acceptEdits succeeds).
+  Owner items unchanged: forge scope model, `workspace.create`
+  gate, schedule DST, connected-host producer enforcement.
+
 - Dogfood E2E (2026-12-13, real Codex 0.164 / Claude Code
   2.1.346 / OpenCode 1.19.6 against a custom OpenAI/Anthropic
   compatible endpoint): one-shot turn + file edit proven for all

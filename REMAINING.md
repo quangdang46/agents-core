@@ -57,9 +57,15 @@ From loop 23 residual audit, in roughly this order:
 
 1. `workspace.create` gate vs permissions table — needs owner
    confirmation of intent before changing (see below).
-2. Plugin reload (config/manifest re-read) and boot-fail retry.
-3. Continue new-angle audits (docs-vs-code, security, dogfood)
+2. Plugin reload (config/manifest re-read); boot-fail entries
+   are now visible/retryable (loop 27), source re-resolve on
+   restart still open.
+3. Connected-host producer enforcement for host.update/remove
+   (documented known gap loop 27; owner-confirm intent).
+4. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
+   Loop 27 closed the docs/CLI/MCP/plugin drift list
+   (1053 tests, real plugin/MCP/CLI/Claude check).
 
 ## Owner / design decisions (do not invent)
 
