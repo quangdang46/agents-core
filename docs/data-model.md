@@ -508,7 +508,7 @@ One file per schedule. ID is 8 hex characters.
 ### Nested: ScheduleCadence (discriminated union on `type`)
 
 - `{ type: "cron", expression: string, timezone?: string }` — canonical cadence for new writes; absent `timezone` means UTC; non-UTC timezones are rejected until tz-aware compute exists
-- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window
+- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window. The daemon ticks every 15s, so the effective fire floor is ~15s regardless of a smaller `everyMs`; missed intervals coalesce into one run, they do not burst. When `runs` reaches `maxRuns` the schedule becomes `completed` with `nextRunAt: null`.
 
 ### Nested: ScheduleTarget (discriminated union on `type`)
 
