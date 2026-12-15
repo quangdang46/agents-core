@@ -185,11 +185,25 @@ impl CoreToolExecutor {
         let mapped = routed_params(name, args);
         Some(
             async {
-                let (rpc, params) = mapped?;
+                let (rpc, mut params) = mapped?;
+                if name == "send_agent_message" {
+                    params["senderKind"] = json!(if self.caller_agent_id.is_some() {
+                        "agent"
+                    } else {
+                        "human"
+                    });
+                }
                 let required = agents_host_link::forwarded_rpc_permission(rpc)
                     .ok_or_else(|| ToolCallError(format!("RPC '{rpc}' is not forwardable")))?;
+                // Local MCP is owner-trusted (tool policy already
+                // gated the catalog); caller grants are the full
+                // daemon set so plain (non-multiplexing) links are
+                // not widened beyond what this caller holds.
                 let caller: std::collections::HashSet<String> =
-                    [required.to_string()].into_iter().collect();
+                    agents_host::session_authorization::daemon_permissions()
+                        .into_iter()
+                        .collect();
+                let _ = required;
                 // Durable finish intent: for a remote prompt the
                 // child is known up front, so registration commits
                 // before the prompt is sent; a definitely-unsent
@@ -313,6 +327,10 @@ impl CoreToolExecutor {
                             "agentId": payload["agentId"].as_str().unwrap_or_default(),
                             "sent": true,
                             "accepted": payload["accepted"].as_bool().unwrap_or(false),
+                            "messageId": payload["messageId"],
+                            "status": payload["status"],
+                            "behavior": payload["behavior"],
+                            "guidance": payload["guidance"],
                             "serverId": server_id,
                         });
                         if let Some(id) = &finish_subscription_id {
@@ -421,13 +439,18 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
         // unknown outcome). With `notifyAgentId`, durable
         // finish-notification intent is registered before
         // the prompt and observed on this daemon.
-        "send_agent_message" => (
-            "agent.prompt",
-            json!({
+        "send_agent_message" => {
+            let mut params = json!({
                 "agentId": required_arg(args, "agentId")?,
                 "prompt": required_arg(args, "message")?,
-            }),
-        ),
+            });
+            for field in ["activeTurnBehavior", "messageId"] {
+                if let Some(value) = arg(args, field) {
+                    params[field] = json!(value);
+                }
+            }
+            ("agent.prompt", params)
+        }
         // Remote switch forwards agent.provider.switch; the
         // destination answers with the admission receipt.
         "switch_provider" => {
@@ -517,7 +540,11 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             let mut params = json!({ "cwd": required_arg(args, "cwd")? });
             for field in ["projectId", "kind", "idempotencyKey"] {
                 if let Some(value) = arg(args, field) {
-                    params[field] = json!(value);
+                    params[field] = json!(if field == "kind" && value == "local_checkout" {
+                        "localCheckout"
+                    } else {
+                        value
+                    });
                 }
             }
             if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
@@ -991,11 +1018,34 @@ impl ToolExecutor for CoreToolExecutor {
                         .await
                         .map_err(|e| ToolCallError(e.to_string()))?;
                 }
-                self.core
-                    .send_message(agent_id, message, sender, None, None)
+                let behavior = match arg(&args, "activeTurnBehavior") {
+                    None => None,
+                    Some("queue") => Some(agents_core::ActiveTurnBehavior::Queue),
+                    Some("steer") => Some(agents_core::ActiveTurnBehavior::Steer),
+                    Some("interrupt") => Some(agents_core::ActiveTurnBehavior::Interrupt),
+                    Some(other) => {
+                        return Err(ToolCallError(format!(
+                            "activeTurnBehavior must be queue, steer, or interrupt, got '{other}'"
+                        )))
+                    }
+                };
+                let admission = self
+                    .core
+                    .admit_message(agent_id, message, sender, behavior, arg(&args, "messageId"))
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
-                Ok(json!({ "agentId": agent_id, "sent": true }))
+                let receipt = admission.receipt.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = admission.wait().await {
+                        eprintln!("mcp: send_agent_message dispatch failed: {e}");
+                    }
+                });
+                Ok(json!({
+                    "agentId": agent_id, "sent": true,
+                    "messageId": receipt.message_id,
+                    "status": receipt.status.as_str(),
+                    "behavior": receipt.behavior.as_str(),
+                }))
             }
             "cancel_agent" => {
                 let agent_id = required_arg(&args, "agentId")?;
@@ -1182,7 +1232,10 @@ impl ToolExecutor for CoreToolExecutor {
                 let kind = match arg(&args, "kind").unwrap_or("localCheckout") {
                     "worktree" => WorkspaceKind::Worktree,
                     "directory" => WorkspaceKind::Directory,
-                    _ => WorkspaceKind::LocalCheckout,
+                    "localCheckout" | "local_checkout" => WorkspaceKind::LocalCheckout,
+                    other => {
+                        return Err(ToolCallError(format!("unknown workspace kind '{other}'")))
+                    }
                 };
                 let ws = match arg(&args, "idempotencyKey") {
                     Some(key) => self
@@ -1568,6 +1621,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
+                "activeTurnBehavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "description": "How to deliver relative to a running turn; default steer for agent callers, interrupt for humans" },
+                "messageId": { "type": "string", "description": "Idempotency key; a retry returns duplicate status" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
@@ -1641,7 +1696,7 @@ pub fn tool_input_schema(name: &str) -> Value {
             json!({
                 "projectId": { "type": "string" },
                 "cwd": { "type": "string" },
-                "kind": { "type": "string", "enum": ["localCheckout", "worktree", "directory"] },
+                "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                 "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
                 "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same workspace" }
@@ -2167,9 +2222,10 @@ mod tests {
         // agent.list poll -> one settled child. Observation never
         // forwards agent.subscribe (not forwardable: a plain
         // subscription would pollute the shared physical session);
-        // it polls agent.list on a virtual channel attenuated to
-        // workspace.read even though the link principal also holds
-        // workspace.write. The caller daemon owns the intent on
+        // it polls agent.list on a virtual channel scoped to
+        // owner ∩ link grants (the local MCP observer is
+        // owner-trusted; the link principal bounds the scope to
+        // workspace.read+write here). The caller daemon owns the intent on
         // disk; observation dispatches into the parent queue and
         // consumes the stored subscription.
         use futures_util::{SinkExt, StreamExt};
@@ -2200,11 +2256,12 @@ mod tests {
                         if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                             let value: Value = serde_json::from_str(&text).unwrap();
                             // Only answer a channel envelope scoped to
-                            // exactly workspace.read; a plain frame (or
+                            // exactly the link grants; a plain frame (or
                             // a wider scope) gets no reply, so the
                             // dispatch assertion below fails.
                             if value["type"] == "session"
-                                && value["sessionPermissions"] == json!(["workspace.read"])
+                                && value["sessionPermissions"]
+                                    == json!(["workspace.read", "workspace.write"])
                                 && value["message"]["type"] == "agent.list.request"
                             {
                                 let response = json!({

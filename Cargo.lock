@@ -239,6 +239,7 @@ version = "0.1.0"
 dependencies = [
  "agents-core",
  "agents-fs",
+ "agents-host",
  "agents-host-link",
  "agents-providers",
  "async-trait",

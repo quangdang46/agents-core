@@ -4480,7 +4480,9 @@ async fn dispatch_admitted_inner(
             let kind = match req_str(body, "kind").as_deref() {
                 Some("worktree") => agents_core::WorkspaceKind::Worktree,
                 Some("directory") => agents_core::WorkspaceKind::Directory,
-                None | Some("localCheckout") => agents_core::WorkspaceKind::LocalCheckout,
+                None | Some("localCheckout") | Some("local_checkout") => {
+                    agents_core::WorkspaceKind::LocalCheckout
+                }
                 Some(other) => {
                     err(
                         out,
