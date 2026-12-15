@@ -1157,6 +1157,10 @@ impl AgentSession for CodexSession {
     /// turn in flight or a server approval request awaiting an
     /// answer retains the runtime. Background terminals are
     /// not ported yet (module docs), so they cannot veto here.
+    fn is_dead(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(self.active_turn_id.lock().unwrap().is_none()
             && self.pending_permissions.lock().unwrap().is_empty())

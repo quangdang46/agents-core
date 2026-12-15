@@ -760,6 +760,16 @@ pub trait AgentSession: Send + Sync {
     fn has_pending_wakeup(&self) -> bool {
         false
     }
+    /// The provider process/transport behind this session is
+    /// gone (stdout EOF, server death, grace-expiry kill), so
+    /// the cached session can never serve another turn. The
+    /// orchestrator evicts it and respawns via resume/create
+    /// instead of bricking the agent on a dead transport.
+    /// Sessions that respawn internally (Claude) or spawn per
+    /// turn (one-shot CLI) keep the default.
+    fn is_dead(&self) -> bool {
+        false
+    }
 }
 
 /// Model definition in a provider catalog.

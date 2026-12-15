@@ -183,7 +183,11 @@ impl PiTransport {
                         kill_weak_child(&child_weak);
                         break;
                     }
-                    Ok(_) => break, // EOF: process ended
+                    Ok(_) => {
+                        // EOF: kill the group (see jsonrpc.rs).
+                        kill_weak_child(&child_weak);
+                        break;
+                    }
                     Err(_) => {
                         // IO / invalid-UTF8: process is unusable;
                         // kill rather than leaving a live child
@@ -287,6 +291,18 @@ impl PiTransport {
                 }
             },
             None => wait.await,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Kill the child process group now (cancel grace expiry:
+    /// the live turn must not be reused by the next prompt).
+    pub fn kill_child(&self) {
+        if let Some(child) = self._child.lock().unwrap().as_mut() {
+            crate::process::kill_child_group(child);
         }
     }
 
@@ -1159,6 +1175,10 @@ impl AgentSession for PiSession {
         }
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.transport.is_closed()
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {

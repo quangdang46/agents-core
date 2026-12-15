@@ -903,6 +903,7 @@ impl OpenCodeClient {
             http,
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
@@ -1042,6 +1043,11 @@ pub struct OpenCodeSession {
     http: OpenCodeHttp,
     cancelled: AtomicBool,
     closed: AtomicBool,
+    /// Server death observed mid-turn (event stream ended /
+    /// connection failed): the cached http endpoint (port +
+    /// per-spawn password) is stale, so the orchestrator must
+    /// evict and respawn instead of reusing this session.
+    dead: AtomicBool,
     active: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
@@ -1509,6 +1515,7 @@ impl AgentSession for OpenCodeSession {
         let mut stream = match timeout(DEFAULT_TIMEOUT, self.http.event_stream()).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
+                self.dead.store(true, Ordering::SeqCst);
                 self.active.store(false, Ordering::SeqCst);
                 let _ = events.send(AgentStreamEvent::TurnFailed {
                     provider: self.provider_id.clone(),
@@ -1610,6 +1617,7 @@ impl AgentSession for OpenCodeSession {
                             }
                         }
                         Ok(None) => {
+                            self.dead.store(true, Ordering::SeqCst);
                             outcome = Err(AgentsError::provider(
                                 &self.provider_id,
                                 "event stream ended mid-turn",
@@ -1617,6 +1625,7 @@ impl AgentSession for OpenCodeSession {
                             break;
                         }
                         Err(e) => {
+                            self.dead.store(true, Ordering::SeqCst);
                             outcome = Err(e);
                             break;
                         }
@@ -1666,6 +1675,9 @@ impl AgentSession for OpenCodeSession {
                             }
                         }
                         Err(e) => {
+                            // Connection-level failure of the
+                            // blocking message call: server gone.
+                            self.dead.store(true, Ordering::SeqCst);
                             outcome = Err(e);
                             break;
                         }
@@ -1799,6 +1811,10 @@ impl AgentSession for OpenCodeSession {
     /// a pending permission retains the runtime. Admitted
     /// child sessions alone do not veto — they are history
     /// once the execution settles.
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(!self.active.load(Ordering::SeqCst)
             && self.pending_permissions.lock().unwrap().is_empty())
@@ -1860,6 +1876,7 @@ mod tests {
             http: OpenCodeHttp::new("127.0.0.1", 1),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),

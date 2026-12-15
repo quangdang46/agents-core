@@ -430,6 +430,10 @@ impl AcpTransport {
         self.inner.notify(method, params).await
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     /// Kill the agent child process group.
     pub fn kill_child(&self) {
         self.inner.kill_child();
@@ -1335,6 +1339,10 @@ impl AgentSession for AcpSession {
     /// retains the runtime. This client advertises no
     /// terminal capability, so there are no ACP terminals to
     /// check.
+    fn is_dead(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(self.incoming.lock().unwrap().is_some()
             && self.pending_permissions.lock().unwrap().is_empty()
