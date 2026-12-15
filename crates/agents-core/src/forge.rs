@@ -62,6 +62,15 @@ pub type ForgeCliCwdRunner =
 /// Default runner for a forge CLI: 60s bound, secret env stripped
 /// except `preserve_env` (gh needs its token vars to authenticate;
 /// glab/tea keep auth in their own config, so they preserve none).
+///
+/// Non-checkout operations run in a neutral directory
+/// (`std::env::temp_dir`), never the daemon/CLI process cwd: every
+/// operation names its repository explicitly, and inheriting the
+/// process cwd would let a checkout the operator happens to sit in
+/// (its git config, remotes, or a repo-local forge CLI config)
+/// influence an operation addressed elsewhere. Checkout is the one
+/// operation that needs a real directory; it uses
+/// [`default_cli_cwd_runner`] with the validated target cwd.
 pub fn default_cli_runner(
     binary: &'static str,
     preserve_env: &'static [&'static str],
@@ -70,7 +79,7 @@ pub fn default_cli_runner(
         crate::subprocess::run_cli_text(
             binary,
             args,
-            None,
+            Some(std::env::temp_dir()),
             std::time::Duration::from_secs(60),
             preserve_env,
         )

@@ -244,45 +244,70 @@ enum ForgeCommands {
 enum ForgePrCommands {
     /// View one pull/merge request.
     View {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
-        /// Explicit host (GitHub pinning only; validated for all).
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
     },
     /// Checks/review facts for one pull/merge request.
     Facts {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
     },
     /// Merge one pull/merge request (trust-gated).
     Merge {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
-        /// merge | squash | rebase (GitLab: squash via --method squash)
+        /// merge | squash | rebase (GitLab: merge|squash only —
+        /// rebase is refused; squash maps to glab --squash)
         #[arg(long, default_value = "merge", value_parser = ["merge", "squash", "rebase"])]
         method: String,
+        /// Delete the head/source branch after merging (all
+        /// three forges).
         #[arg(long)]
         delete_branch: bool,
     },
     /// Check out a pull/merge request head into --cwd.
     Checkout {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
+        /// Existing checkout directory to check the head out
+        /// into; a missing/non-directory cwd is an error, never
+        /// a fallback to this process's directory.
         #[arg(long)]
         cwd: String,
     },
@@ -291,6 +316,9 @@ enum ForgePrCommands {
         /// Comma-separated owner/repo#number targets.
         #[arg(long)]
         targets: String,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
     },
@@ -300,23 +328,32 @@ enum ForgePrCommands {
 enum ForgeIssueCommands {
     /// Create an issue.
     Create {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
         #[arg(long)]
         title: String,
         #[arg(long, default_value = "")]
         body: String,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
     },
     /// GitHub only (daemon parity).
     Close {
+        /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
         #[arg(long)]
         comment: Option<String>,
+        /// Explicit host: only `github.com` is pinned (GitHub);
+        /// any other explicit host fails closed. Omit to use the
+        /// operator-configured forge CLI default.
         #[arg(long)]
         host: Option<String>,
     },
@@ -356,8 +393,12 @@ enum HostCommands {
     Ls,
     /// Register a direct WebSocket host.
     Add {
+        /// Stable registration key for this producer (re-adding the
+        /// same key unchanged returns the saved entry).
         source_key: String,
+        /// Destination daemon WebSocket URL (ws:// or wss://).
         url: String,
+        /// Display label shown in host lists.
         #[arg(long)]
         label: Option<String>,
         /// Name of an environment variable holding the destination
@@ -367,17 +408,28 @@ enum HostCommands {
         /// How the credential authenticates at the destination:
         /// credential (paired token), password, or
         /// localCredential. Defaults to credential when a
-        /// credential is given.
+        /// credential is given; inert without --credential-env
+        /// (stored, but there is no credential to authenticate
+        /// with).
         #[arg(long, value_parser = ["credential", "password", "localCredential"])]
         auth_kind: Option<String>,
+        /// Replace the saved registration for this source key when
+        /// the input changed (without it, changed input is an
+        /// error). There is no separate host update command.
         #[arg(long)]
         update: bool,
     },
     /// Probe a registered host: connect, pin its server
     /// identity, and report link grants + multiplexing.
-    Probe { registration_id: String },
+    Probe {
+        /// Registration id from `host ls` (not the serverId).
+        registration_id: String,
+    },
     /// Remove a registration by id.
-    Remove { registration_id: String },
+    Remove {
+        /// Registration id from `host ls` (not the serverId).
+        registration_id: String,
+    },
 }
 
 #[derive(Subcommand)]
