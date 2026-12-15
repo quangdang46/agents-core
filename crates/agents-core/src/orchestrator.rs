@@ -1891,7 +1891,17 @@ impl AgentsCore {
             && !servers.contains_key("agents-core")
             && !servers.contains_key("paseo")
         {
-            let daemon = self.load_daemon_config().unwrap_or_default();
+            let daemon = match self.load_daemon_config() {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("agents-core: config load failed, MCP injection disabled: {e}");
+                    return if servers.is_empty() {
+                        None
+                    } else {
+                        Some(servers)
+                    };
+                }
+            };
             let provider_override = daemon.agents.providers.get(&record.provider);
             let policy = crate::tools::ToolPolicy::resolve_daemon(
                 &daemon.daemon,
