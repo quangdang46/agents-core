@@ -1150,7 +1150,9 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
 }
 
 /// Start configured plugins when `pluginsEnabled` is true. A plugin that
-/// fails to start is logged and left out; it never blocks the daemon.
+/// fails to start is logged and recorded as a visible `failed` entry
+/// (`plugin.list`/`logs`/`restart` answer for it); it never blocks
+/// the daemon.
 async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugins::PluginManager>) {
     let config = match core.load_daemon_config() {
         Ok(config) => config,
@@ -1170,6 +1172,13 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
             Ok(directory) => directory,
             Err(e) => {
                 eprintln!("daemon: plugin '{id}' failed to resolve source: {e}");
+                plugins
+                    .record_failed(
+                        id,
+                        &agents_plugins::plugin_source_directory(core.home(), id, entry),
+                        &e.to_string(),
+                    )
+                    .await;
                 continue;
             }
         };
@@ -1188,7 +1197,13 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
                 info.tools.len(),
                 info.hooks.len()
             ),
-            Err(e) => eprintln!("daemon: plugin '{id}' failed to start: {e}"),
+            Err(e) => {
+                eprintln!("daemon: plugin '{id}' failed to start: {e}");
+                // Manifest errors were never registered; spawn/
+                // initialize/settings failures already kept their
+                // entry, and record_failed never downgrades it.
+                plugins.record_failed(id, &directory, &e.to_string()).await;
+            }
         }
     }
 }
