@@ -59,7 +59,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
@@ -321,15 +321,30 @@ impl PiTransport {
         let stdin = guard
             .as_mut()
             .ok_or_else(|| AgentsError::provider("pi", "Pi process stdin is closed"))?;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| AgentsError::provider("pi", e.to_string()))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| AgentsError::provider("pi", e.to_string()))?;
-        Ok(())
+        // No-progress deadline: a Pi that stops reading stdin
+        // must not park the sender (and shutdown behind the
+        // stdin lock) forever; the response-wait timeout alone
+        // never starts while the send blocks. A timed-out write
+        // may be partial, so kill the child — pending waiters
+        // fail via EOF and the stream is never reused corrupt.
+        let result = crate::process::write_with_progress_deadline(
+            stdin,
+            line.as_bytes(),
+            crate::process::SEND_PROGRESS_DEADLINE,
+        )
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    drop(guard);
+                    if let Some(child) = self._child.lock().unwrap().as_mut() {
+                        crate::process::kill_child_group(child);
+                    }
+                }
+                Err(AgentsError::provider("pi", e.to_string()))
+            }
+        }
     }
 }
 

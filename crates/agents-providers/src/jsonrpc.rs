@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 
@@ -231,10 +231,14 @@ where
 }
 
 impl JsonRpcTransport {
-    /// `request` with a deadline. On expiry the pending entry is
-    /// removed, so repeated timeouts against a wedged server do
-    /// not leak one waiter per call (dropping a plain `timeout`
-    /// future around `request` would).
+    /// `request` with a deadline on the *response wait*. On
+    /// expiry the pending entry is removed, so repeated
+    /// timeouts against a wedged server do not leak one waiter
+    /// per call. The deadline deliberately does not wrap the
+    /// send: dropping a write future mid-frame leaves a partial
+    /// line in the pipe and the next frame appends to it, losing
+    /// both. The send has its own no-progress deadline
+    /// (`send_line`), which kills the child on expiry.
     pub async fn request_timeout(
         &self,
         method: &str,
@@ -242,24 +246,13 @@ impl JsonRpcTransport {
         limit: std::time::Duration,
     ) -> Result<Value> {
         let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
-        match tokio::time::timeout(limit, self.request_with_id_raw(id.clone(), method, params))
+        self.request_with_id_raw_deadline(id, method, params, Some(limit))
             .await
-        {
-            Ok(result) => {
-                result.map_err(|e| AgentsError::provider(&self.label, json_rpc_error_message(&e)))
-            }
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(AgentsError::provider(
-                    &self.label,
-                    format!("{method} timed out"),
-                ))
-            }
-        }
+            .map_err(|e| AgentsError::provider(&self.label, json_rpc_error_message(&e)))
     }
 
-    /// `request_with_id_raw` with a deadline and pending-entry
-    /// cleanup on expiry (see `request_timeout`).
+    /// `request_with_id_raw` with a response-wait deadline and
+    /// pending-entry cleanup on expiry (see `request_timeout`).
     pub async fn request_with_id_raw_timeout(
         &self,
         id: Value,
@@ -267,15 +260,8 @@ impl JsonRpcTransport {
         params: Value,
         limit: std::time::Duration,
     ) -> std::result::Result<Value, Value> {
-        match tokio::time::timeout(limit, self.request_with_id_raw(id.clone(), method, params))
+        self.request_with_id_raw_deadline(id, method, params, Some(limit))
             .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(Value::String(format!("{method} timed out")))
-            }
-        }
     }
 
     /// `request_raw` with a deadline and pending cleanup.
@@ -322,6 +308,17 @@ impl JsonRpcTransport {
         method: &str,
         params: Value,
     ) -> std::result::Result<Value, Value> {
+        self.request_with_id_raw_deadline(id, method, params, None)
+            .await
+    }
+
+    async fn request_with_id_raw_deadline(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        wait_limit: Option<std::time::Duration>,
+    ) -> std::result::Result<Value, Value> {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
@@ -340,8 +337,20 @@ impl JsonRpcTransport {
             self.pending.lock().unwrap().remove(&id);
             return Err(Value::String(format!("send failed: {e}")));
         }
-        rx.await
-            .map_err(|_| Value::String("JSON-RPC request canceled".to_string()))?
+        let wait = async {
+            rx.await
+                .map_err(|_| Value::String("JSON-RPC request canceled".to_string()))?
+        };
+        match wait_limit {
+            Some(limit) => match tokio::time::timeout(limit, wait).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.pending.lock().unwrap().remove(&id);
+                    Err(Value::String(format!("{method} timed out")))
+                }
+            },
+            None => wait.await,
+        }
     }
 
     /// Answer a server request.
@@ -370,15 +379,26 @@ impl JsonRpcTransport {
         let mut line = serde_json::to_string(message).map_err(AgentsError::Serde)?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| AgentsError::provider(&self.label, e.to_string()))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| AgentsError::provider(&self.label, e.to_string()))?;
-        Ok(())
+        let result = crate::process::write_with_progress_deadline(
+            &mut *stdin,
+            line.as_bytes(),
+            crate::process::SEND_PROGRESS_DEADLINE,
+        )
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    // Partial frame in the pipe: the stream is
+                    // corrupt, kill the child so pending waiters
+                    // fail via EOF instead of hanging behind the
+                    // stdin lock.
+                    drop(stdin);
+                    self.kill_child();
+                }
+                Err(AgentsError::provider(&self.label, e.to_string()))
+            }
+        }
     }
 }
 
