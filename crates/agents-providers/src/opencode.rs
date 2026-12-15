@@ -660,7 +660,7 @@ pub async fn spawn_server_with_env(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    crate::process::drain_child_stderr(&mut child);
+    let _ = crate::process::drain_child_stderr(&mut child);
     let mut http = OpenCodeHttp::new("127.0.0.1", port);
     http.password = Some(password);
     // Poll child liveness while waiting: free_port() drops its

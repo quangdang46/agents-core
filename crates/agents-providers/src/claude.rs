@@ -1135,7 +1135,7 @@ impl ClaudeSession {
         })
         .await
         .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
-        crate::process::drain_child_stderr(&mut child);
+        let _ = crate::process::drain_child_stderr(&mut child);
         let stdin = child.stdin.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdin on Claude process")
         })?;

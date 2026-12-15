@@ -1415,6 +1415,14 @@ impl PluginManager {
                             break;
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        // Invalid UTF-8 line consumed; keep
+                        // draining or the stderr pipe fills and
+                        // deadlocks the plugin.
+                        if p.generation.load(Ordering::SeqCst) == generation {
+                            p.log("stderr: [invalid utf-8 line]".to_string());
+                        }
+                    }
                     _ => break,
                 }
             }
