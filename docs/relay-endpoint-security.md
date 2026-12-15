@@ -3,7 +3,7 @@
 > **Status: not ported yet.** This document is the design contract for
 > the follow-up port. Nothing described here runs in the Rust core today.
 
-The relay carries daemon sessions between a client and a daemon that cannot reach each other directly. The relay is untrusted, so the two endpoints secure the session themselves. This doc owns the protected construction, its mapping onto Paseo's handshake and record flow, the negotiation rules, and the enforcement flag. The threat model lives in [SECURITY.md](../SECURITY.md).
+The relay carries daemon sessions between a client and a daemon that cannot reach each other directly. The relay is untrusted, so the two endpoints secure the session themselves. This doc owns the protected construction, its mapping onto the planned agents-core handshake and record flow, the negotiation rules, and the enforcement flag. The threat model lives in [SECURITY.md](../SECURITY.md).
 
 Fixes [#359](https://github.com/getpaseo/paseo/issues/359): the legacy construction has no replay protection. A recorded legacy hello plus records replays onto a fresh daemon channel, and duplicated records are delivered twice.
 
@@ -21,7 +21,7 @@ The shared entry points are `openClientSecureChannel` and `openDaemonSecureChann
 ## Noise mapping
 
 - **Pattern:** NK. The daemon's static key is the existing `$AGENTS_CORE_HOME/daemon-keypair.json` X25519 key that pairing already distributes. There is no second daemon identity.
-- **Prologue:** the ASCII bytes `paseo-relay-e2ee/1`.
+- **Prologue:** the ASCII bytes `paseo-relay-e2ee/1`. The upstream spelling stays: it is a cryptographic domain-separation constant, and renaming it would make the two ends disagree. It is a compat constant, not branding.
 - **Primitives:** X25519, ChaCha20-Poly1305, SHA-256 and HMAC. The Noise state machine is our own implementation of the spec and must be checked against vendored third-party test vectors.
 - **Message 1** (`-> e, es`) travels inside the legacy hello: `{ type: "e2ee_hello", key, capabilities, protected: { v: 1, message: <base64> } }`. `key` is a separate legacy ephemeral so an old daemon still completes a legacy handshake. The Noise payload is the offered parameters.
 - **Message 2** (`<- e, ee`) travels inside the ready: `{ type: "e2ee_ready", protected: { v: 1, message: <base64> } }`. Its payload is the selected parameters. The outer `capabilities` field is ignored in protected mode because it is not authenticated.
@@ -56,7 +56,7 @@ Frame kind is preserved on the wire the same way as legacy: text records are bas
 
 ## Negotiation and admission
 
-The daemon advertises `server_info.features.relayProtectedSecurity: true` on every session, whatever mode that session negotiated. A relay client that ended up in `legacy` with such a daemon closes with `4002` before the client marks itself connected, restores subscriptions, or flushes queued commands. The check lives in the relay E2EE transport, so it also covers the Node connector; direct connections never see it.
+In the planned port the daemon would advertise `server_info.features.relayProtectedSecurity: true` on every session, whatever mode that session negotiated. No such flag exists in `ServerFeatures` today. A relay client that ended up in `legacy` with such a daemon closes with `4002` before the client marks itself connected, restores subscriptions, or flushes queued commands. The check lives in the relay E2EE transport, so it also covers the Node connector; direct connections never see it.
 
 The app pins `minimumSecurityMode: "protected"` on every relay connection to a daemon public key after the first protected handshake with that key, or when the pairing offer carries `minimumSecurityMode`. A pinned client passes `minimumMode: "protected"` to the handshake and refuses a legacy ready before sending credentials. The pin belongs to the daemon identity, not to a relay address: re-importing the same key through any relay keeps it, a different key is a different connection, and connection failures never clear it.
 

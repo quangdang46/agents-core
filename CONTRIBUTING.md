@@ -63,7 +63,7 @@ After considering plugins and discussing the workflow, you may still want to pro
 
 **Pull requests are closed by default.** I may reopen the ones I want to take forward. Submit one only if you are comfortable with it being closed without a detailed review or explanation.
 
-Paseo receives more pull requests than I can responsibly review. Reviewing every submission and explaining every decision would consume the time available for developing the product.
+agents-core receives more pull requests than I can responsibly review. Reviewing every submission and explaining every decision would consume the time available for developing the product.
 
 I can prompt an agent to write code just as you can. The bottlenecks are choosing what to build, shaping it, verifying its behavior, and taking responsibility for its maintenance. A finished implementation still leaves that work to do.
 
@@ -104,6 +104,6 @@ A closed PR does not necessarily mean the underlying problem was dismissed. It m
 
 ## Help the community
 
-Testing betas, reproducing bugs, improving documentation, sharing plugins, and answering questions all help Paseo develop.
+Testing betas, reproducing bugs, improving documentation, sharing plugins, and answering questions all help agents-core develop.
 
 There is no formal process for becoming a maintainer. Consistent involvement and good judgment build the shared context needed to take on more responsibility.

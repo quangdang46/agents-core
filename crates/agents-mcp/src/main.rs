@@ -23,7 +23,7 @@ struct Cli {
     /// Home directory for agent records, timelines, workspaces.
     #[arg(long)]
     home: Option<PathBuf>,
-    /// Provider id whose `paseoTools` policy applies (exact
+    /// Provider id whose `agentsTools` policy applies (exact
     /// `agents.providers` key); absent means global policy only.
     #[arg(long)]
     provider: Option<String>,

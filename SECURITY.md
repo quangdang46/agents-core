@@ -15,12 +15,12 @@ Clients connect to the daemon over WebSocket:
 
 ## Relay threat model (design contract, not yet implemented)
 
-The relay is designed to be untrusted. All traffic between your phone and daemon is end-to-end encrypted. The relay server cannot read your messages, see your code, or modify traffic without detection. Even if the relay is compromised, your data remains protected.
+The relay is designed to be untrusted. In that design, all traffic between your phone and daemon is end-to-end encrypted: the relay server cannot read your messages, see your code, or modify traffic without detection, and even a compromised relay leaves your data protected. None of this runs today; the steps below are the contract a port must meet.
 
 ### How it works
 
 1. The daemon generates a persistent Curve25519 keypair on first run and stores it at `$AGENTS_CORE_HOME/daemon-keypair.json` with mode `0600`
-2. The pairing URL (rendered as a QR code or opened directly) carries the daemon's public key in its URL fragment (`https://app.paseo.sh/#offer=...`). Fragments are not sent to the web server, so `app.paseo.sh` never sees the key.
+2. The pairing URL (rendered as a QR code or opened directly) would carry the daemon's public key in its URL fragment (`https://<app-host>/#offer=...`). Fragments are not sent to the web server, so the app host never sees the key. There is no hosted app or relay yet — hosting is an owner decision still to make, and the upstream `app.paseo.sh` is not inherited as a default.
 3. When the phone connects via the relay, it generates fresh ephemeral keys and sends an `e2ee_hello` message. The daemon will not process any application messages until this handshake completes.
 4. Updated peers run a Noise `NK` handshake (`Noise_NK_25519_ChaChaPoly_SHA256`) keyed to the daemon's static key: the `e2ee_hello` carries the first Noise message and the daemon's `e2ee_ready` carries the second. Every later frame is a counter-nonced ChaCha20-Poly1305 record. When either side predates this, the session falls back to the legacy construction: a Curve25519 ECDH shared key with XSalsa20-Poly1305 (NaCl `box`) and a random `[24-byte nonce][ciphertext]` bundle. Both modes negotiate `binaryCiphertext`: negotiated application text is carried as a base64 WebSocket text frame, while application binary is carried as a raw WebSocket binary frame. A peer that does not negotiate the capability uses base64 text frames for both kinds. [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md) has the exact mapping.
 
@@ -48,7 +48,7 @@ The app binds each saved host to one daemon key. If you open a pairing link for 
 
 If you cancel, the app leaves your saved host unchanged. If you replace the host identity, the app removes all relay connections to the old key and clears the saved password. The app never sends a password saved for one daemon to another.
 
-You will see this warning once after you reset Paseo on a host. If you did not reset that host, cancel the prompt. Someone could be trying to impersonate your host.
+You would see this warning once after you reset the daemon identity on a host. If you did not reset that host, cancel the prompt. Someone could be trying to impersonate your host.
 
 ## Local daemon trust boundary
 
