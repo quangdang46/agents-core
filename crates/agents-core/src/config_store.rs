@@ -53,7 +53,7 @@
 //! the daemon, CLI skills writer, and any other process sharing
 //! the home cannot lose each other's fields.
 
-use crate::config::{parse_listen, DaemonConfig};
+use crate::config::{near_miss_config_key, parse_listen, DaemonConfig, PROVIDER_OVERRIDE_KEYS};
 use crate::{AgentsError, Result};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -1015,10 +1015,10 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
                     }
                 }
             }
-            "models" => {
+            "models" | "additionalModels" => {
                 if !value.is_null() {
                     let Some(models) = value.as_array() else {
-                        return Err(invalid(&format!("{base}.models"), "an array or null"));
+                        return Err(invalid(&format!("{base}.{key}"), "an array or null"));
                     };
                     for model in models {
                         let valid = model.is_string()
@@ -1027,7 +1027,7 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
                                 .is_some_and(|m| m.get("id").is_some_and(Value::is_string));
                         if !valid {
                             return Err(invalid(
-                                &format!("{base}.models"),
+                                &format!("{base}.{key}"),
                                 "entries that are model ids or {id, …} objects",
                             ));
                         }
@@ -1047,7 +1047,21 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
             "options" => {
                 check_object(value, &format!("{base}.options"))?;
             }
-            _ => {}
+            "disallowedTools" => {
+                check_string_list(value, &format!("{base}.disallowedTools"))?;
+            }
+            _ => {
+                // A near-miss key would be stored and ignored
+                // (`enable: false` leaving the provider enabled);
+                // refuse the patch naming the likely key. Far
+                // unknown keys pass through for forward compat.
+                if let Some(suggested) = near_miss_config_key(key, PROVIDER_OVERRIDE_KEYS) {
+                    return Err(invalid(
+                        &format!("{base}.{key}"),
+                        &format!("unknown key; did you mean '{suggested}'?"),
+                    ));
+                }
+            }
         }
     }
     Ok(())

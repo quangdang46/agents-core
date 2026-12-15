@@ -21,7 +21,10 @@
 > objects, and configured models replace runtime discovery
 > (including for ACP providers). An entry that cannot register
 > as written — invalid id, unknown `extends`, `extends: "acp"`
-> without a `command`, an empty `command`, or `omp` (below) —
+> without a `command`, an empty `command`, a near-miss typo key
+(`extend`, `enable: false`, `envPassthrough` — the diagnostic
+names the likely key; far unknown keys stay preserved), or
+`omp` (below) —
 > is logged by the daemon at startup and listed by
 > `agents provider ls` / `provider.list` as an unavailable
 > provider carrying the reason in its `error` field; it is
