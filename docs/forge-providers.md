@@ -27,6 +27,49 @@ The maintainer litmus test:
 > Adding a new forge means adding a new module that implements an
 > interface, plus one entry in the centralized registry/manifest.
 
+## Operations matrix
+
+Every operation exists on both surfaces — daemon `forge.*` RPC and
+`agents forge <github|gitlab|gitea> pr|issue ...` CLI — except the
+GitHub-only rows, which the CLI refuses for the other forges
+(exit `2`) and which have no daemon RPC at all. 21 forge/operation
+combinations:
+
+| Operation | GitHub (`gh`) | GitLab (`glab`) | Gitea (`tea`) |
+| --- | --- | --- | --- |
+| `pr view` | yes | yes | yes |
+| `pr facts` | yes | yes | yes |
+| `pr merge` | yes | yes | yes |
+| `pr checkout` | yes | yes | yes |
+| `pr poll` | yes | no — GitHub-only | no — GitHub-only |
+| `issue create` | yes | yes | yes |
+| `issue close` | yes | no — GitHub-only | no — GitHub-only |
+
+Merge methods: `merge|squash|rebase` on GitHub and Gitea; GitLab
+accepts `merge|squash` only and `rebase` is refused before any CLI
+spawns. `--delete-branch` works on all three (GitLab maps it to
+`--remove-source-branch`). `pr checkout --cwd` must name an
+existing checkout directory; it is mutated in place, and a
+missing/non-directory cwd is an error, never a fallback to the
+daemon's directory.
+
+Explicit `--host` / RPC `host`: only `github.com` is accepted and
+pinned (`gh` host-qualified `--repo`, `api --hostname`); every
+other explicit host fails closed on all operations and forges,
+because `glab`/`tea` pinning is not wired/proven yet. Omit it to
+use the operator-configured CLI default, including self-hosted
+instances the operator already authenticated to.
+
+Execution bounds: daemon forge RPCs share a concurrency cap of 8
+in-flight operations; a ninth concurrent call is refused with
+`forge_error` ("too many concurrent forge operations"), not
+queued. The CLI runs forge operations in-process with no such cap
+(one operation per CLI process). Non-checkout operations run the
+forge CLI in a neutral directory (`std::env::temp_dir`), never the
+daemon/CLI process cwd — every operation names its repository
+explicitly, so the checkout the operator happens to sit in must
+not influence it. Checkout alone runs in its validated `--cwd`.
+
 ## Registrations
 
 For forge `acme`, the expected end state is:

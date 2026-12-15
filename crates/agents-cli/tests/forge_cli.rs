@@ -55,3 +55,64 @@ fn forge_cli_rejects_invalid_inputs_before_spawn() {
     assert!(!marker.exists(), "forge CLI spawned despite trust gate");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Non-checkout forge operations run in a neutral directory
+/// (`std::env::temp_dir`), never the CLI/daemon process cwd: the
+/// fake `gh` records its working directory, and it must be the
+/// temp dir (pinned via TMPDIR) — not the directory the CLI was
+/// launched from, whose checkout could otherwise influence an
+/// operation addressed at an explicit `--repo`.
+#[test]
+fn forge_cli_runs_in_neutral_cwd() {
+    let base = std::env::temp_dir().join(format!("agents-cli-forge-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    let work = base.join("work");
+    let neutral = base.join("neutral");
+    for dir in [&bin, &work, &neutral] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let pwd_file = base.join("gh-pwd");
+    let fake = bin.join("gh");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\npwd > {}\nif [ \"$2\" = \"checks\" ]; then echo '[]'; else echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"url\":\"https://example.invalid/1\",\"headRefName\":\"h\",\"baseRefName\":\"main\"}}'; fi\n",
+            pwd_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(base.join("home"))
+        .args([
+            "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
+        ])
+        .current_dir(&work)
+        .env("PATH", &path)
+        .env("TMPDIR", &neutral)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "forge pr view failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = std::fs::read_to_string(&pwd_file).unwrap();
+    let recorded = std::path::Path::new(recorded.trim())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(recorded, neutral.canonicalize().unwrap());
+    assert_ne!(recorded, work.canonicalize().unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
