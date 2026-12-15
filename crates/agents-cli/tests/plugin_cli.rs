@@ -131,3 +131,77 @@ fn plugin_validate_catches_missing_script_and_warns_unknown_keys() {
     assert!(!w.contains("https://"), "https media must not warn: {w}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plugin_tunnel_open_label_slug_and_port_range_parse() {
+    let base =
+        std::env::temp_dir().join(format!("agents-cli-plugin-tunnel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run_full = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // --label/--slug exist on tunnel open.
+    let (ok, out, err) = run_full(&["plugin", "tunnel", "open", "--help"]);
+    assert!(ok, "{out} {err}");
+    assert!(out.contains("--label"), "{out}");
+    assert!(out.contains("--slug"), "{out}");
+
+    // --port outside 1..=65535 is refused at parse time (clap
+    // range), before any daemon call.
+    for port in ["0", "65536"] {
+        let (ok, out, err) = run_full(&[
+            "plugin",
+            "tunnel",
+            "open",
+            "tunnel-ssh",
+            "ssh",
+            "--id",
+            "web",
+            "--port",
+            port,
+        ]);
+        assert!(!ok, "port {port} accepted: {out}");
+        assert!(
+            err.contains("65535") || out.contains("65535"),
+            "port {port} error must name the range: {out} {err}"
+        );
+    }
+
+    // A valid open with --label/--slug parses (it then fails on
+    // the missing daemon in this scratch home, which is a
+    // runtime error, not a clap usage error).
+    let (_ok, out, err) = run_full(&[
+        "plugin",
+        "tunnel",
+        "open",
+        "tunnel-ssh",
+        "ssh",
+        "--id",
+        "web",
+        "--port",
+        "3000",
+        "--label",
+        "Web dev",
+        "--slug",
+        "web",
+    ]);
+    assert!(
+        !err.contains("unexpected argument") && !out.contains("unexpected argument"),
+        "{out} {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

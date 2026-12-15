@@ -18,6 +18,7 @@ the `id`, and it is yours.
 | [usage-quota](usage-quota/) | Contributed usage source, persisted counters | report a quota in usage lists |
 | [provider-template](provider-template/) | Contributed provider: status/catalog/settled session | wrap an external model API |
 | [worktree-git](worktree-git/) | Worktree manager on `git worktree` | own workspace creation |
+| [tunnel-ssh](tunnel-ssh/) | Tunnel provider: local TCP forward, or `ssh -N -L` when configured | publish/reach a TCP target |
 | [notify-shell](notify-shell/) | POSIX sh, no jq, sequential host call | prove any language works |
 
 ## Enable one

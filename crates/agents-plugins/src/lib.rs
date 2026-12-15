@@ -1680,19 +1680,41 @@ impl PluginManager {
         Ok(report)
     }
 
-    /// Check every contributed usage source across running plugins.
-    /// One source failing yields an error entry for that source and
-    /// does not stop the others; an empty result is an empty list.
+    /// Check every contributed usage source across plugins. A
+    /// crashed or failed plugin that once initialized is respawned
+    /// for its last-known sources, exactly as a direct
+    /// [`Self::check_usage`] would: authorization runs against the
+    /// last-known declarations before any respawn, so an
+    /// unauthorized caller gets an error entry and triggers no
+    /// spawn. A stopped or terminal (stopped/shut down) plugin is
+    /// skipped entirely — listing reports never resurrects one —
+    /// as is a failed entry that never initialized (no last-known
+    /// sources to authorize against). One source failing yields an
+    /// error entry for that source and does not stop the others;
+    /// an empty result is an empty list.
     pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
         let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
         let mut reports = Vec::new();
         for process in processes {
+            // Reap-check first: a leader that exited while a
+            // grandchild holds stdout open still reads `Running`
+            // until refreshed, and its current declarations are
+            // then the last-known set the respawn authorizes
+            // against.
+            let status = process.refresh_status().await;
+            if process.terminal.load(Ordering::SeqCst) {
+                continue;
+            }
             let sources = {
                 let inner = process.inner.lock().await;
-                if inner.status != PluginStatus::Running {
-                    continue;
+                match status {
+                    PluginStatus::Running => inner.declarations.usage_sources.clone(),
+                    PluginStatus::Crashed | PluginStatus::Failed => match &inner.last_known {
+                        Some(last_known) => last_known.usage_sources.clone(),
+                        None => continue,
+                    },
+                    PluginStatus::Stopped => continue,
                 }
-                inner.declarations.usage_sources.clone()
             };
             for source in sources {
                 match self
@@ -1806,6 +1828,14 @@ impl PluginManager {
         target: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        // `label`/`slug` are optional pass-throughs, but when
+        // present they must be non-empty strings: a plugin that
+        // keys exposures or hostnames off them must never see a
+        // blank or non-string value the CLI would have refused.
+        let optional_non_empty = |key: &str| match target.get(key) {
+            None => true,
+            Some(value) => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+        };
         let valid_target = target
             .get("id")
             .and_then(|v| v.as_str())
@@ -1817,14 +1847,16 @@ impl PluginManager {
             && target
                 .get("port")
                 .and_then(|v| v.as_u64())
-                .is_some_and(|p| (1..=65535).contains(&p));
+                .is_some_and(|p| (1..=65535).contains(&p))
+            && optional_non_empty("label")
+            && optional_non_empty("slug");
         if !valid_target {
             return Err(PluginError::Rpc {
                 plugin: plugin_id.to_string(),
                 code: -32602,
-                message:
-                    "tunnel target requires non-empty 'id' and 'host' and a 'port' in 1..=65535"
-                        .to_string(),
+                message: "tunnel target requires non-empty 'id' and 'host', a 'port' in \
+                          1..=65535, and non-empty string 'label'/'slug' when present"
+                    .to_string(),
             });
         }
         let (process, _provider) = self
@@ -3429,13 +3461,16 @@ for line in sys.stdin:
             time.sleep(0.8)
         if mode == "exit-on-init":
             os._exit(1)
+        if mode == "usage-crash-initfail" and spawn_no == 2:
+            send({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"init boom v2"}})
+            continue
         if mode == "init-fail-once" and spawn_no == 1:
             send({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"init boom"}})
             continue
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
-        if mode == "usage":
+        if mode in ("usage", "usage-crash-initfail"):
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
         if mode == "tunnel":
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
@@ -3519,6 +3554,9 @@ for line in sys.stdin:
     elif method == "plugin.provider.session.run":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
     elif method == "plugin.usage.check":
+        if mode == "usage-crash-initfail" and not os.path.exists("usage-crashed"):
+            open("usage-crashed", "w").write("1")
+            os._exit(3)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"pong":True}})
@@ -3779,6 +3817,62 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn list_usage_reports_respawns_crashed_and_failed_but_not_stopped() {
+        // Generation 1 declares a usage source, then crashes on
+        // the first check. Generation 2 fails initialize (so the
+        // registration lands in `Failed` with last-known
+        // declarations retained). Generation 3 is healthy.
+        let dir = write_plugin("usage-crash-initfail", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        assert_eq!(spawn_count(&dir), 1);
+        assert!(manager
+            .check_usage("test-plugin", "quota", &perms(&["daemon.read"]))
+            .await
+            .is_err());
+        assert_eq!(manager.list().await[0].status, PluginStatus::Crashed);
+
+        // Unauthorized caller: authorization runs against the
+        // last-known declarations before any respawn, so listing
+        // yields an error entry and spawns nothing.
+        let reports = manager.list_usage_reports(&perms(&[])).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0]["error"].is_string(), "{reports:?}");
+        assert_eq!(spawn_count(&dir), 1, "unauthorized list respawned");
+
+        // Authorized: listing respawns the crashed plugin; this
+        // generation fails initialize, so the entry is an error
+        // and the registration is now `Failed`, not gone.
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0]["error"].is_string(), "{reports:?}");
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Failed);
+
+        // Failed (not stopped/terminal) also respawns from
+        // last-known on the next authorized list. Wait out the
+        // auto-restart backoff between respawn attempts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0]["usedPercent"], 42, "{reports:?}");
+        assert_eq!(reports[0]["pluginId"], "test-plugin");
+        assert_eq!(reports[0]["sourceId"], "quota");
+        assert_eq!(spawn_count(&dir), 3);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+
+        // Stopped/terminal: listing skips it and never resurrects.
+        manager.stop("test-plugin").await.unwrap();
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(spawn_count(&dir), 3, "stopped plugin respawned");
+        manager.shutdown_all().await;
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(spawn_count(&dir), 3, "shut-down plugin respawned");
+    }
+
+    #[tokio::test]
     async fn tunnel_provider_contribution_status_open_close() {
         let dir = write_plugin("tunnel", &["daemon.read"]);
         let manager = PluginManager::new(None, None);
@@ -3817,16 +3911,38 @@ for line in sys.stdin:
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
-        // Invalid target and unknown provider are explicit errors.
-        assert!(manager
+        // label/slug pass through when present and non-empty.
+        let opened = manager
             .tunnel_open(
                 "test-plugin",
                 "edge",
-                json!({"id": "web", "host": "127.0.0.1", "port": 0}),
+                json!({"id": "web", "host": "127.0.0.1", "port": 3000,
+                       "label": "Web dev", "slug": "web"}),
                 &perms(&["daemon.read"]),
             )
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(opened["target"]["label"], "Web dev");
+        assert_eq!(opened["target"]["slug"], "web");
+        // Invalid target and unknown provider are explicit errors.
+        // Blank or non-string label/slug are refused by the
+        // manager, never passed to the plugin.
+        for target in [
+            json!({"id": "web", "host": "127.0.0.1", "port": 0}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "label": ""}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "label": "  "}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "label": 42}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "slug": ""}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "slug": null}),
+        ] {
+            assert!(
+                manager
+                    .tunnel_open("test-plugin", "edge", target, &perms(&["daemon.read"]))
+                    .await
+                    .is_err(),
+                "invalid tunnel target accepted"
+            );
+        }
         assert!(manager
             .tunnel_status("test-plugin", "nope", &perms(&["daemon.read"]))
             .await
