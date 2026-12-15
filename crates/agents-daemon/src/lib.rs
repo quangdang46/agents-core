@@ -10,6 +10,7 @@
 //! `docs/permissions.md` for the model.
 
 pub mod auth;
+pub mod discovery;
 pub mod home_lock;
 /// Physical host link manager, extracted below the daemon (issue #3)
 /// so MCP `serverId` routing can share it without depending on the
