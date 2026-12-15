@@ -362,6 +362,14 @@ requires_openai_auth = false
 - `env_key` — set to `"OPENAI_API_KEY"` when that env var is present and non-empty, so Codex reads the key from the same env var the core passes through.
 - `requires_openai_auth` — forced to `false` when `OPENAI_API_KEY` is provided, so Codex skips its built-in OpenAI login flow. Without a key, `env_key` and `requires_openai_auth` are omitted.
 
+Secret-looking environment variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, cloud credentials, ...) are stripped from provider children by default, so a custom key name set in the daemon's environment does **not** reach the provider on its own. Declare it in `envPassThrough` to pass that one variable to this provider's child only, without writing the secret into `config.json`:
+
+```json
+{ "envPassThrough": ["ULTRA_API_KEY"] }
+```
+
+An explicit `env` entry of the same name wins. Daemon secrets (the daemon password, forge tokens such as `GH_TOKEN`) are refused even when declared. A declared name that is unset in the daemon environment is logged at startup and skipped.
+
 This mapping is implemented in the AppServer driver (thread `config` on `thread/start`, `thread/resume`, and `thread/fork`, merged with `providerOptions` and MCP servers) and in the one-shot `codex exec` fallback (`-c` overrides), and is covered by mock-wire tests capturing the exact params.
 
 ### Notes
@@ -797,6 +805,7 @@ Every entry under `agents.providers` accepts these fields:
 | `args`             | `string[]`                | No                | Extra args appended to the provider command                        |
 | `agentsTools`       | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`)    |
 | `env`              | `Record<string, string>`  | No                | Environment variables to set for the agent process                 |
+| `envPassThrough`   | `string[]`                | No                | Daemon-environment variable names passed to this provider's child only (see below) |
 | `options`          | `Record<string, unknown>` | No                | Provider-specific options such as `supportsMcpServers: false`      |
 | `models`           | `ProviderProfileModel[]`  | No                | Static model list (overrides runtime discovery)                    |
 | `additionalModels` | `ProviderProfileModel[]`  | No                | Static model additions (merged with runtime discovery or `models`) |

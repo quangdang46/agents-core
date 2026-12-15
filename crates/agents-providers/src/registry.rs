@@ -28,6 +28,73 @@ fn valid_custom_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Resolve a provider override's launch env: explicit `env`
+/// entries plus `envPassThrough` names read from the daemon
+/// environment. Pass-through is the only way a secret-looking
+/// variable (custom `*_API_KEY`/`*_TOKEN` names are stripped
+/// from provider children by default) reaches this provider's
+/// child, and only this provider's. Daemon secrets are refused
+/// even when declared; an explicit `env` entry wins over a
+/// pass-through of the same name; a missing variable is logged
+/// and skipped, never silently invented.
+fn resolved_env(over: &ProviderOverride) -> HashMap<String, String> {
+    resolved_env_from(over, |name| std::env::var(name).ok())
+}
+
+fn resolved_env_from(
+    over: &ProviderOverride,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let mut env = over.env.clone();
+    for name in &over.env_pass_through {
+        let valid = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !valid {
+            eprintln!("provider envPassThrough: ignoring invalid env name {name:?}");
+            continue;
+        }
+        // Daemon/operator secrets are refused even when
+        // declared: pass-through is for the provider's own key,
+        // not the daemon password, forge tokens, agent sockets,
+        // or database/cloud credentials.
+        let upper = name.to_ascii_uppercase();
+        if agents_core::SECRET_ENV_KEYS.contains(&upper.as_str())
+            || matches!(
+                upper.as_str(),
+                "SSH_AUTH_SOCK"
+                    | "GPG_AGENT_INFO"
+                    | "GOOGLE_APPLICATION_CREDENTIALS"
+                    | "DATABASE_URL"
+                    | "REDIS_URL"
+                    | "MONGODB_URI"
+                    | "AMQP_URL"
+            )
+            || upper.starts_with("AWS_")
+            || upper.starts_with("AZURE_")
+        {
+            eprintln!(
+                "provider envPassThrough: refusing daemon secret {name};                  it is never passed to a provider child"
+            );
+            continue;
+        }
+        if env.contains_key(name) {
+            continue;
+        }
+        match lookup(name) {
+            Some(value) => {
+                env.insert(name.clone(), value);
+            }
+            None => {
+                eprintln!(
+                    "provider envPassThrough: {name} is not set in the daemon                      environment; provider child will not receive it"
+                );
+            }
+        }
+    }
+    env
+}
+
 fn metadata(over: &ProviderOverride, label: &str) -> ProviderMetadata {
     ProviderMetadata {
         label: Some(over.label.clone().unwrap_or_else(|| label.to_string())),
@@ -415,7 +482,7 @@ fn registry_with_discovered_claude_models(
                     label: leak(metadata.label.as_deref().unwrap_or(id)),
                     binary: leak(command),
                     args: Vec::new(),
-                    env: over.env.clone(),
+                    env: resolved_env(over),
                     extra_args,
                     models: merged_models(id, configured_models(id, over), over),
                 })),
@@ -448,7 +515,7 @@ fn registry_with_discovered_claude_models(
                 }
             }
             spec.extra_args = over.args.clone();
-            spec.env.extend(over.env.clone());
+            spec.env.extend(resolved_env(over));
             if !over.models.is_empty() || !over.additional_models.is_empty() {
                 let base = if over.models.is_empty() {
                     spec.models.clone()
@@ -484,7 +551,7 @@ fn registry_with_discovered_claude_models(
         }
         spec.extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
         spec.extra_args.extend(over.args.clone());
-        spec.env.extend(over.env.clone());
+        spec.env.extend(resolved_env(over));
         // options.rpcTimeoutMs (Pi/OMP control-plane deadline,
         // docs/custom-providers.md); non-positive/non-numeric
         // values keep the driver default.
@@ -519,6 +586,35 @@ fn registry_with_discovered_claude_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_pass_through_resolves_declared_names_only() {
+        let over = ProviderOverride {
+            env: HashMap::from([("ULTRA_API_KEY".to_string(), "explicit".to_string())]),
+            env_pass_through: vec![
+                "ULTRA_API_KEY".into(),
+                "OTHER_TOKEN".into(),
+                "GH_TOKEN".into(),
+                "MISSING_KEY".into(),
+                "bad-name".into(),
+            ],
+            ..Default::default()
+        };
+        let env = resolved_env_from(&over, |name| match name {
+            "ULTRA_API_KEY" => Some("from-daemon".into()),
+            "OTHER_TOKEN" => Some("tok".into()),
+            "GH_TOKEN" => Some("forge-secret".into()),
+            _ => None,
+        });
+        // Explicit env wins; declared custom secret passes;
+        // daemon secret refused even when declared; missing and
+        // invalid names skipped.
+        assert_eq!(env["ULTRA_API_KEY"], "explicit");
+        assert_eq!(env["OTHER_TOKEN"], "tok");
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert!(!env.contains_key("MISSING_KEY"));
+        assert_eq!(env.len(), 2);
+    }
 
     #[tokio::test]
     async fn opencode_acp_registered_beside_serve_default() {
