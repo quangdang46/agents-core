@@ -94,15 +94,20 @@ Check the setup without the daemon:
 ```bash
 agents plugin ls
 agents plugin call echo-python echo '{"hello":"world"}'
+
+When a daemon holds the home, `plugin ls|call|settings|logs|restart|stop`
+route through that daemon's plugin manager — the CLI never spawns a
+second copy of your plugins beside it. Without a daemon, `ls|call|settings`
+start a local manager for the one command.
 ```
 
-The CLI commands `ls|call|settings|usage|provider|worktree`
+Without a daemon, `ls|call|settings|usage|provider|worktree`
 start the configured plugins in a local manager inside the CLI
 process. That manager serves `host.settings.get/set` but has no
 daemon host, so `host.agent.list`, `host.daemon.info`, and
 `host.notification.send` fail there with `-32601`; hooks only
-fire under the daemon. `agents plugin logs|restart|tunnel`
-talk to the running daemon.
+fire under the daemon. `agents plugin logs|restart|stop|tunnel`
+always talk to the running daemon.
 
 ## Manifest
 
