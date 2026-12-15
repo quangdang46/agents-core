@@ -22,7 +22,7 @@ async fn create_run_completes_with_ordered_events() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -98,7 +98,7 @@ async fn run_persists_and_reloads_from_disk() {
             .agents()
             .create(AgentSessionConfig {
                 provider: "mock".into(),
-                cwd: "/tmp/work".into(),
+                cwd: "/tmp".into(),
                 ..Default::default()
             })
             .await
@@ -124,7 +124,7 @@ async fn archive_cascades_to_children_but_detaches_cross_workspace() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -134,7 +134,7 @@ async fn archive_cascades_to_children_but_detaches_cross_workspace() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             workspace_id: parent.workspace_id.clone(),
             parent_agent_id: Some(parent.id.clone()),
             ..Default::default()
@@ -146,7 +146,7 @@ async fn archive_cascades_to_children_but_detaches_cross_workspace() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/other".into(),
+            cwd: "/var/tmp".into(),
             workspace_id: Some("wks_other".into()),
             parent_agent_id: Some(parent.id.clone()),
             ..Default::default()
@@ -169,7 +169,7 @@ async fn send_message_queues_then_dispatches() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -218,7 +218,7 @@ async fn close_and_resume_keeps_identity() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -239,11 +239,11 @@ async fn close_and_resume_keeps_identity() {
 #[tokio::test]
 async fn workspace_and_schedule_round_trip() {
     let (core, _dir) = started_core().await;
-    let project = core.create_project("/tmp/work").await.unwrap();
+    let project = core.create_project("/tmp").await.unwrap();
     let ws = core
         .create_workspace(
             &project.project_id,
-            "/tmp/work".into(),
+            "/tmp".into(),
             agents_core::WorkspaceKind::LocalCheckout,
         )
         .await
@@ -258,7 +258,7 @@ async fn workspace_and_schedule_round_trip() {
             },
             agents_core::ScheduleTarget::NewAgent {
                 provider: "mock".into(),
-                cwd: "/tmp/work".into(),
+                cwd: "/tmp".into(),
                 model: None,
                 mode_id: None,
                 provider_options: None,
@@ -288,7 +288,7 @@ async fn run_writes_timeline_to_sqlite_not_jsonl() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -377,7 +377,7 @@ async fn jsonl_home_migrates_then_writes_to_sqlite() {
             .agents()
             .create(AgentSessionConfig {
                 provider: "mock".into(),
-                cwd: "/tmp/work".into(),
+                cwd: "/tmp".into(),
                 ..Default::default()
             })
             .await
@@ -440,7 +440,7 @@ async fn restart_recovery_resends_resume_prompt() {
             .agents()
             .create(AgentSessionConfig {
                 provider: "mock".into(),
-                cwd: "/tmp/work".into(),
+                cwd: "/tmp".into(),
                 ..Default::default()
             })
             .await
@@ -530,7 +530,7 @@ async fn create_mock_a(core: &AgentsCore) -> agents_core::AgentRecord {
     core.agents()
         .create(AgentSessionConfig {
             provider: "mock-a".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             model: Some("a-1".into()),
             mode_id: Some("plan".into()),
             thinking_option_id: Some("low".into()),
@@ -999,7 +999,7 @@ async fn rewind_mock_records_target_and_unknown_message_errors() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -1072,7 +1072,7 @@ async fn rewind_capability_gate_open_for_codex() {
         .agents()
         .create(AgentSessionConfig {
             provider: "codex".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -1108,7 +1108,7 @@ async fn rewind_interrupts_running_turn_and_queue_not_held() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
@@ -1164,11 +1164,11 @@ async fn rewind_interrupts_running_turn_and_queue_not_held() {
 #[tokio::test]
 async fn workspace_archive_undo_lane_latest_intent_wins() {
     let (core, _dir) = started_core().await;
-    let project = core.create_project("/tmp/work").await.unwrap();
+    let project = core.create_project("/tmp").await.unwrap();
     let ws = core
         .create_workspace(
             &project.project_id,
-            "/tmp/work".into(),
+            "/tmp".into(),
             agents_core::WorkspaceKind::LocalCheckout,
         )
         .await
@@ -1201,7 +1201,7 @@ async fn fork_agent_copies_timeline_without_parent_stamp() {
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
-            cwd: "/tmp/work".into(),
+            cwd: "/tmp".into(),
             ..Default::default()
         })
         .await
