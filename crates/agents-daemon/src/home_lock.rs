@@ -58,11 +58,6 @@ impl DaemonHomeLock {
                 ));
             }
         };
-        let record = serde_json::json!({
-            "pid": std::process::id(),
-            "startedAt": chrono::Utc::now().to_rfc3339(),
-        });
-        lock.write_contents(format!("{record}\n").as_bytes())?;
         let legacy_path = home.join(LEGACY_PID_FILENAME);
         let mut legacy_lock = match FileLock::try_acquire(&legacy_path)? {
             Some(lock) => lock,
@@ -78,6 +73,15 @@ impl DaemonHomeLock {
                 ));
             }
         };
+        // Write records only after BOTH locks are held: a
+        // contender refused on the legacy lock must not have
+        // overwritten the holder's primary pid record (CLI
+        // discovery compares it against the discovery file).
+        let record = serde_json::json!({
+            "pid": std::process::id(),
+            "startedAt": chrono::Utc::now().to_rfc3339(),
+        });
+        lock.write_contents(format!("{record}\n").as_bytes())?;
         legacy_lock.write_contents(format!("{record}\n").as_bytes())?;
         Ok(DaemonHomeLock {
             _lock: lock,
@@ -150,5 +154,30 @@ mod tests {
         drop(first);
         // Released: a restart acquires over the stale record.
         let _second = DaemonHomeLock::acquire(home.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_contender_does_not_overwrite_primary_record() {
+        // Legacy daemon holds only paseo.pid; a new contender
+        // acquires agents-core.pid first, then is refused on
+        // the legacy lock. It must not have overwritten the
+        // primary pid record before being refused.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(PID_FILENAME),
+            "{\"pid\":4242,\"startedAt\":\"2020-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let _legacy = FileLock::try_acquire(&home.path().join(LEGACY_PID_FILENAME))
+            .unwrap()
+            .unwrap();
+        let err = DaemonHomeLock::acquire(home.path()).unwrap_err();
+        assert!(err.to_string().contains("legacy"), "{err}");
+        let record = std::fs::read_to_string(home.path().join(PID_FILENAME)).unwrap();
+        assert!(
+            record.contains("4242"),
+            "primary record overwritten: {record}"
+        );
     }
 }

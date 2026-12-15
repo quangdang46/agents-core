@@ -1030,6 +1030,23 @@ impl ToolExecutor for CoreToolExecutor {
         if let Some(routed) = self.routed_call(name, &args).await {
             return routed;
         }
+        // Secondary/read-only core (the MCP server's mode): the
+        // daemon may have created/changed agents since this
+        // process loaded. Reload before list/send/cancel/archive
+        // so they act on current state, not a stale snapshot
+        // (agent-not-found for daemon-created agents).
+        if matches!(
+            name,
+            "list_agents" | "send_agent_message" | "cancel_agent" | "archive_agent"
+        ) && matches!(
+            self.core.start_mode(),
+            Some(agents_core::StartMode::Secondary) | Some(agents_core::StartMode::ReadOnly)
+        ) {
+            self.core
+                .reload_state()
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?;
+        }
         match name {
             "list_agents" => {
                 let agents: Vec<Value> = self
@@ -2221,6 +2238,46 @@ mod tests {
         let resp = server.handle_request("{not json").await.unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn secondary_list_reloads_daemon_created_agents() {
+        // MCP core loads secondary; the daemon (primary core on
+        // the same home) creates an agent afterwards. list must
+        // reload state instead of serving the stale snapshot.
+        let home = tempfile::tempdir().unwrap();
+        let secondary = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        secondary
+            .register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        secondary
+            .start_with_mode(agents_core::StartMode::Secondary)
+            .await
+            .unwrap();
+        let primary = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        primary
+            .register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        primary.start().await.unwrap();
+        let created = primary
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let executor = CoreToolExecutor::new(secondary);
+        let listed = executor.call("list_agents", json!({})).await.unwrap();
+        let ids: Vec<&str> = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(ids.contains(&created.id.as_str()), "listed: {ids:?}");
+        primary.stop().await.unwrap();
     }
 
     #[tokio::test]
