@@ -1,0 +1,26 @@
+#!/bin/sh
+# Reproducible smoke: daemon (scratch home/port) + mock agent +
+# echo plugin + MCP tools/list. No network, no real providers.
+set -eu
+cd "$(dirname "$0")/.."
+HOME_DIR="$(mktemp -d)"
+PORT="${AGENTS_SMOKE_PORT:-16767}"
+trap 'kill ${DAEMON_PID:-} 2>/dev/null || true; rm -rf "$HOME_DIR"' EXIT
+"${CARGO:-cargo}" build -q -p agents-cli -p agents-mcp -p agents-daemon
+BIN=target/debug/agents
+mkdir -p "$HOME_DIR/plugins"
+cat > "$HOME_DIR/config.json" <<EOF
+{"pluginsEnabled":true,"plugins":{"echo-python":{"source":"directory","path":"$PWD/plugin-examples/echo-python","enabled":true}}}
+EOF
+AGENTS_CORE_HOME="$HOME_DIR" "$BIN" daemon start --port "$PORT" &
+DAEMON_PID=$!
+sleep 2
+AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
+AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python
+AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json plugin ls
+AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" run "smoke" --provider mock --cwd "$PWD"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | AGENTS_CORE_HOME="$HOME_DIR" target/debug/agents-mcp --home "$HOME_DIR" | grep -q send_agent_message
+echo "smoke ok"

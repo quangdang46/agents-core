@@ -579,6 +579,12 @@ enum ProviderCommands {
         /// Provider id (e.g. mock, claude, codex).
         id: String,
     },
+    /// Probe provider binaries: missing vs broken vs ok (--version,
+    /// bounded). Auth is not checked and never claimed.
+    Doctor {
+        /// Provider id; omit for all.
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2617,6 +2623,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if let Some(description) = &entry.description {
                     println!("description  {description}");
                 }
+                if entry.incomplete == Some(true) {
+                    println!(
+                        "catalog incomplete: synthetic/partial models, not provider-confirmed"
+                    );
+                }
                 if let Some(error) = &entry.error {
                     println!("catalog error: {error}");
                 }
@@ -2635,6 +2646,110 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 for mode in &entry.modes {
                     println!("mode   {}  {}", mode.id, mode.label);
                 }
+            }
+            Ok(())
+        }
+        Commands::Provider(ProviderCommands::Doctor { id }) => {
+            let core = build_core(home, StartMode::ReadOnly).await?;
+            let overrides = core.load_daemon_config()?.agents.providers;
+            let registry = registry_with_overrides(&overrides);
+            let binaries: std::collections::HashMap<&str, &str> = [
+                ("claude", "claude"),
+                ("codex", "codex"),
+                ("opencode", "opencode"),
+                ("opencode-acp", "opencode"),
+                ("pi", "pi"),
+                ("cursor", "cursor-agent"),
+                ("kimi", "kimi"),
+                ("kiro", "kiro-cli"),
+                ("trae", "traecli"),
+                ("copilot", "copilot"),
+                ("antigravity", "agy"),
+            ]
+            .into_iter()
+            .collect();
+            let ids: Vec<String> = match &id {
+                Some(id) => vec![id.clone()],
+                None => registry.listing_ids(),
+            };
+            let mut rows = Vec::new();
+            let mut any_bad = false;
+            for pid in &ids {
+                let diagnostic = registry.diagnostic(pid).map(|d| d.error.clone());
+                let (status, version) = if pid == "mock" {
+                    ("ok".to_string(), None)
+                } else if diagnostic.is_some() {
+                    any_bad = true;
+                    ("broken-config".to_string(), None)
+                } else {
+                    match binaries.get(pid.as_str()) {
+                        None => ("unknown-binary".to_string(), None),
+                        Some(binary) => match agents_providers::process::find_binary(binary) {
+                            None => {
+                                any_bad = true;
+                                ("missing".to_string(), None)
+                            }
+                            Some(path) => {
+                                let probe = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    tokio::process::Command::new(&path)
+                                        .arg("--version")
+                                        .output(),
+                                )
+                                .await;
+                                match probe {
+                                    Ok(Ok(out)) if out.status.success() => (
+                                        "ok".to_string(),
+                                        Some(
+                                            String::from_utf8_lossy(&out.stdout)
+                                                .lines()
+                                                .next()
+                                                .unwrap_or_default()
+                                                .trim()
+                                                .to_string(),
+                                        ),
+                                    ),
+                                    Ok(Ok(out)) => {
+                                        any_bad = true;
+                                        (format!("broken (exit {})", out.status), None)
+                                    }
+                                    Ok(Err(e)) => {
+                                        any_bad = true;
+                                        (format!("broken ({e})"), None)
+                                    }
+                                    Err(_) => {
+                                        any_bad = true;
+                                        ("broken (version probe timeout)".to_string(), None)
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+                rows.push(serde_json::json!({
+                    "provider": pid, "status": status, "version": version,
+                    "binary": binaries.get(pid.as_str()),
+                    "auth": "not checked", "error": diagnostic,
+                }));
+            }
+            if json_mode {
+                print_json(!any_bad, &rows);
+            } else {
+                for row in &rows {
+                    println!(
+                        "{:<14}  {}{}",
+                        row["provider"].as_str().unwrap_or(""),
+                        row["status"].as_str().unwrap_or(""),
+                        row["version"]
+                            .as_str()
+                            .map(|v| format!("  {v}"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!("auth: not checked (binary presence/version only)");
+            }
+            if id.is_some() && any_bad {
+                return Err(agents_core::AgentsError::ProviderUnavailable(id.unwrap()));
             }
             Ok(())
         }
