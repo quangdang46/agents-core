@@ -394,6 +394,7 @@ impl Daemon {
             forge_poll_budget: Arc::new(std::sync::Mutex::new(
                 agents_core::forge_github::PollBudget::default(),
             )),
+            config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
