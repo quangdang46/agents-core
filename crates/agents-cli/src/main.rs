@@ -944,6 +944,27 @@ async fn routed(
         })
 }
 
+/// `routed` for callers that already observed the daemon
+/// holding the home: if it released the home between the
+/// check and the route (TOCTOU), that is an error to retry —
+/// never a panic, and never a silent secondary fallback for a
+/// mutation the daemon may have partly owned.
+async fn routed_required(
+    home: &std::path::Path,
+    daemon_url: &str,
+    rpc: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    routed(home, daemon_url, rpc, params, timeout_secs)
+        .await?
+        .ok_or_else(|| {
+            agents_core::AgentsError::Other(format!(
+                "daemon released this home while routing {rpc}; retry the command"
+            ))
+        })
+}
+
 /// Build a core for one CLI command. The CLI never owns the home
 /// (a daemon may be running against it), so no command starts
 /// primary: read commands load read-only (no home creation, no
@@ -1425,7 +1446,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 let agent_id = match agent_id {
                     Some(id) => id,
                     None => {
-                        let payload = routed(
+                        let payload = routed_required(
                             &home,
                             &daemon_url,
                             "agent.create",
@@ -1435,7 +1456,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             40,
                         )
                         .await?
-                        .expect("daemon holds home");
+                        ;
                         payload["agent"]["id"]
                             .as_str()
                             .unwrap_or_default()
@@ -1443,15 +1464,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 };
                 if detach {
-                    routed(
+                    routed_required(
                         &home,
                         &daemon_url,
                         "agent.prompt",
                         serde_json::json!({"agentId": agent_id, "prompt": prompt}),
                         40,
                     )
-                    .await?
-                    .expect("daemon holds home");
+                    .await?;
                     if json_mode {
                         println!(
                             "{}",
@@ -1464,15 +1484,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                     return Ok(());
                 }
-                let payload = routed(
+                let payload = routed_required(
                     &home,
                     &daemon_url,
                     "agent.run",
                     serde_json::json!({"agentId": agent_id, "prompt": prompt}),
                     3600,
                 )
-                .await?
-                .expect("daemon holds home");
+                .await?;
                 if json_mode {
                     print_json(
                         true,
