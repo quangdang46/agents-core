@@ -260,7 +260,9 @@ impl MessageQueue {
         if !self.check_admissible(&message)? {
             return Ok(()); // idempotent retry: acknowledge again
         }
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
+            AgentsError::Other("queue sequence exhausted; refusing to wrap".into())
+        })?;
         message.seq = self.next_seq;
         self.queue.push_back(message);
         Ok(())
@@ -283,6 +285,24 @@ impl MessageQueue {
             .iter()
             .position(|m| m.provider_switch.is_some())
             .unwrap_or(self.queue.len());
+        // Pre-check the whole renumbering before mutating any
+        // queued seq: overflow fails closed with the queue intact.
+        {
+            let mut probe = match self.queue.get(pos) {
+                Some(next) => next.seq,
+                None => self.next_seq.checked_add(1).ok_or_else(|| {
+                    AgentsError::Other("queue sequence exhausted; refusing to wrap".into())
+                })?,
+            };
+            for queued in self.queue.iter().skip(pos) {
+                probe = probe.checked_add(1).ok_or_else(|| {
+                    AgentsError::Other("queue sequence exhausted; refusing to wrap".into())
+                })?;
+                if queued.seq >= probe {
+                    probe = queued.seq;
+                }
+            }
+        }
         let mut seq = match self.queue.get(pos) {
             Some(next) => next.seq,
             None => self.next_seq + 1,
@@ -483,6 +503,15 @@ mod tests {
             Err(AgentsError::DuplicateMessage(_))
         ));
         assert!(q.admit(msg("m2", "   ")).is_err()); // empty refused
+    }
+
+    #[test]
+    fn queue_seq_exhaustion_fails_closed() {
+        let mut q = MessageQueue::new();
+        q.next_seq = u64::MAX;
+        assert!(q.admit(msg("m1", "hello")).is_err());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.next_seq, u64::MAX);
     }
 
     #[test]

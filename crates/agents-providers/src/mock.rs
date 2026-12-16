@@ -419,7 +419,7 @@ impl AgentSession for MockSession {
         });
         Ok(AgentRunResult {
             session_id,
-            final_text: reply,
+            final_text: agents_core::bounded_final_text(reply),
             usage: None,
             timeline: Vec::new(),
             canceled: false,

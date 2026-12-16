@@ -1125,7 +1125,7 @@ impl AgentSession for CodexSession {
                     match method.as_str() {
                         "item/agentMessage/delta" => {
                             if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                                final_text.push_str(delta);
+                                agents_core::push_bounded_final_text(&mut final_text, delta);
                                 let item_id = params
                                     .get("itemId")
                                     .and_then(|v| v.as_str())
@@ -1169,7 +1169,8 @@ impl AgentSession for CodexSession {
                                 continue;
                             }
                             if final_text.is_empty() {
-                                final_text = completed_turn_text(&params);
+                                final_text =
+                                    agents_core::bounded_final_text(completed_turn_text(&params));
                             }
                             if let Some(message) = turn_failure(&params) {
                                 outcome = Err(AgentsError::provider(&self.provider_id, message));

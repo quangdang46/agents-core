@@ -223,11 +223,18 @@ impl GitLabClient {
             "--output".into(),
             "json".into(),
         ];
+        crate::forge::validate_forge_enum_field("state", state)
+            .map_err(crate::AgentsError::Other)?;
         match state {
+            "open" | "opened" => {}
             "merged" => args.push("--merged".into()),
             "closed" => args.push("--closed".into()),
             "all" => args.push("--all".into()),
-            _ => {}
+            _ => {
+                return Err(crate::AgentsError::Other(
+                    "invalid merge request state (open|merged|closed|all)".to_string(),
+                ))
+            }
         }
         let value = self.run_json(&args)?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)

@@ -834,9 +834,21 @@ fn allocate_sequence(
             |row| row.get(0),
         )
         .unwrap_or(1);
+    // Checked seq allocation: a stored counter at i64::MAX (or a
+    // corrupt non-positive one) fails the enqueue closed instead
+    // of wrapping into reused/negative seqs.
+    let exhausted = || {
+        QueueStoreError::Message(
+            "queue sequence exhausted (stored counter out of range); refusing to wrap".to_string(),
+        )
+    };
+    if current_next_seq < 1 {
+        return Err(exhausted());
+    }
+    let after_current = current_next_seq.checked_add(1).ok_or_else(exhausted)?;
 
     let Some(insert_before_id) = insert_before_id else {
-        return Ok((current_next_seq, current_next_seq + 1));
+        return Ok((current_next_seq, after_current));
     };
     let target_seq: Option<i64> = tx
         .query_row(
@@ -846,7 +858,7 @@ fn allocate_sequence(
         )
         .ok();
     let Some(target_seq) = target_seq else {
-        return Ok((current_next_seq, current_next_seq + 1));
+        return Ok((current_next_seq, after_current));
     };
 
     let tail: Vec<(String, i64)> = {
@@ -867,7 +879,7 @@ fn allocate_sequence(
     let mut previous_seq = target_seq;
     let mut shifts: Vec<(String, i64)> = Vec::new();
     for (id_json, seq) in &tail {
-        let shifted = (*seq).max(previous_seq + 1);
+        let shifted = (*seq).max(previous_seq.checked_add(1).ok_or_else(exhausted)?);
         if shifted != *seq {
             shifts.push((id_json.clone(), shifted));
         }
@@ -880,7 +892,10 @@ fn allocate_sequence(
             params![next_seq, recipient_id, id_json],
         )?;
     }
-    Ok((target_seq, (current_next_seq + 1).max(previous_seq + 1)))
+    Ok((
+        target_seq,
+        after_current.max(previous_seq.checked_add(1).ok_or_else(exhausted)?),
+    ))
 }
 
 fn insert_row(

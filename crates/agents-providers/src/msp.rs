@@ -676,7 +676,7 @@ impl MspSession {
                 }
                 _ => {
                     if !wire.text.is_empty() {
-                        final_text.push_str(&wire.text);
+                        agents_core::push_bounded_final_text(final_text, &wire.text);
                         let _ = events.send(self.timeline_event(
                             turn_id,
                             agents_core::TimelineKind::AssistantMessage {
@@ -692,7 +692,7 @@ impl MspSession {
             let field = delta.get("field").and_then(|v| v.as_str());
             let text = delta.get("delta").and_then(|v| v.as_str());
             if let (Some("text"), Some(text)) = (field, text) {
-                final_text.push_str(text);
+                agents_core::push_bounded_final_text(final_text, text);
                 let message_id = delta
                     .get("itemId")
                     .and_then(|v| v.as_str())

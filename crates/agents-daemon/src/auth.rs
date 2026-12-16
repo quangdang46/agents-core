@@ -114,6 +114,14 @@ pub const MAX_LABEL_BYTES: usize = 256;
 /// an `access.manage` operation, but the store must stay bounded
 /// even under a buggy or hostile issuer loop.
 pub const MAX_LIVE_INVITATIONS: usize = 256;
+/// Stored principal/credential caps (revoked rows included: they
+/// are retained for audit/revalidation). Pairing creation is
+/// access.manage-gated and live invitations are capped, but
+/// redeeming in a loop otherwise grows the store — and every
+/// store reload, live-ids poll, and principal listing — without
+/// bound. Redeem refuses past the cap instead of minting.
+pub const MAX_PRINCIPALS: usize = 1024;
+pub const MAX_CREDENTIALS: usize = 4096;
 /// Used/expired invitations are kept this long so a repeat redeem
 /// still answers `invitation_used`/`invitation_expired` instead
 /// of `invalid_credential`, then pruned on the next creation.
@@ -135,6 +143,7 @@ pub enum AuthError {
     InvalidExternalSubject,
     InvalidLabel,
     TooManyInvitations,
+    TooManyPrincipals,
     /// Requested grants exceed the issuer's own authority; carries
     /// the permissions the issuer does not hold, so the error can
     /// name them instead of leaving the caller to diff the sets.
@@ -156,6 +165,7 @@ impl AuthError {
             AuthError::InvalidExternalSubject => "invalid_external_subject",
             AuthError::InvalidLabel => "invalid_label",
             AuthError::TooManyInvitations => "too_many_invitations",
+            AuthError::TooManyPrincipals => "too_many_principals",
             AuthError::PermissionDenied(_) => "permission_denied",
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
@@ -181,6 +191,9 @@ impl std::fmt::Display for AuthError {
             }
             AuthError::InvalidLabel => "label must be at most 256 bytes with no control characters",
             AuthError::TooManyInvitations => "too many live pairing invitations",
+            AuthError::TooManyPrincipals => {
+                "too many stored principals/credentials; revoke is not                  deletion, so this store needs operator cleanup"
+            }
             AuthError::PermissionDenied(missing) => {
                 return write!(
                     f,
@@ -1132,6 +1145,13 @@ impl AuthManager {
             if now >= invitation.expires_at {
                 return Err(AuthError::InvitationExpired);
             }
+            if store.principals.len() >= MAX_PRINCIPALS
+                || store.credentials.len() >= MAX_CREDENTIALS
+            {
+                // Fail before consuming the invitation: the code
+                // stays redeemable if the operator cleans up.
+                return Err(AuthError::TooManyPrincipals);
+            }
             let permissions = invitation.permissions.clone();
             // A legacy store may hold an oversized label from
             // before the cap; never propagate it to the principal.
@@ -1223,6 +1243,22 @@ impl AuthManager {
 
     pub fn list_principals(&self) -> AuthResult<Vec<PrincipalView>> {
         self.read_store(|store| {
+            // Index credentials by principal once: the nested
+            // scan was O(principals x credentials) on every
+            // listing/revalidation-adjacent read.
+            let mut by_principal: std::collections::HashMap<&str, Vec<CredentialView>> =
+                std::collections::HashMap::new();
+            for c in &store.credentials {
+                by_principal
+                    .entry(c.principal_id.as_str())
+                    .or_default()
+                    .push(CredentialView {
+                        id: c.id.clone(),
+                        label: c.label.clone(),
+                        created_at: c.created_at,
+                        revoked_at: c.revoked_at,
+                    });
+            }
             store
                 .principals
                 .iter()
@@ -1234,17 +1270,7 @@ impl AuthManager {
                     permissions: p.permissions.clone(),
                     created_at: p.created_at,
                     revoked_at: p.revoked_at,
-                    credentials: store
-                        .credentials
-                        .iter()
-                        .filter(|c| c.principal_id == p.id)
-                        .map(|c| CredentialView {
-                            id: c.id.clone(),
-                            label: c.label.clone(),
-                            created_at: c.created_at,
-                            revoked_at: c.revoked_at,
-                        })
-                        .collect(),
+                    credentials: by_principal.get(p.id.as_str()).cloned().unwrap_or_default(),
                 })
                 .collect()
         })
@@ -1425,6 +1451,44 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn redeem_refuses_past_principal_cap_without_consuming_invitation() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        // Seed a full store beside the live invitation.
+        let mut store: AuthStore = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("daemon-auth.json")).unwrap(),
+        )
+        .unwrap();
+        store.principals = (0..MAX_PRINCIPALS)
+            .map(|i| Principal {
+                id: format!("prin_{i}"),
+                kind: PrincipalKind::Device,
+                external_subject: None,
+                label: None,
+                permissions: vec![],
+                created_at: 0,
+                revoked_at: Some(1),
+            })
+            .collect();
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            auth.redeem_invitation(&created.code),
+            Err(AuthError::TooManyPrincipals)
+        ));
+        // Not consumed: a retry hits the cap again, not `used`.
+        assert!(matches!(
+            auth.redeem_invitation(&created.code),
+            Err(AuthError::TooManyPrincipals)
+        ));
+        assert_eq!(auth.list_principals().unwrap().len(), MAX_PRINCIPALS);
     }
 
     #[test]

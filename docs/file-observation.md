@@ -18,7 +18,10 @@
 > the watch cap, non-git roots, and non-Linux platforms degrade to
 > bounded polling (5s doubling to 60s while unchanged); a poll
 > that later sees a git repository retries the native watcher
-> instead of polling for the whole subscription. Feature
+> instead of polling for the whole subscription. Native setup
+> failures back off independently (5s doubling to 60s, reset on
+> success), so a changing workspace does not repeat the setup walk
+> on every poll. Feature
 > `workspaceFileObservation`. Fully git-ignored directory roots
 > (`workspace_ignored_roots`, Git owns ignore evaluation via
 > `ls-files --directory`, so directories containing tracked files

@@ -304,6 +304,83 @@ async fn hello_returns_server_info_and_list_is_empty() {
 }
 
 #[tokio::test]
+async fn pre_auth_declared_huge_frame_is_rejected_at_framing_layer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let daemon = start_daemon().await;
+    let addr = daemon.url.strip_prefix("ws://").unwrap().to_string();
+    let mut raw = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    raw.write_all(
+        format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    // Read the upgrade response headers.
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut byte))
+            .await
+            .expect("handshake response within timeout")
+            .unwrap();
+        assert_eq!(n, 1, "handshake closed early: {response:?}");
+        response.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&response).contains("101"),
+        "upgrade accepted: {}",
+        String::from_utf8_lossy(&response)
+    );
+    // Masked text frame header declaring a 100 MiB payload, with no
+    // payload following. Pre-admission the framing cap is 64 KiB, so
+    // the server must reject/close on the header alone instead of
+    // reserving or awaiting 100 MiB from an unauthenticated peer.
+    let mut header = vec![0x81u8, 0xff];
+    header.extend_from_slice(&(100u64 * 1024 * 1024).to_be_bytes());
+    header.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]); // masking key
+    raw.write_all(&header).await.unwrap();
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await;
+    match read {
+        Ok(Ok(0)) => {} // EOF: closed
+        Ok(Ok(n)) => {
+            assert_eq!(
+                buf[0] & 0x0f,
+                0x8,
+                "expected close frame, got {n} bytes: {buf:?}"
+            );
+        }
+        Ok(Err(_)) => {} // reset: closed
+        Err(_) => panic!("server waited for the declared 100 MiB payload pre-auth"),
+    }
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn admitted_frame_over_pre_auth_cap_still_works() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    // Admission raised the framing cap to 100 MiB: a >64 KiB request
+    // frame is processed normally (unknown fields are ignored).
+    client
+        .send(json!({
+            "type": "server.info.request",
+            "requestId": "r-big",
+            "pad": "x".repeat(200 * 1024),
+        }))
+        .await;
+    let info = client.next_of_type("server.info.response").await;
+    assert_eq!(info["payload"]["requestId"], "r-big");
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn create_run_stream_and_logs_with_mock_provider() {
     let daemon = start_daemon().await;
     let mut client = Client::connect(&daemon.url).await;

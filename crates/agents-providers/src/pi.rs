@@ -890,7 +890,7 @@ impl PiSession {
                 let delta = update.get("delta").and_then(|v| v.as_str());
                 match (update_kind, delta) {
                     (Some("text_delta"), Some(delta)) => {
-                        final_text.push_str(delta);
+                        agents_core::push_bounded_final_text(final_text, delta);
                         let _ = events.send(self.timeline_event(
                             turn_id,
                             agents_core::TimelineKind::AssistantMessage {

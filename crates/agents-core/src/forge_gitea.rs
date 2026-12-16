@@ -422,10 +422,12 @@ impl GiteaClient {
         style: &str,
         delete_branch: bool,
     ) -> crate::Result<()> {
+        crate::forge::validate_forge_enum_field("method", style)
+            .map_err(crate::AgentsError::Other)?;
         if !matches!(style, "merge" | "squash" | "rebase") {
-            return Err(crate::AgentsError::Other(format!(
-                "unknown merge style '{style}' (merge|squash|rebase)"
-            )));
+            return Err(crate::AgentsError::Other(
+                "unknown merge style (merge|squash|rebase)".to_string(),
+            ));
         }
         let mut args = vec![
             "pr".into(),

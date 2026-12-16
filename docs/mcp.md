@@ -21,7 +21,9 @@ known, otherwise the newest supported is negotiated), `ping`,
 `tools/list`, `tools/call`. Notifications (no `id`, e.g.
 `notifications/initialized`) get no reply. A line over the 100 MiB
 stdio cap is refused with a parse error and discarded to the next
-newline.
+newline. At most 32 requests are in flight: the permit is taken
+before a line is read, so the line being read counts against the
+bound instead of buffering unboundedly behind it.
 
 Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
 method, `-32602` invalid params (unknown tool, or arguments that
@@ -91,7 +93,9 @@ local row keys. `create_agent` / `send_agent_message` also
 carry `finishSubscriptionId` when a finish watch was
 registered. Settled switch/promote outcomes ride both paths
 as `finalText`/`error`/`code`/`canceled` (null/false while
-queued), and `list_agent_queue` carries `invalidated` on
+queued; `finalText` is a convenience copy capped at 1 MiB with a
+`[final text truncated]` marker — the timeline keeps the full
+text), and `list_agent_queue` carries `invalidated` on
 both (routed snapshots can be size-invalidated with rows
 withheld; local ones cannot).
 

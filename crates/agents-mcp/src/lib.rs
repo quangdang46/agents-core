@@ -2434,7 +2434,18 @@ impl McpServer {
     /// Serve stdio: read newline-delimited JSON-RPC from stdin, write
     /// responses to stdout. Runs until stdin closes.
     pub async fn serve_stdio(&self) -> std::io::Result<()> {
-        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::io::BufReader;
+        let stdin = tokio::io::stdin();
+        let reader = BufReader::new(stdin);
+        self.serve_stdio_inner(reader, tokio::io::stdout()).await
+    }
+
+    async fn serve_stdio_inner<R, W>(&self, mut reader: R, mut stdout: W) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
@@ -2445,11 +2456,8 @@ impl McpServer {
             catalog: self.catalog.clone(),
             executor: self.executor.clone(),
         });
-        let stdin = tokio::io::stdin();
-        let mut reader = BufReader::new(stdin);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
         let writer = tokio::spawn(async move {
-            let mut stdout = tokio::io::stdout();
             while let Some(response) = rx.recv().await {
                 if stdout.write_all(response.as_bytes()).await.is_err()
                     || stdout.write_all(b"\n").await.is_err()
@@ -2462,6 +2470,16 @@ impl McpServer {
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut tasks = tokio::task::JoinSet::new();
         loop {
+            // Acquire the in-flight permit *before* reading the
+            // line: the line being read (up to the 100 MiB byte
+            // cap) counts against the same 32 bound as dispatched
+            // requests, instead of the reader holding a 33rd
+            // frame-sized line while waiting for a permit.
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore open");
             let line = match agents_core::line_reader::read_line_bounded(
                 &mut reader,
                 agents_core::line_reader::MAX_STDIO_LINE_BYTES,
@@ -2478,15 +2496,16 @@ impl McpServer {
                 }
                 agents_core::line_reader::BoundedLine::Eof => break,
             };
-            let trimmed = line.trim().to_string();
-            if trimmed.is_empty() {
+            // Trim in place: cloning a frame-sized line just to
+            // strip whitespace doubles its memory.
+            let mut trimmed = line;
+            let start = trimmed.len() - trimmed.trim_start().len();
+            let end = trimmed.trim_end().len();
+            if start >= end {
                 continue;
             }
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("semaphore open");
+            trimmed.drain(..start);
+            trimmed.truncate(end - start);
             let server = server.clone();
             let tx = tx.clone();
             tasks.spawn(async move {
@@ -2579,6 +2598,82 @@ mod tests {
             json!({ "agents": [{ "id": "agt_1", "provider": "mock", "status": "idle" }] }),
         );
         McpServer::new(Arc::new(MockExecutor { results }))
+    }
+
+    #[tokio::test]
+    async fn stdio_permit_bounds_in_flight_before_reading_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            in_flight,
+            max_in_flight: max_in_flight.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_inner(BufReader::new(server_in), server_out)
+                .await
+        });
+        for id in 0..40 {
+            let line = json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "list_agents", "arguments": {} }
+            })
+            .to_string();
+            client_in
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        // Exactly the 32 permits dispatch; the reader holds no
+        // extra line beyond them.
+        for _ in 0..100 {
+            if entered.load(Ordering::SeqCst) >= 32 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(entered.load(Ordering::SeqCst), 32);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 32);
+        release_tx.send(true).unwrap();
+        client_in.shutdown().await.unwrap();
+        let mut lines = BufReader::new(client_out).lines();
+        let mut responses = 0;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if !line.trim().is_empty() {
+                responses += 1;
+            }
+        }
+        assert_eq!(responses, 40);
+        serve.await.unwrap().unwrap();
     }
 
     #[tokio::test]

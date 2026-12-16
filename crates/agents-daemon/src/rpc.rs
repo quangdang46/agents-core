@@ -2933,7 +2933,9 @@ async fn dispatch_admitted_inner(
         .and_then(|rest| rest.split('.').next())
     {
         let gate = (|| -> Result<(), String> {
-            for field in ["repo", "host", "method", "title", "body", "comment"] {
+            for field in [
+                "repo", "host", "method", "state", "title", "body", "comment",
+            ] {
                 if let Some(value) = body.get(field) {
                     if !value.is_string() {
                         return Err(format!("forge '{field}' must be a string"));
@@ -2976,6 +2978,11 @@ async fn dispatch_admitted_inner(
             }
             if let Some(host) = req_str(body, "host") {
                 agents_core::forge::validate_forge_host(forge, &host)?;
+            }
+            for field in ["method", "state"] {
+                if let Some(value) = req_str(body, field) {
+                    agents_core::forge::validate_forge_enum_field(field, &value)?;
+                }
             }
             if let Some(targets) = body.get("targets") {
                 let Some(targets) = targets.as_array() else {

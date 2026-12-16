@@ -228,6 +228,31 @@ mod tests {
     }
 
     #[test]
+    fn seq_counter_at_max_fails_closed_without_wrapping() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_timeline("a1", TimelineSeed::default())
+            .unwrap();
+        store.append("a1", &[user("one", "m1")]).unwrap();
+        store
+            .timeline_backend()
+            .connection()
+            .execute(
+                "UPDATE timeline_scopes SET next_seq = ?1 WHERE agent_id = 'a1'",
+                rusqlite::params![i64::MAX],
+            )
+            .unwrap();
+        let err = store.append("a1", &[user("two", "m2")]).unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        // Rolled back: still one row, counter untouched.
+        assert_eq!(store.read_rows("a1").unwrap().len(), 1);
+        assert_eq!(store.head("a1").unwrap().unwrap().next_seq, i64::MAX);
+        // Retire likewise refuses instead of wrapping.
+        assert!(store.retire("a1", 1, &[]).is_err());
+        assert_eq!(store.read_rows("a1").unwrap().len(), 1);
+    }
+
+    #[test]
     fn retire_marks_rows_retired() {
         let store = SqliteStore::open_in_memory().unwrap();
         store

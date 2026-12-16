@@ -4241,7 +4241,7 @@ impl AgentsCore {
         match run_outcome {
             Some(Ok(r)) => {
                 if !r.final_text.is_empty() {
-                    final_text = r.final_text;
+                    final_text = crate::provider::bounded_final_text(r.final_text);
                 }
                 if r.usage.is_some() {
                     usage = r.usage;
@@ -4395,9 +4395,9 @@ impl AgentsCore {
                     // does not replace the first, as before; the provider
                     // run result still wins when it carries final text.
                     if final_message_id.as_deref() == Some(message_id.as_str()) {
-                        final_text.push_str(text);
+                        crate::provider::push_bounded_final_text(final_text, text);
                     } else if final_text.is_empty() {
-                        *final_text = text.clone();
+                        *final_text = crate::provider::bounded_final_text(text.clone());
                         *final_message_id = Some(message_id.clone());
                     }
                 }

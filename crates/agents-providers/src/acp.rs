@@ -995,7 +995,7 @@ impl AcpSession {
                                 .and_then(|c| c.get("text"))
                                 .and_then(|t| t.as_str())
                             {
-                                final_text.push_str(text);
+                                agents_core::push_bounded_final_text(final_text, text);
                             }
                         }
                         self.map_update_to_event(update, turn_id, events);

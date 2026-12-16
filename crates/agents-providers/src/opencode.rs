@@ -1677,7 +1677,7 @@ impl OpenCodeSession {
                                 };
                                 if let Some(suffix) = suffix {
                                     if part_type == Some("text") {
-                                        final_text.push_str(&suffix);
+                                        agents_core::push_bounded_final_text(final_text, &suffix);
                                         let _ = events.send(self.timeline_event(
                                             turn_id,
                                             agents_core::TimelineKind::AssistantMessage {
@@ -1771,7 +1771,7 @@ impl OpenCodeSession {
                         for part in parts {
                             if part.get("type").and_then(|v| v.as_str()) == Some("text") {
                                 if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                    final_text.push_str(text);
+                                    agents_core::push_bounded_final_text(final_text, text);
                                 }
                             }
                         }
@@ -2022,7 +2022,7 @@ impl AgentSession for OpenCodeSession {
                                     for part in parts {
                                         if part.get("type").and_then(|v| v.as_str()) == Some("text") {
                                             if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                                final_text.push_str(text);
+                                                agents_core::push_bounded_final_text(&mut final_text, text);
                                             }
                                         }
                                     }

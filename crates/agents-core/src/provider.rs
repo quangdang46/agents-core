@@ -520,6 +520,55 @@ pub const TURN_EVENT_QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// deny answer) instead of growing the pending list without bound;
 /// 64 concurrent approvals is far past any real parallel-tool turn.
 pub const MAX_PENDING_PERMISSIONS: usize = 64;
+/// Cap on the accumulated `final_text` of one turn. The timeline
+/// retains the full assistant text durably; `final_text` is the
+/// convenience copy returned/echoed to callers, and a provider
+/// streaming unbounded chunks otherwise grows it (and every
+/// clone into RPC/MCP/CLI replies) without bound. Past the cap
+/// the text is cut on a char boundary and ends with
+/// [`FINAL_TEXT_TRUNCATION_MARKER`].
+pub const MAX_FINAL_TEXT_BYTES: usize = 1024 * 1024;
+pub const FINAL_TEXT_TRUNCATION_MARKER: &str = "\n[final text truncated]";
+
+/// Append `chunk` to a bounded final-text accumulator. Once
+/// truncated, later chunks are dropped (the marker stays last).
+pub fn push_bounded_final_text(final_text: &mut String, chunk: &str) {
+    if final_text.ends_with(FINAL_TEXT_TRUNCATION_MARKER)
+        && final_text.len() >= MAX_FINAL_TEXT_BYTES - FINAL_TEXT_TRUNCATION_MARKER.len()
+    {
+        return;
+    }
+    if final_text.len() + chunk.len() <= MAX_FINAL_TEXT_BYTES {
+        final_text.push_str(chunk);
+        return;
+    }
+    let keep = MAX_FINAL_TEXT_BYTES - FINAL_TEXT_TRUNCATION_MARKER.len();
+    if final_text.len() < keep {
+        let room = keep - final_text.len();
+        let mut end = room.min(chunk.len());
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        final_text.push_str(&chunk[..end]);
+    } else {
+        while final_text.len() > keep {
+            final_text.pop();
+        }
+    }
+    if !final_text.ends_with(FINAL_TEXT_TRUNCATION_MARKER) {
+        final_text.push_str(FINAL_TEXT_TRUNCATION_MARKER);
+    }
+}
+
+/// Bound a whole final text (provider result assignment).
+pub fn bounded_final_text(text: String) -> String {
+    if text.len() <= MAX_FINAL_TEXT_BYTES {
+        return text;
+    }
+    let mut out = String::new();
+    push_bounded_final_text(&mut out, &text);
+    out
+}
 
 struct TurnEventBudget {
     queued_bytes: AtomicUsize,
@@ -1150,5 +1199,23 @@ mod tests {
             saw_terminal |= event.is_terminal();
         }
         assert!(saw_terminal);
+    }
+    #[test]
+    fn final_text_accumulation_is_bounded_with_marker() {
+        let mut text = String::new();
+        push_bounded_final_text(&mut text, &"a".repeat(MAX_FINAL_TEXT_BYTES));
+        assert_eq!(text.len(), MAX_FINAL_TEXT_BYTES);
+        assert!(!text.ends_with(FINAL_TEXT_TRUNCATION_MARKER));
+        push_bounded_final_text(&mut text, "more");
+        assert!(text.len() <= MAX_FINAL_TEXT_BYTES);
+        assert!(text.ends_with(FINAL_TEXT_TRUNCATION_MARKER));
+        let capped = text.clone();
+        push_bounded_final_text(&mut text, &"b".repeat(1000));
+        assert_eq!(text, capped, "later chunks dropped once truncated");
+        // Multibyte boundary: never split a char.
+        let whole = bounded_final_text("é".repeat(MAX_FINAL_TEXT_BYTES));
+        assert!(whole.len() <= MAX_FINAL_TEXT_BYTES);
+        assert!(whole.ends_with(FINAL_TEXT_TRUNCATION_MARKER));
+        assert_eq!(bounded_final_text("short".into()), "short");
     }
 }

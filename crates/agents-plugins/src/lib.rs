@@ -562,7 +562,9 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
     let git_dir = checkout.join(".git");
     let git_dir = if git_dir.is_file() {
         // `gitdir: <path>` pointer (worktree/submodule layout).
-        let text = std::fs::read_to_string(&git_dir).unwrap_or_default();
+        // Capped: a hostile/huge `.git` pointer file must not be
+        // read whole just to find the git dir for index.lock.
+        let text = agents_core::read_to_string_capped(&git_dir, 4096).unwrap_or_default();
         match text.trim().strip_prefix("gitdir:").map(str::trim) {
             Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
             Some(path) => checkout.join(path),

@@ -377,10 +377,12 @@ impl GitHubClient {
     ) -> crate::Result<Vec<GitHubPullRequest>> {
         // Allowlist before argv: a dash-leading state must never
         // be reinterpreted as another gh flag.
+        crate::forge::validate_forge_enum_field("state", state)
+            .map_err(crate::AgentsError::Other)?;
         if !matches!(state, "open" | "closed" | "merged" | "all") {
-            return Err(crate::AgentsError::Other(format!(
-                "invalid pull request state '{state}' (open|closed|merged|all)"
-            )));
+            return Err(crate::AgentsError::Other(
+                "invalid pull request state (open|closed|merged|all)".to_string(),
+            ));
         }
         let value = self.run_json(&[
             "pr",
@@ -416,10 +418,12 @@ impl GitHubClient {
         state: &str,
         limit: u32,
     ) -> crate::Result<Vec<GitHubIssue>> {
+        crate::forge::validate_forge_enum_field("state", state)
+            .map_err(crate::AgentsError::Other)?;
         if !matches!(state, "open" | "closed" | "all") {
-            return Err(crate::AgentsError::Other(format!(
-                "invalid issue state '{state}' (open|closed|all)"
-            )));
+            return Err(crate::AgentsError::Other(
+                "invalid issue state (open|closed|all)".to_string(),
+            ));
         }
         let value = self.run_json(&[
             "issue",
@@ -681,14 +685,16 @@ impl GitHubClient {
         method: &str,
         delete_branch: bool,
     ) -> crate::Result<()> {
+        crate::forge::validate_forge_enum_field("method", method)
+            .map_err(crate::AgentsError::Other)?;
         let flag = match method {
             "merge" => "--merge",
             "squash" => "--squash",
             "rebase" => "--rebase",
-            other => {
-                return Err(crate::AgentsError::Other(format!(
-                    "unknown merge method '{other}' (merge|squash|rebase)"
-                )))
+            _ => {
+                return Err(crate::AgentsError::Other(
+                    "unknown merge method (merge|squash|rebase)".to_string(),
+                ))
             }
         };
         let mut args = vec![

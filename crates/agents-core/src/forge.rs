@@ -105,6 +105,9 @@ pub fn default_cli_cwd_runner(
 /// Normalize a forge id the way TS `parseForgeId` does: trim, lowercase,
 /// then require `^[a-z0-9][a-z0-9._-]*$`. Returns `None` for invalid ids.
 pub fn parse_forge_id(forge: &str) -> Option<String> {
+    if forge.len() > 64 {
+        return None;
+    }
     let normalized = forge.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return None;
@@ -166,6 +169,35 @@ pub fn cloud_hosts_for(forge_id: &str) -> &'static [&'static str] {
 pub const MAX_FORGE_REPO_BYTES: usize = 512;
 pub const MAX_FORGE_TITLE_BYTES: usize = 1024;
 pub const MAX_FORGE_BODY_BYTES: usize = 64 * 1024;
+/// Host cap: the DNS name limit. Enum cap (`state`/`method`):
+/// every legitimate value is a short lowercase word.
+pub const MAX_FORGE_HOST_BYTES: usize = 253;
+pub const MAX_FORGE_ENUM_BYTES: usize = 32;
+
+/// Forge id safe to name in an error: only the known ids are
+/// echoed; a caller-invented segment (the daemon gate derives
+/// it from the RPC type) reads as plain `forge`, however long
+/// or control-laden it was.
+fn forge_label(forge_id: &str) -> &str {
+    match forge_id {
+        "github" | "gitlab" | "gitea" | "codeberg" => forge_id,
+        _ => "forge",
+    }
+}
+
+/// Validate a forge enum field (`state`, `method`): capped, no
+/// control characters. The error names the field and the
+/// allowed values are the caller's to state; the rejected value
+/// is never echoed (it is caller-controlled and, before this
+/// cap, frame-sized).
+pub fn validate_forge_enum_field(field: &str, value: &str) -> Result<(), String> {
+    if value.len() > MAX_FORGE_ENUM_BYTES || value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "forge '{field}' must be at most {MAX_FORGE_ENUM_BYTES} bytes without control characters"
+        ));
+    }
+    Ok(())
+}
 
 /// Refuse one forge text field over its cap. The error names
 /// the field and the cap, never the value.
@@ -202,7 +234,8 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
     };
     if !count_ok || !segments.iter().all(|part| part_ok(part)) {
         return Err(format!(
-            "invalid {forge_id} repo: expected {}",
+            "invalid {} repo: expected {}",
+            forge_label(forge_id),
             if forge_id == "gitlab" {
                 "group[/subgroup]/project"
             } else {
@@ -225,6 +258,14 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
 /// returned value, never the raw caller string (`GitHub.COM.`
 /// validates as github.com but is not a usable pin).
 pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<String, String> {
+    // Cap/control-check before normalizing (which copies) and
+    // never echo the host: it is caller-controlled and was
+    // frame-sized in the error before this gate.
+    if host.len() > MAX_FORGE_HOST_BYTES || host.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "forge 'host' must be at most {MAX_FORGE_HOST_BYTES} bytes without control characters"
+        ));
+    }
     let normalized = normalize_host(host);
     if forge_id == "github" && normalized == "github.com" {
         return Ok(normalized);
@@ -236,11 +277,13 @@ pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<String, String>
         .unwrap_or(&[]);
     if cloud.iter().any(|h| normalize_host(h) == normalized) {
         Err(format!(
-            "explicit forge host '{host}' is not supported yet (host pinning is not wired for {forge_id}); omit 'host' to use the operator-configured CLI default"
+            "explicit forge host is not supported yet (host pinning is not wired for {}); omit 'host' to use the operator-configured CLI default",
+            forge_label(forge_id)
         ))
     } else {
         Err(format!(
-            "forge host '{host}' is not a known {forge_id} cloud host; omit 'host' to use the operator-configured CLI default"
+            "forge host is not a known {} cloud host; omit 'host' to use the operator-configured CLI default",
+            forge_label(forge_id)
         ))
     }
 }
@@ -297,7 +340,7 @@ impl<S> ForgeRegistry<S> {
         registration: ForgeAdapterRegistration<S>,
     ) -> Result<(), String> {
         let normalized =
-            parse_forge_id(forge).ok_or_else(|| format!("Invalid forge adapter id: {forge}"))?;
+            parse_forge_id(forge).ok_or_else(|| "Invalid forge adapter id".to_string())?;
         if self.adapters.contains_key(&normalized) {
             return Err(format!("Forge adapter already registered: {normalized}"));
         }
@@ -573,5 +616,28 @@ mod tests {
         }
         assert_eq!(MAX_FORGE_TITLE_BYTES, 1024);
         assert_eq!(MAX_FORGE_BODY_BYTES, 64 * 1024);
+    }
+
+    #[test]
+    fn forge_host_state_method_caps_and_no_echo() {
+        let long_host = format!("{}.example", "a".repeat(300));
+        let err = validate_forge_host("github", &long_host).unwrap_err();
+        assert!(!err.contains(&long_host) && err.len() < 160, "{err}");
+        let err = validate_forge_host("github", "evil\nexample").unwrap_err();
+        assert!(!err.contains("evil"), "{err}");
+        // A known-shape but untrusted host is not echoed either.
+        let err = validate_forge_host("github", "evil.example").unwrap_err();
+        assert!(!err.contains("evil.example"), "{err}");
+        // Caller-invented forge segment is not echoed.
+        let weird = "x".repeat(500);
+        let err = validate_forge_host(&weird, "evil.example").unwrap_err();
+        assert!(!err.contains(&weird) && err.len() < 160, "{err}");
+        for field in ["state", "method"] {
+            assert!(validate_forge_enum_field(field, "open").is_ok());
+            let long = "y".repeat(10_000);
+            let err = validate_forge_enum_field(field, &long).unwrap_err();
+            assert!(!err.contains(&long) && err.len() < 160, "{err}");
+            assert!(validate_forge_enum_field(field, "a\nb").is_err());
+        }
     }
 }

@@ -272,11 +272,18 @@ impl EventReceiver {
                 self.cursor = *oldest;
                 return Err(broadcast::error::RecvError::Lagged(lagged));
             }
-            if let Some((_, event, _)) = state.events.iter().find(|(seq, _, _)| *seq == self.cursor)
-            {
-                let event = (**event).clone();
-                self.cursor += 1;
-                return Ok(Some(event));
+            // Seqs are contiguous from `oldest` (publish assigns
+            // next_seq and eviction pops the front), so the cursor
+            // indexes directly instead of scanning the ring on
+            // every poll — a lagging receiver draining a full
+            // 1024-event ring was O(n^2).
+            let index = usize::try_from(self.cursor - *oldest).unwrap_or(usize::MAX);
+            if let Some((seq, event, _)) = state.events.get(index) {
+                if *seq == self.cursor {
+                    let event = (**event).clone();
+                    self.cursor += 1;
+                    return Ok(Some(event));
+                }
             }
         }
         if state.sender_count == 0 {
@@ -455,6 +462,33 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Ok(CoreEvent::ProviderSubagent { .. })
+        ));
+    }
+
+    #[test]
+    fn indexed_poll_drains_retained_window_in_order() {
+        // Cursor indexing must land on the exact retained events
+        // after front eviction, not rescan or skip.
+        let bus = EventBus::with_limits(4, EVENT_CHANNEL_BYTES_BUDGET);
+        let mut rx = bus.subscribe();
+        for i in 0..7 {
+            bus.publish(CoreEvent::AgentState {
+                agent_id: format!("a{i}"),
+            });
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(3))
+        ));
+        for i in 3..7 {
+            assert_eq!(
+                rx.try_recv().unwrap().agent_id(),
+                Some(format!("a{i}").as_str())
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
         ));
     }
 
