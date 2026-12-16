@@ -6,25 +6,21 @@
 //! display-model, stale-provider-session-error, base64, host-route.
 
 use agents_protocol::agent_archive::build_archived_agent_record;
+use agents_protocol::agents_tool_policy::{
+    is_agents_tool_enabled, is_agents_tool_policy_enabled, resolve_agents_tool_policy,
+};
 use agents_protocol::audio_utils::{infer_audio_extension, sanitize_for_filename};
 use agents_protocol::base64_codec::{array_buffer_to_base64, base64_to_array_buffer};
-use agents_protocol::client_message_id::{
-    normalize_client_message_id, resolve_client_message_id,
-};
+use agents_protocol::client_message_id::{normalize_client_message_id, resolve_client_message_id};
 use agents_protocol::display_model::resolve_display_model;
 use agents_protocol::duration::parse_duration_ms;
 use agents_protocol::git_quoted_path::unquote_git_path;
-use agents_protocol::git_rev_parse_path::{
-    parse_git_rev_parse_path, resolve_git_rev_parse_path,
-};
+use agents_protocol::git_rev_parse_path::{parse_git_rev_parse_path, resolve_git_rev_parse_path};
 use agents_protocol::host_route::{decode_host_route_frame, encode_host_route_frame};
 use agents_protocol::js_date::{js_date_parse, js_date_to_iso};
 use agents_protocol::launch_wrap::apply_launch_wrap;
 use agents_protocol::lifecycle_reasons::normalize_client_restart_rpc_reason;
 use agents_protocol::listen::get_main_listen_address;
-use agents_protocol::agents_tool_policy::{
-    is_agents_tool_enabled, is_agents_tool_policy_enabled, resolve_agents_tool_policy,
-};
 use agents_protocol::plugin_session_identity::{
     create_plugin_client_id, is_plugin_client_id, parse_plugin_client_id,
 };
@@ -32,9 +28,7 @@ use agents_protocol::provider_history_timestamps::normalize_provider_replay_time
 use agents_protocol::record_patch::apply_record_patch;
 use agents_protocol::relationship_retry::hub_retry_delay;
 use agents_protocol::stale_provider_session_error::stale_provider_session_message;
-use agents_protocol::system_prompt::{
-    compose_agent_system_prompt, compose_system_prompt_parts,
-};
+use agents_protocol::system_prompt::{compose_agent_system_prompt, compose_system_prompt_parts};
 use serde_json::{json, Value};
 
 #[test]

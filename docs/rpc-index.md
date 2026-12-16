@@ -154,7 +154,7 @@ a `.request` method and so is not in the table.
 | `schedule.update.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
 | `server.info.request` | `daemon.read` | yes — needs `daemon.read` | [protocol-compatibility.md](protocol-compatibility.md) |
 | `usage.list_reports.request` | `daemon.read` + source permissions | no | [plugins.md](plugins.md) |
-| `workspace.archive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.archive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.manage` | [data-model.md](data-model.md) |
 | `workspace.create.request` | `workspace.write` or `hub.execute` (plus `daemon.manage` when `worktreeManagerPluginId` is set) | yes — needs `workspace.write` | [data-model.md](data-model.md) |
 | `workspace.git.status.request` | `workspace.read` or `hub.execute` | yes — needs `workspace.read` | [file-observation.md](file-observation.md) |
 | `workspace.labels.create.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
@@ -166,9 +166,9 @@ a `.request` method and so is not in the table.
 | `workspace.metadata.update.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
 | `workspace.pin.set.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
 | `workspace.recovery.inspect.request` | `workspace.read` or `workspace.manage` or `hub.execute` | yes — needs `workspace.read` | [data-model.md](data-model.md) |
-| `workspace.recovery.restore.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.recovery.restore.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.manage` | [data-model.md](data-model.md) |
 | `workspace.title.set.request` | `workspace.manage` or `hub.execute` | no | [hub.md](hub.md) |
-| `workspace.unarchive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.write` | [data-model.md](data-model.md) |
+| `workspace.unarchive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.manage` | [data-model.md](data-model.md) |
 <!-- rpc-index:end -->
 
 ## Server events

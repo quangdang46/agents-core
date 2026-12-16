@@ -156,7 +156,6 @@ fn fetch_reports_reset_on_stale_cursor_and_gap() {
     assert_eq!(gap["gap"], true);
 }
 
-
 /// Cross-read proof (opt-in): reads a TS-written timeline DB and asserts the
 /// same rows/head/children the TS backend observed. The TS fixture is created
 /// by a small Node script over the built server dist (see migration notes).
@@ -177,7 +176,10 @@ fn cross_read_ts_written_database() {
     assert_eq!(rows[1]["item"]["text"], "Hello");
     assert_eq!(rows[1]["collapsed"][0], "assistant_merge");
     assert_eq!(rows[2]["item"]["type"], "tool_call");
-    assert_eq!(b.last_assistant_message(&scope).unwrap().as_deref(), Some("Hello"));
+    assert_eq!(
+        b.last_assistant_message(&scope).unwrap().as_deref(),
+        Some("Hello")
+    );
     let children = b.children("agent-fixture").unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].subagent_id, "child");
