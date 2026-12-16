@@ -6,7 +6,26 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 30 (2026-12-16, stacked on main `e3c9df4`, 8 units):
+- Loop 31 (2026-12-16, stacked on main `6701215`, 6 units):
+  schedule maxRuns `d82bf82` (durable counter and settle
+  transitions); archived/timeline `b17aaa1` (archived agents
+  refuse prompts, timeline fallback merges and skips unknown
+  rows); workspace idempotency `1af45ba` (restore/archive
+  partial-failure retry and complete idempotency hashes);
+  cli parity `7a1b102` (CLI/daemon/MCP parity — home env,
+  SIGPIPE, not-found codes, workspace action, MCP key
+  validation); daemon bounds `6c185ef` (pre-auth WS cap,
+  fan-out/auth/forge caps, checked seq, bounded final_text);
+  rpc honesty `5e64464` (strict optional fields, secret
+  redaction, durable deletes, stop/revocation generation
+  guards).
+  Tests 1213 passed / 0 failed / 2 ignored measured workspace.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi file-edit
+  exact `CLAUDE31`/`CODEX31`/`OC31`/`PI31`, model `xxx`, PASS;
+  routed/secondary archive/delete not-found exit 3
+  `agent_not_found` PASS.
+- Loop 30 (2026-12-16, merged to main `6701215`; stacked
+  on `e3c9df4`, 8 units):
   daemon bounds `ec8d679` (malformed hello rejects, array and
   notification bounds); plugin tunnel/git `65ab647` (reserve
   tunnel exposures, block git subsection exec keys, harden ssh
@@ -287,8 +306,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1160 passed / 0 failed / 2 ignored** measured loop 30
-  (`cargo test --workspace` on the stacked loop-30 units). Kernel
+- Tests: **1213 passed / 0 failed / 2 ignored** measured loop 31
+  (`cargo test --workspace` on the stacked loop-31 units). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI

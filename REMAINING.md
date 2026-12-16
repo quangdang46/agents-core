@@ -1,13 +1,33 @@
 # Remaining work
 
-Resumed 2026-12-16; loop 30 stacked on main `e3c9df4`
-(8 units, see Current state). Loop 29 is merged to main.
+Resumed 2026-12-16; loop 31 stacked on main `6701215`
+(6 units, see Current state). Loop 30 is merged to main
+(`6701215`).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 30 (2026-12-16, stacked on main `e3c9df4`, 8 units):
+- Loop 31 (2026-12-16, stacked on main `6701215`, 6 units):
+  schedule maxRuns `d82bf82` (durable counter and settle
+  transitions); archived/timeline `b17aaa1` (archived agents
+  refuse prompts, timeline fallback merges and skips unknown
+  rows); workspace idempotency `1af45ba` (restore/archive
+  partial-failure retry and complete idempotency hashes);
+  cli parity `7a1b102` (CLI/daemon/MCP parity — home env,
+  SIGPIPE, not-found codes, workspace action, MCP key
+  validation); daemon bounds `6c185ef` (pre-auth WS cap,
+  fan-out/auth/forge caps, checked seq, bounded final_text);
+  rpc honesty `5e64464` (strict optional fields, secret
+  redaction, durable deletes, stop/revocation generation
+  guards).
+  Tests 1213 passed / 0 failed / 2 ignored measured workspace.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi file-edit
+  exact `CLAUDE31`/`CODEX31`/`OC31`/`PI31`, model `xxx`, PASS;
+  routed/secondary archive/delete not-found exit 3
+  `agent_not_found` PASS.
+- Loop 30 (2026-12-16, merged to main `6701215`; stacked
+  on `e3c9df4`, 8 units):
   daemon bounds `ec8d679` (malformed hello rejects, array and
   notification bounds); plugin tunnel/git `65ab647` (reserve
   tunnel exposures, block git subsection exec keys, harden ssh
@@ -108,8 +128,8 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1160 passed / 0 failed / 2 ignored (measured workspace,
-  loop 30 stack).
+- Tests: 1213 passed / 0 failed / 2 ignored (measured workspace,
+  loop 31 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
@@ -150,9 +170,9 @@ listed here. Remaining, in roughly this order:
    (documented known gap loop 27; owner-confirm intent).
 3. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 30 closed the daemon/plugin/provider/core/host-link/
-   cli-mcp/dispatch/p2 clusters above (1160 tests, real
-   4-provider file-edit dogfood PASS).
+   Loop 31 closed the schedule/archived-timeline/workspace/
+   cli-parity/daemon-bounds/rpc-honesty units above (1213
+   tests, real 4-provider file-edit dogfood PASS).
 
 ## Owner / design decisions (do not invent)
 
