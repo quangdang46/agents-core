@@ -27,8 +27,8 @@
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
 use crate::protocol::{agent_json, plugin_hook_payload, queue_snapshot_json_bounded};
 use crate::rpc::{
-    close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out, Outbound, RpcContext,
-    SessionRegistry, SessionState, MAX_OUTBOUND_QUEUED_BYTES,
+    close_admitted_sessions, close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out,
+    Outbound, RpcContext, SessionRegistry, SessionState, MAX_OUTBOUND_QUEUED_BYTES,
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
@@ -498,8 +498,11 @@ fn hostname() -> String {
 /// Forward core events to admitted, subscribed connections. Every event
 /// type is gated the same way (authenticated + `workspace.read` or
 /// `hub.execute` + subscription match); unauthenticated sockets receive
-/// nothing. A lagged broadcast receiver skips to the newest event rather
-/// than blocking the core.
+/// nothing. A lagged receiver means events were dropped before
+/// fan-out: every admitted socket is closed (1013) so clients
+/// reconnect and resync, instead of silently missing rows and
+/// believing their replica is current. The receiver then resumes
+/// at the oldest retained event for newly admitted sockets.
 async fn fanout_loop(
     core: AgentsCore,
     registry: SessionRegistry,
@@ -509,7 +512,10 @@ async fn fanout_loop(
     loop {
         let first = match rx.recv().await {
             Ok(ev) => ev,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                close_lagged_sockets(&registry, skipped).await;
+                continue;
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
         // Coalesce QueueChanged bursts: drain what is already
@@ -521,10 +527,18 @@ async fn fanout_loop(
         // keep their order; the surviving QueueChanged keeps its
         // own position.
         let mut batch = vec![first];
+        let mut lagged = None;
         loop {
             match rx.try_recv() {
                 Ok(ev) => batch.push(ev),
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    // Events after this batch were dropped. The
+                    // batch itself was received intact, so it is
+                    // still delivered below; admitted sockets
+                    // close right after it, forcing resync.
+                    lagged = Some(skipped);
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -688,7 +702,26 @@ async fn fanout_loop(
                 }
             }
         }
+        if let Some(skipped) = lagged {
+            close_lagged_sockets(&registry, skipped).await;
+        }
     }
+}
+
+/// Fan-out lagged: `skipped` core events never reached any
+/// socket. Close every admitted session (1013, try again) so
+/// clients reconnect and resync from authoritative reads
+/// instead of running on a silently incomplete event stream.
+async fn close_lagged_sockets(registry: &SessionRegistry, skipped: u64) {
+    let closed = close_admitted_sessions(
+        registry,
+        close_code::THROTTLED,
+        "event stream lagged; reconnect and resync",
+    )
+    .await;
+    eprintln!(
+        "daemon: event fan-out lagged by {skipped} events; closed {closed} admitted sessions for resync"
+    );
 }
 
 /// Keep only the last `QueueChanged` per agent in a drained
@@ -851,7 +884,7 @@ async fn serve_connection(
     let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
     let tx = channel.out;
     let mut rx = channel.rx;
-    let queued = channel.queued;
+    let writer_out = tx.clone();
     let mut overflow_rx = channel.overflow_rx;
     let mut writer_overflow = overflow_rx.clone();
     let conn_id = Uuid::new_v4();
@@ -922,10 +955,7 @@ async fn serve_connection(
                     true
                 }
             };
-            queued.fetch_sub(
-                byte_len.min(queued.load(std::sync::atomic::Ordering::SeqCst)),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            writer_out.release(byte_len);
             if failed {
                 break;
             }

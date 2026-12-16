@@ -1075,6 +1075,13 @@ pub struct PluginManager {
     /// transitions that begin while one is active refuse, so
     /// nothing respawns into a draining manager.
     shutdown_active: AtomicUsize,
+    /// Per-plugin reload gates: concurrent `replace_registration`
+    /// calls for one id serialize instead of both shutting the
+    /// old generation down, both inserting, and both spawning —
+    /// which left the losing registration running as an orphan
+    /// no registry entry (and no `shutdown_all`) could reach.
+    /// Gates are pruned when the last holder/waiter releases.
+    registration_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     auto_restart_budget: usize,
     auto_restart_window: Duration,
     restart_backoff_base: Duration,
@@ -1099,6 +1106,7 @@ impl PluginManager {
             exposures: Mutex::new(HashMap::new()),
             shutdown_epoch: AtomicU64::new(0),
             shutdown_active: AtomicUsize::new(0),
+            registration_gates: Mutex::new(HashMap::new()),
             auto_restart_budget: DEFAULT_AUTO_RESTART_BUDGET,
             auto_restart_window: DEFAULT_AUTO_RESTART_WINDOW,
             restart_backoff_base: DEFAULT_RESTART_BACKOFF_BASE,
@@ -2771,11 +2779,77 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
+        // Capture the shutdown epoch at entry, before queueing
+        // on the per-plugin gate: a reload issued before a
+        // shutdown but serialized behind another reload must
+        // still lose to that shutdown, not resurrect the plugin
+        // after it. A reload issued after shutdown completes
+        // captures the new epoch and proceeds (manager reusable).
+        let epoch_at_entry = self.shutdown_epoch.load(Ordering::SeqCst);
         if self.shutdown_active.load(Ordering::SeqCst) > 0 {
-            return Err(PluginError::NotRunning {
-                plugin: expected_id.to_string(),
-                message: "plugin manager is shutting down".to_string(),
-            });
+            return Err(Self::shutting_down_error(expected_id));
+        }
+        let gate = {
+            let mut gates = self.registration_gates.lock().await;
+            gates
+                .entry(expected_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let guard = gate.lock().await;
+        let result = self
+            .replace_registration_serialized(
+                directory,
+                expected_id,
+                operator_grant,
+                initial_settings,
+                epoch_at_entry,
+            )
+            .await;
+        drop(guard);
+        // Prune the gate when nobody else holds or waits on it
+        // (map entry + this clone are the only references), so
+        // reloads of many distinct ids cannot grow the map
+        // without bound. A waiter holds a clone, so pruning can
+        // never split one id across two gates.
+        {
+            let mut gates = self.registration_gates.lock().await;
+            if gates
+                .get(expected_id)
+                .is_some_and(|registered| Arc::ptr_eq(registered, &gate))
+                && Arc::strong_count(&gate) == 2
+            {
+                gates.remove(expected_id);
+            }
+        }
+        result
+    }
+
+    fn shutting_down_error(plugin: &str) -> PluginError {
+        PluginError::NotRunning {
+            plugin: plugin.to_string(),
+            message: "plugin manager is shutting down".to_string(),
+        }
+    }
+
+    /// A shutdown began after `epoch_at_entry` (or is still in
+    /// progress): the caller must not register or spawn a
+    /// generation the shutdown snapshot may never have seen.
+    fn shutdown_began_since(&self, epoch_at_entry: u64) -> bool {
+        self.shutdown_active.load(Ordering::SeqCst) > 0
+            || self.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_entry
+    }
+
+    async fn replace_registration_serialized(
+        &self,
+        directory: &Path,
+        expected_id: &str,
+        operator_grant: Option<&[String]>,
+        initial_settings: Option<Value>,
+        epoch_at_entry: u64,
+    ) -> Result<PluginInfo> {
+        if self.shutdown_began_since(epoch_at_entry) {
+            return Err(Self::shutting_down_error(expected_id));
         }
         let manifest_file = manifest_path(directory);
         let text =
@@ -2860,17 +2934,61 @@ impl PluginManager {
             auto_restart: self.auto_restart,
             initial_settings,
         });
+        // Recheck shutdown before registering the replacement:
+        // a shutdown that began while the old generation was
+        // stopping snapshot only the old registration, so
+        // inserting (and spawning) now would resurrect the
+        // plugin past it as an orphan. The stopped old
+        // registration stays visible; an explicit reload or
+        // restart after the shutdown revives it.
+        if self.shutdown_began_since(epoch_at_entry) {
+            return Err(Self::shutting_down_error(expected_id));
+        }
         process.log("reloaded: registration replaced from re-read config/manifest".to_string());
-        self.plugins
-            .lock()
-            .await
-            .insert(process.id.clone(), process.clone());
+        {
+            // Compare-and-swap insert: replace only the exact
+            // registration this reload shut down (or the absence
+            // it observed). A start/record-failed that registered
+            // the id in between is never overwritten — overwriting
+            // it would orphan its process the same way two
+            // racing reloads used to.
+            let mut plugins = self.plugins.lock().await;
+            let current = plugins.get(expected_id);
+            let unchanged = match (&old, current) {
+                (Some(old), Some(current)) => Arc::ptr_eq(old, current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(PluginError::Manifest(format!(
+                    "plugin '{expected_id}' registration changed during reload; retry the reload"
+                )));
+            }
+            plugins.insert(process.id.clone(), process.clone());
+        }
         if let Err(e) = self.seed_initial_settings(&process) {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
         let _lifecycle = process.lifecycle.lock().await;
+        if self.shutdown_began_since(epoch_at_entry) {
+            // Shutdown began after the insert, so its snapshot
+            // includes this registration and its stop task is
+            // queued on this lifecycle lock; stop terminally
+            // here instead of spawning into the drain. The
+            // registration stays (stopped) for list/logs and a
+            // post-shutdown restart/reload.
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(Self::shutting_down_error(expected_id));
+        }
         self.spawn_and_initialize_locked(&process).await?;
+        if self.shutdown_began_since(epoch_at_entry) {
+            // Shutdown began during initialize; same contract as
+            // a racing start: stop the new generation rather
+            // than reporting a reload already being torn down.
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(Self::shutting_down_error(expected_id));
+        }
         Ok(process.info().await)
     }
 
@@ -3995,6 +4113,9 @@ for line in sys.stdin:
         with open("spawn-count", "a") as f:
             f.write("1\n")
         spawn_no = len(open("spawn-count").readlines())
+        if "pidfile" in mode:
+            with open("pids", "a") as f:
+                f.write(str(os.getpid()) + "\n")
         if mode == "grandchild-stdout" and not os.path.exists("grandchild-spawned"):
             open("grandchild-spawned", "w").write("1")
             # Detached (own session, so group-kill cannot reach
@@ -4009,7 +4130,7 @@ for line in sys.stdin:
                 "sys.stdout.flush();time.sleep(0.2)"
             )
             subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if mode == "slow-init-v2" and spawn_no >= 2:
+        if mode.startswith("slow-init") and spawn_no >= 2:
             time.sleep(0.8)
         if mode == "exit-on-init":
             os._exit(1)
@@ -6072,6 +6193,123 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(result["echo"]["after"], true);
         manager.shutdown_all().await;
+    }
+
+    fn spawned_pids(dir: &tempfile::TempDir) -> Vec<u32> {
+        std::fs::read_to_string(dir.path().join("pids"))
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| line.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every spawned generation's process is gone (no orphan
+    /// left running outside the registry). Linux `/proc` check;
+    /// other platforms have no pidfile assertion to make.
+    async fn assert_no_live_spawned_pids(dir: &tempfile::TempDir) {
+        #[cfg(target_os = "linux")]
+        {
+            for _ in 0..40 {
+                if spawned_pids(dir)
+                    .iter()
+                    .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!(
+                "spawned plugin pids still alive: {:?}",
+                spawned_pids(dir)
+                    .into_iter()
+                    .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+                    .collect::<Vec<_>>()
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reloads_serialize_without_orphan() {
+        // Two reloads racing: serialized per plugin, so the
+        // second replaces the first's registration (restart
+        // count advances twice, one live generation), instead
+        // of both spawning and the loser running unregistered
+        // past shutdown_all.
+        let dir = write_plugin("pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let reload = |manager: Arc<PluginManager>, path: PathBuf| async move {
+            manager
+                .replace_registration(&path, "test-plugin", None, None)
+                .await
+        };
+        let (first, second) = tokio::join!(
+            reload(manager.clone(), dir.path().to_path_buf()),
+            reload(manager.clone(), dir.path().to_path_buf()),
+        );
+        first.unwrap();
+        let info = second.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 3);
+        assert_eq!(manager.list().await[0].restart_count, 2);
+        // Gate pruned once the last reload released it.
+        assert!(manager.registration_gates.lock().await.is_empty());
+        manager.shutdown_all().await;
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert_no_live_spawned_pids(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reload_racing_shutdown_all_does_not_resurrect() {
+        // Reload's new generation is still initializing (0.8s)
+        // when shutdown_all begins: the reload loses, the
+        // registration ends stopped, and no generation is left
+        // running outside the shutdown snapshot.
+        let dir = write_plugin("slow-init-pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let reload = {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                manager
+                    .replace_registration(&path, "test-plugin", None, None)
+                    .await
+            })
+        };
+        // Old generation stopped, replacement initializing.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        manager.shutdown_all().await;
+        let err = reload.await.unwrap().unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(manager.list().await.len(), 1);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert_no_live_spawned_pids(&dir).await;
+        // Nothing auto-respawns afterwards; an explicit reload
+        // after the shutdown revives the plugin.
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2);
+        let info = manager
+            .replace_registration(dir.path(), "test-plugin", None, None)
+            .await
+            .unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        manager.shutdown_all().await;
+        assert_no_live_spawned_pids(&dir).await;
     }
 
     #[tokio::test]

@@ -180,10 +180,25 @@ calls with an outcome-unknown error naming the registration; inspect the destina
 retrying a mutation. Mutations are not automatically replayed. Multiplexing changes only the
 transport: ordinary permission RPC codes pass through unchanged.
 
+Forwarded-call deadlines are per RPC. Prompt RPCs time out after 30s with outcome unknown.
+Settle-answered RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
+`agent.fork`, and `agent.timeline.rewind`, whose responses wait for a turn to settle — have
+no per-call deadline: a healthy long turn must not be misreported as a timeout. They are
+bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
+count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome
+unknown.
+
 Text session envelopes carry a channel identifier. There is no binary routing: the daemon
 ignores binary frames (no terminal or file-transfer surface in this core), and forwarded calls
 are text JSON under the 100 MiB message limit.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
-and queued outbound frames/bytes. An overflowing channel closes without closing siblings or the
-saved link. Routed sessions release resources on disconnect.
+and queued outbound frames/bytes. On the destination, virtual channels reserve against the
+physical socket's single 64 MiB outbound budget, shared with the physical session — 64
+channels cannot each buffer a full budget behind one slow consumer. A channel that trips the
+shared budget closes alone (the destination reports
+`{type:"session",channelId,closed:true,reason:"outbound_budget"}` on the physical socket,
+best effort) without closing siblings or the saved link; its registration is removed, so
+the next envelope re-admits it fresh. The same unregistration happens on any channel
+forwarder exit (channel close frame, physical queue refusal), so fan-out never targets a
+dead channel. Routed sessions release resources on disconnect.

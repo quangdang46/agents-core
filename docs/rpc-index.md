@@ -74,6 +74,34 @@ libraries do) or send traffic at least that often; a client
 that only reads events and never pongs is disconnected after
 90s and must reconnect + re-hello.
 
+## Concurrency and ordering
+
+Slow RPCs run on a spawned task instead of the connection
+reader, so one slow call does not head-of-line block `ping`,
+reads, or sibling virtual channels on the same connection:
+`forge.*`, `plugin.*`, `agent.skills.*`, `provider.list`,
+`usage.list_reports`, `host.call`, `host.probe`,
+`workspace.git.status`, `workspace.create`, `agent.create`,
+`agent.archive`, `agent.delete`, and `daemon.config.update`.
+At most 16 spawned RPCs are in flight per session; past that
+the daemon answers `resource_limit` instead of queueing.
+Settle-answered handlers (`agent.run`, `agent.queue.promote`,
+`agent.provider.switch`, `agent.fork`, `agent.timeline.rewind`)
+spawn their own task the same way.
+
+Responses may therefore arrive out of order; correlate by
+`requestId`. A pipelined call is **not** ordered behind a
+spawned one: await the first response before sending a
+dependent call (`agent.create` before `agent.run` on the new
+agent, `workspace.create` before `agent.create` naming its
+`workspaceId`, `agent.archive`/`agent.delete` before a list
+that must reflect them, `daemon.config.update` before
+`daemon.config.get`/`provider.list`, an `agent.skills.*`
+mutation before `agent.skills.get_status`). Two pipelined
+calls of the same kind are serialized where the handler locks
+(config update, the skills controller), but in spawn order,
+not wire order — await when their relative order matters.
+
 ## Methods (101)
 
 <!-- rpc-index:begin -->
@@ -188,7 +216,13 @@ Fan-out messages the daemon pushes to admitted, subscribed
 sessions (permission-gated per session; see
 [timeline-sync.md](timeline-sync.md) and
 [permissions.md](permissions.md)). They are not requests and
-carry no `requestId` correlation. The drift test also covers this
+carry no `requestId` correlation. If the daemon's event
+fan-out receiver lags (events dropped before fan-out), every
+admitted socket is closed with code 1013
+(`event stream lagged; reconnect and resync`) instead of
+silently skipping the dropped events: reconnect, re-hello,
+and resync from authoritative reads. Unauthenticated sockets
+are not closed by a lag; they receive no events. The drift test also covers this
 list against the fan-out frame types in
 `crates/agents-daemon/src/server.rs`:
 

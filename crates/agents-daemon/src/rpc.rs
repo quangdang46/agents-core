@@ -96,25 +96,76 @@ pub enum Outbound {
 pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
     agents_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
 
+/// Shared queued-byte budget for one physical socket. The
+/// physical session and every virtual channel admitted on it
+/// reserve against the same counter, so 64 channels cannot each
+/// buffer a full 64 MiB behind one slow consumer — the total
+/// queued on the socket is what the budget bounds. The lock
+/// serializes reserve/enqueue against overflow marking and
+/// drain-release, so a frame can never be counted after its
+/// channel's forwarder has drained and released the queue.
+struct OutBudget {
+    queued: Arc<AtomicUsize>,
+    budget: usize,
+    lock: std::sync::Mutex<()>,
+}
+
+impl OutBudget {
+    fn release(&self, bytes: usize) {
+        let _guard = self.lock.lock().unwrap();
+        let queued = self.queued.load(Ordering::SeqCst);
+        self.queued
+            .store(queued.saturating_sub(bytes), Ordering::SeqCst);
+    }
+}
+
 /// Bounded outbound sender: queued bytes are accounted on send and
-/// released by the writer after each frame is written. A frame that
-/// would pass the budget is refused and flips the overflow signal so
-/// the connection (or virtual channel) closes instead of buffering
-/// without bound for a slow consumer. Close frames always pass.
+/// released by the writer (or channel forwarder) after each frame
+/// is written/forwarded. A frame that would pass the budget is
+/// refused and flips this sender's overflow signal so the
+/// connection (or virtual channel) closes instead of buffering
+/// without bound for a slow consumer. Overflow is per-sender even
+/// when the budget is shared: a virtual channel that trips the
+/// shared budget closes alone, siblings and the physical socket
+/// keep the headroom its drained queue releases. Close frames
+/// always pass.
 #[derive(Clone)]
 pub struct Out {
     tx: mpsc::UnboundedSender<Outbound>,
-    queued: Arc<AtomicUsize>,
-    budget: usize,
+    state: OutState,
+}
+
+/// Budget + overflow state of one outbound queue, without the
+/// queue sender: a channel forwarder holds this (not an `Out`
+/// clone) so its receiver still observes every real sender
+/// dropping.
+#[derive(Clone)]
+struct OutState {
+    budget_state: Arc<OutBudget>,
     overflowed: Arc<AtomicBool>,
     overflow_tx: watch::Sender<bool>,
+}
+
+impl OutState {
+    fn release(&self, bytes: usize) {
+        self.budget_state.release(bytes);
+    }
+
+    /// Mark overflowed without a budget trip: the forwarder is
+    /// exiting, so later sends refuse instead of counting bytes
+    /// into a queue nobody drains.
+    fn mark_overflowed(&self) {
+        let _guard = self.budget_state.lock.lock().unwrap();
+        self.overflowed.store(true, Ordering::SeqCst);
+        let _ = self.overflow_tx.send(true);
+    }
 }
 
 impl std::fmt::Debug for Out {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Out")
-            .field("queued", &self.queued.load(Ordering::SeqCst))
-            .field("budget", &self.budget)
+            .field("queued", &self.queued_bytes())
+            .field("budget", &self.budget_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -128,61 +179,165 @@ pub struct OutChannel {
 
 impl Out {
     pub fn channel(budget: usize) -> OutChannel {
+        Self::channel_with_budget(Arc::new(OutBudget {
+            queued: Arc::new(AtomicUsize::new(0)),
+            budget,
+            lock: std::sync::Mutex::new(()),
+        }))
+    }
+
+    /// A new outbound queue (a virtual channel) reserving
+    /// against this sender's budget instead of a fresh one.
+    pub fn channel_sharing_budget(&self) -> OutChannel {
+        Self::channel_with_budget(self.state.budget_state.clone())
+    }
+
+    fn channel_with_budget(budget_state: Arc<OutBudget>) -> OutChannel {
         let (tx, rx) = mpsc::unbounded_channel();
-        let queued = Arc::new(AtomicUsize::new(0));
         let (overflow_tx, overflow_rx) = watch::channel(false);
         OutChannel {
             out: Out {
                 tx,
-                queued: queued.clone(),
-                budget,
-                overflowed: Arc::new(AtomicBool::new(false)),
-                overflow_tx,
+                state: OutState {
+                    budget_state: budget_state.clone(),
+                    overflowed: Arc::new(AtomicBool::new(false)),
+                    overflow_tx,
+                },
             },
             rx,
-            queued,
+            queued: budget_state.queued.clone(),
             overflow_rx,
         }
     }
 
     #[allow(clippy::result_unit_err)] // Err(()) means refused/overflow; no detail to carry.
     pub fn send(&self, outbound: Outbound) -> Result<(), ()> {
-        let len = match &outbound {
-            Outbound::Text(text) => text.len(),
-            Outbound::Pong(payload) | Outbound::Ping(payload) => payload.len(),
-            Outbound::Close(..) => 0,
-        };
+        let len = outbound.byte_len();
         let is_close = matches!(outbound, Outbound::Close(..));
-        if self.overflowed.load(Ordering::SeqCst) && !is_close {
+        // Reserve + enqueue atomically against overflow marking:
+        // a sender that passed the overflow check has its frame
+        // in the queue before any drain-release can run.
+        let _guard = self.state.budget_state.lock.lock().unwrap();
+        if self.state.overflowed.load(Ordering::SeqCst) && !is_close {
             return Err(());
         }
         if !is_close {
-            let prev = self.queued.fetch_add(len, Ordering::SeqCst);
-            if prev.saturating_add(len) > self.budget {
-                self.queued.fetch_sub(len, Ordering::SeqCst);
-                self.overflowed.store(true, Ordering::SeqCst);
-                let _ = self.overflow_tx.send(true);
+            let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+            if queued.saturating_add(len) > self.state.budget_state.budget {
+                self.state.overflowed.store(true, Ordering::SeqCst);
+                let _ = self.state.overflow_tx.send(true);
                 return Err(());
             }
+            self.state
+                .budget_state
+                .queued
+                .store(queued + len, Ordering::SeqCst);
         }
         if self.tx.send(outbound).is_err() {
             if !is_close {
-                self.queued.fetch_sub(len, Ordering::SeqCst);
+                let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+                self.state
+                    .budget_state
+                    .queued
+                    .store(queued.saturating_sub(len), Ordering::SeqCst);
             }
             return Err(());
         }
         Ok(())
     }
-}
 
-impl Out {
-    /// Bytes currently queued against this connection's budget.
+    /// Best-effort send that never trips this sender's
+    /// overflow: if the frame does not fit the remaining
+    /// budget it is dropped silently. For the channel-closed
+    /// notice after a budget overflow — reporting one channel's
+    /// overflow must not overflow (and close) the physical
+    /// socket it is reported on.
+    fn send_if_fits(&self, outbound: Outbound) -> bool {
+        let len = outbound.byte_len();
+        let _guard = self.state.budget_state.lock.lock().unwrap();
+        if self.state.overflowed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+        if queued.saturating_add(len) > self.state.budget_state.budget {
+            return false;
+        }
+        self.state
+            .budget_state
+            .queued
+            .store(queued + len, Ordering::SeqCst);
+        if self.tx.send(outbound).is_err() {
+            self.state
+                .budget_state
+                .queued
+                .store(queued, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Send `outbound` on this (physical) queue in place of a
+    /// virtual-channel frame that reserved `replaced_bytes` on
+    /// the shared budget: the reservation transfers atomically
+    /// to the wrapped frame, so forwarding never double-counts
+    /// and envelope overhead alone cannot trip the physical
+    /// overflow. If the wrapped frame still does not fit, the
+    /// channel sender (`on_overflow`) is marked overflowed —
+    /// the channel closes, the physical socket does not.
+    fn send_replacing(
+        &self,
+        outbound: Outbound,
+        replaced_bytes: usize,
+        on_overflow: &OutState,
+    ) -> Result<(), ()> {
+        debug_assert!(Arc::ptr_eq(
+            &self.state.budget_state,
+            &on_overflow.budget_state
+        ));
+        let len = outbound.byte_len();
+        let _guard = self.state.budget_state.lock.lock().unwrap();
+        let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+        let base = queued.saturating_sub(replaced_bytes);
+        if self.state.overflowed.load(Ordering::SeqCst) {
+            // Physical queue already overflowed/closing: still
+            // release the channel frame's reservation so the
+            // shared counter never leaks it.
+            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            return Err(());
+        }
+        if base.saturating_add(len) > self.state.budget_state.budget {
+            // The channel frame's reservation is released with
+            // the refusal; its forwarder drains the rest.
+            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            on_overflow.overflowed.store(true, Ordering::SeqCst);
+            let _ = on_overflow.overflow_tx.send(true);
+            return Err(());
+        }
+        self.state
+            .budget_state
+            .queued
+            .store(base + len, Ordering::SeqCst);
+        if self.tx.send(outbound).is_err() {
+            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Release `bytes` previously reserved by a send on this
+    /// budget (writer wrote the frame, forwarder forwarded or
+    /// drained it).
+    pub fn release(&self, bytes: usize) {
+        self.state.release(bytes);
+    }
+
+    /// Bytes currently queued against the shared budget.
     pub fn queued_bytes(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
+        self.state.budget_state.queued.load(Ordering::SeqCst)
     }
 
     pub fn budget_bytes(&self) -> usize {
-        self.budget
+        self.state.budget_state.budget
     }
 }
 
@@ -678,6 +833,46 @@ async fn evict_sessions(
     evicted.len()
 }
 
+/// Close every admitted session in the registry with `code`/
+/// `reason`, clearing authority and subscriptions first and
+/// removing the registry entries, so no fan-out targets the
+/// closing sockets. Unauthenticated sockets are untouched: they
+/// receive no events and their hello deadline still governs
+/// them. Returns how many sessions were closed. Used when the
+/// fan-out receiver lags: events were dropped, so admitted
+/// clients must reconnect and resync instead of silently
+/// missing rows (docs/rpc-index.md).
+pub(crate) async fn close_admitted_sessions(
+    registry: &SessionRegistry,
+    code: u16,
+    reason: &str,
+) -> usize {
+    let handles: Vec<(Uuid, ConnHandle)> = {
+        let registry = registry.lock().await;
+        registry
+            .iter()
+            .map(|(id, handle)| (*id, handle.clone()))
+            .collect()
+    };
+    let mut closed = Vec::new();
+    for (id, handle) in handles {
+        let mut session = handle.session.lock().await;
+        if session.authenticated {
+            session.evict();
+            drop(session);
+            close(&handle.tx, code, reason);
+            closed.push(id);
+        }
+    }
+    if !closed.is_empty() {
+        let mut registry = registry.lock().await;
+        for id in &closed {
+            registry.remove(id);
+        }
+    }
+    closed.len()
+}
+
 /// Evict live credential sessions revoked externally (CLI writes the
 /// auth store directly; RPC revoke evicts synchronously). Owner
 /// sessions (password/local credential, no ids) are untouched.
@@ -921,6 +1116,140 @@ async fn dispatch(
     }
 }
 
+/// Forward one virtual channel's outbound queue onto the
+/// physical socket, wrapping frames in the channel envelope.
+/// The channel queue reserves against the physical socket's
+/// shared budget (see `Out::channel_sharing_budget`); forwarding
+/// transfers each reservation to the wrapped frame.
+///
+/// On exit — channel budget overflow, a channel-level close
+/// frame, the physical queue refusing, or every sender dropping
+/// — the channel is removed from the physical session's channel
+/// map (only if it is still this incarnation) and from the
+/// session registry, its queued reservations are released, and
+/// later sends refuse. Without that, fan-out kept targeting a
+/// dead channel's queue and the next envelope reused a session
+/// whose forwarder was gone. A budget overflow also reports
+/// `{closed:true, reason:"outbound_budget"}` on the physical
+/// socket (best effort, after the drain frees headroom) so the
+/// peer re-admits instead of waiting on a silent channel.
+fn spawn_channel_forwarder(
+    channel: OutChannel,
+    physical_out: Out,
+    physical_session: Arc<Mutex<SessionState>>,
+    registry: SessionRegistry,
+    channel_id: String,
+    registry_id: Uuid,
+) -> tokio::task::JoinHandle<()> {
+    let OutChannel {
+        out: channel_out,
+        rx: mut channel_rx,
+        overflow_rx: mut channel_overflow,
+        ..
+    } = channel;
+    // Hold only the state, not a sender clone, so the receiver
+    // observes the last real sender dropping.
+    let channel_state = channel_out.state.clone();
+    drop(channel_out);
+    tokio::spawn(async move {
+        #[derive(PartialEq)]
+        enum Exit {
+            Overflow,
+            CloseFrame,
+            PhysicalRefused,
+            SendersGone,
+        }
+        let exit = loop {
+            let frame = tokio::select! {
+                frame = channel_rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break Exit::SendersGone,
+                },
+                _ = channel_overflow.changed() => {
+                    if *channel_overflow.borrow() {
+                        break Exit::Overflow;
+                    }
+                    continue;
+                }
+            };
+            let inner_len = frame.byte_len();
+            let is_close = matches!(frame, Outbound::Close(..));
+            let wrapped = match frame {
+                Outbound::Text(text) => {
+                    let message: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+                    Outbound::Text(
+                        json!({
+                            "type": "session",
+                            "channelId": channel_id,
+                            "message": message,
+                        })
+                        .to_string(),
+                    )
+                }
+                Outbound::Pong(payload) => Outbound::Pong(payload),
+                Outbound::Ping(payload) => Outbound::Ping(payload),
+                Outbound::Close(code, reason) => Outbound::Text(
+                    json!({
+                        "type": "session",
+                        "channelId": channel_id,
+                        "closed": true,
+                        "code": code,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                ),
+            };
+            if physical_out
+                .send_replacing(wrapped, inner_len, &channel_state)
+                .is_err()
+            {
+                break if channel_state.overflowed.load(Ordering::SeqCst) {
+                    Exit::Overflow
+                } else {
+                    Exit::PhysicalRefused
+                };
+            }
+            if is_close {
+                break Exit::CloseFrame;
+            }
+        };
+        // Stop producers counting into a queue nobody drains,
+        // then unregister so fan-out/dispatch stop targeting
+        // this channel. The map entry is removed only when it
+        // still names this incarnation: an explicit close may
+        // already have re-admitted the same channelId.
+        channel_state.mark_overflowed();
+        {
+            let mut physical = physical_session.lock().await;
+            if physical
+                .channels
+                .get(&channel_id)
+                .is_some_and(|channel| channel.registry_id == registry_id)
+            {
+                physical.channels.remove(&channel_id);
+            }
+        }
+        registry.lock().await.remove(&registry_id);
+        // Release reservations for frames still queued; sends
+        // racing the mark either enqueued before it (drained
+        // here) or refused after it (never counted).
+        while let Ok(frame) = channel_rx.try_recv() {
+            channel_state.release(frame.byte_len());
+        }
+        if exit == Exit::Overflow {
+            physical_out.send_if_fits(Outbound::Text(
+                json!({
+                    "type": "session",
+                    "channelId": channel_id,
+                    "closed": true,
+                    "reason": "outbound_budget",
+                })
+                .to_string(),
+            ));
+        }
+    })
+}
+
 /// Destination-side virtual-session channel admission (issue #3,
 /// docs/connected-hosts.md). The physical session must already be
 /// admitted; a channel is admitted under its principal with grants
@@ -1130,67 +1459,21 @@ async fn handle_channel_envelope(
                 virtual_channel: true,
                 ..Default::default()
             }));
-            // Forwarding task: wrap every channel outbound frame in
-            // the channel envelope. A channel-level close never
-            // closes the physical socket.
-            let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
-            let channel_tx = channel.out;
-            let mut channel_rx = channel.rx;
-            let channel_queued = channel.queued;
-            let mut channel_overflow = channel.overflow_rx;
-            let physical_out = out.clone();
-            let wrap_id = channel_id.clone();
-            tokio::spawn(async move {
-                loop {
-                    let frame = tokio::select! {
-                        frame = channel_rx.recv() => match frame {
-                            Some(frame) => frame,
-                            None => break,
-                        },
-                        _ = channel_overflow.changed() => {
-                            if *channel_overflow.borrow() {
-                                // Channel budget passed: close only
-                                // this channel, never siblings.
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    channel_queued.fetch_sub(
-                        frame.byte_len().min(channel_queued.load(Ordering::SeqCst)),
-                        Ordering::SeqCst,
-                    );
-                    let wrapped = match frame {
-                        Outbound::Text(text) => {
-                            let message: Value =
-                                serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
-                            Outbound::Text(
-                                json!({
-                                    "type": "session",
-                                    "channelId": wrap_id,
-                                    "message": message,
-                                })
-                                .to_string(),
-                            )
-                        }
-                        Outbound::Pong(payload) => Outbound::Pong(payload),
-                        Outbound::Ping(payload) => Outbound::Ping(payload),
-                        Outbound::Close(code, reason) => Outbound::Text(
-                            json!({
-                                "type": "session",
-                                "channelId": wrap_id,
-                                "closed": true,
-                                "code": code,
-                                "reason": reason,
-                            })
-                            .to_string(),
-                        ),
-                    };
-                    if physical_out.send(wrapped).is_err() {
-                        break;
-                    }
-                }
-            });
+            // Forwarding task: wrap every channel outbound frame
+            // in the channel envelope, reserving against the
+            // physical socket's shared outbound budget. A
+            // channel-level close never closes the physical
+            // socket.
+            let channel = out.channel_sharing_budget();
+            let channel_tx = channel.out.clone();
+            spawn_channel_forwarder(
+                channel,
+                out.clone(),
+                session.clone(),
+                ctx.registry.clone(),
+                channel_id.clone(),
+                registry_id,
+            );
             let channel = VirtualChannel {
                 session: virtual_session.clone(),
                 registry_id,
@@ -2439,6 +2722,33 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
     })
 }
 
+/// RPCs dispatched on a spawned task instead of inline on the
+/// connection reader: forge/plugin calls, provider catalog and
+/// usage reports, host forwarding, git status, and the
+/// mutations that can block on provider/process/filesystem work
+/// (agent/workspace creation, archive/delete teardown, skills
+/// convergence, daemon config patch + provider reload). Inline
+/// dispatch of any of these head-of-line blocks ping, reads, and
+/// sibling virtual channels sharing the connection.
+fn is_long_rpc(msg_type: &str) -> bool {
+    msg_type.starts_with("forge.")
+        || msg_type.starts_with("plugin.")
+        || msg_type.starts_with("agent.skills.")
+        || matches!(
+            msg_type,
+            "provider.list.request"
+                | "usage.list_reports.request"
+                | "host.call.request"
+                | "host.probe.request"
+                | "workspace.git.status.request"
+                | "workspace.create.request"
+                | "agent.create.request"
+                | "agent.archive.request"
+                | "agent.delete.request"
+                | "daemon.config.update.request"
+        )
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -2450,16 +2760,15 @@ async fn dispatch_admitted(
     // Long RPCs run spawned so one slow call does not head-of-line
     // block ping/reads/other channels on this connection. Responses
     // may be out of order; requestId correlates. Cap in-flight.
-    let long = msg_type.starts_with("forge.")
-        || msg_type.starts_with("plugin.")
-        || matches!(
-            msg_type,
-            "provider.list.request"
-                | "usage.list_reports.request"
-                | "host.call.request"
-                | "host.probe.request"
-                | "workspace.git.status.request"
-        );
+    // Ordering caveat (docs/rpc-index.md): a pipelined dependent
+    // call is not ordered behind a spawned one — agent.create ->
+    // agent.run, workspace.create -> agent.create, archive/delete
+    // -> list, daemon.config.update -> config.get/provider.list,
+    // and agent.skills.* mutations -> get_status must await the
+    // first response. Two pipelined calls of the same kind are
+    // serialized where the handler locks (config update, skills
+    // controller) but in spawn order, not wire order.
+    let long = is_long_rpc(msg_type);
     if long {
         let slots = {
             let mut s = session.lock().await;
@@ -6742,5 +7051,341 @@ mod schedule_update_tests {
         // u32::MAX itself is representable and accepted.
         let update = parse_schedule_update(&json!({ "maxRuns": u32::MAX })).unwrap();
         assert_eq!(update.max_runs, Some(Some(u32::MAX)));
+    }
+}
+
+#[cfg(test)]
+mod hostlink_daemon_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn virtual_channels_share_physical_outbound_budget() {
+        // One 100-byte budget for the socket: physical + both
+        // channels reserve against the same counter, so channels
+        // cannot each buffer a full budget behind one consumer.
+        let physical = Out::channel(100);
+        let channel_a = physical.out.channel_sharing_budget();
+        let channel_b = physical.out.channel_sharing_budget();
+        assert!(physical.out.send(Outbound::Text("p".repeat(60))).is_ok());
+        assert!(channel_a.out.send(Outbound::Text("a".repeat(30))).is_ok());
+        // 60 + 30 + 20 > 100: channel B trips the shared budget
+        // and closes alone; A and the physical sender do not.
+        assert!(channel_b.out.send(Outbound::Text("b".repeat(20))).is_err());
+        assert!(channel_b.out.state.overflowed.load(Ordering::SeqCst));
+        assert!(!channel_a.out.state.overflowed.load(Ordering::SeqCst));
+        assert!(!physical.out.state.overflowed.load(Ordering::SeqCst));
+        assert!(channel_b.out.send(Outbound::Text("b".into())).is_err());
+        // Remaining headroom is still usable by the survivors.
+        assert!(channel_a.out.send(Outbound::Text("a".repeat(10))).is_ok());
+        assert_eq!(physical.out.queued_bytes(), 100);
+        assert_eq!(channel_a.out.queued_bytes(), 100);
+    }
+
+    #[test]
+    fn send_replacing_releases_reservation_when_physical_overflowed() {
+        let physical = Out::channel(10);
+        let channel = physical.out.channel_sharing_budget();
+        assert!(channel.out.send(Outbound::Text("c".repeat(10))).is_ok());
+        // Physical send trips its own overflow.
+        assert!(physical.out.send(Outbound::Text("p".into())).is_err());
+        assert!(physical.out.state.overflowed.load(Ordering::SeqCst));
+        // Forwarding the channel frame now refuses, but its
+        // 10-byte reservation is released, not leaked.
+        assert!(physical
+            .out
+            .send_replacing(Outbound::Text("wrapped".into()), 10, &channel.out.state,)
+            .is_err());
+        assert_eq!(physical.out.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn forwarder_overflow_exit_unregisters_channel_and_releases_budget() {
+        let physical = Out::channel(256);
+        let physical_out = physical.out.clone();
+        let mut physical_rx = physical.rx;
+        let physical_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+
+        // Two channels on the one physical budget, registered
+        // the way admission registers them.
+        let mut handles = Vec::new();
+        let mut senders = Vec::new();
+        let mut registry_ids = Vec::new();
+        for channel_id in ["chan1", "chan2"] {
+            let channel = physical_out.channel_sharing_budget();
+            let channel_tx = channel.out.clone();
+            let registry_id = Uuid::new_v4();
+            let virtual_session = Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                virtual_channel: true,
+                ..Default::default()
+            }));
+            physical_session.lock().await.channels.insert(
+                channel_id.to_string(),
+                VirtualChannel {
+                    session: virtual_session.clone(),
+                    registry_id,
+                    out: channel_tx.clone(),
+                },
+            );
+            registry.lock().await.insert(
+                registry_id,
+                ConnHandle {
+                    tx: channel_tx.clone(),
+                    session: virtual_session,
+                },
+            );
+            handles.push(spawn_channel_forwarder(
+                channel,
+                physical_out.clone(),
+                physical_session.clone(),
+                registry.clone(),
+                channel_id.to_string(),
+                registry_id,
+            ));
+            senders.push(channel_tx);
+            registry_ids.push(registry_id);
+        }
+        let (chan1, chan2) = (&senders[0], &senders[1]);
+
+        // First frame forwards wrapped; its reservation transfers
+        // to the wrapped frame on the shared budget.
+        let inner = json!({ "type": "agent.update", "pad": "x".repeat(80) }).to_string();
+        assert!(chan1.send(Outbound::Text(inner)).is_ok());
+        let wrapped = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let wrapped_len = wrapped.byte_len();
+        assert_eq!(physical_out.queued_bytes(), wrapped_len);
+        assert!(wrapped_len > 110 && wrapped_len <= 256);
+
+        // Next frame trips the shared budget: channel 1 closes,
+        // its forwarder exits and unregisters it from both the
+        // physical channel map and the session registry, while
+        // the sibling channel stays registered.
+        assert!(chan1.send(Outbound::Text("y".repeat(100))).is_err());
+        tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!physical_session.lock().await.channels.contains_key("chan1"));
+        assert!(physical_session.lock().await.channels.contains_key("chan2"));
+        assert!(!registry.lock().await.contains_key(&registry_ids[0]));
+        assert!(registry.lock().await.contains_key(&registry_ids[1]));
+        // Later sends to the dead channel refuse instead of
+        // counting into an undrained queue.
+        assert!(chan1.send(Outbound::Text("z".into())).is_err());
+        // The overflow is reported on the physical socket so
+        // the peer re-admits the channel instead of waiting.
+        let notice = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let notice_len = notice.byte_len();
+        match notice {
+            Outbound::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["channelId"], "chan1");
+                assert_eq!(value["closed"], true);
+                assert_eq!(value["reason"], "outbound_budget");
+            }
+            other => panic!("expected closed notice, got {other:?}"),
+        }
+        assert_eq!(physical_out.queued_bytes(), wrapped_len + notice_len);
+        assert!(!physical_out.state.overflowed.load(Ordering::SeqCst));
+
+        // Writer drains both frames; the sibling channel still
+        // forwards on the freed budget.
+        physical_out.release(wrapped_len + notice_len);
+        assert_eq!(physical_out.queued_bytes(), 0);
+        assert!(chan2
+            .send(Outbound::Text(json!({ "type": "pong" }).to_string()))
+            .is_ok());
+        let sibling = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match sibling {
+            Outbound::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["channelId"], "chan2");
+                assert_eq!(value["message"]["type"], "pong");
+            }
+            other => panic!("expected wrapped text, got {other:?}"),
+        }
+        // Dropping every sender ends the sibling forwarder,
+        // which unregisters it too.
+        physical_session.lock().await.channels.clear();
+        registry.lock().await.clear();
+        drop(senders);
+        tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forwarder_close_frame_exit_unregisters_channel() {
+        let physical = Out::channel(4096);
+        let physical_out = physical.out.clone();
+        let mut physical_rx = physical.rx;
+        let physical_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let channel = physical_out.channel_sharing_budget();
+        let channel_tx = channel.out.clone();
+        let registry_id = Uuid::new_v4();
+        let virtual_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            virtual_channel: true,
+            ..Default::default()
+        }));
+        physical_session.lock().await.channels.insert(
+            "chan".to_string(),
+            VirtualChannel {
+                session: virtual_session.clone(),
+                registry_id,
+                out: channel_tx.clone(),
+            },
+        );
+        registry.lock().await.insert(
+            registry_id,
+            ConnHandle {
+                tx: channel_tx.clone(),
+                session: virtual_session,
+            },
+        );
+        let handle = spawn_channel_forwarder(
+            channel,
+            physical_out,
+            physical_session.clone(),
+            registry.clone(),
+            "chan".to_string(),
+            registry_id,
+        );
+        assert!(channel_tx
+            .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
+            .is_ok());
+        match tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Outbound::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["closed"], true);
+                assert_eq!(value["channelId"], "chan");
+            }
+            other => panic!("expected closed envelope, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(physical_session.lock().await.channels.is_empty());
+        assert!(registry.lock().await.is_empty());
+    }
+
+    #[test]
+    fn long_rpc_spawn_list_covers_slow_mutations() {
+        for msg_type in [
+            // Pre-existing spawned classes.
+            "forge.github.pull_request.request",
+            "plugin.reload.request",
+            "provider.list.request",
+            "usage.list_reports.request",
+            "host.call.request",
+            "host.probe.request",
+            "workspace.git.status.request",
+            // Slow mutations that used to head-of-line block the
+            // connection reader (and sibling virtual channels).
+            "workspace.create.request",
+            "agent.create.request",
+            "agent.archive.request",
+            "agent.delete.request",
+            "daemon.config.update.request",
+            "agent.skills.get_status.request",
+            "agent.skills.reconcile.request",
+            "agent.skills.uninstall.request",
+            "agent.skills.save_selection.request",
+            "agent.skills.import_legacy_selection.request",
+        ] {
+            assert!(is_long_rpc(msg_type), "{msg_type} must spawn");
+        }
+        for msg_type in [
+            "ping",
+            "agent.list.request",
+            "agent.subscribe.request",
+            "daemon.config.get.request",
+            "workspace.list.request",
+            // Settle-answered handlers spawn their own task.
+            "agent.run.request",
+        ] {
+            assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_fanout_close_admitted_only() {
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let admitted_id = Uuid::new_v4();
+        let admitted = Out::channel(4096);
+        let mut admitted_rx = admitted.rx;
+        let admitted_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            subscriptions: [None].into_iter().collect(),
+            ..Default::default()
+        }));
+        registry.lock().await.insert(
+            admitted_id,
+            ConnHandle {
+                tx: admitted.out,
+                session: admitted_session.clone(),
+            },
+        );
+        let pending_id = Uuid::new_v4();
+        let pending = Out::channel(4096);
+        let mut pending_rx = pending.rx;
+        registry.lock().await.insert(
+            pending_id,
+            ConnHandle {
+                tx: pending.out,
+                session: Arc::new(Mutex::new(SessionState::default())),
+            },
+        );
+
+        let closed = close_admitted_sessions(
+            &registry,
+            close_code::THROTTLED,
+            "event stream lagged; reconnect and resync",
+        )
+        .await;
+        assert_eq!(closed, 1);
+        match admitted_rx.recv().await.unwrap() {
+            Outbound::Close(code, reason) => {
+                assert_eq!(code, 1013);
+                assert!(reason.contains("resync"), "{reason}");
+            }
+            other => panic!("expected close, got {other:?}"),
+        }
+        {
+            let session = admitted_session.lock().await;
+            assert!(!session.authenticated);
+            assert!(session.closed);
+            assert!(session.subscriptions.is_empty());
+        }
+        // Registry keeps only the unauthenticated socket, which
+        // received nothing.
+        let registry = registry.lock().await;
+        assert!(!registry.contains_key(&admitted_id));
+        assert!(registry.contains_key(&pending_id));
+        assert!(pending_rx.try_recv().is_err());
     }
 }
