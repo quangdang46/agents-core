@@ -201,10 +201,13 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
 /// explicit host is refused rather than validate-then-ignored:
 /// glab/tea pinning is not wired/proven yet. Omit `host` to use
 /// the operator-configured CLI default (incl. self-hosted).
-pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<(), String> {
+/// Returns the normalized host: callers must pin with the
+/// returned value, never the raw caller string (`GitHub.COM.`
+/// validates as github.com but is not a usable pin).
+pub fn validate_forge_host(forge_id: &str, host: &str) -> Result<String, String> {
     let normalized = normalize_host(host);
     if forge_id == "github" && normalized == "github.com" {
-        return Ok(());
+        return Ok(normalized);
     }
     let cloud: &[&str] = FORGE_HOST_TABLE
         .iter()

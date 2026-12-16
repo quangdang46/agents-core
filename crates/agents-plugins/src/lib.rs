@@ -803,6 +803,9 @@ fn host_method_permission(method: &str) -> Option<&'static str> {
     }
 }
 
+const MAX_PENDING_REQUESTS: usize = 256;
+const MAX_TUNNEL_EXPOSURES: usize = 64;
+
 struct Pending {
     tx: oneshot::Sender<std::result::Result<Value, (i64, String)>>,
     /// Spawn generation that owns this request; a reader from
@@ -1012,6 +1015,11 @@ pub struct PluginManager {
     pub write_timeout: Duration,
     pub auto_restart: bool,
     next_exposure: AtomicU64,
+    /// Live tunnel exposures by id: (plugin, provider).
+    /// Close only ever targets an exposure this manager
+    /// opened for that plugin/provider; unknown ids refuse
+    /// instead of forwarding a guess to the plugin.
+    exposures: Mutex<HashMap<String, (String, String)>>,
     /// Bumped when `shutdown_all` begins; a start that entered
     /// before the bump aborts instead of registering a plugin
     /// the shutdown snapshot never saw. A start issued after
@@ -1043,6 +1051,7 @@ impl PluginManager {
             write_timeout: Duration::from_secs(10),
             auto_restart: true,
             next_exposure: AtomicU64::new(1),
+            exposures: Mutex::new(HashMap::new()),
             shutdown_epoch: AtomicU64::new(0),
             shutdown_active: AtomicUsize::new(0),
             auto_restart_budget: DEFAULT_AUTO_RESTART_BUDGET,
@@ -2051,6 +2060,13 @@ impl PluginManager {
                     .to_string(),
             });
         }
+        if self.exposures.lock().await.len() >= MAX_TUNNEL_EXPOSURES {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32000,
+                message: format!("too many open tunnel exposures ({MAX_TUNNEL_EXPOSURES})"),
+            });
+        }
         let (process, _provider) = self
             .tunnel_provider(plugin_id, provider_id, caller_permissions)
             .await?;
@@ -2067,6 +2083,10 @@ impl PluginManager {
                 self.request_timeout,
             )
             .await?;
+        self.exposures.lock().await.insert(
+            exposure_id.clone(),
+            (plugin_id.to_string(), provider_id.to_string()),
+        );
         Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)
     }
 
@@ -2086,6 +2106,21 @@ impl PluginManager {
                 message: "tunnel close requires a non-empty 'exposureId'".to_string(),
             });
         }
+        {
+            let exposures = self.exposures.lock().await;
+            match exposures.get(exposure_id) {
+                Some((plugin, provider)) if plugin == plugin_id && provider == provider_id => {}
+                _ => {
+                    return Err(PluginError::Rpc {
+                        plugin: plugin_id.to_string(),
+                        code: -32602,
+                        message: format!(
+                            "unknown tunnel exposure '{exposure_id}' for this plugin/provider"
+                        ),
+                    });
+                }
+            }
+        }
         let (process, _provider) = self
             .tunnel_provider(plugin_id, provider_id, caller_permissions)
             .await?;
@@ -2097,6 +2132,7 @@ impl PluginManager {
                 self.request_timeout,
             )
             .await?;
+        self.exposures.lock().await.remove(exposure_id);
         Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
     }
 
@@ -2417,6 +2453,31 @@ impl PluginManager {
                 })
             }
         };
+        // Result path validation: create/restore must settle on
+        // an absolute existing directory (the daemon creates a
+        // workspace record at it); a relative or missing path
+        // would bind the workspace to wherever the daemon cwd
+        // happens to be.
+        if method != "plugin.worktree.remove" {
+            let path = ["worktreeRoot", "cwd", "path"]
+                .iter()
+                .find_map(|key| result.get(key).and_then(|v| v.as_str()))
+                .filter(|v| !v.trim().is_empty());
+            match path {
+                Some(path)
+                    if std::path::Path::new(path).is_absolute()
+                        && std::path::Path::new(path).is_dir() => {}
+                _ => {
+                    return Err(PluginError::Rpc {
+                        plugin: plugin_id.to_string(),
+                        code: -32000,
+                        message:
+                            "worktree manager result must carry an absolute existing                              worktreeRoot/cwd/path directory"
+                                .to_string(),
+                    });
+                }
+            }
+        }
         if let Some(obj) = result.as_object_mut() {
             obj.insert("pluginId".to_string(), json!(plugin_id));
         }
@@ -2648,8 +2709,15 @@ async fn request_process(
                     .unwrap_or_else(|| format!("status {:?}", inner.status)),
             });
         }
+        if inner.pending.len() >= MAX_PENDING_REQUESTS {
+            return Err(PluginError::Rpc {
+                plugin: process.id.clone(),
+                code: -32000,
+                message: format!("plugin has {MAX_PENDING_REQUESTS} requests already in flight"),
+            });
+        }
         let id = inner.next_id;
-        inner.next_id += 1;
+        inner.next_id = inner.next_id.wrapping_add(1);
         let (tx, rx) = oneshot::channel();
         inner.pending.insert(
             id,
@@ -3569,6 +3637,21 @@ async fn handle_plugin_line(
         if process.generation.load(Ordering::SeqCst) != generation {
             return;
         }
+        // No host callbacks before initialize completes: status
+        // is Stopped until declarations validate, and a plugin
+        // must not reach host services (or write settings) from
+        // a generation that may still fail initialization.
+        if process.inner.lock().await.status != PluginStatus::Running {
+            let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"plugin is not initialized yet"}});
+            let _ = write_line(
+                process,
+                &response.to_string(),
+                Duration::from_secs(10),
+                generation,
+            )
+            .await;
+            return;
+        }
         let response = match host_method_permission(method) {
             None => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unknown host method '{method}'")}})
@@ -3774,7 +3857,7 @@ for line in sys.stdin:
     elif method == "plugin.tunnel.close":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":"/tmp/wt-1"}})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":os.getcwd()}})
     elif method == "plugin.provider.status":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.provider.catalog":

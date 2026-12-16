@@ -2485,7 +2485,7 @@ async fn workspace_create_routes_through_plugin_worktree_manager() {
     std::fs::write(
         plugin_dir.join("plugin.py"),
         r#"
-import json, sys
+import json, os, sys
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
@@ -2496,6 +2496,7 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[],"hooks":[],"worktreeManager":{"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}}})
     elif msg.get("method") == "plugin.worktree.create":
         req = msg["params"]["request"]
+        os.makedirs(req["cwd"] + "-wt", exist_ok=True)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"worktreeRoot":req["cwd"] + "-wt","slug":req.get("worktreeSlug")}})
 "#,
     )
