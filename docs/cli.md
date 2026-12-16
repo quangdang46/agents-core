@@ -73,6 +73,7 @@ as a positional, so its paths below omit it; see
 | `plugin provider catalog` | daemon if it holds home |
 | `plugin provider session-run` | daemon if it holds home |
 | `plugin provider status` | daemon if it holds home |
+| `plugin reload` | daemon required |
 | `plugin restart` | daemon required |
 | `plugin settings get` | daemon if it holds home |
 | `plugin settings set` | daemon if it holds home |
