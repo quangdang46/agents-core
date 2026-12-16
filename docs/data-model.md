@@ -570,12 +570,28 @@ One file per schedule. ID is 8 hex characters.
 | `pausedAt`  | `string?` (ISO 8601)                  | When paused                      |
 | `expiresAt` | `string?` (ISO 8601)                  | Auto-expire time                 |
 | `maxRuns`   | `number?`                             | Max executions before completing |
+| `totalRuns` | `number`                              | Durable execution count, including runs trimmed from `runs`; `maxRuns` compares against this, not the history length |
 | `runs`      | `ScheduleRun[]`                       | Execution history (newest 50 kept; a due tick skips while a run of the same schedule is executing)                |
+
+`nextRunAt` is computed on create, pause, resume, and update; it is
+`null` while paused or completed. When `totalRuns` reaches `maxRuns`
+the schedule becomes `completed` with `nextRunAt: null` — including
+`maxRuns: 0` at creation (it never fires) and an update lowering
+`maxRuns` to or below `totalRuns`. Raising `maxRuns` (or clearing it)
+on a completed schedule reactivates it when a next run can still land
+at or before `expiresAt` (back to `paused` if it was paused before it
+completed); reactivation and cadence changes reset the timing baseline
+to the update instant, like resume, so neither fires immediately off a
+stale `lastRunAt`. Records written before `totalRuns` existed load it
+as 0 and seed the count from the retained `runs`; a history already
+trimmed to 50 therefore undercounts, and such a schedule may run past
+its cap by the number of runs already trimmed before the counter
+catches up.
 
 ### Nested: ScheduleCadence (discriminated union on `type`)
 
 - `{ type: "cron", expression: string, timezone?: string }` — canonical cadence for new writes; absent `timezone` means UTC; non-UTC timezones are rejected until tz-aware compute exists
-- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window. The daemon ticks every 15s, so the effective fire floor is ~15s regardless of a smaller `everyMs`; missed intervals coalesce into one run, they do not burst. When `runs` reaches `maxRuns` the schedule becomes `completed` with `nextRunAt: null`.
+- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window. The daemon ticks every 15s, so the effective fire floor is ~15s regardless of a smaller `everyMs`; missed intervals coalesce into one run, they do not burst.
 
 ### Nested: ScheduleTarget (discriminated union on `type`)
 

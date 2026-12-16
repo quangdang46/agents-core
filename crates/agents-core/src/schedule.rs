@@ -45,8 +45,14 @@ pub fn validate_schedule_prompt(prompt: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run history records kept per schedule (the newest ones).
+/// The schedule file is rewritten per run and read back capped,
+/// so history is bounded; [`Schedule::total_runs`] is the
+/// durable count that survives this trim.
+pub const MAX_SCHEDULE_RUNS_KEPT: usize = 50;
+
 /// Schedule cadence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScheduleCadence {
     /// Five-field cron (`minute hour day-of-month month day-of-week`).
@@ -391,6 +397,22 @@ pub struct Schedule {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u32>,
+    /// Durable count of every run ever recorded, including runs
+    /// trimmed out of `runs` (only the newest
+    /// [`MAX_SCHEDULE_RUNS_KEPT`] are kept). `max_runs` compares
+    /// against this counter, never `runs.len()`: a cap above the
+    /// history bound otherwise never completes, because the
+    /// trimmed length stops growing at the bound.
+    ///
+    /// Records written before this field existed deserialize it
+    /// as 0 (serde default); [`Schedule::run_count`] then seeds
+    /// the count from the retained history. A legacy history
+    /// that was already trimmed therefore undercounts — the
+    /// trimmed-away runs are unrecoverable — and such a schedule
+    /// may run past its cap by the number already trimmed before
+    /// the counter catches up.
+    #[serde(default)]
+    pub total_runs: u64,
     #[serde(default)]
     pub runs: Vec<ScheduleRun>,
 }
@@ -436,6 +458,9 @@ impl Schedule {
         target.validate()?;
         cadence.validate()?;
         let now = Utc::now();
+        // next_run_at is computed at creation, not left null
+        // until the first tick settles it.
+        let next_run_at = cadence.next_after(now);
         Ok(Schedule {
             id: new_schedule_id(),
             name: None,
@@ -445,26 +470,70 @@ impl Schedule {
             status: ScheduleStatus::Active,
             created_at: now,
             updated_at: now,
-            next_run_at: None,
+            next_run_at,
             last_run_at: None,
             paused_at: None,
             expires_at: None,
             max_runs: None,
+            total_runs: 0,
             runs: Vec::new(),
         })
     }
 
-    /// Mark completed when the run cap is reached and refresh
-    /// `next_run_at` from `from`. Without this a maxRuns schedule
-    /// stayed `active` forever with a stale nextRunAt even
-    /// though it would never fire again (real dogfood).
+    /// Effective run count for the `max_runs` cap: the durable
+    /// counter, seeded from the retained history for records
+    /// written before the counter existed (they load with
+    /// `total_runs == 0`). See the field docs for the
+    /// already-trimmed undercount.
+    pub fn run_count(&self) -> u64 {
+        self.total_runs.max(self.runs.len() as u64)
+    }
+
+    fn cap_reached(&self) -> bool {
+        matches!(self.max_runs, Some(max) if self.run_count() >= u64::from(max))
+    }
+
+    /// Record one attempted run: bump the durable counter and
+    /// keep only the newest [`MAX_SCHEDULE_RUNS_KEPT`] history
+    /// records. The counter is seeded from the retained history
+    /// first, so a legacy record's first counted run continues
+    /// from its retained length instead of restarting at 1.
+    pub fn record_run(&mut self, run: ScheduleRun) {
+        self.total_runs = self.run_count().saturating_add(1);
+        self.runs.push(run);
+        if self.runs.len() > MAX_SCHEDULE_RUNS_KEPT {
+            let excess = self.runs.len() - MAX_SCHEDULE_RUNS_KEPT;
+            self.runs.drain(..excess);
+        }
+    }
+
+    /// The baseline the next run is computed from: the last
+    /// run (or creation). `next_run_at` for an active schedule
+    /// is `next_run_after(baseline)`; resume, cadence updates,
+    /// and reactivation reset the baseline to `now` (via
+    /// `last_run_at`) so a dormant schedule does not fire
+    /// immediately off a stale baseline.
+    pub fn baseline(&self) -> DateTime<Utc> {
+        self.last_run_at.unwrap_or(self.created_at)
+    }
+
+    /// Settle completion and refresh `next_run_at` from `from`
+    /// (the schedule baseline, except at claim time where the
+    /// baseline was just set to the claim instant). An active
+    /// or paused schedule whose cap is reached becomes
+    /// completed — including `max_runs == 0` at creation and a
+    /// cap lowered to/below the count by an update; a completed
+    /// schedule stays completed here (only an update raising
+    /// the cap reactivates it, see [`Schedule::apply_update`]).
+    /// Without this a maxRuns schedule stayed `active` forever
+    /// with a stale nextRunAt even though it would never fire
+    /// again (real dogfood).
     pub fn refresh_completion(&mut self, from: DateTime<Utc>) {
-        if self.status == ScheduleStatus::Active {
-            if let Some(max) = self.max_runs {
-                if self.runs.len() as u32 >= max {
-                    self.status = ScheduleStatus::Completed;
-                }
-            }
+        // Materialize the legacy seed so the next persist
+        // writes the counter instead of the serde default.
+        self.total_runs = self.run_count();
+        if self.status != ScheduleStatus::Completed && self.cap_reached() {
+            self.status = ScheduleStatus::Completed;
         }
         self.next_run_at = if self.status == ScheduleStatus::Active {
             self.next_run_after(from)
@@ -473,15 +542,113 @@ impl Schedule {
         };
     }
 
-    /// Compute the next run after `from` (None when expired / completed).
+    /// Pause an active schedule. A schedule whose cap is
+    /// already reached settles completed instead of pausing;
+    /// pausing a paused/completed schedule only refreshes
+    /// `next_run_at` (null unless active).
+    pub fn pause(&mut self, now: DateTime<Utc>) {
+        if self.status == ScheduleStatus::Active && !self.cap_reached() {
+            self.status = ScheduleStatus::Paused;
+            self.paused_at = Some(now);
+        }
+        self.refresh_completion(now);
+    }
+
+    /// Resume a paused schedule: the baseline resets to `now`
+    /// (no catch-up burst for the paused window) and
+    /// `next_run_at` is computed from it. A paused schedule
+    /// whose cap was reached while paused settles completed;
+    /// resuming an active schedule recomputes `next_run_at`
+    /// from its existing baseline without deferring it, and a
+    /// completed schedule stays completed.
+    pub fn resume(&mut self, now: DateTime<Utc>) {
+        if self.status == ScheduleStatus::Paused && !self.cap_reached() {
+            self.status = ScheduleStatus::Active;
+            self.paused_at = None;
+            self.last_run_at = Some(now);
+        }
+        let from = self.baseline();
+        self.refresh_completion(from);
+    }
+
+    /// Apply a partial update and settle the resulting state:
+    ///
+    /// - Lowering `max_runs` to/below the run count (or setting
+    ///   it to 0) settles the schedule completed, active or
+    ///   paused.
+    /// - Raising `max_runs` (or clearing it) on a completed
+    ///   schedule reactivates it when it can still fire: count
+    ///   below the new cap and a next run at/before
+    ///   `expires_at`. It returns to paused instead of active
+    ///   when it was paused before it completed (`paused_at`
+    ///   set). Reactivation resets the baseline to `now`, like
+    ///   resume, so it does not fire immediately off the stale
+    ///   last run.
+    /// - Changing the cadence of an active schedule resets the
+    ///   baseline to `now`, like resume: the first run under
+    ///   the new cadence is one interval / the next cron slot
+    ///   after the update, never an immediate catch-up fire
+    ///   computed from a stale `last_run_at`. A cadence change
+    ///   while paused/completed needs no reset (resume /
+    ///   reactivation reset the baseline then).
+    /// - `next_run_at` is recomputed in every case (null when
+    ///   paused/completed).
+    pub fn apply_update(&mut self, update: ScheduleUpdate, now: DateTime<Utc>) {
+        // A legacy record can still be active/paused on disk
+        // with its cap already reached (it never settled);
+        // raising the cap on it is a reactivation too.
+        let was_completed = self.status == ScheduleStatus::Completed || self.cap_reached();
+        let old_max_runs = self.max_runs;
+        let cadence_changed = update
+            .cadence
+            .as_ref()
+            .is_some_and(|cadence| *cadence != self.cadence);
+        if let Some(name) = update.name {
+            self.name = name;
+        }
+        if let Some(prompt) = update.prompt {
+            self.prompt = prompt;
+        }
+        if let Some(cadence) = update.cadence {
+            self.cadence = cadence;
+        }
+        if let Some(max_runs) = update.max_runs {
+            self.max_runs = max_runs;
+        }
+        let max_raised = match (old_max_runs, self.max_runs) {
+            (Some(old), Some(new)) => new > old,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if was_completed && max_raised && !self.cap_reached() {
+            // Otherwise eligible only if a run under the (possibly
+            // new) cadence still lands at/before expiry.
+            let candidate = self.cadence.next_after(now);
+            let eligible =
+                candidate.is_some_and(|next| self.expires_at.is_none_or(|expires| next <= expires));
+            if eligible {
+                if self.paused_at.is_some() {
+                    self.status = ScheduleStatus::Paused;
+                } else {
+                    self.status = ScheduleStatus::Active;
+                    self.last_run_at = Some(now);
+                }
+            }
+        } else if cadence_changed && self.status == ScheduleStatus::Active && !self.cap_reached() {
+            self.last_run_at = Some(now);
+        }
+        let from = self.baseline();
+        self.refresh_completion(from);
+    }
+
+    /// Compute the next run after `from` (None when paused /
+    /// completed / cap reached / expired).
     pub fn next_run_after(&self, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
         if self.status != ScheduleStatus::Active {
             return None;
         }
-        if let Some(max) = self.max_runs {
-            if self.runs.len() as u32 >= max {
-                return None;
-            }
+        if self.cap_reached() {
+            return None;
         }
         let next = self.cadence.next_after(from)?;
         if let Some(expires) = self.expires_at {
@@ -572,6 +739,39 @@ impl ScheduleCadence {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 11, 8, 0, 0).unwrap()
+    }
+
+    /// Every-60s schedule pinned to `t0` as its creation time.
+    fn schedule_at_t0() -> Schedule {
+        let mut s = Schedule::new(
+            "hi".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            ScheduleTarget::Agent {
+                agent_id: "a1".into(),
+            },
+        )
+        .unwrap();
+        s.created_at = t0();
+        s.updated_at = t0();
+        s.refresh_completion(t0());
+        s
+    }
+
+    fn run(id: &str, at: DateTime<Utc>) -> ScheduleRun {
+        ScheduleRun {
+            id: id.into(),
+            scheduled_for: at,
+            started_at: Some(at),
+            ended_at: Some(at),
+            status: ScheduleRunStatus::Succeeded,
+            agent_id: None,
+            output: None,
+            error: None,
+        }
+    }
 
     #[test]
     fn cron_validation() {
@@ -676,6 +876,370 @@ mod tests {
         assert!(s.next_run_after(from).is_some());
         s.status = ScheduleStatus::Paused;
         assert!(s.next_run_after(from).is_none());
+    }
+
+    #[test]
+    fn max_runs_above_history_bound_completes_via_total_counter() {
+        // Regression: history trims to 50, so counting runs.len()
+        // left a maxRuns=51 schedule active (and firing) forever.
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(51);
+        for i in 0..50 {
+            s.record_run(run(&format!("run-{i}"), t0()));
+        }
+        assert_eq!(s.total_runs, 50);
+        assert_eq!(s.runs.len(), MAX_SCHEDULE_RUNS_KEPT);
+        s.refresh_completion(t0());
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert!(s.next_run_after(t0()).is_some());
+
+        s.record_run(run("run-50", t0()));
+        assert_eq!(s.total_runs, 51);
+        assert_eq!(
+            s.runs.len(),
+            MAX_SCHEDULE_RUNS_KEPT,
+            "history stays trimmed"
+        );
+        assert_eq!(s.runs[0].id, "run-1", "oldest history record trimmed");
+        s.refresh_completion(t0());
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+        assert!(s.next_run_after(t0()).is_none());
+    }
+
+    #[test]
+    fn legacy_record_without_total_runs_seeds_from_retained_history() {
+        // Records written before the counter existed load it as
+        // 0 (serde default); the effective count seeds from the
+        // retained runs and materializes on refresh. A history
+        // already trimmed to the bound seeds at the bound — the
+        // trimmed-away runs undercount (see total_runs docs).
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(2);
+        s.record_run(run("run-0", t0()));
+        s.record_run(run("run-1", t0()));
+        let mut value = serde_json::to_value(&s).unwrap();
+        value.as_object_mut().unwrap().remove("totalRuns");
+        let mut legacy: Schedule = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.total_runs, 0, "serde default for old records");
+        assert_eq!(legacy.run_count(), 2, "seeded from retained history");
+        legacy.refresh_completion(t0());
+        assert_eq!(legacy.total_runs, 2, "seed materialized");
+        assert_eq!(legacy.status, ScheduleStatus::Completed);
+        assert_eq!(legacy.next_run_at, None);
+
+        // Already-trimmed legacy history: count seeds at the
+        // retained bound, and the next recorded run continues
+        // from there instead of restarting.
+        let mut trimmed = schedule_at_t0();
+        for i in 0..MAX_SCHEDULE_RUNS_KEPT {
+            trimmed.runs.push(run(&format!("run-{i}"), t0()));
+        }
+        trimmed.total_runs = 0;
+        assert_eq!(trimmed.run_count(), MAX_SCHEDULE_RUNS_KEPT as u64);
+        trimmed.record_run(run("run-next", t0()));
+        assert_eq!(trimmed.total_runs, MAX_SCHEDULE_RUNS_KEPT as u64 + 1);
+    }
+
+    #[test]
+    fn max_runs_zero_settles_completed_without_firing() {
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(0);
+        s.refresh_completion(t0());
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+        assert!(s.next_run_after(t0()).is_none());
+
+        // Setting maxRuns=0 by update settles the same way.
+        let mut s = schedule_at_t0();
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(0)),
+                ..Default::default()
+            },
+            t0(),
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+    }
+
+    #[test]
+    fn update_lowering_max_runs_to_count_completes() {
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(10);
+        for i in 0..3 {
+            s.record_run(run(&format!("run-{i}"), t0()));
+        }
+        s.last_run_at = Some(t0());
+        // Lowering but still above the count: stays active.
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(4)),
+                ..Default::default()
+            },
+            t0(),
+        );
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.next_run_at, Some(t0() + chrono::Duration::seconds(60)));
+        // Lowering to the count: settles completed.
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(3)),
+                ..Default::default()
+            },
+            t0(),
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+
+        // Paused schedules settle too, and raising the cap again
+        // returns them to paused (paused_at is retained), not
+        // straight to active.
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(10);
+        s.record_run(run("run-0", t0()));
+        s.record_run(run("run-1", t0()));
+        s.pause(t0());
+        assert_eq!(s.status, ScheduleStatus::Paused);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(2)),
+                ..Default::default()
+            },
+            t0(),
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(5)),
+                ..Default::default()
+            },
+            t0() + chrono::Duration::seconds(3600),
+        );
+        assert_eq!(s.status, ScheduleStatus::Paused);
+        assert_eq!(s.next_run_at, None);
+        s.resume(t0() + chrono::Duration::seconds(3600));
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.next_run_at, Some(t0() + chrono::Duration::seconds(3660)));
+    }
+
+    #[test]
+    fn completed_update_raising_max_runs_reactivates_if_eligible() {
+        let completed = |total: u64, max: u32| {
+            let mut s = schedule_at_t0();
+            s.max_runs = Some(max);
+            s.total_runs = total;
+            s.last_run_at = Some(t0());
+            s.refresh_completion(t0());
+            // Force completed even when total < max (the
+            // non-cap-update case below).
+            s.status = ScheduleStatus::Completed;
+            s.next_run_at = None;
+            s
+        };
+        let later = t0() + chrono::Duration::seconds(3600);
+
+        // Raising above the count reactivates, baseline reset to
+        // the update instant (no immediate fire off the stale
+        // last run), nextRunAt computed from there.
+        let mut s = completed(3, 3);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(5)),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.last_run_at, Some(later));
+        assert_eq!(s.next_run_at, Some(later + chrono::Duration::seconds(60)));
+
+        // Clearing the cap also reactivates.
+        let mut s = completed(1, 1);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(None),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.next_run_at, Some(later + chrono::Duration::seconds(60)));
+
+        // Raising but still at/below the count stays completed;
+        // a further raise above the count reactivates.
+        let mut s = completed(5, 3);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(4)),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(6)),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Active);
+
+        // A non-cap update never reactivates, even when the
+        // count is below the cap.
+        let mut s = completed(1, 5);
+        s.apply_update(
+            ScheduleUpdate {
+                prompt: Some("new prompt".into()),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+
+        // Expired before the next run could land: not eligible,
+        // stays completed.
+        let mut s = completed(1, 1);
+        s.expires_at = Some(later + chrono::Duration::seconds(30));
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(5)),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Completed);
+        assert_eq!(s.next_run_at, None);
+
+        // Legacy record still active on disk with its cap
+        // already reached: raising the cap reactivates with a
+        // reset baseline, like a completed schedule.
+        let mut s = schedule_at_t0();
+        s.max_runs = Some(3);
+        s.total_runs = 3;
+        s.last_run_at = Some(t0());
+        assert_eq!(s.status, ScheduleStatus::Active);
+        s.apply_update(
+            ScheduleUpdate {
+                max_runs: Some(Some(5)),
+                ..Default::default()
+            },
+            later,
+        );
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.last_run_at, Some(later));
+        assert_eq!(s.next_run_at, Some(later + chrono::Duration::seconds(60)));
+    }
+
+    #[test]
+    fn next_run_at_computed_on_create_pause_resume_update() {
+        // Create: computed from creation, not left null.
+        let mut s = schedule_at_t0();
+        assert_eq!(s.next_run_at, Some(t0() + chrono::Duration::seconds(60)));
+        // Pause: null.
+        s.pause(t0() + chrono::Duration::seconds(10));
+        assert_eq!(s.status, ScheduleStatus::Paused);
+        assert_eq!(s.next_run_at, None);
+        // Resume: baseline resets, next run one interval out.
+        let resumed_at = t0() + chrono::Duration::seconds(3600);
+        s.resume(resumed_at);
+        assert_eq!(s.status, ScheduleStatus::Active);
+        assert_eq!(s.last_run_at, Some(resumed_at));
+        assert_eq!(
+            s.next_run_at,
+            Some(resumed_at + chrono::Duration::seconds(60))
+        );
+        // Non-cadence update: recomputed from the same baseline,
+        // not deferred to the update instant.
+        s.apply_update(
+            ScheduleUpdate {
+                prompt: Some("edited".into()),
+                ..Default::default()
+            },
+            resumed_at + chrono::Duration::seconds(10),
+        );
+        assert_eq!(
+            s.next_run_at,
+            Some(resumed_at + chrono::Duration::seconds(60))
+        );
+        // Resume while active does not defer the next run.
+        s.resume(resumed_at + chrono::Duration::seconds(20));
+        assert_eq!(s.last_run_at, Some(resumed_at));
+        assert_eq!(
+            s.next_run_at,
+            Some(resumed_at + chrono::Duration::seconds(60))
+        );
+    }
+
+    #[test]
+    fn cadence_update_resets_baseline_no_immediate_fire() {
+        // Stale last_run_at: without a baseline reset the new
+        // cadence's next run computes in the past and fires on
+        // the next tick.
+        let mut s = schedule_at_t0();
+        s.last_run_at = Some(t0());
+        let updated_at = t0() + chrono::Duration::seconds(3600);
+        s.apply_update(
+            ScheduleUpdate {
+                cadence: Some(ScheduleCadence::Every {
+                    every_ms: 3_600_000,
+                }),
+                ..Default::default()
+            },
+            updated_at,
+        );
+        assert_eq!(s.last_run_at, Some(updated_at));
+        assert_eq!(
+            s.next_run_at,
+            Some(updated_at + chrono::Duration::seconds(3600))
+        );
+        assert!(
+            s.next_run_after(s.baseline()).unwrap() > updated_at,
+            "not due immediately after a cadence update"
+        );
+
+        // Re-setting the same cadence is not a change: the
+        // baseline (and a due catch-up) is preserved.
+        let mut s = schedule_at_t0();
+        s.last_run_at = Some(t0());
+        s.apply_update(
+            ScheduleUpdate {
+                cadence: Some(ScheduleCadence::Every { every_ms: 60_000 }),
+                ..Default::default()
+            },
+            updated_at,
+        );
+        assert_eq!(s.last_run_at, Some(t0()));
+        assert_eq!(s.next_run_at, Some(t0() + chrono::Duration::seconds(60)));
+
+        // Cron cadence change: next slot after the update, not
+        // a stale slot in the past.
+        let mut s = schedule_at_t0();
+        s.cadence = ScheduleCadence::Cron {
+            expression: "0 9 * * *".into(),
+            timezone: None,
+        };
+        s.last_run_at = Some(Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap());
+        let updated_at = Utc.with_ymd_and_hms(2026, 12, 11, 8, 0, 0).unwrap();
+        s.apply_update(
+            ScheduleUpdate {
+                cadence: Some(ScheduleCadence::Cron {
+                    expression: "0 10 * * *".into(),
+                    timezone: None,
+                }),
+                ..Default::default()
+            },
+            updated_at,
+        );
+        assert_eq!(s.last_run_at, Some(updated_at));
+        assert_eq!(
+            s.next_run_at,
+            Some(Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap())
+        );
     }
 
     #[test]
