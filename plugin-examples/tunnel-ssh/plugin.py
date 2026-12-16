@@ -242,6 +242,7 @@ class TunnelSsh(Plugin):
     def __init__(self):
         super().__init__()
         self.exposures = {}
+        self.pending = set()  # ids/slugs reserved while spawning
         self.exposures_lock = threading.Lock()
 
     def run(self):
@@ -394,19 +395,34 @@ class TunnelSsh(Plugin):
             raise PluginError(-32602, "exposureId must be non-empty")
         config = self.config()
         target = self.validate_target(config, target)
+        # Reserve id+slug before spawning: check-then-insert
+        # across the spawn let two concurrent opens both pass
+        # and the second overwrite (leaking) the first.
+        slug = target.get("slug")
         with self.exposures_lock:
-            if exposure_id in self.exposures:
+            if len(self.exposures) + len(self.pending) >= 64:
+                raise PluginError(-32000, "too many open exposures (64)")
+            if exposure_id in self.exposures or exposure_id in self.pending:
                 raise PluginError(
                     -32602, f"exposure {exposure_id} is already open")
-            slug = target.get("slug")
-            if slug and any(e.target.get("slug") == slug
-                            for e in self.exposures.values()):
+            if slug and (slug in self.pending or any(
+                    e.target.get("slug") == slug
+                    for e in self.exposures.values())):
                 raise PluginError(
                     -32602, f"slug {slug!r} is already exposed")
-        if config["mode"] == "ssh":
-            exposure = self.open_ssh(config, exposure_id, target)
-        else:
-            exposure = self.open_local(config, exposure_id, target)
+            self.pending.add(exposure_id)
+            if slug:
+                self.pending.add(slug)
+        try:
+            if config["mode"] == "ssh":
+                exposure = self.open_ssh(config, exposure_id, target)
+            else:
+                exposure = self.open_local(config, exposure_id, target)
+        finally:
+            with self.exposures_lock:
+                self.pending.discard(exposure_id)
+                if slug:
+                    self.pending.discard(slug)
         with self.exposures_lock:
             self.exposures[exposure_id] = exposure
         self.log(f"opened {exposure_id}: {exposure.url} -> "
@@ -443,6 +459,9 @@ class TunnelSsh(Plugin):
             except OSError:
                 return  # listener closed by close()
             with exposure.clients_lock:
+                if len(exposure.clients) >= 128:
+                    client.close()
+                    continue
                 exposure.clients.add(client)
             threading.Thread(target=self._forward,
                              args=(exposure, client),
