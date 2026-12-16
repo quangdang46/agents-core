@@ -450,7 +450,11 @@ workspace archive, including
 after a daemon restart or after the toast expires. Agents archived individually beforehand stay
 archived. A failed worktree recreation leaves the workspace and its agents archived for retry.
 Each recovered agent runs the provider's native unarchive hook before interactive resume and
-history hydration.
+history hydration. Restore is retryable after a partial failure: if the workspace record is
+already active but agents the archive stamped are still archived, restore completes their
+unarchive instead of reporting success. Symmetrically, archiving surfaces a failed
+`git worktree remove` as an error with the workspace archived and its checkout still present;
+retrying archive completes the removal, and restore still works in between.
 
 Opening an agent is a navigation choice, independent of whether its details are cached. The
 layout retains that choice across reload while the panel fetches the agent from the daemon.

@@ -81,9 +81,19 @@ Provider controls remain provider-native; see [providers.md](providers.md).
 creation keys and message IDs identify the operation across attempts. A creation key is daemon-wide;
 a message ID is scoped to its agent. Reusing either with different arguments is a conflict.
 `workspace.create.request.idempotencyKey` provides the same creation guarantee for directory and
-worktree workspaces; check `server_info.features.workspaceRequestReceipts` before using it.
+worktree workspaces, including native worktrees (`kind: "worktree"` with `worktreeSlug`): the
+receipt is journaled before `git worktree add`, so a retry returns the same workspace without
+cutting a second checkout, and an interrupted creation finishes by adopting the checkout it
+already cut. Check `server_info.features.workspaceRequestReceipts` before using it.
 Workspace creation keys and agent creation keys have separate namespaces. The app keeps these keys
-for the lifetime of a draft and reuses the first message ID after failures.
+for the lifetime of a draft and reuses the first message ID after failures. Every create field is
+part of the key's payload — for agents that includes `systemPrompt`, `thinkingOptionId`,
+`mcpServers`, `internal`, and `notifyOnFinish`; for workspaces `background` (and the MCP caller's
+parent workspace) — so reusing a key with any of them changed conflicts. Map-valued fields hash
+canonically, so key order inside `providerOptions`, `mcpServers`, or workspace metadata is not a
+difference. The receipt journal is shared by every core on the home: a key first used through the
+daemon answers the same workspace to `agents workspace create --idempotency-key` run locally, and
+the reverse.
 
 The daemon journals the assigned agent ID before creation. Concurrent retries share one operation,
 and a retry after a lost acknowledgement or restart returns the durable agent without creating a

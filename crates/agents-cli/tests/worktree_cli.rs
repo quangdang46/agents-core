@@ -158,3 +158,60 @@ fn native_worktree_branch_off_and_checkout_conflict() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn workspace_create_idempotency_key_local_retry_and_conflict() {
+    let base = std::env::temp_dir().join(format!("agents-cli-idem-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let home = base.join("home");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "hi\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let create = |slug: &str| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(&home)
+            .arg("--json")
+            .args([
+                "workspace",
+                "create",
+                repo.to_str().unwrap(),
+                "--kind",
+                "worktree",
+                "--slug",
+                slug,
+                "--idempotency-key",
+                "cli-key-1",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = create("feat-a");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_ws: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    // A fresh CLI process with the same key + payload returns
+    // the same workspace and cuts no second worktree.
+    let retry = create("feat-a");
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let retry_ws: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(retry_ws["workspaceId"], first_ws["workspaceId"]);
+    assert!(!home.join("worktrees/feat-a-2").exists());
+    // Same key, different payload: conflict.
+    let conflict = create("feat-b");
+    assert!(!conflict.status.success());
+    assert!(!home.join("worktrees/feat-b").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
