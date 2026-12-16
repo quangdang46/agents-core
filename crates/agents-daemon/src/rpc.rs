@@ -2246,7 +2246,11 @@ async fn forge_rpc<F>(
     };
     match tokio::task::spawn_blocking(move || {
         let client = match &host {
-            Some(host) => agents_core::forge_github::GitHubClient::with_host(host),
+            // Pin with the normalized host, never the raw
+            // caller string (validated at the forge gate).
+            Some(host) => agents_core::forge_github::GitHubClient::with_host(
+                &agents_core::forge::normalize_host(host),
+            ),
             None => agents_core::forge_github::GitHubClient::new(),
         };
         operation(&client)

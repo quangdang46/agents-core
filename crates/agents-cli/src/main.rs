@@ -4100,7 +4100,7 @@ async fn run_forge(
                 match forge.as_str() {
                     "github" => {
                         let c = match &host {
-                            Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                            Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                             None => agents_core::forge_github::GitHubClient::new(),
                         };
                         let pr = c.pull_request(&repo, number)?;
@@ -4130,7 +4130,7 @@ async fn run_forge(
                 gate(&repo, Some(number), &host)?;
                 let facts = match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .pull_request_facts(&repo, number)?,
@@ -4156,7 +4156,7 @@ async fn run_forge(
                 }
                 match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .merge_pull_request(&repo, number, &method, delete_branch)?,
@@ -4177,7 +4177,7 @@ async fn run_forge(
                 let path = std::path::Path::new(&cwd);
                 match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .checkout_pull_request(&repo, number, path)?,
@@ -4218,7 +4218,7 @@ async fn run_forge(
                     });
                 }
                 let client = match &host {
-                    Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                     None => agents_core::forge_github::GitHubClient::new(),
                 };
                 let mut budget = agents_core::forge_github::PollBudget::default();
@@ -4237,7 +4237,7 @@ async fn run_forge(
                 gate(&repo, None, &host)?;
                 let url = match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .create_issue(&repo, &title, &body)?,
@@ -4261,7 +4261,7 @@ async fn run_forge(
                     ));
                 }
                 match &host {
-                    Some(h) => agents_core::forge_github::GitHubClient::with_host(h),
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
                     None => agents_core::forge_github::GitHubClient::new(),
                 }
                 .close_issue(&repo, number, comment.as_deref())?;

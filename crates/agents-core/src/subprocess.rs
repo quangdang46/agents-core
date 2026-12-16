@@ -527,6 +527,52 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
 
 /// Forge CLI helper: run, require success, return stdout text.
 /// Truncated stdout is an error (never parse partial JSON).
+/// Redact credential-shaped substrings from forge CLI stderr
+/// before it reaches an RPC/CLI error: gh/glab/tea errors can
+/// echo tokens, Authorization headers, or credentialed URLs,
+/// and the error crosses to less-trusted callers.
+pub fn redact_cli_stderr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = token.trim_end();
+        let suffix = &token[trimmed.len()..];
+        let lower = trimmed.to_ascii_lowercase();
+        let secret_shaped = [
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+        ]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+            || lower.starts_with("bearer")
+            || (trimmed.contains("://") && trimmed.contains('@'))
+            || ["token=", "password=", "api_key=", "apikey="]
+                .iter()
+                .any(|key| lower.contains(key));
+        if secret_shaped && trimmed.len() > 8 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(trimmed);
+        }
+        out.push_str(suffix);
+    }
+    // Bound the echoed stderr: errors are diagnostics, not a
+    // channel for megabytes of CLI output.
+    if out.len() > 500 {
+        let mut cut = 500;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
+}
+
 pub fn run_cli_text(
     program: &str,
     args: &[String],
@@ -561,7 +607,7 @@ pub fn run_cli_text(
         Err(crate::AgentsError::Io(std::io::Error::other(format!(
             "{program} {} failed: {}",
             args.first().map(String::as_str).unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
+            redact_cli_stderr(String::from_utf8_lossy(&output.stderr).trim())
         ))))
     }
 }
