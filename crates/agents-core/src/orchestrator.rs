@@ -24,7 +24,7 @@ use crate::provider::{
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{
     validate_schedule_prompt, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus,
-    ScheduleStatus, ScheduleTarget, ScheduleUpdate,
+    ScheduleTarget, ScheduleUpdate,
 };
 use crate::session::{IdleCollectionPolicy, ManagedAgent};
 use crate::stream_coalescer::StreamCoalescerHost;
@@ -7846,7 +7846,17 @@ impl AgentsCore {
                     }
                 };
                 match serde_json::from_str::<Schedule>(&text) {
-                    Ok(schedule) => {
+                    Ok(mut schedule) => {
+                        // Settle in memory: seed the durable run
+                        // counter from the retained history for
+                        // records written before it existed, mark
+                        // a cap-reached legacy record completed,
+                        // and recompute nextRunAt from the
+                        // baseline, so listings report the
+                        // effective state; the next persist writes
+                        // it back.
+                        let from = schedule.baseline();
+                        schedule.refresh_completion(from);
                         map.insert(schedule.id.clone(), schedule);
                     }
                     Err(e) => {
@@ -7910,6 +7920,10 @@ impl AgentsCore {
         let mut schedule = Schedule::new(prompt, cadence, target)?;
         schedule.name = name;
         schedule.max_runs = max_runs;
+        // Settle at creation: maxRuns=0 completes without ever
+        // firing, otherwise nextRunAt is computed from creation.
+        let created_at = schedule.created_at;
+        schedule.refresh_completion(created_at);
         let _io = self.inner.schedules_io.lock().await;
         let _lock = self.schedule_file_lock(&schedule.id)?;
         if self.schedule_file(&schedule.id).exists() {
@@ -7974,10 +7988,7 @@ impl AgentsCore {
 
     pub async fn pause_schedule(&self, id: &str) -> Result<Schedule> {
         self.mutate_schedule(id, |s| {
-            if s.status == ScheduleStatus::Active {
-                s.status = ScheduleStatus::Paused;
-                s.paused_at = Some(Utc::now());
-            }
+            s.pause(Utc::now());
             Ok(())
         })
         .await
@@ -7985,12 +7996,7 @@ impl AgentsCore {
 
     pub async fn resume_schedule(&self, id: &str) -> Result<Schedule> {
         self.mutate_schedule(id, |s| {
-            if s.status == ScheduleStatus::Paused {
-                s.status = ScheduleStatus::Active;
-                s.paused_at = None;
-                // Avoid a catch-up burst for the paused window.
-                s.last_run_at = Some(Utc::now());
-            }
+            s.resume(Utc::now());
             Ok(())
         })
         .await
@@ -8004,18 +8010,11 @@ impl AgentsCore {
             validate_schedule_prompt(prompt)?;
         }
         self.mutate_schedule(id, |s| {
-            if let Some(name) = update.name {
-                s.name = name;
-            }
-            if let Some(prompt) = update.prompt {
-                s.prompt = prompt;
-            }
-            if let Some(cadence) = update.cadence {
-                s.cadence = cadence;
-            }
-            if let Some(max_runs) = update.max_runs {
-                s.max_runs = max_runs;
-            }
+            // Settles cap transitions (lowering to/below the
+            // count completes, raising on a completed schedule
+            // reactivates), resets the baseline on a cadence
+            // change, and recomputes nextRunAt.
+            s.apply_update(update, Utc::now());
             Ok(())
         })
         .await
@@ -8091,7 +8090,10 @@ impl AgentsCore {
                 continue;
             }
             stored.updated_at = now;
-            stored.refresh_completion(now);
+            // From the baseline, so nextRunAt stays the actual
+            // due instant (possibly past: catch-up coalesces).
+            let from = stored.baseline();
+            stored.refresh_completion(from);
             if let Err(e) = self.persist_schedule(&stored) {
                 eprintln!("warning: schedule {id} repair persist failed: {e}");
             }
@@ -8176,12 +8178,12 @@ impl AgentsCore {
                         continue;
                     }
                 };
-                let from = fresh.last_run_at.unwrap_or(fresh.created_at);
+                let from = fresh.baseline();
                 let Some(scheduled_for) = fresh.next_run_after(from) else {
                     // Cap reached / expired: settle status to
                     // completed instead of leaving it active.
                     let mut fresh = fresh;
-                    fresh.refresh_completion(now);
+                    fresh.refresh_completion(from);
                     let _ = self.persist_schedule(&fresh);
                     self.inner
                         .schedules
@@ -8251,17 +8253,13 @@ impl AgentsCore {
                 let mut stored = fresh;
                 stored.last_run_at = Some(now);
                 stored.updated_at = now;
-                // Bounded history: keep the newest runs so the
-                // schedule file (rewritten per run, read capped)
-                // cannot grow until it is skipped on load and
-                // the schedule silently stops.
-                const MAX_SCHEDULE_RUNS_KEPT: usize = 50;
-                if stored.runs.len() >= MAX_SCHEDULE_RUNS_KEPT {
-                    let excess = stored.runs.len() + 1 - MAX_SCHEDULE_RUNS_KEPT;
-                    stored.runs.drain(..excess);
-                }
-                stored.refresh_completion(now);
-                stored.runs.push(ScheduleRun {
+                // Record before refreshing: the durable counter
+                // includes this run (history trims to the newest
+                // MAX_SCHEDULE_RUNS_KEPT), so a cap above the
+                // history bound still completes — the final run
+                // settles the schedule completed at claim time,
+                // since the cap counts attempted runs.
+                stored.record_run(ScheduleRun {
                     id: run_id.clone(),
                     scheduled_for,
                     started_at: Some(now),
@@ -8271,6 +8269,7 @@ impl AgentsCore {
                     output: None,
                     error: None,
                 });
+                stored.refresh_completion(now);
                 if let Err(e) = self.persist_schedule(&stored) {
                     // Never fire a run we could not record, and
                     // never leave the claim behind: either would
@@ -8370,7 +8369,13 @@ impl AgentsCore {
                                     }
                                 }
                                 stored.updated_at = Utc::now();
-                                stored.refresh_completion(stored.updated_at);
+                                // From the baseline (claim time, or
+                                // a mid-run resume/cadence-update
+                                // reset), not completion time, so
+                                // nextRunAt is the actual due
+                                // instant.
+                                let from = stored.baseline();
+                                stored.refresh_completion(from);
                                 if let Err(e) = core.persist_schedule(&stored) {
                                     eprintln!(
                                         "warning: schedule {} persist failed: {e}",
@@ -8415,8 +8420,9 @@ impl AgentsCore {
             .await
             .values()
             .filter(|s| {
-                let from = s.last_run_at.unwrap_or(s.created_at);
-                s.next_run_after(from).map(|n| n <= now).unwrap_or(false)
+                s.next_run_after(s.baseline())
+                    .map(|n| n <= now)
+                    .unwrap_or(false)
             })
             .cloned()
             .collect()
@@ -9378,6 +9384,7 @@ mod idle_collection_tests {
 #[cfg(test)]
 mod schedule_safety_tests {
     use super::*;
+    use crate::schedule::ScheduleStatus;
 
     fn target() -> ScheduleTarget {
         ScheduleTarget::NewAgent {
@@ -9633,6 +9640,191 @@ mod schedule_safety_tests {
         assert_eq!(loaded[0].id, good.id);
         assert!(dir.join("broken.json").exists());
         assert!(dir.join("badtarget.json").exists());
+    }
+
+    #[tokio::test]
+    async fn schedule_create_pause_resume_update_settle_max_runs_and_next_run() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+
+        // maxRuns=0 settles completed at creation and never fires.
+        let schedule = core
+            .create_schedule_detailed(
+                "never".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+                None,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schedule.status, ScheduleStatus::Completed);
+        assert_eq!(schedule.next_run_at, None);
+        assert_eq!(schedule.total_runs, 0);
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(120))
+            .await;
+        let after_tick = core.get_schedule(&schedule.id).await.unwrap();
+        assert!(after_tick.runs.is_empty(), "maxRuns=0 must not fire");
+        assert_eq!(after_tick.total_runs, 0);
+
+        // A legacy record still active on disk with maxRuns=0
+        // settles completed on load.
+        let mut legacy = schedule.clone();
+        legacy.status = ScheduleStatus::Active;
+        legacy.next_run_at = Some(Utc::now());
+        core.persist_schedule(&legacy).unwrap();
+        core.load_schedules().await.unwrap();
+        let loaded = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(loaded.status, ScheduleStatus::Completed);
+        assert_eq!(loaded.next_run_at, None);
+
+        // Raising the cap on the completed schedule reactivates
+        // it with nextRunAt computed from the update.
+        let raised = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    max_runs: Some(Some(2)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(raised.status, ScheduleStatus::Active);
+        assert!(
+            raised.next_run_at.unwrap() > Utc::now() + chrono::Duration::seconds(30),
+            "nextRunAt computed on reactivation: {:?}",
+            raised.next_run_at
+        );
+
+        // Pause clears nextRunAt; resume recomputes it from the
+        // resume baseline.
+        let paused = core.pause_schedule(&schedule.id).await.unwrap();
+        assert_eq!(paused.status, ScheduleStatus::Paused);
+        assert_eq!(paused.next_run_at, None);
+        let resumed = core.resume_schedule(&schedule.id).await.unwrap();
+        assert_eq!(resumed.status, ScheduleStatus::Active);
+        assert!(
+            resumed.next_run_at.unwrap() > Utc::now() + chrono::Duration::seconds(30),
+            "nextRunAt computed on resume: {:?}",
+            resumed.next_run_at
+        );
+
+        // A cadence update must not fire immediately off a stale
+        // last_run_at: the baseline resets like resume.
+        let mut seeded = core.get_schedule(&schedule.id).await.unwrap();
+        seeded.last_run_at = Some(Utc::now() - chrono::Duration::seconds(3600));
+        seeded.next_run_at = Some(Utc::now() - chrono::Duration::seconds(3540));
+        core.persist_schedule(&seeded).unwrap();
+        let before_update = Utc::now();
+        let updated = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    cadence: Some(ScheduleCadence::Every {
+                        every_ms: 3_600_000,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            updated.last_run_at.unwrap() >= before_update,
+            "cadence update resets the baseline"
+        );
+        assert!(
+            updated.next_run_at.unwrap() > before_update + chrono::Duration::seconds(3500),
+            "nextRunAt one new interval out: {:?}",
+            updated.next_run_at
+        );
+        assert!(
+            core.due_schedules(Utc::now())
+                .await
+                .iter()
+                .all(|s| s.id != schedule.id),
+            "cadence update must not be due immediately"
+        );
+
+        // Lowering maxRuns to the count (0 runs so far) settles
+        // completed through the update path.
+        let lowered = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    max_runs: Some(Some(0)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lowered.status, ScheduleStatus::Completed);
+        assert_eq!(lowered.next_run_at, None);
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_max_runs_above_history_bound_completes() {
+        // Regression: with history trimmed to 50, a maxRuns=51
+        // schedule counted runs.len() and never completed.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule_detailed(
+                "capped".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                target(),
+                None,
+                Some(51),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schedule.status, ScheduleStatus::Active);
+        assert!(
+            schedule.next_run_at.is_some(),
+            "nextRunAt computed on create"
+        );
+
+        // Seed 50 counted runs with a full (trimmed) history,
+        // due now.
+        let mut seeded = schedule.clone();
+        seeded.total_runs = 50;
+        for i in 0..50 {
+            seeded.runs.push(ScheduleRun {
+                id: format!("run-old-{i}"),
+                scheduled_for: Utc::now() - chrono::Duration::seconds(100 - i),
+                started_at: None,
+                ended_at: None,
+                status: ScheduleRunStatus::Succeeded,
+                agent_id: None,
+                output: None,
+                error: None,
+            });
+        }
+        seeded.last_run_at = Some(Utc::now() - chrono::Duration::seconds(2));
+        core.persist_schedule(&seeded).unwrap();
+
+        core.tick_schedules(Utc::now()).await;
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.total_runs, 51, "51st run counted durably");
+        assert_eq!(after.runs.len(), 50, "history stays trimmed");
+        assert_eq!(after.status, ScheduleStatus::Completed);
+        assert_eq!(after.next_run_at, None);
+        let on_disk = core.read_schedule_file(&schedule.id).unwrap().unwrap();
+        assert_eq!(on_disk.total_runs, 51);
+        assert_eq!(on_disk.status, ScheduleStatus::Completed);
+
+        // No further firing once completed.
+        for _ in 0..50 {
+            if core.inner.schedule_running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(10))
+            .await;
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.total_runs, 51, "completed schedule must not refire");
+        assert_eq!(after.status, ScheduleStatus::Completed);
     }
 
     #[test]
