@@ -43,7 +43,35 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for a forwarded RPC whose destination handler answers
+/// promptly. Settle-answered RPCs (see [`call_timeout`]) are exempt:
+/// their response legitimately waits for a turn to settle, which
+/// routinely takes longer than this.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-RPC response deadline for a forwarded call. `None` for the
+/// settle-answered RPCs — `agent.run`, `agent.queue.promote`, and
+/// `agent.provider.switch` answer when the dispatched turn settles,
+/// `agent.fork` and `agent.timeline.rewind` may first have to
+/// interrupt/settle a running turn — so a fixed 30s deadline would
+/// report `outcome unknown` for a call that is still healthily in
+/// flight and invite a duplicate retry. Those calls are bounded by
+/// the link instead: the keepalive reader declares the link dead
+/// after `keepalive_timeout` without an inbound frame (pongs count,
+/// so a live destination with a long turn keeps answering), drops
+/// it, and fails every pending call with outcome unknown; the
+/// writer deadline and explicit invalidation bound the rest. Every
+/// other forwarded RPC keeps the 30s deadline.
+fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
+    match rpc {
+        "agent.run"
+        | "agent.queue.promote"
+        | "agent.provider.switch"
+        | "agent.fork"
+        | "agent.timeline.rewind" => None,
+        _ => Some(prompt_deadline),
+    }
+}
 /// Bounded outbound queue per link: a stalled destination must
 /// fail calls fast instead of buffering frames without bound.
 const MAX_QUEUED_FRAMES: usize = 64;
@@ -316,6 +344,9 @@ pub struct HostLinkManager {
     ssh_program: String,
     /// Per-link outbound budget limit; injectable for tests.
     transport_budget_limit: i64,
+    /// Prompt-RPC response deadline; injectable for tests.
+    /// Settle-answered RPCs ignore it (see `call_timeout`).
+    call_timeout: Duration,
 }
 
 impl HostLinkManager {
@@ -337,6 +368,7 @@ impl HostLinkManager {
             ssh_program: "ssh".to_string(),
             transport_budget_limit:
                 agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
+            call_timeout: CALL_TIMEOUT,
         }
     }
 
@@ -1064,13 +1096,23 @@ impl HostLinkManager {
                 return Err("host link lost before send (outcome unknown)".to_string());
             }
         }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("host link lost (outcome unknown)".to_string()),
-            Err(_) => {
-                link.pending.lock().await.remove(&request_id);
-                Err(format!("host RPC '{rpc}' timed out (outcome unknown)"))
-            }
+        // Settle-answered RPCs wait without a per-call deadline:
+        // the keepalive reader fails this pending call if the
+        // link actually dies, so a healthy long turn is never
+        // misreported as a timeout (see `call_timeout`).
+        match call_timeout(rpc, self.call_timeout) {
+            Some(deadline) => match tokio::time::timeout(deadline, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("host link lost (outcome unknown)".to_string()),
+                Err(_) => {
+                    link.pending.lock().await.remove(&request_id);
+                    Err(format!("host RPC '{rpc}' timed out (outcome unknown)"))
+                }
+            },
+            None => match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("host link lost (outcome unknown)".to_string()),
+            },
         }
     }
 
@@ -1244,6 +1286,30 @@ mod tests {
         assert_eq!(policy.backoff_for_retry(30), Duration::from_secs(5));
     }
 
+    #[test]
+    fn settle_answered_rpcs_have_no_call_deadline() {
+        for rpc in [
+            "agent.run",
+            "agent.queue.promote",
+            "agent.provider.switch",
+            "agent.fork",
+            "agent.timeline.rewind",
+        ] {
+            assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
+        }
+        for rpc in [
+            "agent.list",
+            "agent.prompt",
+            "agent.create",
+            "agent.stop",
+            "workspace.create",
+            "server.info",
+        ] {
+            assert_eq!(call_timeout(rpc, CALL_TIMEOUT), Some(CALL_TIMEOUT), "{rpc}");
+        }
+        assert_eq!(CALL_TIMEOUT, Duration::from_secs(30));
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum FakeMode {
         DropFirst,
@@ -1253,6 +1319,9 @@ mod tests {
         /// No multiplexing, link principal wider than a narrow
         /// caller: plain forwarding must fail closed.
         PlainWideLink,
+        /// Every RPC reply is delayed past the injected prompt
+        /// deadline; settle-answered RPCs must still succeed.
+        SlowReply,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -1304,7 +1373,7 @@ mod tests {
                                 "dottedRpc": true,
                                 "hostMultiplexing": mode == FakeMode::Multiplex,
                             },
-                            "permissions": if mode == FakeMode::PlainWideLink {
+                            "permissions": if matches!(mode, FakeMode::PlainWideLink | FakeMode::SlowReply) {
                                 json!(["workspace.read", "workspace.write"])
                             } else {
                                 json!(["workspace.read"])
@@ -1362,6 +1431,9 @@ mod tests {
                                             .await;
                                     } else if let Some(request_id) = value["requestId"].as_str() {
                                         let _ = events.send("rpc");
+                                        if mode == FakeMode::SlowReply {
+                                            tokio::time::sleep(Duration::from_millis(300)).await;
+                                        }
                                         let response = json!({
                                             "type": "agent.list.response",
                                             "requestId": request_id,
@@ -1655,6 +1727,34 @@ pump(sock, sys.stdout.buffer)
             }
         }
         assert_eq!(rpc_frames, 1);
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn settle_answered_call_outlives_prompt_deadline() {
+        // Destination answers every RPC after 300ms; the prompt
+        // deadline is injected at 50ms. A prompt RPC times out,
+        // a settle-answered RPC (agent.run waits for the turn)
+        // still delivers its late reply instead of reporting
+        // outcome unknown and inviting a duplicate retry.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, _events) = fake_host(FakeMode::SlowReply).await;
+        let (mut links, registration_id) = fast_manager(home.path(), url);
+        links.call_timeout = Duration::from_millis(50);
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = links
+            .call(&registration_id, "agent.list", json!({}), &caller, "local")
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected: {err}");
+        let result = links
+            .call(&registration_id, "agent.run", json!({}), &caller, "local")
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
         links.disconnect_all().await;
     }
 

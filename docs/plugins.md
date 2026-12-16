@@ -507,9 +507,12 @@ what is actually running.
   `plugin.restart.request` answer for failed entries instead of
   reporting them not found.
 - Daemon shutdown stops plugins in parallel and wins races with
-  respawn/restart: nothing auto-restarts afterwards, and a restart
-  issued during shutdown is refused (one issued after shutdown
-  completes still works). Pending requests fail at
+  respawn/restart/reload: nothing auto-restarts afterwards, and a
+  restart or reload issued during shutdown is refused (one issued
+  after shutdown completes still works). A reload already in
+  flight when shutdown begins aborts instead of registering or
+  spawning a generation the shutdown never saw, so nothing is
+  resurrected or left running unregistered. Pending requests fail at
   once, the `shutdown` write is deadline-bounded, the leader gets
   a 2s grace, then its whole process group is killed — including
   grandchildren, and including when the leader exits on `shutdown`
@@ -550,7 +553,11 @@ what is actually running.
   manifest, recomputes the grant, and replaces the
   registration preserving logs and restart count. A broken
   new manifest/source leaves the running generation alone
-  and returns the error. `plugin.restart.request` by
+  and returns the error. Concurrent reloads of one plugin
+  serialize per plugin — the second replaces the first's
+  registration — and the insert only ever replaces the exact
+  registration the reload shut down, so a racing start or
+  reload is never overwritten into an orphan process. `plugin.restart.request` by
   contrast respawns the already-loaded manifest/grants.
 - `plugin.stop.request` stops one plugin terminally: no auto-respawn
   until an explicit `plugin.restart.request` revives it. Stop is

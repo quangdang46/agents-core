@@ -218,9 +218,11 @@ it, `minSeq` 0 while empty), and `retirementCount`, beside the existing `agentId
 That is where a client with no cursor learns the position its fetched page covers.
 
 Lag caveats: `current` certifies the instant of the compare, nothing after it. Later rows
-arrive on the live stream because the attach happened first, but fan-out is a broadcast
-receiver that skips to the newest event when it lags, so a lagged socket can still miss rows —
-sequence-gap detection and paged catch-up stay mandatory, and a reconnect always re-checks.
+arrive on the live stream because the attach happened first. If the daemon's fan-out
+receiver lags and events drop before fan-out, the daemon closes every admitted socket
+(1013) instead of skipping silently, so a lagged client reconnects and re-checks rather
+than missing rows unknowingly — sequence-gap detection and paged catch-up stay mandatory,
+and a reconnect always re-checks.
 On `agent.logs` the head is read before the page, so `window` may lag items appended in
 between; it never claims coverage past the returned items. Advance a cursor only over rows
 actually applied, not over `window.maxSeq` alone.
