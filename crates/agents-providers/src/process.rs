@@ -37,6 +37,10 @@ pub fn configure_provider_child(cmd: &mut Command) {
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // A SIGKILLed daemon cannot run kill_on_drop or group-kill:
+    // on Linux the child dies with the parent instead of
+    // orphaning in the workspace.
+    agents_core::subprocess::die_with_parent(cmd);
 }
 
 /// Kill the child's whole process group (Unix), falling back to

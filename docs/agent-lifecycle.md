@@ -200,7 +200,14 @@ plain prompt. A switch that fails before the swap (unknown/unavailable target, t
 creation failure) keeps the message, holds the queue, and leaves the current provider untouched; the
 reason is in the daemon log. A failure after the swap surfaces and does not resurrect the old
 provider. Turn dispatch, switch execution, and archive/close/delete for one agent are serialized by
-a per-agent operation lock.
+a per-agent operation lock. Lock order is workspace archive lane, then agent operation lock
+(workspace archive cascades into agent archive), never the reverse: the autoArchive hook
+archives its isolated workspace only after dropping the operation lock. Rewind journals its
+intent to `rewind-intents/<agent>.json` before the provider call and again with the returned
+handle before the record or timeline rows move; startup completes a `provider_done` intent
+(adopt handle, retire rows) and discards a `prepared` one (rewind is fork-style, so the old
+handle is still valid). Fork copies the timeline under the new id with strict appends before
+the forked record is published, so a crash or copy failure never exposes a partial history.
 
 **Rewind wire:** gate on `server_info.features.timelineRewind`. The request is
 `agent.timeline.rewind.request` with top-level `agentId` and `messageId`
@@ -245,7 +252,14 @@ generates the queue id, writes no receipt, and otherwise behaves as before.
 
 With a `messageId`, the core claims a durable receipt in `agents-core.db`
 (`agent_request_receipts`, namespace `agent.prompt`, scope the agent id, key the `messageId`)
-atomically before dispatch. The row holds a SHA-256 hash of agent + text + sender + effective
+before dispatch. On queued paths the claim and the queue-row mirror commit in one SQLite
+transaction, so a crash cannot leave an `admitted` receipt whose prompt never queued (a retry
+acked `duplicate` for a prompt that never ran) or a queue row with no receipt. The direct
+interrupt path has no queue row and claims `dispatching` up front, so a crash before the
+handoff reads outcome-unknown. A dispatch task that panics or is aborted mid-dispatch clears
+its dispatching marker and holds the queue (no automatic redispatch; the receipt stays
+`dispatching` and a retry answers outcome-unknown) instead of wedging the queue track until
+restart; the same drop-guard shape frees a schedule whose run task dies. The row holds a SHA-256 hash of agent + text + sender + effective
 behaviour and the stored result, never the prompt. It moves `admitted -> dispatching -> completed`
 as the prompt is handed to a turn and that dispatch finishes. A retry with the same id and the
 same request is acknowledged as `duplicate` from the stored receipt and submits nothing, in this

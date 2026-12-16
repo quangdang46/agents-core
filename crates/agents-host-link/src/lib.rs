@@ -458,6 +458,7 @@ impl HostLinkManager {
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::null())
                         .kill_on_drop(true);
+                    agents_core::subprocess::die_with_parent(&mut command);
                     command
                 })
                 .await

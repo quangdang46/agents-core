@@ -639,6 +639,87 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// [`Self::claim_receipt`] landing directly in `state` (the
+    /// direct/interrupt prompt path claims `dispatching`).
+    #[allow(clippy::too_many_arguments)] // claim fields + landing state
+    pub fn claim_receipt_in_state(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+        state: ReceiptState,
+    ) -> Result<ReceiptClaim> {
+        self.store
+            .receipts()
+            .claim_in_state(
+                namespace,
+                scope_id,
+                key,
+                request_hash,
+                result_json,
+                now,
+                state,
+            )
+            .map_err(store_error)
+    }
+
+    /// Claim a prompt receipt and mirror the queue in one
+    /// transaction (see
+    /// `agents_store::SqliteStore::claim_receipt_and_replace_queue`):
+    /// a crash can no longer leave an `admitted` receipt whose
+    /// queue row never landed (retry acked duplicate, prompt
+    /// lost), nor a queue row whose receipt never claimed.
+    #[allow(clippy::too_many_arguments)] // receipt claim fields + queue mirror
+    pub fn claim_receipt_and_sync_queue(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+        recipient_id: &str,
+        items: &[QueuedMessage],
+        held: bool,
+    ) -> Result<ReceiptClaim> {
+        let inputs: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let mut input = queued_message_to_enqueue_input(item, recipient_id, now);
+                input.held = held;
+                input
+            })
+            .collect();
+        match self.store.claim_receipt_and_replace_queue(
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            result_json,
+            now,
+            recipient_id,
+            &inputs,
+        ) {
+            Ok(claim) => Ok(claim),
+            Err(agents_store::ClaimQueueError::Store(e)) => Err(store_error(e)),
+            Err(agents_store::ClaimQueueError::Queue(outcome)) => match *outcome {
+                agents_store::EnqueueStoreResult::Conflict => Err(AgentsError::storage(format!(
+                    "queue sync conflict for recipient {recipient_id}"
+                ))),
+                agents_store::EnqueueStoreResult::Full { limit } => Err(AgentsError::QueueFull {
+                    agent_id: recipient_id.to_string(),
+                    max: usize::try_from(limit).unwrap_or(100),
+                }),
+                other => Err(AgentsError::storage(format!(
+                    "queue sync refused for recipient {recipient_id}: {other:?}"
+                ))),
+            },
+        }
+    }
+
     /// Move a receipt between states (guarded; see
     /// `agents_store::receipts::ReceiptStore::transition`).
     #[allow(clippy::too_many_arguments)] // mirrors ReceiptStore::transition

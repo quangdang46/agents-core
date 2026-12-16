@@ -36,6 +36,72 @@ pub async fn spawn_retrying_etxtbsy(
     }
 }
 
+/// Make a child die with this process on Linux
+/// (`PR_SET_PDEATHSIG` + SIGKILL): `kill_on_drop` and process
+/// groups only help while the daemon lives to run them, so a
+/// SIGKILLed daemon used to orphan provider/plugin/ssh
+/// children in the workspace. The pre-exec hook re-checks the
+/// parent pid after arming, closing the race where the parent
+/// dies between fork and `prctl` (the child then kills itself
+/// instead of running parentless). No-op off Linux.
+///
+/// Only for children that must not outlive the daemon — never
+/// for deliberately detached workers. Note the signal is tied
+/// to the spawning thread: spawn from a long-lived thread
+/// (tokio worker, or the thread running a bounded command to
+/// completion), not a pool thread that may retire while the
+/// child runs. Grandchildren are not covered; the child's own
+/// process group remains the teardown path while we live.
+pub fn die_with_parent(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as i32;
+        // SAFETY: pre_exec runs in the forked child before exec;
+        // prctl/getppid/kill are async-signal-safe, and the
+        // closure captures only a pid.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::kill(libc::getpid(), libc::SIGKILL);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// [`die_with_parent`] for a std child (the bounded runner).
+pub fn die_with_parent_std(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as i32;
+        // SAFETY: see `die_with_parent`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::kill(libc::getpid(), libc::SIGKILL);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Resolve a trusted program without letting a workspace cwd or a
 /// relative/empty `PATH` entry choose the binary. Bare names scan
 /// only absolute `PATH` entries; slash paths are canonicalized
@@ -478,6 +544,7 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    die_with_parent_std(&mut command);
     let mut child = command.spawn().map_err(BoundedError::Spawn)?;
     let stdout_thread = child.stdout.take().map(|r| drain(r, cmd.stdout_cap));
     let stderr_thread = child.stderr.take().map(|r| drain(r, cmd.stderr_cap));
@@ -618,6 +685,72 @@ mod tests {
 
     fn sh(script: &str) -> BoundedCommand {
         BoundedCommand::new("sh", &["-c".to_string(), script.to_string()])
+    }
+
+    /// Linux: a child armed with `die_with_parent` dies when its
+    /// parent is SIGKILLed (the daemon-death orphan case).
+    /// Re-executes this test binary as the intermediate parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn die_with_parent_kills_child_on_parent_death() {
+        use std::io::{BufRead, Write};
+        if std::env::var_os("AGENTS_PDEATH_HELPER").is_some() {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            die_with_parent_std(&mut cmd);
+            // Intentionally never waited: the parent is about to
+            // be SIGKILLed by the outer test.
+            #[allow(clippy::zombie_processes)]
+            let child = cmd.spawn().unwrap();
+            println!("{}", child.id());
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut parent = Command::new(exe)
+            .args([
+                "--exact",
+                "subprocess::tests::die_with_parent_kills_child_on_parent_death",
+                "--nocapture",
+            ])
+            .env("AGENTS_PDEATH_HELPER", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = std::io::BufReader::new(parent.stdout.take().unwrap());
+        let mut child_pid = None;
+        let mut line = String::new();
+        for _ in 0..50 {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if let Ok(pid) = line.trim().parse::<i32>() {
+                child_pid = Some(pid);
+                break;
+            }
+        }
+        let child_pid = child_pid.expect("helper printed child pid");
+        // SIGKILL the parent: no cleanup runs anywhere.
+        unsafe {
+            libc::kill(parent.id() as i32, libc::SIGKILL);
+        }
+        let _ = parent.wait();
+        let mut dead = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(child_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !dead {
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert!(dead, "child {child_pid} orphaned after parent SIGKILL");
     }
 
     #[test]
