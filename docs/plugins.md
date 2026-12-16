@@ -447,6 +447,7 @@ what is actually running.
 | `plugin.logs.request` | `daemon.read` |
 | `plugin.tool.call.request` | `daemon.manage` + tool permissions |
 | `plugin.restart.request` | `daemon.manage` |
+| `plugin.reload.request` | `daemon.manage` |
 | `plugin.stop.request` | `daemon.manage` |
 | `plugin.settings.get.request` | `daemon.manage` |
 | `plugin.settings.set.request` | `daemon.manage` |
@@ -488,7 +489,7 @@ what is actually running.
   `plugin.restart.request` respawns the plugin. Source-resolution
   and manifest failures have no manifest to spawn from: restart
   returns the stored load error until the source/manifest is fixed
-  and the daemon reloads the plugin. `plugin.logs` and
+  and `plugin.reload.request` reloads the plugin. `plugin.logs` and
   `plugin.restart.request` answer for failed entries instead of
   reporting them not found.
 - Daemon shutdown stops plugins in parallel and wins races with
@@ -527,6 +528,16 @@ what is actually running.
   logs it rather than blocking fan-out. Plugins are invoked
   concurrently within one event, and one plugin's hook failure
   or slowness does not affect other plugins or client delivery.
+- `plugin.reload.request` (`agents plugin reload <id>`,
+  `daemon.manage`) reloads one plugin: the daemon re-reads
+  config.json, refuses a missing/disabled entry, a typo'd
+  entry, or `pluginsEnabled: false`, re-resolves the source
+  (git fetch/checkout off the executor), re-reads the
+  manifest, recomputes the grant, and replaces the
+  registration preserving logs and restart count. A broken
+  new manifest/source leaves the running generation alone
+  and returns the error. `plugin.restart.request` by
+  contrast respawns the already-loaded manifest/grants.
 - `plugin.stop.request` stops one plugin terminally: no auto-respawn
   until an explicit `plugin.restart.request` revives it. Stop is
   idempotent and daemon-backed from the CLI (`agents plugin stop`).

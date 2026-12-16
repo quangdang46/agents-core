@@ -64,7 +64,7 @@ every method below checks the session's effective permissions.
 `ping` (needs `daemon.read`) is answered with `pong`; it is not
 a `.request` method and so is not in the table.
 
-## Methods (100)
+## Methods (101)
 
 <!-- rpc-index:begin -->
 | Method | Permission (any-of) | Forwardable via `host.call` | Detail |
@@ -133,6 +133,7 @@ a `.request` method and so is not in the table.
 | `plugin.provider.catalog.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
 | `plugin.provider.session.run.request` | `daemon.manage` + provider permissions | no | [plugins.md](plugins.md) |
 | `plugin.provider.status.request` | `daemon.read` + provider permissions | no | [plugins.md](plugins.md) |
+| `plugin.reload.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
 | `plugin.restart.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
 | `plugin.settings.get.request` | `daemon.manage` | no | [plugins.md](plugins.md) |
 | `plugin.settings.set.request` | `daemon.manage` | no | [plugins.md](plugins.md) |

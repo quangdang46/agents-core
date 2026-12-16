@@ -474,6 +474,10 @@ enum PluginCommands {
     Logs { plugin_id: String },
     /// Restart a plugin in the running daemon (daemon-backed).
     Restart { plugin_id: String },
+    /// Reload one plugin in the running daemon: re-read its
+    /// config entry + manifest and replace the registration
+    /// (daemon-backed; logs preserved).
+    Reload { plugin_id: String },
     /// Stop a plugin in the running daemon until restart (daemon-backed).
     Stop { plugin_id: String },
     /// Tunnel providers in the running daemon (daemon-backed).
@@ -2533,6 +2537,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 PluginCommands::Stop { plugin_id } => {
                     Some(("plugin.stop", serde_json::json!({ "pluginId": plugin_id })))
                 }
+                PluginCommands::Reload { plugin_id } => Some((
+                    "plugin.reload",
+                    serde_json::json!({ "pluginId": plugin_id }),
+                )),
                 PluginCommands::Tunnel(PluginTunnelCommands::Status {
                     plugin_id,
                     provider_id,
@@ -2785,11 +2793,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "{}",
                         serde_json::to_string_pretty(&payload["settings"]).unwrap()
                     );
-                } else if rpc == "plugin.restart" || rpc == "plugin.stop" {
+                } else if rpc == "plugin.restart" || rpc == "plugin.stop" || rpc == "plugin.reload"
+                {
                     println!(
                         "{} {} ({})",
                         if rpc == "plugin.stop" {
                             "stopped"
+                        } else if rpc == "plugin.reload" {
+                            "reloaded"
                         } else {
                             "restarted"
                         },
@@ -3043,6 +3054,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         | PluginCommands::Call { .. }
                         | PluginCommands::Logs { .. }
                         | PluginCommands::Restart { .. }
+                        | PluginCommands::Reload { .. }
                         | PluginCommands::Stop { .. }
                         | PluginCommands::Tunnel(_) => unreachable!(),
                     };

@@ -2640,6 +2640,119 @@ impl PluginManager {
         Ok(process.info().await)
     }
 
+    /// Reload one plugin from a freshly resolved directory:
+    /// re-read the manifest, recompute the grant from the
+    /// (re-read) operator config, replace the registration,
+    /// and spawn a fresh generation. Logs and restart count
+    /// carry over so `plugin.logs` keeps the pre-reload
+    /// history. Manifest load/validation happens before the
+    /// old generation is touched, so a broken new manifest
+    /// leaves the running plugin alone and returns the error.
+    pub async fn replace_registration(
+        &self,
+        directory: &Path,
+        expected_id: &str,
+        operator_grant: Option<&[String]>,
+        initial_settings: Option<Value>,
+    ) -> Result<PluginInfo> {
+        if self.shutdown_active.load(Ordering::SeqCst) > 0 {
+            return Err(PluginError::NotRunning {
+                plugin: expected_id.to_string(),
+                message: "plugin manager is shutting down".to_string(),
+            });
+        }
+        let manifest_file = manifest_path(directory);
+        let text =
+            agents_core::read_to_string_capped(&manifest_file, agents_core::MAX_MANIFEST_BYTES)
+                .map_err(|e| PluginError::Io {
+                    plugin: expected_id.to_string(),
+                    message: format!("read {}: {e}", manifest_file.display()),
+                })?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|e| PluginError::Manifest(e.to_string()))?;
+        let manifest = validate_plugin_manifest(&value).map_err(PluginError::Manifest)?;
+        if manifest.id != expected_id {
+            return Err(PluginError::Manifest(format!(
+                "plugin id mismatch: config entry '{expected_id}' points at manifest id '{}'",
+                manifest.id
+            )));
+        }
+        if manifest
+            .command
+            .as_ref()
+            .map(|c| c.is_empty())
+            .unwrap_or(true)
+        {
+            return Err(PluginError::Manifest(format!(
+                "plugin '{}' has no 'command' argv; any-language plugins must declare one",
+                manifest.id
+            )));
+        }
+        let requested: HashSet<String> = manifest
+            .permissions
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let granted: HashSet<String> = match operator_grant {
+            Some(list) => requested
+                .intersection(&list.iter().cloned().collect())
+                .cloned()
+                .collect(),
+            None => requested,
+        };
+        let old = self.plugins.lock().await.get(expected_id).cloned();
+        let (logs, restart_count) = match &old {
+            Some(old) => (
+                old.logs.lock().unwrap().clone(),
+                old.restart_count.load(Ordering::SeqCst) + 1,
+            ),
+            None => (std::collections::VecDeque::new(), 0),
+        };
+        if let Some(old) = &old {
+            let _lifecycle = old.lifecycle.lock().await;
+            shutdown_process_inner_locked(old.clone(), self.write_timeout, true).await;
+        }
+        let process = Arc::new(PluginProcess {
+            id: manifest.id.clone(),
+            directory: directory.to_path_buf(),
+            manifest: Some(manifest),
+            granted,
+            inner: Mutex::new(ProcessInner {
+                child: None,
+                pid: None,
+                stdin: None,
+                pending: HashMap::new(),
+                next_id: 1,
+                status: PluginStatus::Stopped,
+                declarations: DeclaredSet::default(),
+                last_known: None,
+                auto_restarts: VecDeque::new(),
+                last_error: None,
+                malformed_lines: 0,
+            }),
+            lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            terminal: AtomicBool::new(false),
+            logs: StdMutex::new(logs),
+            restart_count: AtomicU64::new(restart_count),
+            auto_restart: self.auto_restart,
+            initial_settings,
+        });
+        process.log("reloaded: registration replaced from re-read config/manifest".to_string());
+        self.plugins
+            .lock()
+            .await
+            .insert(process.id.clone(), process.clone());
+        if let Err(e) = self.seed_initial_settings(&process) {
+            process.mark_failed(&e.to_string()).await;
+            return Err(e);
+        }
+        let _lifecycle = process.lifecycle.lock().await;
+        self.spawn_and_initialize_locked(&process).await?;
+        Ok(process.info().await)
+    }
+
     /// Stop one plugin terminally: no auto-respawn until an
     /// explicit restart revives it. Idempotent.
     pub async fn stop(&self, id: &str) -> Result<PluginInfo> {

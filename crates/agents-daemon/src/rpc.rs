@@ -6419,6 +6419,116 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
             }
         }
+
+        "plugin.reload.request" => {
+            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                return;
+            }
+            let Some(plugin_id) = req_str(body, "pluginId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "plugin.reload requires 'pluginId'",
+                );
+                return;
+            };
+            // Reload-one: re-read config, refuse disabled /
+            // missing / pluginsEnabled=false / typo'd entries,
+            // resolve the source off-executor (git clone/fetch),
+            // then replace the registration preserving logs.
+            let config = match ctx.core.load_daemon_config() {
+                Ok(config) => config,
+                Err(e) => {
+                    err(out, request_id, "plugin_error", &e.to_string());
+                    return;
+                }
+            };
+            if !config.plugins_enabled {
+                err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    "plugins are disabled: set pluginsEnabled=true in config.json",
+                );
+                return;
+            }
+            let Some(entry) = config.plugins.get(&plugin_id).cloned() else {
+                err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("no plugin '{plugin_id}' in config.json"),
+                );
+                return;
+            };
+            if !entry.enabled {
+                err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("plugin '{plugin_id}' is disabled in config.json"),
+                );
+                return;
+            }
+            let typos = entry.typo_keys();
+            if !typos.is_empty() {
+                let detail = typos
+                    .iter()
+                    .map(|(written, suggested)| {
+                        format!("'{written}' (did you mean '{suggested}'?)")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("plugin config has unknown near-miss key(s): {detail}"),
+                );
+                return;
+            }
+            let home = ctx.core.home().clone();
+            let resolve_id = plugin_id.clone();
+            let resolve_entry = entry.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                agents_plugins::resolve_plugin_source(&home, &resolve_id, &resolve_entry)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(agents_plugins::PluginError::Io {
+                    plugin: plugin_id.clone(),
+                    message: format!("plugin source resolve task: {e}"),
+                })
+            });
+            let directory = match resolved {
+                Ok(directory) => directory,
+                Err(e) => {
+                    err(out, request_id, "plugin_error", &e.to_string());
+                    return;
+                }
+            };
+            match ctx
+                .plugins
+                .replace_registration(
+                    &directory,
+                    &plugin_id,
+                    entry.permissions.as_deref(),
+                    entry.settings.clone(),
+                )
+                .await
+            {
+                Ok(info) => send(
+                    out,
+                    rpc_response(
+                        "plugin.reload",
+                        request_id,
+                        json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
+                    ),
+                ),
+                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+            }
+        }
         "server.info.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
