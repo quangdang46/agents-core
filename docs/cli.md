@@ -131,16 +131,29 @@ as a positional, so its paths below omit it; see
 instead of human text. Foreground `run --json` suppresses the text
 stream so stdout is pure JSON, and `schedule pause|resume|delete
 --json` print the schedule (or `{scheduleId, deleted: true}`)
-instead of the text line. Two exceptions: `daemon start` prints
-plain text regardless, and `workspace inspect` always prints
-pretty JSON. Forge commands print their JSON payload with or
+instead of the text line. `schedule list` is an alias for
+`schedule ls` (the table lists the canonical name). Exceptions:
+`daemon start` prints plain text regardless, `workspace inspect`
+always prints pretty JSON, and help/version output (`--help`,
+`--version`, bare/group commands) is plain text exiting `0` even
+with `--json`. Forge commands print their JSON payload with or
 without `--json`.
+
+Routed and local `--json` shapes match: the daemon's transport
+`requestId` never appears in CLI output, `delete` prints
+`{agentId}` on both paths, and routed `plugin call`/`settings
+get|set`/`tunnel status|open|close` unwrap to the same value
+the local manager prints (no `result`/`settings` wrapper).
 
 Errors under `--json` are one JSON document on stdout:
 `{"error": "<message>", "code": "<machine code>"}` — never a report
-document followed by a second error document. Without `--json`
-the error goes to stderr as `agents: error: <message>`. Branch on
-`code` and the exit code, not on the message text.
+document followed by a second error document. Clap usage errors
+follow the same rule when `--json` appears before any `--`
+terminator: one JSON document with `code: "usage"`, exit `2`,
+nothing on stderr (a `--json` after `--` is positional data,
+not the flag). Without `--json` the error goes to stderr as
+`agents: error: <message>`. Branch on `code` and the exit code,
+not on the message text.
 
 ## Exit codes
 
@@ -166,11 +179,13 @@ The matrix in detail:
   is `{agentId, status, error, code}` (error/code null when idle).
   `wait` past `--timeout-secs` is `124`.
 - Not found is `3`: agent, workspace, project, schedule, host
-  remove, daemon revoke of an unknown/already-revoked
-  principal/credential, workspace label, queued message, and
-  rewind target message — local and routed (the routed wire code
-  prefix, e.g. `queue_message_not_found`, maps back to `3`).
-- CLI validation is `2`: clap usage errors plus empty
+  update/remove (`host_not_found` for update), daemon revoke of
+  an unknown/already-revoked principal/credential, workspace
+  label, queued message, and rewind target message — local and
+  routed (the routed wire code prefix, e.g.
+  `queue_message_not_found`, maps back to `3`).
+- CLI validation is `2`: clap usage errors (`code: "usage"`
+  under `--json`) plus empty
   `switch` prompt/provider, unparseable plugin JSON arguments
   (`plugin call`/`settings set`/`provider session-run`/`worktree`
   requests, routed or local), `daemon pair` permission/kind/ttl
@@ -179,6 +194,10 @@ The matrix in detail:
 - `provider doctor <id>` for one bad provider prints its one
   report document and exits `1`; `provider doctor` with no id is
   a survey of all providers and exits `0`, each row carrying its
-  own status.
+  own status. A declared `envPassThrough` variable that will
+  not reach the provider child (unset/empty, invalid name, or a
+  refused daemon secret, with no explicit `env` entry winning)
+  is reported in the row's `missingEnv` and makes the status
+  `missing-env`, never `ok`; auth itself is not checked.
 - `stop` on a known idle agent is idempotent success
   (`interrupted: false`); an unknown agent is `3`.

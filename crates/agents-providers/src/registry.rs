@@ -41,38 +41,79 @@ fn resolved_env(over: &ProviderOverride) -> HashMap<String, String> {
     resolved_env_from(over, |name| std::env::var(name).ok())
 }
 
+fn env_pass_through_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Daemon/operator secrets are refused even when declared:
+/// pass-through is for the provider's own key, not the daemon
+/// password, forge tokens, agent sockets, or database/cloud
+/// credentials.
+fn env_pass_through_refused(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    agents_core::SECRET_ENV_KEYS.contains(&upper.as_str())
+        || matches!(
+            upper.as_str(),
+            "SSH_AUTH_SOCK"
+                | "GPG_AGENT_INFO"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "DATABASE_URL"
+                | "REDIS_URL"
+                | "MONGODB_URI"
+                | "AMQP_URL"
+        )
+        || upper.starts_with("AWS_")
+        || upper.starts_with("AZURE_")
+}
+
+/// `envPassThrough` names that will NOT reach the provider
+/// child with a usable value: invalid names, refused daemon
+/// secrets, and names unset or empty in this process's
+/// environment. An explicit non-empty `env` entry of the same
+/// name wins (the child receives that value), so it is not
+/// missing. `provider doctor` reports these instead of
+/// calling a provider `ok` whose key never arrives.
+pub fn missing_env_pass_through(over: &ProviderOverride) -> Vec<String> {
+    missing_env_pass_through_from(over, |name| std::env::var(name).ok())
+}
+
+fn missing_env_pass_through_from(
+    over: &ProviderOverride,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for name in &over.env_pass_through {
+        if missing.contains(name) {
+            continue;
+        }
+        let delivered = match over.env.get(name) {
+            Some(value) => !value.is_empty(),
+            None => {
+                env_pass_through_name_valid(name)
+                    && !env_pass_through_refused(name)
+                    && lookup(name).is_some_and(|value| !value.is_empty())
+            }
+        };
+        if !delivered {
+            missing.push(name.clone());
+        }
+    }
+    missing
+}
+
 fn resolved_env_from(
     over: &ProviderOverride,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     let mut env = over.env.clone();
     for name in &over.env_pass_through {
-        let valid = !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
-        if !valid {
+        if !env_pass_through_name_valid(name) {
             eprintln!("provider envPassThrough: ignoring invalid env name {name:?}");
             continue;
         }
-        // Daemon/operator secrets are refused even when
-        // declared: pass-through is for the provider's own key,
-        // not the daemon password, forge tokens, agent sockets,
-        // or database/cloud credentials.
-        let upper = name.to_ascii_uppercase();
-        if agents_core::SECRET_ENV_KEYS.contains(&upper.as_str())
-            || matches!(
-                upper.as_str(),
-                "SSH_AUTH_SOCK"
-                    | "GPG_AGENT_INFO"
-                    | "GOOGLE_APPLICATION_CREDENTIALS"
-                    | "DATABASE_URL"
-                    | "REDIS_URL"
-                    | "MONGODB_URI"
-                    | "AMQP_URL"
-            )
-            || upper.starts_with("AWS_")
-            || upper.starts_with("AZURE_")
-        {
+        if env_pass_through_refused(name) {
             eprintln!(
                 "provider envPassThrough: refusing daemon secret {name};                  it is never passed to a provider child"
             );
@@ -638,6 +679,46 @@ mod tests {
         assert!(!env.contains_key("GH_TOKEN"));
         assert!(!env.contains_key("MISSING_KEY"));
         assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn missing_env_pass_through_reports_undelivered_names() {
+        let over = ProviderOverride {
+            env: HashMap::from([
+                ("EXPLICIT_KEY".to_string(), "explicit".to_string()),
+                ("EMPTY_EXPLICIT".to_string(), String::new()),
+            ]),
+            env_pass_through: vec![
+                "EXPLICIT_KEY".into(),
+                "PRESENT_KEY".into(),
+                "EMPTY_KEY".into(),
+                "MISSING_KEY".into(),
+                "MISSING_KEY".into(),
+                "GH_TOKEN".into(),
+                "bad-name".into(),
+                "EMPTY_EXPLICIT".into(),
+            ],
+            ..Default::default()
+        };
+        let missing = missing_env_pass_through_from(&over, |name| match name {
+            "PRESENT_KEY" => Some("tok".into()),
+            "EMPTY_KEY" => Some(String::new()),
+            "GH_TOKEN" => Some("forge-secret".into()),
+            _ => None,
+        });
+        // Explicit non-empty env and a present variable deliver;
+        // empty/unset/refused/invalid/empty-explicit do not,
+        // deduplicated in config order.
+        assert_eq!(
+            missing,
+            vec![
+                "EMPTY_KEY",
+                "MISSING_KEY",
+                "GH_TOKEN",
+                "bad-name",
+                "EMPTY_EXPLICIT"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -770,3 +770,501 @@ fn empty_home_and_daemon_url_are_usage_errors() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// `--json` usage errors are one JSON document (code `usage`,
+/// exit 2, empty stderr) wherever `--json` appears before
+/// `--`; help/version/group help stay plain text exit 0, and a
+/// `--json` after `--` is positional data, not the flag.
+#[test]
+fn json_usage_errors_one_document_help_version_exception() {
+    let home = TempHome::new();
+    for args in [
+        vec!["--json", "bogus-command"],
+        vec!["bogus-command", "--json"],
+        vec!["--json", "schedule", "create", "--prompt", "hi"],
+        vec!["--json=true", "ls"],
+        vec!["--json", "ls", "--bogus-flag"],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], "usage", "{args:?}: {doc}");
+        assert!(
+            doc["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{args:?}: {doc}"
+        );
+    }
+    // Without --json the usage error stays clap text on stderr.
+    let out = agents(home.path(), &["bogus-command"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!out.stderr.is_empty());
+    // Help/version/group help: documented plain-text exception.
+    for args in [
+        vec!["--json", "--help"],
+        vec!["--json", "--version"],
+        vec!["--json", "schedule"],
+        vec!["--json", "schedule", "--help"],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stdout).is_err(),
+            "{args:?} must print text, not JSON: {stdout}"
+        );
+    }
+    let out = agents(home.path(), &["--json", "--version"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("agents"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // After `--`, `--json` is the prompt: the run succeeds and
+    // a second positional is a plain-text usage error (the
+    // pre-scan must not treat the prompt as the flag).
+    let out = agents(home.path(), &["run", "--provider", "mock", "--", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = agents(
+        home.path(),
+        &["run", "--provider", "mock", "--", "--json", "extra"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err(),
+        "prompt --json must not trigger JSON usage errors: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// `schedule list` aliases `ls`; `host update` on an unknown
+/// registration is exit 3 / `host_not_found` on the secondary
+/// path; local `delete --json` is exactly `{agentId}`.
+#[test]
+fn schedule_list_alias_host_update_not_found_delete_shape() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let schedule_id = created["id"].as_str().unwrap().to_string();
+    let ls = agents(home.path(), &["--json", "schedule", "ls"]);
+    let list = agents(home.path(), &["--json", "schedule", "list"]);
+    assert_eq!(ls.status.code(), Some(0));
+    assert_eq!(list.status.code(), Some(0));
+    let ls_doc: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    let list_doc: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(ls_doc, list_doc, "list must alias ls exactly");
+    assert!(list_doc.to_string().contains(&schedule_id), "{list_doc}");
+
+    // Host update not-found (secondary, no daemon).
+    let out = agents(
+        home.path(),
+        &["--json", "host", "update", "no-such-host", "--disable"],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "host_not_found", "{doc}");
+    // Host update success still works secondary.
+    let out = agents(
+        home.path(),
+        &["--json", "host", "add", "src", "ws://127.0.0.1:6767"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let host: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let registration_id = host["registrationId"].as_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "host",
+            "update",
+            &registration_id,
+            "--label",
+            "Renamed",
+            "--disable",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let host: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(host["label"], "Renamed", "{host}");
+    assert_eq!(host["enabled"], false, "{host}");
+    assert!(host.get("requestId").is_none(), "{host}");
+
+    // Local delete shape is exactly {agentId}.
+    let out = agents(
+        home.path(),
+        &["--json", "create", "--provider", "mock", "--cwd", &cwd],
+    );
+    assert!(out.status.success());
+    let created: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = created["id"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "delete", &agent_id]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc, serde_json::json!({ "agentId": agent_id }), "{doc}");
+}
+
+/// Provider doctor must not call a custom provider `ok` when
+/// its declared `envPassThrough` variable will not reach the
+/// child: status `missing-env`, `missingEnv` naming it, exit 1
+/// for the single-provider report. Present, or an explicit
+/// `env` entry winning, is `ok` again.
+#[test]
+fn provider_doctor_missing_env_pass_through_not_ok() {
+    let home = TempHome::new();
+    let script = home.path().join("fake-provider.sh");
+    std::fs::write(&script, "#!/bin/sh\necho fake-provider 1.0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let write_config = |extra: serde_json::Value| {
+        let mut provider = serde_json::json!({
+            "extends": "claude",
+            "label": "Env Provider",
+            "command": [script.to_str().unwrap()],
+            "models": ["xxx"],
+            "envPassThrough": ["AGENTS_DOCTOR_MISSING_XYZ"],
+        });
+        provider
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({ "agents": { "providers": { "envprov": provider } } }).to_string(),
+        )
+        .unwrap();
+    };
+    let doctor = |value: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents"));
+        cmd.arg("--home")
+            .arg(home.path())
+            .args(["--json", "provider", "doctor", "envprov"]);
+        match value {
+            Some(value) => {
+                cmd.env("AGENTS_DOCTOR_MISSING_XYZ", value);
+            }
+            None => {
+                cmd.env_remove("AGENTS_DOCTOR_MISSING_XYZ");
+            }
+        }
+        cmd.output().unwrap()
+    };
+
+    write_config(serde_json::json!({}));
+    for (value, status, exit) in [
+        (None, "missing-env", 1),
+        (Some(""), "missing-env", 1),
+        (Some("secret-value"), "ok", 0),
+    ] {
+        let out = doctor(value);
+        assert_eq!(
+            out.status.code(),
+            Some(exit),
+            "{value:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc[0]["provider"], "envprov", "{doc}");
+        assert_eq!(doc[0]["status"], status, "{value:?}: {doc}");
+        if status == "missing-env" {
+            assert_eq!(
+                doc[0]["missingEnv"],
+                serde_json::json!(["AGENTS_DOCTOR_MISSING_XYZ"]),
+                "{doc}"
+            );
+            assert!(
+                doc[0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AGENTS_DOCTOR_MISSING_XYZ"),
+                "{doc}"
+            );
+        } else {
+            assert_eq!(doc[0]["missingEnv"], serde_json::json!([]), "{doc}");
+            assert_eq!(doc[0]["error"], serde_json::Value::Null, "{doc}");
+        }
+    }
+    // An explicit env entry wins over the missing pass-through.
+    write_config(serde_json::json!({
+        "env": { "AGENTS_DOCTOR_MISSING_XYZ": "explicit" }
+    }));
+    let out = doctor(None);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc[0]["status"], "ok", "{doc}");
+    assert_eq!(doc[0]["missingEnv"], serde_json::json!([]), "{doc}");
+}
+
+fn spawn_daemon(home: &std::path::Path) -> (std::process::Child, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home)
+        .args(["daemon", "start", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            // Let the daemon finish taking the home flock and
+            // starting plugins before routed calls race it.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            return (daemon, format!("ws://127.0.0.1:{port}"));
+        }
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    panic!("daemon did not come up on port {port}");
+}
+
+/// Routed parity against a real daemon: `host update`
+/// not-found is exit 3 / `host_not_found`, `delete --json` is
+/// exactly `{agentId}`, and plugin call/settings/tunnel/ls
+/// unwrap to the local shapes with no `requestId` anywhere.
+#[test]
+fn routed_host_delete_plugin_shapes_match_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let echo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin-examples/echo-python")
+        .canonicalize()
+        .unwrap();
+    let tunnel_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin-examples/tunnel-ssh")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "echo-python": {
+                    "source": "directory",
+                    "path": echo_dir,
+                    "enabled": true,
+                    "permissions": ["workspace.read"]
+                },
+                "tunnel-ssh": {
+                    "source": "directory",
+                    "path": tunnel_dir,
+                    "enabled": true,
+                    "permissions": ["daemon.read", "daemon.manage"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Local shapes first (no daemon yet).
+    let out = agents(
+        home.path(),
+        &[
+            "plugin",
+            "settings",
+            "set",
+            "echo-python",
+            "{\"theme\":\"dark\"}",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let local_call = agents(
+        home.path(),
+        &[
+            "--json",
+            "plugin",
+            "call",
+            "echo-python",
+            "echo",
+            "{\"a\":1}",
+        ],
+    );
+    assert!(
+        local_call.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&local_call.stdout),
+        String::from_utf8_lossy(&local_call.stderr)
+    );
+    let local_call_doc: serde_json::Value = serde_json::from_slice(&local_call.stdout).unwrap();
+    assert_eq!(local_call_doc, serde_json::json!({ "echo": { "a": 1 } }));
+
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Host update not-found and plugin ls/call/settings/
+    // tunnel, routed.
+    let mut results = vec![
+        (
+            "host-update",
+            routed(&["--json", "host", "update", "no-such-host", "--disable"]),
+        ),
+        ("plugin-ls", routed(&["--json", "plugin", "ls"])),
+        (
+            "plugin-call",
+            routed(&[
+                "--json",
+                "plugin",
+                "call",
+                "echo-python",
+                "echo",
+                "{\"a\":1}",
+            ]),
+        ),
+        (
+            "settings-get",
+            routed(&["--json", "plugin", "settings", "get", "echo-python"]),
+        ),
+        (
+            "settings-set",
+            routed(&[
+                "--json",
+                "plugin",
+                "settings",
+                "set",
+                "echo-python",
+                "{\"theme\":\"light\"}",
+            ]),
+        ),
+        (
+            "tunnel-status",
+            routed(&["--json", "plugin", "tunnel", "status", "tunnel-ssh", "ssh"]),
+        ),
+    ];
+    // Create + delete, routed.
+    let created = routed(&["--json", "create", "--provider", "mock", "--cwd", &cwd]);
+    let created_doc: serde_json::Value =
+        serde_json::from_slice(&created.stdout).unwrap_or(serde_json::Value::Null);
+    let agent_id = created_doc["id"].as_str().unwrap_or_default().to_string();
+    results.push(("create", created));
+    results.push(("delete", routed(&["--json", "delete", &agent_id])));
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let get = |name: &str| {
+        results
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, out)| out)
+            .unwrap()
+    };
+    let doc = |name: &str| -> serde_json::Value {
+        let out = get(name);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{name}: not one JSON doc: {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+
+    let out = get("host-update");
+    assert_eq!(out.status.code(), Some(3), "host update routed");
+    assert_eq!(doc("host-update")["code"], "host_not_found");
+
+    let ls = doc("plugin-ls");
+    assert_eq!(get("plugin-ls").status.code(), Some(0), "{ls}");
+    assert!(ls.get("requestId").is_none(), "{ls}");
+    let plugin_ids: Vec<&str> = ls["plugins"]
+        .as_array()
+        .map(|plugins| plugins.iter().filter_map(|p| p["id"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(plugin_ids.contains(&"echo-python"), "{ls}");
+    assert!(plugin_ids.contains(&"tunnel-ssh"), "{ls}");
+
+    assert_eq!(get("plugin-call").status.code(), Some(0));
+    assert_eq!(
+        doc("plugin-call"),
+        local_call_doc,
+        "routed call unwraps like local"
+    );
+    assert_eq!(doc("settings-get"), serde_json::json!({ "theme": "dark" }));
+    assert_eq!(doc("settings-set"), serde_json::json!({ "theme": "light" }));
+
+    let tunnel = doc("tunnel-status");
+    assert_eq!(get("tunnel-status").status.code(), Some(0), "{tunnel}");
+    assert!(tunnel.get("result").is_none(), "{tunnel}");
+    assert!(tunnel.get("requestId").is_none(), "{tunnel}");
+    // pluginId/providerId are stamped into the result by the
+    // plugin manager itself, so they belong to the shape.
+    assert_eq!(tunnel["pluginId"], "tunnel-ssh", "{tunnel}");
+    assert_eq!(tunnel["providerId"], "ssh", "{tunnel}");
+    assert!(tunnel["status"].is_string(), "{tunnel}");
+    assert!(tunnel["exposures"].is_array(), "{tunnel}");
+
+    assert_eq!(get("create").status.code(), Some(0), "{created_doc}");
+    assert!(!agent_id.is_empty(), "{created_doc}");
+    assert_eq!(get("delete").status.code(), Some(0));
+    assert_eq!(
+        doc("delete"),
+        serde_json::json!({ "agentId": agent_id }),
+        "routed delete shape"
+    );
+}

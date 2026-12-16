@@ -676,9 +676,11 @@ enum ProviderCommands {
         id: String,
     },
     /// Probe provider binaries: missing vs broken vs ok (--version,
-    /// bounded). Auth is not checked and never claimed. A single
-    /// bad provider exits 1; the all-providers survey exits 0
-    /// with per-row statuses.
+    /// bounded), plus envPassThrough delivery (a declared
+    /// variable that will not reach the child is `missing-env`,
+    /// never `ok`). Auth is not checked and never claimed. A
+    /// single bad provider exits 1; the all-providers survey
+    /// exits 0 with per-row statuses.
     Doctor {
         /// Provider id; omit for all (survey, exit 0).
         id: Option<String>,
@@ -758,6 +760,7 @@ enum LabelCommands {
 #[allow(clippy::large_enum_variant)]
 enum ScheduleCommands {
     /// List schedules.
+    #[command(visible_alias = "list")]
     Ls,
     /// Create a schedule (cron cadence; target an existing agent
     /// with --agent-id, or spawn a new agent per run).
@@ -1283,6 +1286,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
         E::WorkspaceNotFound(_) => ("workspace_not_found", 3),
         E::ProjectNotFound(_) => ("project_not_found", 3),
         E::ScheduleNotFound(_) => ("schedule_not_found", 3),
+        E::HostNotFound(_) => ("host_not_found", 3),
         E::PermissionRequestNotFound(_) => ("permission_request_not_found", 3),
         E::WorkspaceLabelNotFound(_) => ("workspace_label_not_found", 3),
         E::QueuedMessageNotFound { .. } => ("queue_message_not_found", 3),
@@ -1313,6 +1317,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
                 ("workspace_not_found", 3),
                 ("project_not_found", 3),
                 ("schedule_not_found", 3),
+                ("host_not_found", 3),
                 ("permission_request_not_found", 3),
                 ("workspace_label_not_found", 3),
                 ("queue_message_not_found", 3),
@@ -1335,6 +1340,42 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
             ("error", 1)
         }
         _ => ("error", 1),
+    }
+}
+
+/// Normalize a routed plugin payload to the local CLI shape:
+/// usage reports collect the `.update` stream, usage check
+/// unwraps `report`, call/provider/worktree/tunnel unwrap
+/// `result`, settings unwrap `settings` — exactly what the
+/// local manager path prints. `requestId` is already stripped
+/// centrally in `daemon_client`. Logs/list/restart/stop/reload
+/// keep their payload (human rendering reads it; `--json`
+/// prints it as the daemon shaped it, minus `requestId`).
+fn normalize_routed_plugin_payload(
+    rpc: &str,
+    payload: serde_json::Value,
+    updates: &[serde_json::Value],
+) -> serde_json::Value {
+    match rpc {
+        "usage.list_reports" => serde_json::json!({
+            "reports": updates
+                .iter()
+                .map(|update| update["report"].clone())
+                .collect::<Vec<_>>(),
+        }),
+        "plugin.usage.check" => payload["report"].clone(),
+        "plugin.tool.call"
+        | "plugin.provider.status"
+        | "plugin.provider.catalog"
+        | "plugin.provider.session.run"
+        | "plugin.worktree.create"
+        | "plugin.worktree.remove"
+        | "plugin.worktree.restore"
+        | "plugin.tunnel.status"
+        | "plugin.tunnel.open"
+        | "plugin.tunnel.close" => payload["result"].clone(),
+        "plugin.settings.get" | "plugin.settings.set" => payload["settings"].clone(),
+        _ => payload,
     }
 }
 
@@ -1370,6 +1411,26 @@ fn payload_settled_exit(payload: &serde_json::Value) -> Option<i32> {
     )
 }
 
+/// Did argv ask for `--json` before the `--` terminator?
+/// Clap has not parsed yet when a usage error surfaces, so
+/// `--json` usage errors need this pre-scan to answer with
+/// one JSON document instead of clap's text. Tokens after
+/// `--` are positional data (a prompt literally reading
+/// `--json`), never the flag. `--json=<value>` counts as
+/// asking: it is a usage error (the flag takes no value),
+/// and the caller still expects the JSON error surface.
+fn argv_requests_json(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--json" || arg.to_str().is_some_and(|arg| arg.starts_with("--json=")) {
+            return true;
+        }
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() {
     // Rust ignores SIGPIPE: `agents ls | head` panicked with
@@ -1383,12 +1444,35 @@ async fn main() {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            // Bare/group commands print help as a successful
-            // outcome (clap reports it as an error kind with
-            // exit 2 on stderr by default).
-            if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
-                print!("{error}");
-                return;
+            // Help/version are the documented exception to
+            // `--json`: they print their text and exit 0 even
+            // when `--json` is present (docs/cli.md). Bare/group
+            // commands print help as a successful outcome too
+            // (clap reports it as an error kind with exit 2 on
+            // stderr by default).
+            match error.kind() {
+                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    print!("{error}");
+                    return;
+                }
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    let _ = error.print();
+                    return;
+                }
+                _ => {}
+            }
+            if argv_requests_json(std::env::args_os().skip(1)) {
+                // One JSON document on stdout, exit 2 — the
+                // same error surface as every other `--json`
+                // failure, never clap text on stderr.
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "error": error.render().to_string().trim(),
+                        "code": "usage",
+                    })
+                );
+                std::process::exit(2);
             }
             let _ = error.print();
             std::process::exit(error.exit_code());
@@ -2218,7 +2302,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Delete { agent_id } => {
-            if let Some(payload) = routed(
+            if let Some(_payload) = routed(
                 &home,
                 &daemon_url,
                 "agent.delete",
@@ -2227,8 +2311,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             )
             .await?
             {
+                // One shape on both paths: `{agentId}` (the
+                // routed payload, requestId already stripped in
+                // daemon_client; rebuilt here so a daemon-side
+                // additive field cannot drift the CLI shape).
                 if json_mode {
-                    print_json(true, &payload);
+                    print_json(true, &serde_json::json!({ "agentId": agent_id }));
                 } else {
                     println!("deleted {agent_id}");
                 }
@@ -2237,7 +2325,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core.delete_agent(&agent_id).await?;
             if json_mode {
-                print_json(true, &record);
+                print_json(true, &serde_json::json!({ "agentId": record.id }));
             } else {
                 println!("deleted {}", record.id);
             }
@@ -2809,26 +2897,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     timeout_secs,
                 )
                 .await?;
-                // Normalize routed payloads to the local shapes:
-                // usage reports collect the .update stream,
-                // usage check unwraps `report`, provider/worktree
-                // unwrap `result`.
-                let payload = match rpc {
-                    "usage.list_reports" => serde_json::json!({
-                        "reports": updates
-                            .iter()
-                            .map(|update| update["report"].clone())
-                            .collect::<Vec<_>>(),
-                    }),
-                    "plugin.usage.check" => payload["report"].clone(),
-                    "plugin.provider.status"
-                    | "plugin.provider.catalog"
-                    | "plugin.provider.session.run"
-                    | "plugin.worktree.create"
-                    | "plugin.worktree.remove"
-                    | "plugin.worktree.restore" => payload["result"].clone(),
-                    _ => payload,
-                };
+                let payload = normalize_routed_plugin_payload(rpc, payload, &updates);
                 if json_mode {
                     print_json(true, &payload);
                 } else if rpc == "plugin.logs" {
@@ -2867,16 +2936,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             );
                         }
                     }
-                } else if rpc == "plugin.tool.call" {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&payload["result"]).unwrap()
-                    );
-                } else if rpc == "plugin.settings.get" || rpc == "plugin.settings.set" {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&payload["settings"]).unwrap()
-                    );
+                } else if rpc == "plugin.tool.call"
+                    || rpc == "plugin.settings.get"
+                    || rpc == "plugin.settings.set"
+                {
+                    // Already unwrapped to the local shape above.
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else if rpc == "plugin.restart" || rpc == "plugin.stop" || rpc == "plugin.reload"
                 {
                     println!(
@@ -3571,7 +3636,19 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             for pid in &ids {
                 let diagnostic = registry.diagnostic(pid).map(|d| d.error.clone());
                 let binary_name = resolve_binary(pid);
-                let (status, version) = if pid == "mock" {
+                // A binary that answers --version is not `ok`
+                // when a declared envPassThrough variable will
+                // not reach the child (unset/empty here, invalid,
+                // or a refused daemon secret): the provider
+                // would start without its key and fail auth.
+                let missing_env: Vec<String> = overrides
+                    .get(pid)
+                    .map(agents_providers::missing_env_pass_through)
+                    .unwrap_or_default();
+                if !missing_env.is_empty() {
+                    any_bad = true;
+                }
+                let (mut status, version) = if pid == "mock" {
                     ("ok".to_string(), None)
                 } else if diagnostic.is_some() {
                     any_bad = true;
@@ -3632,27 +3709,54 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         },
                     }
                 };
+                if status == "ok" && !missing_env.is_empty() {
+                    status = "missing-env".to_string();
+                }
+                let env_error = (!missing_env.is_empty()).then(|| {
+                    format!(
+                        "envPassThrough variable(s) will not reach the provider child: {}",
+                        missing_env.join(", ")
+                    )
+                });
+                let error = match (diagnostic, env_error) {
+                    (Some(diagnostic), Some(env_error)) => {
+                        Some(format!("{diagnostic}; {env_error}"))
+                    }
+                    (diagnostic, env_error) => diagnostic.or(env_error),
+                };
                 rows.push(serde_json::json!({
                     "provider": pid, "status": status, "version": version,
                     "binary": binary_name,
-                    "auth": "not checked", "error": diagnostic,
+                    "missingEnv": missing_env,
+                    "auth": "not checked", "error": error,
                 }));
             }
             if json_mode {
                 print_json(true, &rows);
             } else {
                 for row in &rows {
+                    let missing: Vec<&str> = row["missingEnv"]
+                        .as_array()
+                        .map(|names| names.iter().filter_map(|n| n.as_str()).collect())
+                        .unwrap_or_default();
                     println!(
-                        "{:<14}  {}{}",
+                        "{:<14}  {}{}{}",
                         row["provider"].as_str().unwrap_or(""),
                         row["status"].as_str().unwrap_or(""),
                         row["version"]
                             .as_str()
                             .map(|v| format!("  {v}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        if missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  missingEnv={}", missing.join(","))
+                        }
                     );
                 }
-                println!("auth: not checked (binary presence/version only)");
+                println!(
+                    "auth: not checked (binary presence/version and envPassThrough delivery only)"
+                );
             }
             if id.is_some() && any_bad {
                 // The report above is the one output document
@@ -4490,6 +4594,7 @@ mod cli_taxonomy_tests {
                 },
                 "message_not_found",
             ),
+            (E::HostNotFound("h".into()), "host_not_found"),
         ] {
             assert_eq!(error_code_exit(&error), (code, 3));
         }
@@ -4498,6 +4603,7 @@ mod cli_taxonomy_tests {
             "daemon holds this home but routing agent.queue.promote failed (queue_message_not_found: no queued message 'm'); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
             "message_not_found: rewind target message not found: m",
             "workspace_label_not_found: workspace label not found: x",
+            "daemon holds this home but routing host.update failed (host_not_found: no host registration 'h'); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
         ] {
             let (code, exit) = error_code_exit(&E::Other(message.into()));
             assert_eq!(exit, 3, "{message}");
@@ -4528,6 +4634,86 @@ mod cli_taxonomy_tests {
             })),
             Some(1)
         );
+    }
+
+    #[test]
+    fn argv_json_prescan_respects_terminator() {
+        let scan = |args: &[&str]| argv_requests_json(args.iter().map(std::ffi::OsString::from));
+        assert!(scan(&["--json", "ls"]));
+        assert!(scan(&["ls", "--json"]));
+        assert!(scan(&["--json=true", "ls"]));
+        assert!(!scan(&["ls"]));
+        // After `--` the token is positional data, not the flag.
+        assert!(!scan(&["run", "--", "--json"]));
+        assert!(!scan(&["run", "--", "--json", "--bogus"]));
+        assert!(scan(&["--json", "run", "--", "prompt"]));
+        // A value spelling is not the flag.
+        assert!(!scan(&["run", "--prompt=--json"]));
+        assert!(!scan(&["--jsonx", "ls"]));
+    }
+
+    #[test]
+    fn routed_plugin_payload_unwraps_like_local() {
+        // call/settings/tunnel unwrap to exactly what the
+        // local manager path prints; no wrapper keys survive.
+        for rpc in [
+            "plugin.tool.call",
+            "plugin.tunnel.status",
+            "plugin.tunnel.open",
+            "plugin.tunnel.close",
+            "plugin.provider.status",
+            "plugin.worktree.create",
+        ] {
+            let out = normalize_routed_plugin_payload(
+                rpc,
+                serde_json::json!({
+                    "pluginId": "p", "tool": "echo", "providerId": "ssh",
+                    "result": { "echo": { "a": 1 } },
+                }),
+                &[],
+            );
+            assert_eq!(out, serde_json::json!({ "echo": { "a": 1 } }), "{rpc}");
+        }
+        for rpc in ["plugin.settings.get", "plugin.settings.set"] {
+            let out = normalize_routed_plugin_payload(
+                rpc,
+                serde_json::json!({ "pluginId": "p", "settings": { "theme": "dark" } }),
+                &[],
+            );
+            assert_eq!(out, serde_json::json!({ "theme": "dark" }), "{rpc}");
+        }
+        let out = normalize_routed_plugin_payload(
+            "plugin.usage.check",
+            serde_json::json!({ "report": { "used": 1 } }),
+            &[],
+        );
+        assert_eq!(out, serde_json::json!({ "used": 1 }));
+        let out = normalize_routed_plugin_payload(
+            "usage.list_reports",
+            serde_json::json!({ "error": null }),
+            &[
+                serde_json::json!({ "report": { "used": 1 } }),
+                serde_json::json!({ "report": { "used": 2 } }),
+            ],
+        );
+        assert_eq!(
+            out,
+            serde_json::json!({ "reports": [{ "used": 1 }, { "used": 2 }] })
+        );
+        // Logs/list/lifecycle keep their payload shape.
+        for rpc in [
+            "plugin.logs",
+            "plugin.list",
+            "plugin.restart",
+            "plugin.reload",
+        ] {
+            let payload = serde_json::json!({ "plugins": [] });
+            assert_eq!(
+                normalize_routed_plugin_payload(rpc, payload.clone(), &[]),
+                payload,
+                "{rpc}"
+            );
+        }
     }
 }
 

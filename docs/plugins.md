@@ -137,19 +137,20 @@ would return, or compare the manifest id against your config entry.
 A green validate plus a failing start is normal; `plugin.logs`
 carries the start failure.
 
-Routing: when a daemon holds the home,
-`plugin ls|call|settings|usage|provider|worktree|logs|restart|stop|tunnel`
-all route through that daemon's plugin manager — the CLI never spawns
-a second copy of your plugins beside it, and an unreachable daemon is
-a clear error, not a local fallback (usage reports collect the
-`usage.list_reports` update stream). Without a daemon,
-`ls|call|settings|usage|provider|worktree` start the configured
-plugins in a local manager inside the CLI process. That manager
-serves `host.settings.get/set` but has no daemon host, so
-`host.agent.list`, `host.daemon.info`, and `host.notification.send`
-fail there with `-32601`; hooks only fire under the daemon.
-`logs|restart|stop|tunnel` always talk to the running daemon and
-fail without one.
+Routing follows the classes in [cli.md](cli.md): when a daemon
+holds the home, plugin commands route through that daemon's
+plugin manager — the CLI never spawns a second copy of your
+plugins beside it, and an unreachable daemon is a clear error,
+not a local fallback (usage reports collect the
+`usage.list_reports` update stream). Without a daemon, the
+commands cli.md marks daemon-if-it-holds-home start the
+configured plugins in a local manager inside the CLI process.
+That manager serves `host.settings.get/set` but has no daemon
+host, so `host.agent.list`, `host.daemon.info`, and
+`host.notification.send` fail there with `-32601`; hooks only
+fire under the daemon. Commands cli.md marks daemon-required
+(including reload) always talk to the running daemon and fail
+without one.
 
 ## Manifest
 

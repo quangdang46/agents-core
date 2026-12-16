@@ -50,19 +50,20 @@ pick up config changes.
 
 ## CLI vs daemon
 
-When a daemon holds the home,
-`agents plugin ls|call|settings|usage|provider|worktree|logs|restart|stop|tunnel`
-route through that daemon's plugin manager; the CLI never spawns a
-second copy beside it, and an unreachable daemon is an error, not a
-local fallback. Without a daemon,
-`ls|call|settings|usage|provider|worktree` start the configured
-plugins in a local manager inside the CLI process. That manager
-serves `host.settings.get/set` but has no daemon host, so
-`host.agent.list`, `host.daemon.info`, and
-`host.notification.send` fail there with `-32601` ("host
+Routing follows the classes in
+[docs/cli.md](../docs/cli.md): when a daemon holds the home,
+plugin commands route through that daemon's plugin manager;
+the CLI never spawns a second copy beside it, and an
+unreachable daemon is an error, not a local fallback. Without
+a daemon, the commands cli.md marks daemon-if-it-holds-home
+start the configured plugins in a local manager inside the
+CLI process. That manager serves `host.settings.get/set` but
+has no daemon host, so `host.agent.list`, `host.daemon.info`,
+and `host.notification.send` fail there with `-32601` ("host
 services unavailable"). Hooks only fire under the daemon.
-`logs|restart|stop|tunnel` always talk to the running daemon and
-fail without one; `stop` is terminal until an explicit `restart`.
+Commands cli.md marks daemon-required (including reload)
+always talk to the running daemon and fail without one;
+`stop` is terminal until an explicit `restart`.
 Each README's try-it says which surface it uses.
 
 ## Limits that apply to every example

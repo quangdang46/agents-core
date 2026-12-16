@@ -265,6 +265,6 @@ include `unknown_rpc` (unrecognized `type`), `invalid_json`,
 (message before hello), `permission_denied`, and
 `attachments_unsupported`; domain failures use their own codes
 (`agent_not_found`, `provider_unavailable`, `forge_error`,
-`host_error`, `plugin_error`, `schedule_error`, `skills_error`,
+`host_not_found`, `host_error`, `plugin_error`, `schedule_error`, `skills_error`,
 and per-operation `*_failed` codes). Branch on `code`, not on
 the human-readable `message`.

@@ -20,7 +20,7 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 | Permission          | Authority in this daemon today                                             |
 | ------------------- | -------------------------------------------------------------------------- |
 | `daemon.read`       | `ping`, `server.info`, redacted `daemon.config.get`, `provider.list`, skills status, `host.list`, plugin list/logs, and the read-side plugin contribution checks (usage/tunnel status/provider status+catalog, each plus the contribution's own permissions) |
-| `daemon.manage`     | `daemon.config.update`, skills selection/reconcile/uninstall/import, plugin tool/settings/restart/stop and the mutating plugin contribution calls (tunnel open/close, worktree manager, provider session run, each plus the contribution's own permissions), forge pull/merge-request checkout and merge, and — together with `access.manage` — setting the daemon password |
+| `daemon.manage`     | `daemon.config.update`, skills selection/reconcile/uninstall/import, plugin management and mutating plugin contribution calls (each contribution plus its own permissions; per-RPC gates in [rpc-index.md](rpc-index.md), CLI routing in [cli.md](cli.md)), forge pull/merge-request checkout and merge, and — together with `access.manage` — setting the daemon password |
 | `tunnel.manage`     | Connected-host registrations: `host.add/update/remove/probe/call` (but not `host.list`, which is `daemon.read`) |
 | `access.manage`     | Pairing invitations, principal listing/revocation, and credential revocation (self-revoke excepted, below) |
 | `workspace.read`    | Agent/workspace listing, agent logs and queue listing, timeline subscriptions, workspace git status, label listing, workspace recovery inspection, schedule listing (as one alternative), and forge pull/merge-request reads, facts, and polling |
@@ -38,8 +38,8 @@ effect: reads/facts/poll are `workspace.read`, issue create/close are
 `workspace.write`, and checkout/merge are `daemon.manage` (they mutate
 a checkout / land code through the operator's forge CLI). Plugin gates
 split the same way: list/logs and read-side contribution checks are
-`daemon.read`; tool calls, settings, restart/stop, and mutating
-contribution calls are `daemon.manage` — in every contribution case
+`daemon.read`; tool calls, settings, restart/reload/stop, and
+mutating contribution calls are `daemon.manage` — in every contribution case
 the caller and the plugin grant must also both hold the contribution's
 declared `requiredPermissions` (see [plugins.md](plugins.md)).
 

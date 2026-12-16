@@ -42,8 +42,9 @@ pub use msp::MspClient;
 pub use opencode::OpenCodeClient;
 pub use pi::PiClient;
 pub use registry::{
-    builtin_registry, load_claude_settings_models, parse_claude_settings_models,
-    registry_with_overrides, registry_with_overrides_and_claude_settings,
+    builtin_registry, load_claude_settings_models, missing_env_pass_through,
+    parse_claude_settings_models, registry_with_overrides,
+    registry_with_overrides_and_claude_settings,
 };
 
 /// Capacity of every provider transport's incoming channel
