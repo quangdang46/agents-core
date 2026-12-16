@@ -101,6 +101,12 @@ pub const DEFAULT_INVITATION_TTL_SECS: i64 = 600;
 pub const MAX_INVITATION_TTL_SECS: i64 = 3600;
 pub const BCRYPT_COST: u32 = 12;
 pub const MAX_PASSWORD_BYTES: usize = 72;
+
+/// bcrypt hash shape (`$2a$`/`$2b$`/`$2y$`, 60 chars).
+fn is_bcrypt_hash(value: &str) -> bool {
+    value.len() == 60
+        && (value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$"))
+}
 /// Pairing/principal label cap, enforced before anything is
 /// persisted (labels are echoed in principal views forever).
 pub const MAX_LABEL_BYTES: usize = 256;
@@ -590,18 +596,110 @@ pub struct AuthManager {
     /// non-Unix fallback); cross-process exclusion is the
     /// `daemon-auth.json.lock` flock in `with_store`.
     store_lock: Mutex<()>,
-    pub limiter: AttemptLimiter,
+    /// Password verification limiter. Separate from pairing:
+    /// pairing-code guessing must not lock out password login
+    /// (or vice versa), and a success on one surface must not
+    /// reset the other's failure backoff.
+    pub password_limiter: AttemptLimiter,
+    pub pairing_limiter: AttemptLimiter,
 }
 
 impl AuthManager {
     pub fn new(home: PathBuf, env_password: Option<String>) -> Self {
-        AuthManager {
+        let manager = AuthManager {
             home,
             env_password: env_password.filter(|p| !p.is_empty()),
             local_credential: Mutex::new(None),
             store_lock: Mutex::new(()),
-            limiter: AttemptLimiter::new(),
+            password_limiter: AttemptLimiter::new(),
+            pairing_limiter: AttemptLimiter::new(),
+        };
+        manager.migrate_legacy_config_password();
+        manager
+    }
+
+    /// Legacy TS homes store the daemon password bcrypt hash at
+    /// `daemon.auth.password` in config.json; this build keeps it
+    /// in daemon-auth.json. Without migration the legacy hash was
+    /// silently ignored: password login stopped working and the
+    /// non-loopback bind policy saw no password configured.
+    /// Migrate a bcrypt-format legacy hash into the auth store
+    /// (only when the store has none) and remove it from
+    /// config.json so a later password clear cannot resurrect
+    /// it. A non-bcrypt legacy value is not guessed at (it may
+    /// be a redaction placeholder); it is reported and ignored.
+    /// Best-effort: on any failure the legacy hash remains
+    /// readable as a verify/configured fallback below.
+    fn migrate_legacy_config_password(&self) {
+        let Some(legacy) = self.legacy_config_password() else {
+            return;
+        };
+        if !is_bcrypt_hash(&legacy) {
+            eprintln!(
+                "daemon auth: config.json daemon.auth.password is not a bcrypt hash; \
+                 ignoring it (set a password with daemon.auth.password.set)"
+            );
+            return;
         }
+        let migrated = self.with_store(|store| {
+            if store.password_hash.is_none() {
+                store.password_hash = Some(legacy.clone());
+                Ok((true, true))
+            } else {
+                Ok((false, false))
+            }
+        });
+        match migrated {
+            Ok(_) => {
+                if let Err(e) = self.remove_legacy_config_password() {
+                    eprintln!(
+                        "daemon auth: legacy password migrated but config cleanup failed: {e}"
+                    );
+                }
+            }
+            Err(e) => eprintln!("daemon auth: legacy password migration failed: {e}"),
+        }
+    }
+
+    fn legacy_config_password(&self) -> Option<String> {
+        let text = agents_core::read_to_string_capped(
+            &self.home.join("config.json"),
+            agents_core::MAX_STATE_FILE_BYTES,
+        )
+        .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value
+            .get("daemon")?
+            .get("auth")?
+            .get("password")?
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    fn remove_legacy_config_password(&self) -> AuthResult<()> {
+        let path = self.home.join("config.json");
+        let text =
+            match agents_core::read_to_string_capped(&path, agents_core::MAX_STATE_FILE_BYTES) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(AuthError::Io(e)),
+            };
+        let mut value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| AuthError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        let removed = value
+            .get_mut("daemon")
+            .and_then(|d| d.get_mut("auth"))
+            .and_then(|a| a.as_object_mut())
+            .map(|auth| auth.remove("password").is_some())
+            .unwrap_or(false);
+        if !removed {
+            return Ok(());
+        }
+        let rendered = serde_json::to_string_pretty(&value)
+            .map_err(|e| AuthError::Io(std::io::Error::other(e.to_string())))?;
+        agents_fs::atomic_file::write_file_atomic_private(&path, rendered.as_bytes())
+            .map_err(AuthError::Io)
     }
 
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
@@ -739,6 +837,9 @@ impl AuthManager {
         }
         self.read_store(|s| s.password_hash.is_some())
             .unwrap_or(false)
+            || self
+                .legacy_config_password()
+                .is_some_and(|v| is_bcrypt_hash(&v))
     }
 
     /// Verify a password candidate. bcrypt is deliberately slow — call
@@ -753,7 +854,11 @@ impl AuthManager {
         if candidate.len() > MAX_PASSWORD_BYTES {
             return false;
         }
-        let hash = self.read_store(|s| s.password_hash.clone()).ok().flatten();
+        let hash = self
+            .read_store(|s| s.password_hash.clone())
+            .ok()
+            .flatten()
+            .or_else(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)));
         match hash {
             Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
             None => false,
@@ -778,7 +883,10 @@ impl AuthManager {
         self.with_store(|store| {
             store.password_hash = hash;
             Ok(((), true))
-        })
+        })?;
+        // A legacy config hash must not resurrect after a
+        // password change/clear.
+        self.remove_legacy_config_password()
     }
 
     // -- credentials ----------------------------------------------------------
@@ -1534,5 +1642,48 @@ mod tests {
             auth.redeem_invitation(code).unwrap();
         }
         assert_eq!(auth.list_principals().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn legacy_config_password_migrates_and_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let hash = AuthManager::hash_password("correct horse").unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": hash}, "listen": "127.0.0.1:1"}})
+                .to_string(),
+        )
+        .unwrap();
+        let auth = AuthManager::new(home.path().to_path_buf(), None);
+        assert!(auth.password_configured());
+        assert!(auth.verify_password("correct horse"));
+        // Migrated out of config.json; other fields preserved.
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(config["daemon"]["auth"].get("password").is_none());
+        assert_eq!(config["daemon"]["listen"], "127.0.0.1:1");
+        // Clearing does not resurrect the legacy hash.
+        auth.set_password_hash(None).unwrap();
+        assert!(!auth.password_configured());
+        assert!(!auth.verify_password("correct horse"));
+    }
+
+    #[tokio::test]
+    async fn pairing_failures_do_not_backoff_password() {
+        let (auth, _home) = manager();
+        for _ in 0..6 {
+            auth.pairing_limiter.record_failure();
+        }
+        // Password limiter untouched: acquire is immediate.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            auth.password_limiter.acquire(),
+        )
+        .await
+        .expect("password acquire must not wait out pairing backoff")
+        .expect("password limiter not throttled");
+        drop(permit);
     }
 }

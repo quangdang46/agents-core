@@ -43,11 +43,10 @@ pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsErro
     } else {
         authority.rsplit(':').nth(1).unwrap_or(authority)
     };
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false);
+    // One loopback predicate (agents-host): `LOCALHOST` and
+    // IPv4-mapped `::ffff:127.0.0.1` classify the same here as
+    // at the daemon bind/host-link gates.
+    let loopback = agents_host::loopback::url_host_is_loopback(url);
     if !loopback {
         return Err(err(format!(
             "refusing to send the local credential to non-loopback daemon host '{host}'"
@@ -220,6 +219,9 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://127.0.0.1:6767").is_ok());
         assert!(validate_loopback_ws_url("ws://localhost:6767").is_ok());
         assert!(validate_loopback_ws_url("ws://[::1]:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://LOCALHOST:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://[::ffff:127.0.0.1]:6767").is_ok());
+        assert!(validate_loopback_ws_url("ws://[::ffff:192.168.1.5]:6767").is_err());
         assert!(validate_loopback_ws_url("ws://evil.example:6767").is_err());
         assert!(validate_loopback_ws_url("ws://127.0.0.1.evil.example:6767").is_err());
         assert!(validate_loopback_ws_url("wss://127.0.0.1:6767").is_err());

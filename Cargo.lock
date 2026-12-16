@@ -38,6 +38,7 @@ dependencies = [
  "agents-core",
  "agents-daemon",
  "agents-fs",
+ "agents-host",
  "agents-plugins",
  "agents-providers",
  "clap",
