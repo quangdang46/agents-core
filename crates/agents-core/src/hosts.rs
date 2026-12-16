@@ -383,9 +383,7 @@ impl HostRegistry {
                 .registrations
                 .iter_mut()
                 .find(|r| r.registration_id == registration_id)
-                .ok_or_else(|| {
-                    crate::AgentsError::Other(format!("no host registration '{registration_id}'"))
-                })?;
+                .ok_or_else(|| crate::AgentsError::HostNotFound(registration_id.to_string()))?;
             if let Some(label) = label {
                 existing.label = label;
             }
@@ -451,9 +449,7 @@ impl HostRegistry {
                 .iter_mut()
                 .find(|r| r.registration_id == registration_id)
                 .ok_or_else(|| {
-                    crate::AgentsError::Other(format!(
-                        "no host registration '{registration_id}'"
-                    ))
+                    crate::AgentsError::HostNotFound(registration_id.to_string())
                 })?;
             if let Some(expected) = expected_target {
                 if !existing.enabled || &existing.target != expected {

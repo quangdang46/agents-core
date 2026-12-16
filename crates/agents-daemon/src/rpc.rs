@@ -5761,6 +5761,12 @@ async fn dispatch_admitted_inner(
                         rpc_response("host.update", request_id, json!({ "host": host })),
                     )
                 }
+                // Not-found keeps its own wire code so routed
+                // CLI callers map it to exit 3 (`host_not_found`),
+                // matching the secondary/local path.
+                Err(e @ agents_core::AgentsError::HostNotFound(_)) => {
+                    err(out, request_id, "host_not_found", &e.to_string())
+                }
                 Err(e) => err(out, request_id, "host_error", &e.to_string()),
             }
         }

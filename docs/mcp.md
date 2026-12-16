@@ -78,6 +78,18 @@ schema, and fails if the table's tool set, required arguments, or
 | `workspace_status` | `cwd` | yes |
 <!-- mcp-tools:end -->
 
+A routed result has the local result's key set plus
+`serverId` (e.g. `cancel_agent` answers
+`{agentId, interrupted, serverId}`); destination transport
+keys such as `requestId` never leak, and list rows keep the
+local row keys. `create_agent` / `send_agent_message` also
+carry `finishSubscriptionId` when a finish watch was
+registered. Settled switch/promote outcomes ride both paths
+as `finalText`/`error`/`code`/`canceled` (null/false while
+queued), and `list_agent_queue` carries `invalidated` on
+both (routed snapshots can be size-invalidated with rows
+withheld; local ones cannot).
+
 Notes on individual tools:
 
 - `create_agent` / `send_agent_message` accept `notifyAgentId`

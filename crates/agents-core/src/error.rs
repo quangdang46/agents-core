@@ -71,6 +71,11 @@ pub enum AgentsError {
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
 
+    /// No connected-host registration with this id. Wire code
+    /// `host_not_found` (CLI exit 3, local and daemon-routed).
+    #[error("no host registration '{0}'")]
+    HostNotFound(String),
+
     #[error("invalid lifecycle transition: {from} -> {to}")]
     InvalidTransition { from: String, to: String },
 

@@ -4,9 +4,10 @@
 > identity (`<core-home>/server-id`), the `hosts.json` registration
 > store (0600, safe read views, producer/source-key semantics,
 > identity pinning), `host.list/add/update/remove/probe` RPCs behind
-> `server_info.features.hostRegistry`, and `agents host ls|add|probe|remove`
-> run today (add takes `--auth-kind credential|password|localCredential`
-> for the credential read from `--credential-env`). The physical link slice also landed: one WebSocket per
+> `server_info.features.hostRegistry`, and the `agents host`
+> commands in [cli.md](cli.md) run today (add takes
+> `--auth-kind credential|password|localCredential` for the
+> credential read from `--credential-env`). The physical link slice also landed: one WebSocket per
 > registration, hello/auth, capability + pinned-identity + self
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
@@ -60,10 +61,13 @@
 > the intent. Relay below remains a later slice.
 
 A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
-Connect A to B with `agents host add` on A (or the `host.add.request` RPC), then `agents host probe` to connect and pin B's identity; `agents host ls|remove` manage registrations. Consumers select B by its learned `serverId`; management uses the stable
+Connect A to B with `agents host add` on A (or the `host.add.request` RPC), then `agents host probe` to connect and pin B's identity. Consumers select B by its learned `serverId`; management uses the stable
 `registrationId` created before B is reachable.
 
 ## CLI
+
+The command list and routing classes live in [cli.md](cli.md);
+the host-specific semantics are:
 
 `agents host add <source-key> <url> [--label <label>]
 [--credential-env <VAR>] [--auth-kind credential|password|localCredential]
@@ -71,12 +75,20 @@ Connect A to B with `agents host add` on A (or the `host.add.request` RPC), then
 environment variable, never argv; `--auth-kind` says how that
 credential authenticates at the destination and is inert without
 one). `--update` replaces a changed registration for the same
-source key; there is no separate host update command.
+source key.
+`agents host update <registration-id>` changes label
+(`--label`/`--clear-label`), enabled state
+(`--enable`/`--disable`), or identity pinning
+(`--replace-identity` clears the pin so the next probe learns
+the destination's current identity); at least one change flag
+is required. It routes through the daemon when it holds the
+home, so the cached link invalidates, and updates the registry
+directly otherwise. An unknown registration id is not found:
+exit `3`, `--json` code `host_not_found`, on both paths.
 `agents host probe <registration-id>` connects, pins the
 destination server identity, and reports status, link permissions,
 and multiplexing — through the running daemon when it holds the
-home, otherwise directly. `agents host ls|remove` list and remove
-registrations; `--json` works on all four (see [cli.md](cli.md)).
+home, otherwise directly.
 
 ## Ownership and authority
 

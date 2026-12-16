@@ -24,6 +24,18 @@ fn err(message: impl Into<String>) -> agents_core::AgentsError {
     agents_core::AgentsError::Other(message.into())
 }
 
+/// Strip the transport `requestId` the daemon echoes inside
+/// every RPC payload (`rpc_response`): it is correlation
+/// plumbing for this one-shot client, never part of a CLI
+/// result shape, so routed `--json` must not leak it where
+/// the local path prints no such key. Top level only — a
+/// nested `requestId` (e.g. inside a plugin result) is data.
+fn strip_request_id(payload: &mut Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("requestId");
+    }
+}
+
 /// Validate a daemon URL before any credential is read: `ws://`
 /// with a loopback host only.
 pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsError> {
@@ -175,11 +187,15 @@ pub async fn call_daemon_gated_with_updates(
             )));
         }
         if inner["type"] == format!("{rpc}.update") {
-            updates.push(inner["payload"].clone());
+            let mut update = inner["payload"].clone();
+            strip_request_id(&mut update);
+            updates.push(update);
             continue;
         }
         if inner["type"] == format!("{rpc}.response") {
-            return Ok((inner["payload"].clone(), updates));
+            let mut payload = inner["payload"].clone();
+            strip_request_id(&mut payload);
+            return Ok((payload, updates));
         }
     }
 }
@@ -239,6 +255,27 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://[::1]@evil.example").is_err());
         // An `@` in the path is not userinfo.
         assert!(validate_loopback_ws_url("ws://127.0.0.1:6767/@x").is_ok());
+    }
+
+    #[test]
+    fn strip_request_id_top_level_only() {
+        let mut payload = json!({
+            "requestId": "cli-1-agent.delete",
+            "agentId": "a1",
+            "result": { "requestId": "plugin-data" },
+        });
+        strip_request_id(&mut payload);
+        assert_eq!(
+            payload,
+            json!({ "agentId": "a1", "result": { "requestId": "plugin-data" } })
+        );
+        // Non-object payloads pass through unchanged.
+        let mut scalar = json!("requestId");
+        strip_request_id(&mut scalar);
+        assert_eq!(scalar, json!("requestId"));
+        let mut array = json!([{ "requestId": "row" }]);
+        strip_request_id(&mut array);
+        assert_eq!(array, json!([{ "requestId": "row" }]));
     }
 
     #[test]

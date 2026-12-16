@@ -377,92 +377,349 @@ impl CoreToolExecutor {
                         );
                     }
                 }
-                Ok(match name {
-                    // Match the local result shape where the destination
-                    // payload carries the agent snapshot.
-                    "create_agent" | "archive_agent" => {
-                        let agent_id = payload["agent"]["id"]
-                            .as_str()
-                            .or_else(|| payload["agentId"].as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let mut out = json!({ "agentId": agent_id, "serverId": server_id });
-                        if let Some(id) = &finish_subscription_id {
-                            out["finishSubscriptionId"] = json!(id);
-                        }
-                        if name == "archive_agent" {
-                            out["archived"] = json!(true);
-                        }
-                        out
-                    }
-                    "list_agents" | "list_workspaces" => {
-                        let mut out = payload;
-                        out["serverId"] = json!(server_id);
-                        out
-                    }
-                    "send_agent_message" => {
-                        let mut out = json!({
-                            "agentId": payload["agentId"].as_str().unwrap_or_default(),
-                            "sent": true,
-                            "accepted": payload["accepted"].as_bool().unwrap_or(false),
-                            "messageId": payload["messageId"],
-                            "status": payload["status"],
-                            "behavior": payload["behavior"],
-                            "guidance": payload["guidance"],
-                            "serverId": server_id,
-                        });
-                        if let Some(id) = &finish_subscription_id {
-                            out["finishSubscriptionId"] = json!(id);
-                        }
-                        out
-                    }
-                    "switch_provider" => json!({
-                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
-                        "accepted": payload["accepted"].as_bool().unwrap_or(false),
-                        "queued": payload["queued"].as_bool().unwrap_or(false),
-                        "messageId": payload["messageId"].as_str().unwrap_or_default(),
-                        "provider": payload["provider"].as_str().unwrap_or_default(),
-                        "serverId": server_id,
-                    }),
-                    "list_agent_queue"
-                    | "withdraw_queued_message"
-                    | "promote_queued_message"
-                    | "schedule_list"
-                    | "schedule_create"
-                    | "schedule_update"
-                    | "schedule_pause"
-                    | "schedule_resume"
-                    | "schedule_delete" => {
-                        let mut out = payload;
-                        out["serverId"] = json!(server_id);
-                        out
-                    }
-                    "rewind_agent" => json!({
-                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
-                        "retired": payload["retired"].as_u64().unwrap_or(0),
-                        "serverId": server_id,
-                    }),
-                    "fork_agent" => json!({
-                        "agentId": payload["agentId"].as_str().unwrap_or_default(),
-                        "sourceAgentId": payload["sourceAgentId"].as_str().unwrap_or_default(),
-                        "serverId": server_id,
-                    }),
-                    "workspace_status" => {
-                        let mut out = payload["status"].clone();
-                        out["serverId"] = json!(server_id);
-                        out
-                    }
-                    "create_workspace" => json!({
-                        "workspaceId": payload["workspace"]["workspaceId"]
-                            .as_str()
-                            .unwrap_or_default(),
-                        "serverId": server_id,
-                    }),
-                    _ => payload,
-                })
+                // routed_params already refused non-routed
+                // tools, so the enum parse cannot fail here;
+                // if it ever does, error instead of passing a
+                // raw destination payload through.
+                let tool = RoutedTool::from_name(name).ok_or_else(|| {
+                    ToolCallError(format!("tool '{name}' does not accept serverId routing"))
+                })?;
+                Ok(normalize_routed_result(
+                    tool,
+                    payload,
+                    server_id,
+                    finish_subscription_id.as_deref(),
+                    args,
+                ))
             }
             .await,
         )
+    }
+}
+
+/// Tools that route by `serverId`. The routed result
+/// normalizer matches this enum exhaustively (no wildcard
+/// arm): adding a routed tool is a compile error there until
+/// its result shape is aligned with the local one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutedTool {
+    ListAgents,
+    CreateAgent,
+    CancelAgent,
+    ArchiveAgent,
+    SendAgentMessage,
+    SwitchProvider,
+    ListAgentQueue,
+    WithdrawQueuedMessage,
+    PromoteQueuedMessage,
+    RewindAgent,
+    ForkAgent,
+    ListWorkspaces,
+    WorkspaceStatus,
+    CreateWorkspace,
+    ScheduleList,
+    ScheduleCreate,
+    SchedulePause,
+    ScheduleResume,
+    ScheduleDelete,
+    ScheduleUpdate,
+}
+
+impl RoutedTool {
+    #[cfg(test)]
+    const ALL: &[RoutedTool] = &[
+        RoutedTool::ListAgents,
+        RoutedTool::CreateAgent,
+        RoutedTool::CancelAgent,
+        RoutedTool::ArchiveAgent,
+        RoutedTool::SendAgentMessage,
+        RoutedTool::SwitchProvider,
+        RoutedTool::ListAgentQueue,
+        RoutedTool::WithdrawQueuedMessage,
+        RoutedTool::PromoteQueuedMessage,
+        RoutedTool::RewindAgent,
+        RoutedTool::ForkAgent,
+        RoutedTool::ListWorkspaces,
+        RoutedTool::WorkspaceStatus,
+        RoutedTool::CreateWorkspace,
+        RoutedTool::ScheduleList,
+        RoutedTool::ScheduleCreate,
+        RoutedTool::SchedulePause,
+        RoutedTool::ScheduleResume,
+        RoutedTool::ScheduleDelete,
+        RoutedTool::ScheduleUpdate,
+    ];
+
+    fn from_name(name: &str) -> Option<RoutedTool> {
+        Some(match name {
+            "list_agents" => RoutedTool::ListAgents,
+            "create_agent" => RoutedTool::CreateAgent,
+            "cancel_agent" => RoutedTool::CancelAgent,
+            "archive_agent" => RoutedTool::ArchiveAgent,
+            "send_agent_message" => RoutedTool::SendAgentMessage,
+            "switch_provider" => RoutedTool::SwitchProvider,
+            "list_agent_queue" => RoutedTool::ListAgentQueue,
+            "withdraw_queued_message" => RoutedTool::WithdrawQueuedMessage,
+            "promote_queued_message" => RoutedTool::PromoteQueuedMessage,
+            "rewind_agent" => RoutedTool::RewindAgent,
+            "fork_agent" => RoutedTool::ForkAgent,
+            "list_workspaces" => RoutedTool::ListWorkspaces,
+            "workspace_status" => RoutedTool::WorkspaceStatus,
+            "create_workspace" => RoutedTool::CreateWorkspace,
+            "schedule_list" => RoutedTool::ScheduleList,
+            "schedule_create" => RoutedTool::ScheduleCreate,
+            "schedule_pause" => RoutedTool::SchedulePause,
+            "schedule_resume" => RoutedTool::ScheduleResume,
+            "schedule_delete" => RoutedTool::ScheduleDelete,
+            "schedule_update" => RoutedTool::ScheduleUpdate,
+            _ => return None,
+        })
+    }
+
+    #[cfg(test)]
+    fn name(self) -> &'static str {
+        match self {
+            RoutedTool::ListAgents => "list_agents",
+            RoutedTool::CreateAgent => "create_agent",
+            RoutedTool::CancelAgent => "cancel_agent",
+            RoutedTool::ArchiveAgent => "archive_agent",
+            RoutedTool::SendAgentMessage => "send_agent_message",
+            RoutedTool::SwitchProvider => "switch_provider",
+            RoutedTool::ListAgentQueue => "list_agent_queue",
+            RoutedTool::WithdrawQueuedMessage => "withdraw_queued_message",
+            RoutedTool::PromoteQueuedMessage => "promote_queued_message",
+            RoutedTool::RewindAgent => "rewind_agent",
+            RoutedTool::ForkAgent => "fork_agent",
+            RoutedTool::ListWorkspaces => "list_workspaces",
+            RoutedTool::WorkspaceStatus => "workspace_status",
+            RoutedTool::CreateWorkspace => "create_workspace",
+            RoutedTool::ScheduleList => "schedule_list",
+            RoutedTool::ScheduleCreate => "schedule_create",
+            RoutedTool::SchedulePause => "schedule_pause",
+            RoutedTool::ScheduleResume => "schedule_resume",
+            RoutedTool::ScheduleDelete => "schedule_delete",
+            RoutedTool::ScheduleUpdate => "schedule_update",
+        }
+    }
+}
+
+/// Normalize a destination payload to the local tool result
+/// shape plus `serverId` — the same key set the local
+/// executor returns, with `serverId` added (and
+/// `finishSubscriptionId` on create/send when a finish watch
+/// was registered). Transport keys (`requestId`) and
+/// daemon-only fields never leak; list rows are projected to
+/// the local row keys. Exhaustive over [`RoutedTool`]: no
+/// wildcard arm, so a new routed tool cannot silently pass
+/// its raw payload through.
+fn normalize_routed_result(
+    tool: RoutedTool,
+    payload: Value,
+    server_id: &str,
+    finish_subscription_id: Option<&str>,
+    args: &Value,
+) -> Value {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let agent_id = || {
+        let from_payload = payload["agent"]["id"]
+            .as_str()
+            .or_else(|| payload["agentId"].as_str())
+            .unwrap_or_default();
+        if from_payload.is_empty() {
+            arg(args, "agentId").unwrap_or_default().to_string()
+        } else {
+            from_payload.to_string()
+        }
+    };
+    let rows = |key: &str, project: &dyn Fn(&Value) -> Value| -> Vec<Value> {
+        payload[key]
+            .as_array()
+            .map(|rows| rows.iter().map(project).collect())
+            .unwrap_or_default()
+    };
+    match tool {
+        RoutedTool::ListAgents => json!({
+            "agents": rows("agents", &|row| json!({
+                "id": row["id"],
+                "provider": row["provider"],
+                "cwd": row["cwd"],
+                "title": row["title"],
+                "status": row["status"],
+            })),
+            "serverId": server_id,
+        }),
+        RoutedTool::CreateAgent => {
+            let mut out = json!({
+                "agentId": agent_id(),
+                "provider": payload["agent"]["provider"]
+                    .as_str()
+                    .or_else(|| arg(args, "provider"))
+                    .unwrap_or_default(),
+                "cwd": payload["agent"]["cwd"]
+                    .as_str()
+                    .or_else(|| arg(args, "cwd"))
+                    .unwrap_or_default(),
+                "serverId": server_id,
+            });
+            if let Some(id) = finish_subscription_id {
+                out["finishSubscriptionId"] = json!(id);
+            }
+            out
+        }
+        RoutedTool::CancelAgent => json!({
+            "agentId": agent_id(),
+            "interrupted": payload["interrupted"].as_bool().unwrap_or(false),
+            "serverId": server_id,
+        }),
+        RoutedTool::ArchiveAgent => json!({
+            "agentId": agent_id(),
+            "archived": true,
+            "serverId": server_id,
+        }),
+        RoutedTool::SendAgentMessage => {
+            let mut out = json!({
+                "agentId": agent_id(),
+                "sent": true,
+                "messageId": payload["messageId"],
+                "status": payload["status"],
+                "behavior": payload["behavior"],
+                "serverId": server_id,
+            });
+            if let Some(id) = finish_subscription_id {
+                out["finishSubscriptionId"] = json!(id);
+            }
+            out
+        }
+        RoutedTool::SwitchProvider => json!({
+            "agentId": agent_id(),
+            "accepted": payload["accepted"].as_bool().unwrap_or(false),
+            "queued": payload["queued"].as_bool().unwrap_or(false),
+            "messageId": text(&payload["messageId"]),
+            "provider": payload["provider"]
+                .as_str()
+                .or_else(|| arg(args, "provider"))
+                .unwrap_or_default(),
+            "finalText": payload["finalText"],
+            "error": payload["error"],
+            "code": payload["code"],
+            "canceled": payload["canceled"].as_bool().unwrap_or(false),
+            "serverId": server_id,
+        }),
+        RoutedTool::ListAgentQueue => json!({
+            "agentId": agent_id(),
+            "held": payload["held"].as_bool().unwrap_or(false),
+            "messages": payload["messages"].as_array().cloned().unwrap_or_default(),
+            "cursor": payload["cursor"],
+            "unchanged": payload["unchanged"].as_bool().unwrap_or(false),
+            "invalidated": payload["invalidated"].as_bool().unwrap_or(false),
+            "serverId": server_id,
+        }),
+        RoutedTool::WithdrawQueuedMessage => json!({
+            "agentId": agent_id(),
+            "messageId": payload["messageId"]
+                .as_str()
+                .or_else(|| arg(args, "messageId"))
+                .unwrap_or_default(),
+            "withdrawn": true,
+            "message": payload["message"],
+            "serverId": server_id,
+        }),
+        RoutedTool::PromoteQueuedMessage => json!({
+            "agentId": agent_id(),
+            "accepted": payload["accepted"].as_bool().unwrap_or(false),
+            "messageId": payload["messageId"]
+                .as_str()
+                .or_else(|| arg(args, "messageId"))
+                .unwrap_or_default(),
+            "behavior": payload["behavior"],
+            "queued": payload["queued"].as_bool().unwrap_or(false),
+            "status": payload["status"],
+            "finalText": payload["finalText"],
+            "error": payload["error"],
+            "code": payload["code"],
+            "canceled": payload["canceled"].as_bool().unwrap_or(false),
+            "serverId": server_id,
+        }),
+        RoutedTool::RewindAgent => json!({
+            "agentId": agent_id(),
+            "retired": payload["retired"].as_u64().unwrap_or(0),
+            "serverId": server_id,
+        }),
+        RoutedTool::ForkAgent => json!({
+            "agentId": agent_id(),
+            "sourceAgentId": payload["sourceAgentId"]
+                .as_str()
+                .or_else(|| arg(args, "agentId"))
+                .unwrap_or_default(),
+            "agent": payload["agent"],
+            "serverId": server_id,
+        }),
+        RoutedTool::ListWorkspaces => json!({
+            "workspaces": rows("workspaces", &|row| json!({
+                "id": row["workspaceId"].as_str().or_else(|| row["id"].as_str()).unwrap_or_default(),
+                "projectId": row["projectId"],
+                "cwd": row["cwd"],
+                "background": row["background"],
+                "parentWorkspaceId": row["parentWorkspaceId"],
+            })),
+            "serverId": server_id,
+        }),
+        RoutedTool::WorkspaceStatus => {
+            let mut out = match payload["status"].clone() {
+                Value::Object(mut status) => {
+                    status.remove("requestId");
+                    Value::Object(status)
+                }
+                _ => json!({}),
+            };
+            out["serverId"] = json!(server_id);
+            out
+        }
+        RoutedTool::CreateWorkspace => json!({
+            "workspaceId": payload["workspace"]["workspaceId"]
+                .as_str()
+                .or_else(|| payload["workspace"]["id"].as_str())
+                .or_else(|| payload["workspaceId"].as_str())
+                .unwrap_or_default(),
+            "background": payload["workspace"]["background"],
+            "parentWorkspaceId": payload["workspace"]["parentWorkspaceId"],
+            "serverId": server_id,
+        }),
+        RoutedTool::ScheduleList => json!({
+            "schedules": rows("schedules", &|row| json!({
+                "id": row["id"],
+                "prompt": row["prompt"],
+                "status": row["status"],
+            })),
+            "serverId": server_id,
+        }),
+        RoutedTool::ScheduleCreate => json!({
+            "scheduleId": payload["schedule"]["id"]
+                .as_str()
+                .or_else(|| payload["scheduleId"].as_str())
+                .unwrap_or_default(),
+            "schedule": payload["schedule"],
+            "serverId": server_id,
+        }),
+        RoutedTool::SchedulePause => json!({
+            "schedule": payload["schedule"],
+            "serverId": server_id,
+        }),
+        RoutedTool::ScheduleResume => json!({
+            "schedule": payload["schedule"],
+            "serverId": server_id,
+        }),
+        RoutedTool::ScheduleDelete => json!({
+            "scheduleId": payload["scheduleId"]
+                .as_str()
+                .or_else(|| arg(args, "scheduleId"))
+                .unwrap_or_default(),
+            "serverId": server_id,
+        }),
+        RoutedTool::ScheduleUpdate => json!({
+            "schedule": payload["schedule"],
+            "serverId": server_id,
+        }),
     }
 }
 
@@ -1331,12 +1588,20 @@ impl ToolExecutor for CoreToolExecutor {
                 } else {
                     receipt
                 };
+                // Settled outcome rides along (null/false while
+                // queued): a dispatched switch whose turn settled
+                // in error must not read as plain success. The
+                // routed shape carries the same keys + serverId.
                 Ok(json!({
                     "agentId": agent_id,
                     "accepted": true,
                     "queued": receipt.queued,
                     "messageId": receipt.message_id,
                     "provider": provider,
+                    "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                    "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                    "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                    "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
                 }))
             }
             "list_agent_queue" => {
@@ -1356,6 +1621,7 @@ impl ToolExecutor for CoreToolExecutor {
                         "messages": [],
                         "cursor": snapshot.cursor,
                         "unchanged": true,
+                        "invalidated": false,
                     }));
                 }
                 Ok(json!({
@@ -1364,6 +1630,10 @@ impl ToolExecutor for CoreToolExecutor {
                     "messages": snapshot.messages.iter().map(queued_message_json).collect::<Vec<_>>(),
                     "cursor": snapshot.cursor,
                     "unchanged": false,
+                    // Local snapshots are never size-invalidated;
+                    // routed ones can be (rows withheld), and the
+                    // key set stays identical either way.
+                    "invalidated": false,
                 }))
             }
             "withdraw_queued_message" => {
@@ -1400,6 +1670,8 @@ impl ToolExecutor for CoreToolExecutor {
                     .promote_queued(agent_id, message_id, behavior)
                     .await
                     .map_err(|e| ToolCallError(e.to_string()))?;
+                // Settled outcome, same keys as switch_provider
+                // and the routed promote shape (+ serverId).
                 Ok(json!({
                     "agentId": agent_id,
                     "accepted": true,
@@ -1407,6 +1679,10 @@ impl ToolExecutor for CoreToolExecutor {
                     "behavior": receipt.behavior.as_str(),
                     "queued": receipt.queued,
                     "status": receipt.status.as_str(),
+                    "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                    "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                    "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                    "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
                 }))
             }
             "rewind_agent" => {
@@ -3363,6 +3639,317 @@ mod tests {
             &json!({ "scheduleId": "s1", "timezone": "UTC" }),
         )
         .is_err());
+    }
+
+    /// Routed result key sets are the local key sets plus
+    /// `serverId` for every routed tool: destination payloads
+    /// below carry `requestId` and daemon-only extras, none of
+    /// which may leak, and local keys the destination omits
+    /// (create provider/cwd, fork agent, scheduleId, workspace
+    /// background/parent) must be filled. The table covers
+    /// `RoutedTool::ALL` exactly, and every entry also routes
+    /// through `routed_params`, so a tool added to one side
+    /// without the other fails here.
+    #[test]
+    fn routed_normalize_key_sets_match_local_plus_server_id() {
+        fn keys(value: &Value) -> Vec<String> {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .expect("result is an object")
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+        // (tool, args, destination payload, expected keys)
+        let table: Vec<(RoutedTool, Value, Value, &[&str])> = vec![
+            (
+                RoutedTool::ListAgents,
+                json!({}),
+                json!({ "requestId": "r", "agents": [{
+                    "id": "a1", "provider": "mock", "cwd": "/tmp",
+                    "title": "t", "status": "idle", "labels": {},
+                }]}),
+                &["agents", "serverId"],
+            ),
+            (
+                RoutedTool::CreateAgent,
+                json!({ "provider": "mock", "cwd": "/tmp" }),
+                json!({ "requestId": "r", "agent": {
+                    "id": "a1", "provider": "mock", "cwd": "/tmp", "status": "idle",
+                }}),
+                &["agentId", "cwd", "provider", "serverId"],
+            ),
+            (
+                RoutedTool::CancelAgent,
+                json!({ "agentId": "a1" }),
+                json!({ "requestId": "r", "agentId": "a1", "interrupted": true }),
+                &["agentId", "interrupted", "serverId"],
+            ),
+            (
+                RoutedTool::ArchiveAgent,
+                json!({ "agentId": "a1" }),
+                json!({ "requestId": "r", "agent": { "id": "a1", "status": "closed" } }),
+                &["agentId", "archived", "serverId"],
+            ),
+            (
+                RoutedTool::SendAgentMessage,
+                json!({ "agentId": "a1", "message": "hi" }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "accepted": true,
+                    "messageId": "m1", "status": "dispatched",
+                    "behavior": "queue", "guidance": null,
+                }),
+                &[
+                    "agentId",
+                    "behavior",
+                    "messageId",
+                    "sent",
+                    "serverId",
+                    "status",
+                ],
+            ),
+            (
+                RoutedTool::SwitchProvider,
+                json!({ "agentId": "a1", "provider": "mock", "prompt": "hi" }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "accepted": true,
+                    "queued": false, "messageId": "m1", "provider": "mock",
+                    "finalText": "done", "error": null, "code": null,
+                    "canceled": false,
+                }),
+                &[
+                    "accepted",
+                    "agentId",
+                    "canceled",
+                    "code",
+                    "error",
+                    "finalText",
+                    "messageId",
+                    "provider",
+                    "queued",
+                    "serverId",
+                ],
+            ),
+            (
+                RoutedTool::ListAgentQueue,
+                json!({ "agentId": "a1" }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "held": true,
+                    "messages": [], "cursor": "1:2", "unchanged": false,
+                    "invalidated": true,
+                }),
+                &[
+                    "agentId",
+                    "cursor",
+                    "held",
+                    "invalidated",
+                    "messages",
+                    "serverId",
+                    "unchanged",
+                ],
+            ),
+            (
+                RoutedTool::WithdrawQueuedMessage,
+                json!({ "agentId": "a1", "messageId": "m1" }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "messageId": "m1",
+                    "withdrawn": true, "message": { "messageId": "m1" },
+                }),
+                &["agentId", "message", "messageId", "serverId", "withdrawn"],
+            ),
+            (
+                RoutedTool::PromoteQueuedMessage,
+                json!({ "agentId": "a1", "messageId": "m1" }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "accepted": true,
+                    "messageId": "m1", "behavior": "interrupt", "queued": false,
+                    "status": "dispatched", "finalText": null,
+                    "error": "boom", "code": "turn_failed", "canceled": false,
+                }),
+                &[
+                    "accepted",
+                    "agentId",
+                    "behavior",
+                    "canceled",
+                    "code",
+                    "error",
+                    "finalText",
+                    "messageId",
+                    "queued",
+                    "serverId",
+                    "status",
+                ],
+            ),
+            (
+                RoutedTool::RewindAgent,
+                json!({ "agentId": "a1", "messageId": "m1" }),
+                json!({ "requestId": "r", "agentId": "a1", "retired": 2 }),
+                &["agentId", "retired", "serverId"],
+            ),
+            (
+                RoutedTool::ForkAgent,
+                json!({ "agentId": "a1" }),
+                json!({
+                    "requestId": "r", "agentId": "a2", "sourceAgentId": "a1",
+                    "agent": { "id": "a2" },
+                }),
+                &["agent", "agentId", "serverId", "sourceAgentId"],
+            ),
+            (
+                RoutedTool::ListWorkspaces,
+                json!({}),
+                json!({ "requestId": "r", "workspaces": [{
+                    "workspaceId": "w1", "projectId": "p1", "cwd": "/tmp",
+                    "background": null, "parentWorkspaceId": null,
+                    "kind": "directory", "forgeWeb": null,
+                }]}),
+                &["serverId", "workspaces"],
+            ),
+            (
+                RoutedTool::WorkspaceStatus,
+                json!({ "cwd": "/tmp" }),
+                json!({
+                    "requestId": "r",
+                    "status": { "isGitRepository": true, "branch": "main" },
+                }),
+                &["branch", "isGitRepository", "serverId"],
+            ),
+            (
+                RoutedTool::CreateWorkspace,
+                json!({ "cwd": "/tmp" }),
+                json!({
+                    "requestId": "r", "worktree": null,
+                    "workspace": {
+                        "workspaceId": "w1", "cwd": "/tmp",
+                        "background": true, "parentWorkspaceId": "w0",
+                    },
+                }),
+                &["background", "parentWorkspaceId", "serverId", "workspaceId"],
+            ),
+            (
+                RoutedTool::ScheduleList,
+                json!({}),
+                json!({ "requestId": "r", "schedules": [{
+                    "id": "s1", "prompt": "hi", "status": "active",
+                    "cadence": { "type": "every", "everyMs": 60000 },
+                }]}),
+                &["schedules", "serverId"],
+            ),
+            (
+                RoutedTool::ScheduleCreate,
+                json!({ "prompt": "hi", "cron": "0 9 * * *", "provider": "mock", "cwd": "/tmp" }),
+                json!({
+                    "requestId": "r",
+                    "schedule": { "id": "s1", "prompt": "hi", "status": "active" },
+                }),
+                &["schedule", "scheduleId", "serverId"],
+            ),
+            (
+                RoutedTool::SchedulePause,
+                json!({ "scheduleId": "s1" }),
+                json!({ "requestId": "r", "schedule": { "id": "s1", "status": "paused" } }),
+                &["schedule", "serverId"],
+            ),
+            (
+                RoutedTool::ScheduleResume,
+                json!({ "scheduleId": "s1" }),
+                json!({ "requestId": "r", "schedule": { "id": "s1", "status": "active" } }),
+                &["schedule", "serverId"],
+            ),
+            (
+                RoutedTool::ScheduleDelete,
+                json!({ "scheduleId": "s1" }),
+                json!({ "requestId": "r", "scheduleId": "s1" }),
+                &["scheduleId", "serverId"],
+            ),
+            (
+                RoutedTool::ScheduleUpdate,
+                json!({ "scheduleId": "s1", "prompt": "yo" }),
+                json!({ "requestId": "r", "schedule": { "id": "s1", "prompt": "yo" } }),
+                &["schedule", "serverId"],
+            ),
+        ];
+        assert_eq!(
+            table.len(),
+            RoutedTool::ALL.len(),
+            "table covers every routed tool"
+        );
+        for (tool, args, payload, expected) in &table {
+            assert!(RoutedTool::ALL.contains(tool), "{}", tool.name());
+            assert_eq!(RoutedTool::from_name(tool.name()), Some(*tool));
+            routed_params(tool.name(), args)
+                .unwrap_or_else(|e| panic!("{} must route: {e}", tool.name()));
+            let out = normalize_routed_result(*tool, payload.clone(), "dest", None, args);
+            assert_eq!(keys(&out), *expected, "{}", tool.name());
+            assert_eq!(out["serverId"], "dest", "{}", tool.name());
+            assert!(out.get("requestId").is_none(), "{}", tool.name());
+        }
+        // Non-routed catalog tools stay non-routed.
+        for name in ["list_hosts", "respond_to_permission", "run_script"] {
+            assert_eq!(RoutedTool::from_name(name), None, "{name}");
+            assert!(routed_params(name, &json!({})).is_err(), "{name}");
+        }
+        // Values, not just keys, for the filled/stripped fields.
+        let cancel = normalize_routed_result(
+            RoutedTool::CancelAgent,
+            json!({ "requestId": "r", "agentId": "a1", "interrupted": false }),
+            "dest",
+            None,
+            &json!({ "agentId": "a1" }),
+        );
+        assert_eq!(
+            cancel,
+            json!({ "agentId": "a1", "interrupted": false, "serverId": "dest" })
+        );
+        let create = normalize_routed_result(
+            RoutedTool::CreateAgent,
+            json!({ "requestId": "r", "agent": { "id": "a1" } }),
+            "dest",
+            Some("sub-1"),
+            &json!({ "provider": "mock", "cwd": "/tmp" }),
+        );
+        assert_eq!(create["provider"], "mock");
+        assert_eq!(create["cwd"], "/tmp");
+        assert_eq!(create["finishSubscriptionId"], "sub-1");
+        let agents = normalize_routed_result(
+            RoutedTool::ListAgents,
+            json!({ "agents": [{
+                "id": "a1", "provider": "mock", "cwd": "/tmp", "title": null,
+                "status": "idle", "labels": {}, "providerOptions": {},
+            }]}),
+            "dest",
+            None,
+            &json!({}),
+        );
+        assert_eq!(
+            keys(&agents["agents"][0]),
+            ["cwd", "id", "provider", "status", "title"]
+        );
+        let workspaces = normalize_routed_result(
+            RoutedTool::ListWorkspaces,
+            json!({ "workspaces": [{
+                "workspaceId": "w1", "projectId": "p1", "cwd": "/tmp",
+                "kind": "directory",
+            }]}),
+            "dest",
+            None,
+            &json!({}),
+        );
+        assert_eq!(
+            keys(&workspaces["workspaces"][0]),
+            ["background", "cwd", "id", "parentWorkspaceId", "projectId"]
+        );
+        assert_eq!(workspaces["workspaces"][0]["id"], "w1");
+        let schedules = normalize_routed_result(
+            RoutedTool::ScheduleList,
+            json!({ "schedules": [{ "id": "s1", "prompt": "hi", "status": "active", "target": {} }] }),
+            "dest",
+            None,
+            &json!({}),
+        );
+        assert_eq!(keys(&schedules["schedules"][0]), ["id", "prompt", "status"]);
     }
 
     /// Drift test for docs/mcp.md: the marker table must list
