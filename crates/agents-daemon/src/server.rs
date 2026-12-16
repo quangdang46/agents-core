@@ -1406,14 +1406,22 @@ async fn serve_connection(
         let _ = writer.await;
     }
     // Release any virtual channels admitted on this physical link
-    // so fan-out never targets a dead socket's scopes.
-    let channel_ids: Vec<Uuid> = session
+    // so fan-out never targets a dead socket's scopes, and end
+    // every scope's authority: in-flight long RPCs abort
+    // instead of completing mutations for a disconnected
+    // session (same as revocation/channel close).
+    let channels: Vec<(Uuid, Arc<Mutex<SessionState>>)> = session
         .lock()
         .await
         .channels
         .values()
-        .map(|channel| channel.registry_id)
+        .map(|channel| (channel.registry_id, channel.session.clone()))
         .collect();
+    let channel_ids: Vec<Uuid> = channels.iter().map(|(id, _)| *id).collect();
+    crate::rpc::evict_session_state(&session).await;
+    for (_, channel_session) in &channels {
+        crate::rpc::evict_session_state(channel_session).await;
+    }
     {
         let mut conns = registry.lock().await;
         conns.remove(&conn_id);

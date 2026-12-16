@@ -1396,10 +1396,31 @@ fn normalize_routed_plugin_payload(
     }
 }
 
+/// Every `--json` document goes through secret redaction:
+/// stored state printed by ls/inspect/settings commands
+/// (agent config, schedule MCP env, plugin settings, host
+/// registrations) must not leak credential values into
+/// terminal scrollback, logs, or pasted output. Keys and
+/// shape stay visible (`agents_core::redact`). The one
+/// deliberate exception is `daemon pair`, whose code is the
+/// operator-requested one-time output and prints explicitly.
 fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(value).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&agents_core::redacted_json(value)).unwrap()
+        );
     }
+}
+
+/// Pretty-print a JSON payload outside `--json` mode (plugin
+/// settings/call results print JSON either way), redacted
+/// the same way.
+fn print_json_always<T: serde::Serialize>(value: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&agents_core::redacted_json(value)).unwrap()
+    );
 }
 
 /// Exit for a synchronously settled turn riding a switch /
@@ -3013,7 +3034,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     || rpc == "plugin.settings.set"
                 {
                     // Already unwrapped to the local shape above.
-                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                    print_json_always(&payload);
                 } else if rpc == "plugin.restart" || rpc == "plugin.stop" || rpc == "plugin.reload"
                 {
                     println!(
@@ -3029,7 +3050,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         payload["plugin"]["status"].as_str().unwrap_or("unknown")
                     );
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                    print_json_always(&payload);
                 }
                 return Ok(());
             }
@@ -3161,7 +3182,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         .await
                     {
                         Ok(result) => {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            print_json_always(&result);
                             Ok(())
                         }
                         Err(agents_plugins::PluginError::NotFound(id)) => {
@@ -3284,7 +3305,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     };
                     match result {
                         Ok(value) => {
-                            println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                            print_json_always(&value);
                             Ok(())
                         }
                         // JSON-argument parse failures ride a
@@ -3485,7 +3506,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .list_principals()
                 .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
             if json_mode {
-                println!("{}", serde_json::json!({ "principals": principals }));
+                print_json(true, &serde_json::json!({ "principals": principals }));
             } else if principals.is_empty() {
                 println!("No paired principals. Create one with `agents daemon pair`.");
             } else {
@@ -3904,7 +3925,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         Commands::Workspace(WorkspaceCommands::Inspect { workspace_id }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
             let state = core.workspace_recovery_inspect(&workspace_id).await?;
-            println!("{}", serde_json::to_string_pretty(&state).unwrap());
+            print_json_always(&state);
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Ls) => {
@@ -4615,7 +4636,7 @@ async fn run_forge(
     if json_mode {
         print_json(true, &payload);
     } else {
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        print_json_always(&payload);
     }
     Ok(())
 }

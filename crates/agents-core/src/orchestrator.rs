@@ -1371,6 +1371,51 @@ impl AgentsCore {
         }
     }
 
+    /// The live start epoch, if started. Work that awaits
+    /// (op lock, provider session creation, queue dispatch,
+    /// schedule outcome merge) captures this at entry and
+    /// rechecks with [`AgentsCore::require_generation`] after
+    /// the await: `stop()` bumps the generation, so work
+    /// admitted before a stop cannot spawn a provider
+    /// session, dispatch a queue batch, or merge a schedule
+    /// outcome after stop returns — including across a
+    /// stop+restart, where a plain `is_started` check would
+    /// pass again under the new epoch.
+    fn current_generation(&self) -> Option<u64> {
+        let state = self.inner.lifecycle.lock().expect("lifecycle lock");
+        (state.phase == CoreLifecycle::Started).then_some(state.generation)
+    }
+
+    fn require_started_generation(&self) -> Result<u64> {
+        self.current_generation().ok_or(AgentsError::NotStarted)
+    }
+
+    /// Schedule-tick epoch: a started core's live generation,
+    /// or the pre-start generation for a never-started core
+    /// (manual `tick_schedules` in tests/embedders). A stopped
+    /// core (started once, now Stopped/Stopping) yields
+    /// `None`: no claim/fire/merge after stop.
+    fn schedule_tick_generation(&self) -> Option<u64> {
+        let state = self.inner.lifecycle.lock().expect("lifecycle lock");
+        match state.phase {
+            CoreLifecycle::Started => Some(state.generation),
+            CoreLifecycle::Stopped if self.start_mode().is_none() => Some(state.generation),
+            _ => None,
+        }
+    }
+
+    fn schedule_generation_current(&self, generation: u64) -> bool {
+        self.schedule_tick_generation() == Some(generation)
+    }
+
+    fn require_generation(&self, generation: u64) -> Result<()> {
+        if self.is_current_generation(generation) {
+            Ok(())
+        } else {
+            Err(AgentsError::NotStarted)
+        }
+    }
+
     /// The per-agent operation lock (see `Inner::op_locks`).
     async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
         self.inner
@@ -1707,7 +1752,7 @@ impl AgentsCore {
                 if !core.is_current_generation(generation) {
                     return;
                 }
-                if let Err(e) = core.drain_queue_locked(&agent_id).await {
+                if let Err(e) = core.drain_queue_locked(&agent_id, generation).await {
                     eprintln!("warning: restored queue dispatch for agent {agent_id} failed: {e}");
                 }
             });
@@ -1875,7 +1920,15 @@ impl AgentsCore {
         if self.lifecycle_phase() != CoreLifecycle::Started {
             return Ok(());
         }
-        self.set_lifecycle_phase(CoreLifecycle::Stopping);
+        {
+            // Invalidate the live epoch first: in-flight work
+            // holding the captured generation fails its next
+            // recheck instead of spawning/dispatching/merging
+            // after stop returns.
+            let mut state = self.inner.lifecycle.lock().expect("lifecycle lock");
+            state.phase = CoreLifecycle::Stopping;
+            state.generation = state.generation.wrapping_add(1);
+        }
         let result = self.stop_locked().await;
         self.set_lifecycle_phase(CoreLifecycle::Stopped);
         result
@@ -2604,7 +2657,11 @@ impl AgentsCore {
 
     /// Ensure a live provider session exists for the agent (create or
     /// resume from its persistence handle).
-    async fn ensure_session(&self, id: &str) -> Result<Arc<dyn AgentSession>> {
+    async fn ensure_session(&self, id: &str, generation: u64) -> Result<Arc<dyn AgentSession>> {
+        // Stale-epoch callers get nothing: not a cached live
+        // session (that belongs to the new epoch), and no new
+        // provider session spawned after stop.
+        self.require_generation(generation)?;
         // Provider death mid-turn (stdout EOF, server death,
         // grace-expiry kill) bricks the cached session: every
         // later turn would fail on the dead transport forever.
@@ -2703,6 +2760,13 @@ impl AgentsCore {
         } else {
             client.create_session(&config).await?
         };
+        // Stop may have landed while the provider spawned:
+        // close the new session instead of registering a live
+        // session stop already returned past.
+        if let Err(e) = self.require_generation(generation) {
+            let _ = session.close().await;
+            return Err(e);
+        }
         self.inner
             .sessions
             .lock()
@@ -2742,12 +2806,15 @@ impl AgentsCore {
         prompt: &str,
         user_message_id: Option<&str>,
     ) -> Result<AgentRunResult> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("run_agent")?;
         let lock = self.agent_op_lock(id).await;
         let guard = lock.lock().await;
+        // Stop while queued on the op lock: no turn, no new
+        // provider session after stop returns.
+        self.require_generation(generation)?;
         let mut result = self
-            .run_turn_recorded(id, prompt, prompt, user_message_id)
+            .run_turn_recorded(id, prompt, prompt, user_message_id, generation)
             .await?;
         // autoArchive: archive after the first terminal turn event
         // (completed/failed/canceled all settle through run_turn),
@@ -2769,8 +2836,14 @@ impl AgentsCore {
             }
         }
         // Drain the queue: queued messages dispatch after the turn settles.
-        if let Some(drained) = self.drain_queue_locked(id).await? {
-            result = drained;
+        // A stop during the turn leaves queued messages for the
+        // next start's restored-queue dispatch; the settled
+        // turn's result still returns.
+        match self.drain_queue_locked(id, generation).await {
+            Ok(Some(drained)) => result = drained,
+            Ok(None) => {}
+            Err(AgentsError::NotStarted) if !self.is_current_generation(generation) => {}
+            Err(e) => return Err(e),
         }
         Ok(result)
     }
@@ -2783,9 +2856,16 @@ impl AgentsCore {
     /// the batch returns to the front of the queue and the queue
     /// is held, never dropped; a post-swap prompt failure surfaces
     /// with the batch consumed and the queue held behind it.
-    async fn drain_queue_locked(&self, id: &str) -> Result<Option<AgentRunResult>> {
+    async fn drain_queue_locked(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Result<Option<AgentRunResult>> {
         let mut last = None;
         loop {
+            // Per batch: a stop between batches leaves the
+            // rest queued instead of dispatching after stop.
+            self.require_generation(generation)?;
             let batch = {
                 let mut queues = self.inner.queues.lock().await;
                 match queues.get_mut(id) {
@@ -2809,7 +2889,7 @@ impl AgentsCore {
             self.persist_queue_logged(id).await;
             self.publish_queue_changed(id);
             let mut cleanup = DispatchCleanupGuard::batch(self, id, &batch);
-            let dispatched = self.dispatch_batch_locked(id, &batch).await;
+            let dispatched = self.dispatch_batch_locked(id, &batch, generation).await;
             cleanup.disarm();
             self.inner.dispatching.lock().await.remove(id);
             match dispatched {
@@ -2840,6 +2920,7 @@ impl AgentsCore {
         &self,
         id: &str,
         batch: &[QueuedMessage],
+        generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
         if batch.iter().any(|m| m.provider_switch.is_some()) {
             // The divider invariant: a switch shares a prompt with
@@ -2851,7 +2932,9 @@ impl AgentsCore {
                     "provider switch batch must dispatch alone".into(),
                 )));
             }
-            return self.execute_provider_switch_locked(id, &batch[0]).await;
+            return self
+                .execute_provider_switch_locked(id, &batch[0], generation)
+                .await;
         }
         let joined = batch
             .iter()
@@ -2885,7 +2968,7 @@ impl AgentsCore {
             None
         };
         let result = self
-            .run_turn_recorded(id, &joined, &joined, user_message_id)
+            .run_turn_recorded(id, &joined, &joined, user_message_id, generation)
             .await;
         match &result {
             Ok(_) => {
@@ -3286,7 +3369,7 @@ impl AgentsCore {
         message_id: &str,
         behavior: ActiveTurnBehavior,
     ) -> Result<QueuePromoteReceipt> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("promote_queued")?;
         if behavior == ActiveTurnBehavior::Queue {
             return Err(AgentsError::InvalidConfig(
@@ -3361,7 +3444,7 @@ impl AgentsCore {
         }
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
-        let result = self.drain_queue_locked(id).await?;
+        let result = self.drain_queue_locked(id, generation).await?;
         let queued = self
             .queue_snapshot(id)
             .await
@@ -3534,7 +3617,7 @@ impl AgentsCore {
         prompt: &str,
         behavior: ProviderSwitchBehavior,
     ) -> Result<ProviderSwitchReceipt> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("queue_provider_switch")?;
         if target_provider.trim().is_empty() {
             return Err(AgentsError::ProviderUnavailable(
@@ -3590,7 +3673,7 @@ impl AgentsCore {
         let lock = self.agent_op_lock(id).await;
         match lock.clone().try_lock_owned() {
             Ok(_guard) => {
-                let result = self.drain_queue_locked(id).await?;
+                let result = self.drain_queue_locked(id, generation).await?;
                 let queued = self
                     .queued_messages(id)
                     .await
@@ -3607,10 +3690,10 @@ impl AgentsCore {
                 let agent_id = id.to_string();
                 tokio::spawn(async move {
                     let _guard = lock.lock().await;
-                    if !core.is_started() {
+                    if !core.is_current_generation(generation) {
                         return;
                     }
-                    if let Err(e) = core.drain_queue_locked(&agent_id).await {
+                    if let Err(e) = core.drain_queue_locked(&agent_id, generation).await {
                         eprintln!(
                             "warning: queued provider switch dispatch for agent {agent_id} failed: {e}"
                         );
@@ -3636,7 +3719,7 @@ impl AgentsCore {
         id: &str,
         message_id: &str,
     ) -> Result<ProviderSwitchReceipt> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("promote_provider_switch")?;
         let switch = self
             .queued_messages(id)
@@ -3680,7 +3763,7 @@ impl AgentsCore {
         }
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
-        let result = self.drain_queue_locked(id).await?;
+        let result = self.drain_queue_locked(id, generation).await?;
         let queued = self
             .queued_messages(id)
             .await
@@ -3737,6 +3820,7 @@ impl AgentsCore {
         &self,
         id: &str,
         message: &QueuedMessage,
+        generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
         let switch = message
             .provider_switch
@@ -3760,11 +3844,11 @@ impl AgentsCore {
         }
         if switch.target_provider == record.provider {
             return self
-                .execute_same_provider_switch_locked(id, message, &switch, &record)
+                .execute_same_provider_switch_locked(id, message, &switch, &record, generation)
                 .await;
         }
         match self
-            .execute_cross_provider_switch_locked(id, message, &switch, &record)
+            .execute_cross_provider_switch_locked(id, message, &switch, &record, generation)
             .await
         {
             Ok(result) => Ok(result),
@@ -3786,6 +3870,7 @@ impl AgentsCore {
         message: &QueuedMessage,
         switch: &ProviderSwitch,
         record: &AgentRecord,
+        generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
         // Apply supplied settings to the live session first; a
         // refusal here is pre-prompt, so the batch returns held.
@@ -3830,7 +3915,7 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
-        self.run_turn(id, &message.text)
+        self.run_turn(id, &message.text, generation)
             .await
             .map_err(DispatchFailure::consumed)
     }
@@ -3841,6 +3926,7 @@ impl AgentsCore {
         message: &QueuedMessage,
         switch: &ProviderSwitch,
         record: &AgentRecord,
+        generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
         let target = switch.target_provider.as_str();
         // Preflight before closing/cutting anything.
@@ -3882,10 +3968,18 @@ impl AgentsCore {
         // Session config overrides from the prospective record, so
         // MCP injection/policy resolve for the target provider.
         let session_config = self.session_config_for(&prospective);
+        // No new provider session after stop, and none
+        // registered if stop lands during creation.
+        self.require_generation(generation)
+            .map_err(DispatchFailure::return_batch)?;
         let new_session = client
             .create_session(&session_config)
             .await
             .map_err(DispatchFailure::return_batch)?;
+        if let Err(e) = self.require_generation(generation) {
+            let _ = new_session.close().await;
+            return Err(DispatchFailure::return_batch(e));
+        }
         prospective.runtime_info = Some(RuntimeInfo {
             provider: target.to_string(),
             session_id: new_session.id(),
@@ -3939,7 +4033,7 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
-        self.run_turn_recorded(id, &provider_prompt, &message.text, None)
+        self.run_turn_recorded(id, &provider_prompt, &message.text, None, generation)
             .await
             .map_err(DispatchFailure::consumed)
     }
@@ -4033,8 +4127,9 @@ impl AgentsCore {
     }
 
     /// Execute a single turn (no queue draining).
-    async fn run_turn(&self, id: &str, prompt: &str) -> Result<AgentRunResult> {
-        self.run_turn_recorded(id, prompt, prompt, None).await
+    async fn run_turn(&self, id: &str, prompt: &str, generation: u64) -> Result<AgentRunResult> {
+        self.run_turn_recorded(id, prompt, prompt, None, generation)
+            .await
     }
 
     /// Execute a single turn where the provider receives `prompt`
@@ -4047,14 +4142,17 @@ impl AgentsCore {
         prompt: &str,
         record_text: &str,
         user_message_id: Option<&str>,
+        generation: u64,
     ) -> Result<AgentRunResult> {
+        self.require_generation(generation)?;
         // Every turn path (direct run, queue drain, schedule,
         // provider switch) funnels here: an archived agent takes
         // no turn, whatever admitted the prompt before archive.
         self.require_agent_not_archived(id).await?;
         // A failed session open lands the agent in `error` with the
         // failure recorded, mirroring the TS manager.
-        let session = self.ensure_session(id).await?;
+        let session = self.ensure_session(id, generation).await?;
+        self.require_generation(generation)?;
         // Open the turn in the state machine.
         let turn_generation = {
             let mut machines = self.inner.machines.lock().await;
@@ -5374,10 +5472,18 @@ impl AgentsCore {
     fn spawn_queue_drain(&self, id: &str) -> tokio::task::JoinHandle<Result<()>> {
         let core = self.clone();
         let agent_id = id.to_string();
+        // Capture the admission epoch: a drain spawned before
+        // stop must not dispatch after stop (or in a later
+        // epoch after restart — restored-queue dispatch owns
+        // that), even if it waits on the op lock meanwhile.
+        let generation = self.current_generation();
         tokio::spawn(async move {
+            let generation = generation.ok_or(AgentsError::NotStarted)?;
             let lock = core.agent_op_lock(&agent_id).await;
             let _guard = lock.lock().await;
-            core.drain_queue_locked(&agent_id).await.map(|_| ())
+            core.drain_queue_locked(&agent_id, generation)
+                .await
+                .map(|_| ())
         })
     }
 
@@ -5407,7 +5513,7 @@ impl AgentsCore {
         behavior: Option<ActiveTurnBehavior>,
         message_id: Option<&str>,
     ) -> Result<MessageAdmission> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("admit_message")?;
         if text.trim().is_empty() {
             return Err(AgentsError::Other("cannot queue an empty message".into()));
@@ -5479,7 +5585,8 @@ impl AgentsCore {
                 }
             }
         }
-        self.admit_claimed_message(id, text, sender, behavior, status, message_id)
+        self.require_generation(generation)?;
+        self.admit_claimed_message(id, text, sender, behavior, status, message_id, generation)
             .await
     }
 
@@ -5489,6 +5596,7 @@ impl AgentsCore {
     /// a failed steer attempt, whose message stays queued with
     /// its receipt `admitted`; that error is deferred to
     /// [`MessageAdmission::wait`] instead of returning `Err`.
+    #[allow(clippy::too_many_arguments)]
     async fn admit_claimed_message(
         &self,
         id: &str,
@@ -5497,6 +5605,7 @@ impl AgentsCore {
         behavior: ActiveTurnBehavior,
         status: AgentStatus,
         message_id: Option<&str>,
+        generation: u64,
     ) -> Result<MessageAdmission> {
         let effective_id = message_id.map(str::to_string).unwrap_or_else(|| {
             format!(
@@ -5622,7 +5731,12 @@ impl AgentsCore {
                 let prompt = text.to_string();
                 let receipt_key = message_id.map(|_| effective_id.clone());
                 let dispatch = tokio::spawn(async move {
+                    // Admission epoch guard: no interrupt/run
+                    // after stop (receipt stays dispatching,
+                    // matching crash outcome-unknown semantics).
+                    core.require_generation(generation)?;
                     core.interrupt_agent(&agent_id).await?;
+                    core.require_generation(generation)?;
                     // A direct human prompt reopens the held queue.
                     if let Some(q) = core.inner.queues.lock().await.get_mut(&agent_id) {
                         q.reopen();
@@ -6176,6 +6290,9 @@ impl AgentsCore {
         let live: Vec<String> = self.inner.sessions.lock().await.keys().cloned().collect();
         let mut collected = Vec::new();
         for id in live {
+            if !self.is_started() {
+                break;
+            }
             // Toggle re-read per agent: disabling mid-sweep
             // stops the sweep and keeps existing idle
             // timestamps/clocks (no fresh hour is started).
@@ -6572,7 +6689,7 @@ impl AgentsCore {
     /// fork is an owner design decision. A running source refuses
     /// rather than interrupting the parent turn.
     pub async fn fork_agent(&self, id: &str, title: Option<String>) -> Result<AgentRecord> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("fork_agent")?;
         let record = self
             .inner
@@ -6606,7 +6723,7 @@ impl AgentsCore {
         }
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
-        let session = self.ensure_session(id).await?;
+        let session = self.ensure_session(id, generation).await?;
         if session.capabilities().supports_fork_current != Some(true) {
             return Err(AgentsError::ForkUnsupported {
                 provider: record.provider.clone(),
@@ -6676,7 +6793,7 @@ impl AgentsCore {
     /// left as it was found (the interrupt's hold is undone
     /// unless the queue was already held).
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("rewind_agent")?;
         let record = self
             .inner
@@ -6719,7 +6836,7 @@ impl AgentsCore {
             // Rejected interrupt blocks: propagate, cut nothing.
             self.interrupt_agent(id).await?;
         }
-        let result = self.rewind_agent_locked(id, message_id).await;
+        let result = self.rewind_agent_locked(id, message_id, generation).await;
         if !held_before {
             if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                 q.reopen();
@@ -6823,7 +6940,7 @@ impl AgentsCore {
 
     fn clear_rewind_intent(&self, agent_id: &str) {
         if let Some(path) = self.rewind_intent_path(agent_id) {
-            let _ = std::fs::remove_file(path);
+            let _ = agents_fs::atomic_file::remove_file_durable(&path);
         }
     }
 
@@ -6904,7 +7021,12 @@ impl AgentsCore {
     /// turn has settled by the time the lock is ours): re-resolve
     /// the cut, rewind the provider, persist its new handle, then
     /// retire the rows and publish the retirement.
-    async fn rewind_agent_locked(&self, id: &str, message_id: &str) -> Result<usize> {
+    async fn rewind_agent_locked(
+        &self,
+        id: &str,
+        message_id: &str,
+        generation: u64,
+    ) -> Result<usize> {
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         // A journaled intent from a crashed/interrupted rewind
@@ -6916,7 +7038,7 @@ impl AgentsCore {
         let cut_seq = rows[pos].seq;
         let cut_at = rows[pos].timestamp;
         let removed = rows.len() - pos;
-        let session = self.ensure_session(id).await?;
+        let session = self.ensure_session(id, generation).await?;
         if session.capabilities().supports_rewind_conversation != Some(true) {
             return Err(AgentsError::RewindUnsupported {
                 provider: session.provider().to_string(),
@@ -8371,7 +8493,7 @@ impl AgentsCore {
             self.inner.schedules.lock().await.remove(id);
             return Err(AgentsError::ScheduleNotFound(id.to_string()));
         }
-        std::fs::remove_file(&path)?;
+        agents_fs::atomic_file::remove_file_durable(&path)?;
         self.inner.schedules.lock().await.remove(id);
         Ok(())
     }
@@ -8466,7 +8588,7 @@ impl AgentsCore {
                 continue;
             };
             if ts < cutoff {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = agents_fs::atomic_file::remove_file_durable(&entry.path());
             }
         }
     }
@@ -8485,6 +8607,12 @@ impl AgentsCore {
         ) {
             return;
         }
+        // A tick admitted before stop must not claim/fire
+        // after stop returns; capture the epoch and recheck
+        // at claim persist, fire, and outcome merge below.
+        let Some(generation) = self.schedule_tick_generation() else {
+            return;
+        };
         let _ = self.load_schedules().await;
         self.prune_schedule_claims(now);
         for due in self.due_schedules(now).await {
@@ -8563,7 +8691,7 @@ impl AgentsCore {
                         fresh.runs.iter().any(|r| r.scheduled_for == scheduled_for);
                     if e.kind() != std::io::ErrorKind::AlreadyExists
                         || already_recorded
-                        || std::fs::remove_file(&claim).is_err()
+                        || agents_fs::atomic_file::remove_file_durable(&claim).is_err()
                         || try_claim(&claim).is_err()
                     {
                         continue;
@@ -8580,7 +8708,7 @@ impl AgentsCore {
                     .unwrap()
                     .insert(fresh.id.clone())
                 {
-                    let _ = std::fs::remove_file(&claim);
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
                     continue;
                 }
                 // Drop guard: a panic/abort in the run task must
@@ -8611,6 +8739,13 @@ impl AgentsCore {
                     error: None,
                 });
                 stored.refresh_completion(now);
+                if !self.schedule_generation_current(generation) {
+                    // Stop landed during claim: do not record
+                    // or fire this run after stop returns.
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
+                    drop(running_guard);
+                    continue;
+                }
                 if let Err(e) = self.persist_schedule(&stored) {
                     // Never fire a run we could not record, and
                     // never leave the claim behind: either would
@@ -8620,7 +8755,7 @@ impl AgentsCore {
                         "warning: schedule {} persist failed, run not fired: {e}",
                         stored.id
                     );
-                    let _ = std::fs::remove_file(&claim);
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
                     drop(running_guard);
                     continue;
                 }
@@ -8635,6 +8770,12 @@ impl AgentsCore {
             let core = self.clone();
             tokio::spawn(async move {
                 let _running_guard = running_guard;
+                if !core.schedule_generation_current(generation) {
+                    // Stop before fire: leave the run Running;
+                    // next start's repair settles it interrupted
+                    // instead of firing/merging after stop.
+                    return;
+                }
                 let outcome: Result<String> = async {
                     match &schedule.target {
                         ScheduleTarget::Agent { agent_id } => {
@@ -8687,6 +8828,12 @@ impl AgentsCore {
                     }
                 }
                 .await;
+                if !core.schedule_generation_current(generation) {
+                    // Stop during the run: no outcome merge
+                    // after stop returns. The run stays Running
+                    // for next start's interrupted-run repair.
+                    return;
+                }
                 // Merge the outcome into the freshest record
                 // under the flock: edits made while the run
                 // executed survive, and a schedule deleted
@@ -11338,6 +11485,124 @@ mod start_mode_tests {
         assert!(core.is_started(), "start during stop ends started");
         core.stop().await.unwrap();
         assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_refuses_in_flight_run_and_queue_dispatch() {
+        // Work admitted before stop but still awaiting the
+        // agent op lock must not spawn a provider session or
+        // dispatch a queue batch after stop returns.
+        let home = tempfile::tempdir().unwrap();
+        let (core, sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // run_agent queued on the op lock across stop.
+        let lock = core.agent_op_lock(&record.id).await;
+        let guard = lock.lock().await;
+        let run = {
+            let core = core.clone();
+            let id = record.id.clone();
+            tokio::spawn(async move { core.run_agent(&id, "hi").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.stop().await.unwrap();
+        drop(guard);
+        let outcome = run.await.unwrap();
+        assert!(
+            matches!(outcome, Err(AgentsError::NotStarted)),
+            "{outcome:?}"
+        );
+        assert_eq!(sessions.load(Ordering::SeqCst), 0, "no session spawned");
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "no turn ran");
+
+        // Queue dispatch spawned before stop, waiting on the
+        // op lock: same refusal, message stays queued.
+        core.start().await.unwrap();
+        let lock = core.agent_op_lock(&record.id).await;
+        let guard = lock.lock().await;
+        let admission = core
+            .admit_message(
+                &record.id,
+                "queued hi",
+                MessageSenderKind::Human,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.stop().await.unwrap();
+        drop(guard);
+        assert!(matches!(
+            admission.wait().await,
+            Err(AgentsError::NotStarted)
+        ));
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "queue never dispatched");
+        assert_eq!(sessions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_blocks_schedule_claim_and_outcome_merge() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let schedule = core
+            .create_schedule(
+                "scheduled hi".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::Agent {
+                    agent_id: record.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Claim + fire, but the run waits on the op lock;
+        // stop lands before it executes.
+        let lock = core.agent_op_lock(&record.id).await;
+        let guard = lock.lock().await;
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.stop().await.unwrap();
+        drop(guard);
+        for _ in 0..100 {
+            if core.inner.schedule_running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "schedule never fired");
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.runs.len(), 1, "claim was recorded before stop");
+        assert_eq!(
+            after.runs[0].status,
+            ScheduleRunStatus::Running,
+            "no outcome merge after stop; next start repairs it"
+        );
+
+        // A tick after stop claims nothing new.
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(10))
+            .await;
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.runs.len(), 1, "no claim after stop");
+        assert_eq!(turns.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

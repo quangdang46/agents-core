@@ -206,7 +206,8 @@ impl Transaction {
         // from the partial backup.
         self.manifest.phase = "committed".to_string();
         self.write_manifest()?;
-        std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
+        agents_fs::atomic_file::remove_dir_all_durable(&self.dir)
+            .map_err(|e| io("remove transaction", e))
     }
 
     /// Record that convergence finished and the selection
@@ -224,7 +225,8 @@ impl Transaction {
         // re-restore from a partial backup.
         self.manifest.phase = "rolled-back".to_string();
         self.write_manifest()?;
-        std::fs::remove_dir_all(&self.dir).map_err(|e| io("remove transaction", e))
+        agents_fs::atomic_file::remove_dir_all_durable(&self.dir)
+            .map_err(|e| io("remove transaction", e))
     }
 
     fn restore(dir: &Path, manifest: &TransactionManifest) -> crate::Result<()> {
@@ -243,10 +245,10 @@ impl Transaction {
             for name in &manifest.managed {
                 let skill_dir = Path::new(root).join(name);
                 if skill_dir.is_dir() && !skill_dir.is_symlink() {
-                    std::fs::remove_dir_all(&skill_dir)
+                    agents_fs::atomic_file::remove_dir_all_durable(&skill_dir)
                         .map_err(|e| io("rollback remove skill", e))?;
                 } else if skill_dir.exists() || skill_dir.is_symlink() {
-                    std::fs::remove_file(&skill_dir)
+                    agents_fs::atomic_file::remove_file_durable(&skill_dir)
                         .map_err(|e| io("rollback remove skill file", e))?;
                 }
                 if manifest.entries.contains(&(index, name.clone())) {
@@ -280,7 +282,7 @@ impl Transaction {
                 // own shape (empty backup/ and/or atomic temp),
                 // anything else is foreign.
                 if Self::is_orphan_shape(&dir) {
-                    std::fs::remove_dir_all(&dir)
+                    agents_fs::atomic_file::remove_dir_all_durable(&dir)
                         .map_err(|e| io("remove orphan transaction", e))?;
                     return Ok(true);
                 }
@@ -330,7 +332,8 @@ impl Transaction {
                 )));
             }
         }
-        std::fs::remove_dir_all(&dir).map_err(|e| io("remove recovered transaction", e))?;
+        agents_fs::atomic_file::remove_dir_all_durable(&dir)
+            .map_err(|e| io("remove recovered transaction", e))?;
         Ok(true)
     }
 

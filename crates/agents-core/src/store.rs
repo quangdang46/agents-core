@@ -143,7 +143,7 @@ pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
         // Only now is the migration complete. A removal failure
         // fails the ensure (store not handed out) so the next
         // start resumes rather than trusting a half state.
-        match std::fs::remove_file(&marker) {
+        match agents_fs::atomic_file::remove_file_durable(&marker) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),

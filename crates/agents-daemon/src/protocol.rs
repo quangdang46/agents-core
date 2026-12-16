@@ -479,7 +479,10 @@ pub fn status_wire(status: agents_core::AgentStatus) -> &'static str {
 /// for old clients; new fields may be added here as optional.
 pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
     let r = &snapshot.record;
-    json!({
+    // providerOptions/metadata are stored client data and may
+    // carry secret-named values (apiKey, env); a workspace.read
+    // session gets the shape, never the values.
+    let mut payload = json!({
         "id": r.id,
         "provider": r.provider,
         "cwd": r.cwd,
@@ -509,7 +512,9 @@ pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
         "providerOptions": r.config.as_ref().and_then(|c| c.feature_values.clone()),
         "pendingPermissions": snapshot.pending_permissions,
         "children": snapshot.children,
-    })
+    });
+    agents_core::redact_secret_values(&mut payload);
+    payload
 }
 
 /// Plugin hook payload for an agent event. Additive enrichment:

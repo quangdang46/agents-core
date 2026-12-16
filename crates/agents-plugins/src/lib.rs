@@ -548,7 +548,7 @@ fn sweep_orphan_clone_staging(installs: &Path) {
                 "plugin install: removing orphaned clone staging {}",
                 entry.path().display()
             );
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = agents_fs::atomic_file::remove_dir_all_durable(&entry.path());
         }
     }
 }
@@ -587,7 +587,7 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
             "plugin '{plugin_id}': removing stale {} (age {age:?})",
             lock.display()
         );
-        std::fs::remove_file(&lock)
+        agents_fs::atomic_file::remove_file_durable(&lock)
             .map_err(|e| install_error(plugin_id, format!("remove stale index.lock: {e}")))?;
         Ok(())
     } else {
@@ -734,15 +734,15 @@ fn install_git_plugin(
         // Clone beside the target, then rename, so a failed clone
         // never leaves a half-install that blocks the next start.
         let staging = installs.join(format!(".{plugin_id}.clone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staging);
+        let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
         let staging_str = staging.display().to_string();
         let cloned = run_git(plugin_id, &["clone", "--quiet", url, &staging_str]);
         if let Err(e) = cloned {
-            let _ = std::fs::remove_dir_all(&staging);
+            let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
             return Err(e);
         }
         std::fs::rename(&staging, &checkout).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging);
+            let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
             install_error(plugin_id, format!("install plugin checkout: {e}"))
         })?;
     }

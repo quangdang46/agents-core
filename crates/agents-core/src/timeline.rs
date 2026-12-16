@@ -579,7 +579,7 @@ impl TimelineStore {
     pub fn clear(&self, agent_id: &str) -> std::io::Result<()> {
         let path = self.path_for(agent_id);
         if path.exists() {
-            std::fs::remove_file(path)?;
+            agents_fs::atomic_file::remove_file_durable(&path)?;
         }
         Ok(())
     }

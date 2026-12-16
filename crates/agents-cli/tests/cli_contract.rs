@@ -1510,3 +1510,89 @@ fn routed_host_delete_plugin_shapes_match_local() {
         "routed delete shape"
     );
 }
+
+#[test]
+fn json_output_never_prints_planted_secrets() {
+    // Stored secrets (provider env/options, host credential,
+    // agent providerOptions) must not appear in any `--json`
+    // document; shape and non-secret fields stay visible.
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"agents":{"providers":{"custom":{"extends":"mock","env":{"CUSTOM_KEY":"PLANTED-PROVIDER-ENV"},"options":{"apiKey":"PLANTED-PROVIDER-OPTION"}}}}}"#,
+    )
+    .unwrap();
+    let assert_clean = |args: &[&str]| -> String {
+        let out = agents(home.path(), args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{args:?}: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!stdout.contains("PLANTED"), "{args:?} leaked: {stdout}");
+        stdout
+    };
+    assert_clean(&["--json", "provider", "ls"]);
+    // Doctor exits nonzero for an unhealthy provider but
+    // still prints its JSON document.
+    let out = agents(home.path(), &["--json", "provider", "doctor", "custom"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("\"custom\""), "{stdout}");
+    assert!(!stdout.contains("PLANTED"), "doctor leaked: {stdout}");
+    assert_clean(&["--json", "provider", "doctor"]);
+
+    // Host credential planted via env, then listed.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args([
+            "--json",
+            "host",
+            "add",
+            "peer",
+            "ws://127.0.0.1:9999",
+            "--credential-env",
+            "PLANTED_HOST_CRED",
+        ])
+        .env("PLANTED_HOST_CRED", "PLANTED-HOST-CREDENTIAL")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("PLANTED"),
+        "host add leaked"
+    );
+    let hosts = assert_clean(&["--json", "host", "ls"]);
+    assert!(hosts.contains("peer"), "{hosts}");
+
+    // Agent record carries providerOptions; create + ls redact.
+    let created = assert_clean(&[
+        "--json",
+        "create",
+        "--provider",
+        "mock",
+        "--cwd",
+        home.path().to_str().unwrap(),
+        "--provider-options",
+        r#"{"apiKey":"PLANTED-AGENT-OPTION","theme":"dark"}"#,
+    ]);
+    assert!(created.contains("dark"), "{created}");
+    assert_clean(&["--json", "ls"]);
+
+    // Pairing code is the one deliberate one-time output;
+    // principals afterwards carry no code/hash/token.
+    let pair = agents(
+        home.path(),
+        &["--json", "daemon", "pair", "--permissions", "viewer"],
+    );
+    assert!(pair.status.success());
+    let pair_doc: serde_json::Value = serde_json::from_slice(&pair.stdout).unwrap();
+    let code = pair_doc["code"].as_str().unwrap().to_string();
+    let principals = assert_clean(&["--json", "daemon", "principals"]);
+    assert!(!principals.contains(&code), "{principals}");
+}
