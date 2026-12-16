@@ -71,6 +71,15 @@ JSON stores shared with CLI processes (`daemon-auth.json`, `hosts.json`)
 take the same flock primitive on a sibling `.lock` file across
 reload → mutate → rename, so concurrent writers lose no entries.
 
+Start and stop serialize on one lifecycle lock
+(`Stopped → Starting → Started → Stopping` in
+`crates/agents-core/src/orchestrator.rs`): a concurrent second start
+no-ops instead of duplicating tickers or resume turns, a start issued
+during stop waits and then starts, and stop marks `Stopping` before
+teardown so new work is refused while sessions close. Background work
+spawned by a start carries its epoch and exits after a stop+restart
+supersedes it.
+
 Other processes sharing the home start secondary or read-only
 (`StartMode` in `crates/agents-core/src/orchestrator.rs`). Secondary loads
 the same state and runs explicit operations, but does none of the primary

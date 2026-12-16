@@ -141,8 +141,11 @@ until the parent accepts dispatch, then is consumed; reconnecting does not resto
 parent decides whether to inspect the child or delegate again.
 
 A definitely unsent prompt returns a tool error and creates no notification. An ambiguous prompt
-response retains intent because the destination may have admitted it; observation then follows the
-same retry policy. A confirmed missing child reports unavailability.
+response retains the pending intent because the destination may have admitted it; its observer stays
+guarded until the child is seen running, so a prompt that never landed reports nothing. A confirmed
+missing child reports unavailability. Observers in several processes may watch one intent; dispatch
+carries a stable `messageId` derived from the subscription, so the durable prompt receipt admits one
+notice and the other observers stand down.
 
 Remote creation and local subscription persistence are separate commits. A failed local write reports
 failure even if the destination already created the child; inspect it before retrying creation.

@@ -75,8 +75,10 @@ pub struct CoreToolExecutor {
     caller_agent_id: Option<String>,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
     /// Finish-subscription ids with a live observer task, so resume
-    /// after restart spawns each watch once.
-    finish_observers: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// after restart spawns each watch once. Entries leave when
+    /// the observer task ends, so a watch whose intent survived
+    /// (dispatch consumed elsewhere, removal failed) can respawn.
+    finish_observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     finish_poll_interval: std::time::Duration,
 }
 
@@ -86,7 +88,7 @@ impl CoreToolExecutor {
             core,
             caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
-            finish_observers: std::sync::Mutex::new(std::collections::HashSet::new()),
+            finish_observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             finish_poll_interval: std::time::Duration::from_secs(2),
         }
     }
@@ -103,21 +105,35 @@ impl CoreToolExecutor {
     }
 
     fn spawn_finish_observer(&self, subscription: finish_subscriptions::FinishSubscription) {
+        // Resolve everything fallible before marking the watch
+        // started: a failed spawn must leave no mark, or resume
+        // would skip this intent forever in this process.
+        let Ok(host_links) = self.host_links() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         {
             let mut started = self.finish_observers.lock().unwrap();
             if !started.insert(subscription.id.clone()) {
                 return;
             }
         }
-        let Ok(host_links) = self.host_links() else {
-            return;
-        };
-        tokio::spawn(finish_subscriptions::observe_until_settled(
-            self.core.clone(),
-            host_links,
-            subscription,
-            self.finish_poll_interval,
-        ));
+        let observers = self.finish_observers.clone();
+        let id = subscription.id.clone();
+        let core = self.core.clone();
+        let poll_interval = self.finish_poll_interval;
+        tokio::spawn(async move {
+            finish_subscriptions::observe_until_settled(
+                core,
+                host_links,
+                subscription,
+                poll_interval,
+            )
+            .await;
+            observers.lock().unwrap().remove(&id);
+        });
     }
 
     /// Restore durable finish-notification watches left by a previous
@@ -153,6 +169,29 @@ impl CoreToolExecutor {
         let id = subscription.id.clone();
         self.spawn_finish_observer(subscription);
         Ok(id)
+    }
+
+    /// Register finish intent before a remote prompt is sent
+    /// (`accepted: false`) and spawn its guarded observer: the
+    /// observer watches immediately, but no terminal reading
+    /// counts until acceptance is marked or the child is seen
+    /// running. Returns (subscription id, created-by-this-call).
+    fn register_finish_pending(
+        &self,
+        caller_agent_id: &str,
+        child_agent_id: &str,
+        server_id: &str,
+    ) -> Result<(String, bool), ToolCallError> {
+        let (subscription, created) = finish_subscriptions::register_pending(
+            self.core.home(),
+            caller_agent_id,
+            child_agent_id,
+            server_id,
+        )
+        .map_err(ToolCallError)?;
+        let id = subscription.id.clone();
+        self.spawn_finish_observer(subscription);
+        Ok((id, created))
     }
 
     fn self_server_id(&self) -> Result<String, ToolCallError> {
@@ -214,10 +253,12 @@ impl CoreToolExecutor {
                         .collect();
                 let _ = required;
                 // Durable finish intent: for a remote prompt the
-                // child is known up front, so registration commits
-                // before the prompt is sent; a definitely-unsent
-                // prompt withdraws it, an ambiguous outcome retains
-                // it (docs/connected-hosts.md).
+                // child is known up front, so pending registration
+                // commits before the prompt is sent and acceptance
+                // is marked on acknowledgment; a definitely-unsent
+                // prompt withdraws a newly created intent, an
+                // ambiguous outcome retains it guarded
+                // (docs/connected-hosts.md).
                 // Identity is not model-asserted: an explicit
                 // notifyAgentId must match the injected caller.
                 if let (Some(requested), Some(caller)) =
@@ -244,13 +285,19 @@ impl CoreToolExecutor {
                     )));
                 }
                 let mut finish_subscription_id: Option<String> = None;
+                let mut finish_created = false;
                 if name == "send_agent_message" {
                     if let Some(caller_agent_id) = notify_agent_id {
-                        finish_subscription_id = Some(self.register_finish(
+                        // Pending intent + guarded observer before
+                        // the prompt; acceptance is marked only
+                        // when the destination acknowledges below.
+                        let (id, created) = self.register_finish_pending(
                             caller_agent_id,
                             required_arg(args, "agentId")?,
                             server_id,
-                        )?);
+                        )?;
+                        finish_subscription_id = Some(id);
+                        finish_created = created;
                     }
                 }
                 // Producer identity asserted to the destination:
@@ -272,7 +319,11 @@ impl CoreToolExecutor {
                             || error.contains("not forwardable")
                             || error.contains("agent not found")
                             || error.contains("AgentNotFound");
-                        if definitely_unsent {
+                        if definitely_unsent && finish_created {
+                            // Withdraw only this call's new intent;
+                            // a coalesced earlier watch stays. An
+                            // ambiguous outcome keeps the pending
+                            // intent under its guarded observer.
                             if let Some(id) = &finish_subscription_id {
                                 let _ =
                                     finish_subscriptions::remove(self.core.home(), id);
@@ -281,6 +332,24 @@ impl CoreToolExecutor {
                         return Err(ToolCallError(error));
                     }
                 };
+                if name == "send_agent_message" {
+                    if let Some(id) = &finish_subscription_id {
+                        // Prompt accepted: arm the watch and make
+                        // sure an observer is live (the pending
+                        // spawn may have failed; this retries it).
+                        match finish_subscriptions::mark_accepted(self.core.home(), id) {
+                            Ok(Some(subscription)) => {
+                                self.spawn_finish_observer(subscription)
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "mcp: finish subscription {id} acceptance not stored: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
                 if name == "create_agent" {
                     if let Some(caller_agent_id) = notify_agent_id {
                         let child_agent_id = payload["agent"]["id"]
@@ -2610,6 +2679,44 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    #[test]
+    fn finish_observer_spawn_failure_leaves_no_started_mark() {
+        // Spawning outside a runtime fails; the watch must not
+        // be marked started, or resume would skip it forever in
+        // this process. A later spawn inside a runtime works,
+        // and the started mark clears when the observer ends.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core)
+            .with_finish_poll_interval(std::time::Duration::from_millis(10));
+        let subscription = finish_subscriptions::FinishSubscription {
+            id: "fin-spawn-test".to_string(),
+            caller_agent_id: "parent".to_string(),
+            child_agent_id: "child".to_string(),
+            server_id: "dest-server".to_string(),
+            accepted: true,
+        };
+        executor.spawn_finish_observer(subscription.clone());
+        assert!(
+            executor.finish_observers.lock().unwrap().is_empty(),
+            "failed spawn marked the watch started"
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            executor.spawn_finish_observer(subscription);
+            assert_eq!(executor.finish_observers.lock().unwrap().len(), 1);
+            // Unknown host + missing caller: the observer
+            // settles and its started mark is cleaned up.
+            for _ in 0..100 {
+                if executor.finish_observers.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(executor.finish_observers.lock().unwrap().is_empty());
+        });
     }
 
     #[tokio::test]

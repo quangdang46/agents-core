@@ -17,6 +17,18 @@
 //! between dispatch and removal can repeat the notice — an
 //! at-least-once wakeup, matching the documented semantics.
 //! Archived or missing caller agents suppress delivery.
+//!
+//! A prompt's intent is registered `accepted: false` before the
+//! prompt is sent and flipped to accepted only when the
+//! destination acknowledges it. An observer may spawn before
+//! acceptance (so an ambiguous outcome is still watched), but a
+//! settled/missing/unknown reading counts only once the prompt
+//! is accepted or the child was actually observed running —
+//! otherwise an idle child from before the prompt would report
+//! a finish for a turn that never started. Dispatch carries a
+//! stable `messageId` derived from the subscription id, so
+//! observers in several processes racing the same intent claim
+//! one durable receipt and dispatch one notice.
 
 use agents_core::tasks::MessageSenderKind;
 use agents_core::AgentsCore;
@@ -32,6 +44,11 @@ pub struct FinishSubscription {
     pub caller_agent_id: String,
     pub child_agent_id: String,
     pub server_id: String,
+    /// The destination acknowledged the prompt this watch is
+    /// for. `false` from registration until acceptance; legacy
+    /// records without the field read as accepted (their
+    /// observer spawned unguarded).
+    pub accepted: bool,
 }
 
 impl FinishSubscription {
@@ -41,6 +58,7 @@ impl FinishSubscription {
             "callerAgentId": self.caller_agent_id,
             "childAgentId": self.child_agent_id,
             "serverId": self.server_id,
+            "accepted": self.accepted,
         })
     }
 
@@ -50,6 +68,10 @@ impl FinishSubscription {
             caller_agent_id: value.get("callerAgentId")?.as_str()?.to_string(),
             child_agent_id: value.get("childAgentId")?.as_str()?.to_string(),
             server_id: value.get("serverId")?.as_str()?.to_string(),
+            accepted: value
+                .get("accepted")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
         })
     }
 }
@@ -123,20 +145,53 @@ fn store_lock(home: &Path) -> Result<StoreLock, String> {
     })
 }
 
+/// Register an already-accepted watch (remote creation, whose
+/// response is the acceptance). Coalesces per caller/child/host.
 pub fn register(
     home: &Path,
     caller_agent_id: &str,
     child_agent_id: &str,
     server_id: &str,
 ) -> Result<FinishSubscription, String> {
+    Ok(register_inner(home, caller_agent_id, child_agent_id, server_id, true)?.0)
+}
+
+/// Register intent before a prompt is sent: `accepted: false`
+/// until [`mark_accepted`]. Returns the subscription and whether
+/// this call created it — a definitely-unsent prompt withdraws
+/// only its own new intent, never a coalesced earlier watch.
+pub fn register_pending(
+    home: &Path,
+    caller_agent_id: &str,
+    child_agent_id: &str,
+    server_id: &str,
+) -> Result<(FinishSubscription, bool), String> {
+    register_inner(home, caller_agent_id, child_agent_id, server_id, false)
+}
+
+fn register_inner(
+    home: &Path,
+    caller_agent_id: &str,
+    child_agent_id: &str,
+    server_id: &str,
+    accepted: bool,
+) -> Result<(FinishSubscription, bool), String> {
     let _lock = store_lock(home)?;
     let mut subscriptions = load(home)?;
-    if let Some(existing) = subscriptions.iter().find(|s| {
+    if let Some(existing) = subscriptions.iter_mut().find(|s| {
         s.caller_agent_id == caller_agent_id
             && s.child_agent_id == child_agent_id
             && s.server_id == server_id
     }) {
-        return Ok(existing.clone());
+        // Acceptance only ever upgrades: a pending registration
+        // coalescing onto an accepted watch must not re-guard it.
+        if accepted && !existing.accepted {
+            existing.accepted = true;
+            let upgraded = existing.clone();
+            save(home, &subscriptions)?;
+            return Ok((upgraded, false));
+        }
+        return Ok((existing.clone(), false));
     }
     let subscription = FinishSubscription {
         id: {
@@ -157,10 +212,29 @@ pub fn register(
         caller_agent_id: caller_agent_id.to_string(),
         child_agent_id: child_agent_id.to_string(),
         server_id: server_id.to_string(),
+        accepted,
     };
     subscriptions.push(subscription.clone());
     save(home, &subscriptions)?;
-    Ok(subscription)
+    Ok((subscription, true))
+}
+
+/// Flip a pending intent to accepted after the destination
+/// acknowledges the prompt. Returns the updated subscription,
+/// or `None` when the intent is already gone (consumed).
+pub fn mark_accepted(home: &Path, id: &str) -> Result<Option<FinishSubscription>, String> {
+    let _lock = store_lock(home)?;
+    let mut subscriptions = load(home)?;
+    let Some(subscription) = subscriptions.iter_mut().find(|s| s.id == id) else {
+        return Ok(None);
+    };
+    if !subscription.accepted {
+        subscription.accepted = true;
+        let updated = subscription.clone();
+        save(home, &subscriptions)?;
+        return Ok(Some(updated));
+    }
+    Ok(Some(subscription.clone()))
 }
 
 /// Remove one intent by id (consumed after dispatch, or withdrawn
@@ -179,12 +253,23 @@ pub fn remove(home: &Path, id: &str) -> Result<(), String> {
 /// What one observation poll concluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
-    /// Child still running/initializing; keep watching.
+    /// Child observed running/initializing: the turn this watch
+    /// is for demonstrably started.
+    Running,
+    /// No conclusion (unknown status, malformed payload).
     Pending,
     /// Child settled with this wire status.
     Settled(String),
     /// Destination answered and the child is not there.
     Missing,
+}
+
+/// Whether a terminal reading may dispatch yet: only after the
+/// prompt was accepted, or after the child was observed running.
+/// A pending prompt whose child merely sits idle from before
+/// the prompt must not report a finish.
+fn outcome_counts(accepted: bool, seen_running: bool) -> bool {
+    accepted || seen_running
 }
 
 /// Classify an `agent.list` payload for one child.
@@ -199,6 +284,7 @@ pub fn observe(payload: &Value, child_agent_id: &str) -> Observation {
         return Observation::Missing;
     };
     match child.get("status").and_then(Value::as_str) {
+        Some("running" | "initializing") => Observation::Running,
         Some(status @ ("idle" | "error" | "closed")) => Observation::Settled(status.to_string()),
         _ => Observation::Pending,
     }
@@ -211,9 +297,31 @@ fn notice_text(subscription: &FinishSubscription, outcome: &str) -> String {
     )
 }
 
+/// Stable dispatch claim for one subscription: every observer
+/// process derives the same `messageId`, so the core's durable
+/// prompt receipt admits exactly one notice per subscription.
+fn notice_message_id(subscription: &FinishSubscription) -> String {
+    let id = format!("finish-notice-{}", subscription.id);
+    if id.len() <= 256 {
+        return id;
+    }
+    // Legacy/hand-written ids can exceed the messageId cap;
+    // a deterministic hash keeps the claim stable per intent.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in subscription.id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("finish-notice-{hash:016x}")
+}
+
 /// Dispatch the finish notice into the caller agent's queue.
 /// Archived/missing callers suppress delivery (Ok). A dispatch
-/// failure is an error so the intent is retained and retried.
+/// failure is an error so the intent is retained and retried —
+/// except a claim another observer already holds (same stable
+/// `messageId`, possibly with its own outcome text, or left
+/// dispatching by a dead process): that notice is the one
+/// dispatch for this subscription, so this observer is done.
 async fn dispatch(
     core: &AgentsCore,
     subscription: &FinishSubscription,
@@ -224,37 +332,66 @@ async fn dispatch(
         Some(snapshot) if snapshot.record.archived_at.is_some() => return Ok(()),
         Some(_) => {}
     }
-    core.send_message(
-        &subscription.caller_agent_id,
-        &notice_text(subscription, outcome),
-        MessageSenderKind::Agent,
-        None,
-        None,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    let message_id = notice_message_id(subscription);
+    match core
+        .send_message(
+            &subscription.caller_agent_id,
+            &notice_text(subscription, outcome),
+            MessageSenderKind::Agent,
+            None,
+            Some(&message_id),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(
+            agents_core::AgentsError::MessageIdConflict { .. }
+            | agents_core::AgentsError::RequestOutcomeUnknown { .. },
+        ) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Fresh accepted flag for `id` from the store: `None` when the
+/// intent is gone (consumed by another observer), the stored
+/// flag when present, and the local copy when the store cannot
+/// be read (the stable messageId still claims dispatch).
+fn stored_accepted(home: &Path, subscription: &FinishSubscription) -> Option<bool> {
+    match load(home) {
+        Ok(subscriptions) => subscriptions
+            .iter()
+            .find(|s| s.id == subscription.id)
+            .map(|s| s.accepted),
+        Err(_) => Some(subscription.accepted),
+    }
 }
 
 /// Observe one subscription until it dispatches and is consumed.
 /// Polls the destination `agent.list`; three consecutive failed
 /// attempts end the watch with a status-unknown notice, a removed
-/// registration reports unavailability immediately.
+/// registration reports unavailability immediately. Terminal
+/// readings count only once the prompt is accepted or the child
+/// was observed running (see [`outcome_counts`]); an intent
+/// consumed by another observer ends this watch silently.
 pub async fn observe_until_settled(
     core: AgentsCore,
     host_links: Arc<agents_host_link::HostLinkManager>,
-    subscription: FinishSubscription,
+    mut subscription: FinishSubscription,
     poll_interval: Duration,
 ) {
     let caller: HashSet<String> = agents_host::session_authorization::daemon_permissions()
         .into_iter()
         .collect();
     let mut failures = 0u32;
+    let mut seen_running = false;
     let mut captured: Option<String> = None;
     loop {
         // A captured outcome retries dispatch only; observation does
         // not re-run and cannot change the reported outcome.
         if let Some(outcome) = &captured {
+            if stored_accepted(core.home(), &subscription).is_none() {
+                return;
+            }
             match dispatch(&core, &subscription, outcome).await {
                 Ok(()) => {
                     let _ = remove(core.home(), &subscription.id);
@@ -277,21 +414,24 @@ pub async fn observe_until_settled(
                 &producer,
             )
             .await;
+        // Terminal outcome candidate from this poll, if any.
+        let mut terminal: Option<String> = None;
         match result {
             Ok(payload) => {
                 failures = 0;
                 match observe(&payload, &subscription.child_agent_id) {
+                    Observation::Running => seen_running = true,
                     Observation::Pending => {}
                     Observation::Settled(status) => {
-                        captured = Some(format!("finished with status {status}"));
+                        terminal = Some(format!("finished with status {status}"));
                     }
                     Observation::Missing => {
-                        captured = Some("is no longer present on the destination host".to_string());
+                        terminal = Some("is no longer present on the destination host".to_string());
                     }
                 }
             }
             Err(error) if error.contains("no connected host") => {
-                captured = Some(
+                terminal = Some(
                     "could not be observed: the host registration was removed; \
                      its status is unknown"
                         .to_string(),
@@ -300,7 +440,7 @@ pub async fn observe_until_settled(
             Err(_) => {
                 failures += 1;
                 if failures >= 3 {
-                    captured = Some(
+                    terminal = Some(
                         "could not be observed after repeated attempts; \
                          its status is unknown"
                             .to_string(),
@@ -309,6 +449,22 @@ pub async fn observe_until_settled(
                     // Capped backoff between observation attempts.
                     tokio::time::sleep(poll_interval * failures).await;
                 }
+            }
+        }
+        if let Some(outcome) = terminal {
+            match stored_accepted(core.home(), &subscription) {
+                // Another observer consumed the intent.
+                None => return,
+                Some(accepted) => subscription.accepted = accepted,
+            }
+            if outcome_counts(subscription.accepted, seen_running) {
+                captured = Some(outcome);
+            } else {
+                // Prompt not yet accepted and child never seen
+                // running: this reading predates the turn (or
+                // the prompt never landed). Keep watching; the
+                // acceptance flip or a running sighting arms it.
+                failures = 0;
             }
         }
     }
@@ -368,12 +524,97 @@ mod tests {
             { "id": "a", "status": "running" },
             { "id": "b", "status": "idle" },
         ]});
-        assert_eq!(observe(&payload, "a"), Observation::Pending);
+        assert_eq!(observe(&payload, "a"), Observation::Running);
         assert_eq!(
             observe(&payload, "b"),
             Observation::Settled("idle".to_string())
         );
         assert_eq!(observe(&payload, "gone"), Observation::Missing);
+        assert_eq!(observe(&json!({}), "a"), Observation::Pending);
+    }
+
+    #[test]
+    fn pending_intent_gates_terminal_readings_until_accepted_or_running() {
+        // The guard itself: neither accepted nor seen running
+        // means a settled reading predates the turn.
+        assert!(!outcome_counts(false, false));
+        assert!(outcome_counts(true, false));
+        assert!(outcome_counts(false, true));
+
+        let home = tempfile::tempdir().unwrap();
+        let (pending, created) = register_pending(home.path(), "parent", "child", "dest").unwrap();
+        assert!(created);
+        assert!(!pending.accepted);
+        assert!(!load(home.path()).unwrap()[0].accepted);
+
+        // Coalescing a second pending prompt keeps one watch and
+        // reports not-created (its unsent outcome must not
+        // withdraw the first watch).
+        let (again, created) = register_pending(home.path(), "parent", "child", "dest").unwrap();
+        assert_eq!(again.id, pending.id);
+        assert!(!created);
+        assert_eq!(load(home.path()).unwrap().len(), 1);
+
+        // Acceptance flips durably; a later pending registration
+        // coalescing onto it never downgrades it back.
+        let accepted = mark_accepted(home.path(), &pending.id).unwrap().unwrap();
+        assert!(accepted.accepted);
+        assert!(load(home.path()).unwrap()[0].accepted);
+        let (again, _) = register_pending(home.path(), "parent", "child", "dest").unwrap();
+        assert!(again.accepted);
+        assert!(mark_accepted(home.path(), "gone").unwrap().is_none());
+
+        // Legacy records without the field read as accepted.
+        std::fs::write(
+            store_path(home.path()),
+            r#"[{"id":"fin-old","callerAgentId":"p","childAgentId":"c","serverId":"d"}]"#,
+        )
+        .unwrap();
+        assert!(load(home.path()).unwrap()[0].accepted);
+    }
+
+    #[tokio::test]
+    async fn dispatch_claims_stable_message_id_once_across_observers() {
+        // Two observers (processes) dispatching the same intent:
+        // the stable messageId receipt admits one notice; the
+        // second dispatch is a duplicate ack, and even a
+        // different outcome text resolves as already-claimed
+        // instead of retrying forever.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let parent = core
+            .agents()
+            .create(agents_core::provider::AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let subscription = register(home.path(), &parent.id, "child-1", "dest-server").unwrap();
+        assert_eq!(
+            notice_message_id(&subscription),
+            format!("finish-notice-{}", subscription.id)
+        );
+        dispatch(&core, &subscription, "finished with status idle")
+            .await
+            .unwrap();
+        dispatch(&core, &subscription, "finished with status idle")
+            .await
+            .unwrap();
+        dispatch(&core, &subscription, "could not be observed")
+            .await
+            .unwrap();
+        let timeline = format!("{:?}", core.fetch_timeline(&parent.id, 0, 100).await);
+        assert_eq!(
+            timeline.matches("\"Remote subagent child-1").count(),
+            1,
+            "exactly one notice dispatched: {timeline}"
+        );
+        core.stop().await.unwrap();
     }
 
     #[test]

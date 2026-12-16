@@ -271,7 +271,14 @@ see [hub.md](hub.md)), and the daemon advertises
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses
 `$AGENTS_CORE_HOME/finish-subscriptions.json`. Registration must commit before creation or queued-prompt
-acknowledgment promises a notification. A pending replacement retains its predecessor until dispatch
+acknowledgment promises a notification. A remote prompt's intent is
+stored pending (`accepted: false`) before the prompt is sent and marked
+accepted only on the destination's acknowledgment; its observer may
+already be watching, but a settled, missing, or status-unknown reading
+counts only after acceptance or after the child was observed running,
+so an idle child from before the prompt never reports a finish for a
+turn that did not start. A definitely-unsent prompt withdraws only the
+intent that call created, never a coalesced earlier watch. A pending replacement retains its predecessor until dispatch
 accepts; rejected dispatch removes only the candidate. The record keeps the prompt's `messageId`, so
 withdrawing that message removes the subscription, also after a restart. Recovery coalesces
 registrations for the same caller, child, and host into one watch.
