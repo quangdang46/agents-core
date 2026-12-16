@@ -260,6 +260,9 @@ pub struct SessionState {
     /// Admitted virtual channels by channel id (physical sessions
     /// only; a virtual session never admits sub-channels).
     pub channels: HashMap<String, VirtualChannel>,
+    /// This session is a virtual channel admitted under a
+    /// physical link: no second hello/pairing, however wrapped.
+    pub virtual_channel: bool,
     pub long_rpc_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -699,12 +702,29 @@ async fn broadcast_server_info(ctx: &RpcContext) {
 }
 
 /// Handle one inbound text frame. Replies (if any) go to `out`.
+/// Pre-admission frames (hello, pairing redeem) are small;
+/// the socket frame cap is sized for admitted traffic
+/// (100 MiB). Bound unauthenticated input before JSON parsing
+/// so an unauthenticated peer cannot make the daemon parse or
+/// clone hundred-megabyte hellos.
+const MAX_PRE_AUTH_FRAME_BYTES: usize = 64 * 1024;
+
 pub async fn handle_inbound(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
     raw: &str,
 ) {
+    if raw.len() > MAX_PRE_AUTH_FRAME_BYTES && !is_authenticated(session).await {
+        close_session(
+            session,
+            out,
+            close_code::INVALID_HELLO,
+            "message before hello too large",
+        )
+        .await;
+        return;
+    }
     let parsed: std::result::Result<InboundMessage, _> = serde_json::from_str(raw);
     let msg = match parsed {
         Ok(m) => m,
@@ -780,6 +800,20 @@ async fn dispatch(
         rest: body,
         ..
     } = msg;
+    if session.lock().await.virtual_channel
+        && matches!(
+            msg_type.as_str(),
+            "hello" | "daemon.auth.pairing.redeem.request"
+        )
+    {
+        err(
+            out,
+            request_id.as_deref(),
+            "invalid_channel",
+            "virtual session is already admitted; nested admission is not allowed",
+        );
+        return;
+    }
     match msg_type.as_str() {
         "hello" => handle_hello(ctx, session, out, &body).await,
         // Pairing redeem is the one RPC allowed before admission: the
@@ -1073,6 +1107,7 @@ async fn handle_channel_envelope(
                 principal_kind: physical.principal_kind,
                 auth_kind: physical.auth_kind.clone(),
                 permissions: effective,
+                virtual_channel: true,
                 ..Default::default()
             }));
             // Forwarding task: wrap every channel outbound frame in
@@ -1337,15 +1372,15 @@ fn owner_identity(kind: &'static str) -> Authenticated {
 /// Verify a password under the attempt limiter (bcrypt on a blocking
 /// thread). `Err(())` means throttled.
 async fn verify_password_limited(ctx: &RpcContext, candidate: String) -> Result<bool, ()> {
-    let _permit = ctx.auth.limiter.acquire().await?;
+    let _permit = ctx.auth.password_limiter.acquire().await?;
     let auth = ctx.auth.clone();
     let ok = tokio::task::spawn_blocking(move || auth.verify_password(&candidate))
         .await
         .unwrap_or(false);
     if ok {
-        ctx.auth.limiter.record_success();
+        ctx.auth.password_limiter.record_success();
     } else {
-        ctx.auth.limiter.record_failure();
+        ctx.auth.password_limiter.record_failure();
     }
     Ok(ok)
 }
@@ -1357,6 +1392,51 @@ async fn handle_hello(
     body: &Value,
 ) {
     let hello: HelloMessage = serde_json::from_value(body.clone()).unwrap_or_default();
+    // Field bounds: identity/capability strings are stored on
+    // the session and echoed in server_info; cap them (and the
+    // auth secret) instead of retaining frame-sized strings.
+    let bounded = |value: &Option<String>, max: usize| {
+        value
+            .as_ref()
+            .is_none_or(|v| v.len() <= max && !v.chars().any(|c| c.is_control()))
+    };
+    let capabilities_ok = match &hello.capabilities {
+        None => true,
+        Some(Value::Array(items)) => {
+            items.len() <= 64
+                && items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| s.len() <= 128))
+        }
+        Some(Value::Object(map)) => map.len() <= 64 && map.keys().all(|k| k.len() <= 128),
+        Some(_) => false,
+    };
+    let auth_ok = hello.auth.as_ref().is_none_or(|auth| {
+        ["password", "token"].iter().all(|field| {
+            auth.get(field)
+                .and_then(|v| v.as_str())
+                .is_none_or(|v| v.len() <= 4096)
+        })
+    });
+    if !bounded(&hello.client_id, 256)
+        || !bounded(&hello.client_type, 256)
+        || !bounded(&hello.app_version, 256)
+        || !capabilities_ok
+        || !auth_ok
+        || hello
+            .session_permissions
+            .as_ref()
+            .is_some_and(|perms| perms.len() > 64)
+    {
+        close_session(
+            session,
+            out,
+            close_code::INVALID_HELLO,
+            "invalid hello: field too large",
+        )
+        .await;
+        return;
+    }
     // sessionPermissions must be valid permission strings; invalid ones
     // reject the hello, they are never silently dropped.
     let session_permissions = match &hello.session_permissions {
@@ -1591,7 +1671,7 @@ async fn handle_pairing_redeem(
     request_id: Option<&str>,
     body: &Value,
 ) {
-    let Some(code) = req_str(body, "code") else {
+    let Some(code) = req_str(body, "code").filter(|code| code.len() <= 4096) else {
         err(
             out,
             request_id,
@@ -1600,7 +1680,7 @@ async fn handle_pairing_redeem(
         );
         return;
     };
-    let _permit = match ctx.auth.limiter.acquire().await {
+    let _permit = match ctx.auth.pairing_limiter.acquire().await {
         Ok(permit) => permit,
         Err(()) => {
             close_session(
@@ -1615,7 +1695,7 @@ async fn handle_pairing_redeem(
     };
     match ctx.auth.redeem_invitation(&code) {
         Ok(redeemed) => {
-            ctx.auth.limiter.record_success();
+            ctx.auth.pairing_limiter.record_success();
             // The token is returned exactly once; only its hash is stored.
             // The session is not admitted yet — hello with the credential.
             send(
@@ -1638,7 +1718,7 @@ async fn handle_pairing_redeem(
             );
         }
         Err(e) => {
-            ctx.auth.limiter.record_failure();
+            ctx.auth.pairing_limiter.record_failure();
             err(out, request_id, e.code(), &e.to_string());
         }
     }
