@@ -814,7 +814,7 @@ async fn serve_connection(
                     .strip_prefix("Bearer ")
                     .or_else(|| value.strip_prefix("bearer "))
                 {
-                    bearer = Some(token.trim().to_string());
+                    bearer = bounded_bearer_token(token.trim());
                 }
             }
             if let Some(protocols) = headers
@@ -824,7 +824,7 @@ async fn serve_connection(
                 for offered in protocols.split(',').map(str::trim) {
                     if let Some(token) = offered.strip_prefix("agents-core.bearer.").or_else(|| offered.strip_prefix("paseo.bearer.")) {
                         if bearer.is_none() {
-                            bearer = Some(token.to_string());
+                            bearer = bounded_bearer_token(token);
                         }
                         if let Ok(value) =
                             tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered)
@@ -1044,6 +1044,72 @@ struct NotificationState {
 const NOTIFICATION_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
 const NOTIFICATION_RATE_LIMIT: usize = 30;
 const NOTIFICATION_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Field caps for `host.notification.send`: title/body are fanned
+/// out to every admitted `daemon.read` session and the dedupe key
+/// is retained per plugin, so none of them may be frame-sized.
+const MAX_NOTIFICATION_TITLE_BYTES: usize = 256;
+const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
+const MAX_NOTIFICATION_DEDUPE_KEY_BYTES: usize = 256;
+/// Cap on a bearer token captured at upgrade, matching the hello
+/// `auth` secret cap: an oversized value is not retained on the
+/// session and never reaches credential/password verification.
+const MAX_BEARER_TOKEN_BYTES: usize = 4096;
+
+fn bounded_bearer_token(token: &str) -> Option<String> {
+    (token.len() <= MAX_BEARER_TOKEN_BYTES).then(|| token.to_string())
+}
+
+/// Validated `host.notification.send` params.
+#[derive(Debug)]
+struct NotificationParams {
+    title: String,
+    body: String,
+    level: &'static str,
+    dedupe_key: Option<String>,
+}
+
+fn parse_notification_params(
+    plugin_id: &str,
+    params: &Value,
+) -> agents_plugins::Result<NotificationParams> {
+    let invalid = |message: &str| agents_plugins::PluginError::Rpc {
+        plugin: plugin_id.to_string(),
+        code: -32602,
+        message: message.to_string(),
+    };
+    let title = params
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| invalid("host.notification.send requires a non-empty 'title'"))?;
+    if title.len() > MAX_NOTIFICATION_TITLE_BYTES {
+        return Err(invalid("'title' must be at most 256 bytes"));
+    }
+    let body = params
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if body.len() > MAX_NOTIFICATION_BODY_BYTES {
+        return Err(invalid("'body' must be at most 4096 bytes"));
+    }
+    let level = match params.get("level").and_then(|v| v.as_str()) {
+        None | Some("info") => "info",
+        Some("warning") => "warning",
+        Some("error") => "error",
+        Some(_) => return Err(invalid("'level' must be info, warning, or error")),
+    };
+    let dedupe_key = params.get("dedupeKey").and_then(|v| v.as_str());
+    if dedupe_key.is_some_and(|key| key.len() > MAX_NOTIFICATION_DEDUPE_KEY_BYTES) {
+        return Err(invalid("'dedupeKey' must be at most 256 bytes"));
+    }
+    Ok(NotificationParams {
+        title: title.to_string(),
+        body: body.to_string(),
+        level,
+        dedupe_key: dedupe_key.map(str::to_string),
+    })
+}
 
 /// Host services exposed to plugins. Permission checks happen in
 /// `agents-plugins` before this is called.
@@ -1060,33 +1126,12 @@ impl DaemonPluginHost {
         plugin_id: &str,
         params: &Value,
     ) -> agents_plugins::Result<Value> {
-        let invalid = |message: &str| agents_plugins::PluginError::Rpc {
-            plugin: plugin_id.to_string(),
-            code: -32602,
-            message: message.to_string(),
-        };
-        let title = params
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| invalid("host.notification.send requires a non-empty 'title'"))?
-            .to_string();
-        let body = params
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let level = match params.get("level").and_then(|v| v.as_str()) {
-            None | Some("info") => "info",
-            Some("warning") => "warning",
-            Some("error") => "error",
-            Some(_) => return Err(invalid("'level' must be info, warning, or error")),
-        };
-        let dedupe_key = params
-            .get("dedupeKey")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let NotificationParams {
+            title,
+            body,
+            level,
+            dedupe_key,
+        } = parse_notification_params(plugin_id, params)?;
         let now = std::time::Instant::now();
         {
             let mut state = self.notifications.lock().await;
@@ -1400,6 +1445,61 @@ mod bind_policy_tests {
             let err = parse_include_archived("p", &bad).unwrap_err();
             assert!(err.to_string().contains("-32602"), "{err}");
         }
+    }
+
+    #[test]
+    fn notification_field_caps_reject_oversized_with_invalid_params() {
+        // At each cap: accepted.
+        let at_caps = json!({
+            "title": "t".repeat(MAX_NOTIFICATION_TITLE_BYTES),
+            "body": "b".repeat(MAX_NOTIFICATION_BODY_BYTES),
+            "dedupeKey": "k".repeat(MAX_NOTIFICATION_DEDUPE_KEY_BYTES),
+        });
+        let parsed = parse_notification_params("p", &at_caps).unwrap();
+        assert_eq!(parsed.title.len(), MAX_NOTIFICATION_TITLE_BYTES);
+        assert_eq!(parsed.body.len(), MAX_NOTIFICATION_BODY_BYTES);
+        assert_eq!(
+            parsed.dedupe_key.unwrap().len(),
+            MAX_NOTIFICATION_DEDUPE_KEY_BYTES
+        );
+        // One byte past any cap: -32602, naming the field.
+        for (params, field) in [
+            (
+                json!({ "title": "t".repeat(MAX_NOTIFICATION_TITLE_BYTES + 1) }),
+                "title",
+            ),
+            (
+                json!({
+                    "title": "ok",
+                    "body": "b".repeat(MAX_NOTIFICATION_BODY_BYTES + 1),
+                }),
+                "body",
+            ),
+            (
+                json!({
+                    "title": "ok",
+                    "dedupeKey": "k".repeat(MAX_NOTIFICATION_DEDUPE_KEY_BYTES + 1),
+                }),
+                "dedupeKey",
+            ),
+        ] {
+            let err = parse_notification_params("p", &params).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    agents_plugins::PluginError::Rpc { code: -32602, ref message, .. }
+                        if message.contains(field)
+                ),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_cap_drops_oversized_values() {
+        assert_eq!(bounded_bearer_token("abc").as_deref(), Some("abc"));
+        assert!(bounded_bearer_token(&"x".repeat(MAX_BEARER_TOKEN_BYTES)).is_some());
+        assert!(bounded_bearer_token(&"x".repeat(MAX_BEARER_TOKEN_BYTES + 1)).is_none());
     }
 
     #[test]

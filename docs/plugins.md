@@ -386,7 +386,9 @@ Plugin → host requests (permission in parentheses):
 | `host.settings.set` | `daemon.manage` | `{settings}` — replaces the whole object |
 
 `host.notification.send` takes `{title, body?, level?, dedupeKey?}`
-(`level`: `info` | `warning` | `error`). The headless core has no OS
+(`level`: `info` | `warning` | `error`; `title` at most 256 bytes,
+`body` at most 4096 bytes, `dedupeKey` at most 256 bytes — oversized
+fields are `-32602`). The headless core has no OS
 notification surface: dispatch fans a `plugin.notification` frame
 out to admitted sessions holding `daemon.read` for UI consumers to
 render. A repeated `dedupeKey` from the same plugin inside 60s

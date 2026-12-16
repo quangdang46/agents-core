@@ -55,8 +55,10 @@ optional `sessionPermissions` attenuation — the session's
 effective grants are the intersection with the principal's,
 never wider) and `daemon.auth.pairing.redeem.request`, whose
 pairing code is the secret. Anything else before admission
-closes the socket (4002); auth failure closes 4401 (preceded by
-`hello.rejected` when the client can parse it), a full verify
+closes the socket (4002); a malformed hello (wrong-typed known
+field) also closes 4002 with reason `invalid_hello` and never
+falls back to the upgrade bearer token. Auth failure closes 4401
+(preceded by `hello.rejected` when the client can parse it), a full verify
 queue closes 1013, and a hello that never arrives closes 4001.
 After admission the daemon sends the session-wrapped `status` /
 `server_info` message (features, permissions, principal), and

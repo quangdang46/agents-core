@@ -34,9 +34,11 @@ envelope is the strict part: `type` must be a string, `requestId`
 must be a string or null when present, and a frame that fails that
 parse is `invalid_json` after admission and a close before it. An
 unknown `type` after admission is answered `unknown_rpc`, not dropped.
-`hello` is parsed leniently as a whole: a wrong-typed hello field
-discards the hello body rather than failing one field, so auth facts
-in it are lost with it. Session envelopes unwrap at most two deep.
+`hello` ignores unknown keys like every wire object, but a
+wrong-typed known hello field rejects the whole hello
+(`invalid_hello`, close 4002) instead of discarding the body and
+admitting on the upgrade bearer token. Session envelopes unwrap at
+most two deep.
 
 - New fields are optional on read, with a sensible default. In serde
   terms: `#[serde(default)]` or `Option<T>`, never a bare required field
