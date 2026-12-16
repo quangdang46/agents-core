@@ -236,8 +236,10 @@ The message-queue store (`crates/agents-store`) stores undelivered per-recipient
 and monotonic per-recipient sequence counters in `agent_message_queue_recipients`. Message text and
 structured payloads are stored as JSON strings so NUL bytes and lone surrogates round-trip exactly.
 The core mirrors each recipient's in-memory queue here after every mutation and restores
-it at startup (held state included), so queued prompts survive a daemon restart.
-See [agent-lifecycle.md](agent-lifecycle.md).
+it at startup (held state included), so queued prompts survive a daemon restart. Admission
+with a client `messageId` commits the receipt claim and this mirror in one transaction
+(both tables live in the same file). Rewind intents live outside the database, one JSON
+file per agent under `rewind-intents/`; see [agent-lifecycle.md](agent-lifecycle.md).
 
 ### Agent request receipts
 

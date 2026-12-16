@@ -749,17 +749,35 @@ impl SqliteAgentMessageQueueStore {
             }
         }
         let tx = self.conn.unchecked_transaction()?;
+        let outcome = self.replace_recipient_in_tx(&tx, recipient_id, inputs)?;
+        if outcome.is_none() {
+            tx.commit()?;
+        } // else drop tx: rollback, old queue intact
+        Ok(outcome)
+    }
+
+    /// [`Self::replace_recipient`] inside a caller-owned
+    /// transaction, so the queue replace can commit atomically
+    /// with another table's write on the same connection (the
+    /// prompt-receipt claim — see
+    /// `SqliteStore::claim_receipt_and_replace_queue`).
+    /// `Ok(Some(..))` is Conflict/Full: the caller must roll back.
+    pub(crate) fn replace_recipient_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        recipient_id: &str,
+        inputs: &[EnqueueStoreInput],
+    ) -> Result<Option<EnqueueStoreResult>, QueueStoreError> {
         tx.execute(
             "DELETE FROM agent_message_queue_items WHERE recipient_id = ?1",
             params![recipient_id],
         )?;
         for input in inputs {
-            match self.enqueue_in_tx(&tx, input)? {
+            match self.enqueue_in_tx(tx, input)? {
                 EnqueueStoreResult::Inserted(_) | EnqueueStoreResult::Duplicate(_) => {}
-                other => return Ok(Some(other)), // drop tx: rollback
+                other => return Ok(Some(other)),
             }
         }
-        tx.commit()?;
         Ok(None)
     }
 

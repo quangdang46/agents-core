@@ -199,21 +199,44 @@ impl ReceiptStore {
         result_json: Option<&str>,
         now: &str,
     ) -> Result<ReceiptClaim, StoreError> {
-        let inserted = self.conn.execute(
-            "INSERT INTO agent_request_receipts \
-               (namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json) \
-             VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?5, ?6) \
-             ON CONFLICT (namespace, scope_id, key) DO NOTHING",
-            params![namespace, scope_id, key, request_hash, now, result_json],
-        )?;
-        let record = self
-            .get(namespace, scope_id, key)?
-            .ok_or_else(|| StoreError::Message("receipt row vanished after claim".into()))?;
-        if inserted == 1 {
-            Ok(ReceiptClaim::Claimed(record))
-        } else {
-            Ok(ReceiptClaim::Existing(record))
-        }
+        self.claim_in_state(
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            result_json,
+            now,
+            ReceiptState::Admitted,
+        )
+    }
+
+    /// [`Self::claim`] landing directly in `state`. A direct
+    /// (interrupt) prompt has no queue row to make the claim
+    /// durable against, so it claims as `dispatching`: a crash
+    /// before the provider handoff then reads outcome-unknown
+    /// instead of an `admitted` row a retry would ack as a
+    /// duplicate of a prompt that never ran.
+    #[allow(clippy::too_many_arguments)] // claim fields + landing state
+    pub fn claim_in_state(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+        state: ReceiptState,
+    ) -> Result<ReceiptClaim, StoreError> {
+        claim_on(
+            &self.conn,
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            result_json,
+            now,
+            state,
+        )
     }
 
     /// Read one receipt row, if present.
@@ -223,49 +246,7 @@ impl ReceiptStore {
         scope_id: &str,
         key: &str,
     ) -> Result<Option<ReceiptRecord>, StoreError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json \
-                 FROM agent_request_receipts \
-                 WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3",
-                params![namespace, scope_id, key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match row {
-            Some((
-                namespace,
-                scope_id,
-                key,
-                request_hash,
-                state,
-                created_at,
-                updated_at,
-                result_json,
-            )) => Ok(Some(ReceiptRecord {
-                namespace,
-                scope_id,
-                key,
-                request_hash,
-                state: ReceiptState::parse(&state)?,
-                created_at,
-                updated_at,
-                result_json,
-            })),
-            None => Ok(None),
-        }
+        get_on(&self.conn, namespace, scope_id, key)
     }
 
     /// Move a receipt from one of `from` states to `to`, optionally
@@ -324,6 +305,94 @@ impl ReceiptStore {
             params![namespace, scope_id, key],
         )?;
         Ok(changed == 1)
+    }
+}
+
+fn get_on(
+    conn: &Connection,
+    namespace: &str,
+    scope_id: &str,
+    key: &str,
+) -> Result<Option<ReceiptRecord>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json \
+             FROM agent_request_receipts \
+             WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3",
+            params![namespace, scope_id, key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            state,
+            created_at,
+            updated_at,
+            result_json,
+        )) => Ok(Some(ReceiptRecord {
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            state: ReceiptState::parse(&state)?,
+            created_at,
+            updated_at,
+            result_json,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// Claim on any connection/transaction to the database file, so
+/// `SqliteStore` can commit the claim in the same transaction as
+/// the queue replace (both tables live in one file).
+#[allow(clippy::too_many_arguments)] // claim fields + landing state
+pub(crate) fn claim_on(
+    conn: &Connection,
+    namespace: &str,
+    scope_id: &str,
+    key: &str,
+    request_hash: &str,
+    result_json: Option<&str>,
+    now: &str,
+    state: ReceiptState,
+) -> Result<ReceiptClaim, StoreError> {
+    let inserted = conn.execute(
+        "INSERT INTO agent_request_receipts \
+           (namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json) \
+         VALUES (?1, ?2, ?3, ?4, ?7, ?5, ?5, ?6) \
+         ON CONFLICT (namespace, scope_id, key) DO NOTHING",
+        params![
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            now,
+            result_json,
+            state.as_str()
+        ],
+    )?;
+    let record = get_on(conn, namespace, scope_id, key)?
+        .ok_or_else(|| StoreError::Message("receipt row vanished after claim".into()))?;
+    if inserted == 1 {
+        Ok(ReceiptClaim::Claimed(record))
+    } else {
+        Ok(ReceiptClaim::Existing(record))
     }
 }
 

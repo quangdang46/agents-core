@@ -38,7 +38,7 @@ pub use error::StoreError;
 pub use migrate::{migrate_jsonl_file, migrate_jsonl_timeline_dir, MigrationReport};
 pub use queue::MessageQueueStore;
 pub use receipts::{ReceiptClaim, ReceiptRecord, ReceiptState, ReceiptStore};
-pub use store::SqliteStore;
+pub use store::{ClaimQueueError, SqliteStore};
 pub use timeline::TimelineStore;
 
 /// The daemon database file name inside a core home.

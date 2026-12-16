@@ -2745,6 +2745,16 @@ fn is_long_rpc(msg_type: &str) -> bool {
                 | "agent.create.request"
                 | "agent.archive.request"
                 | "agent.delete.request"
+                // Agent operations that wait on a turn / op lock:
+                // these used to spawn unbounded detached tasks
+                // inside the handler, bypassing the per-connection
+                // cap — a client could queue unlimited stale runs
+                // behind one agent's op lock and disconnect.
+                | "agent.run.request"
+                | "agent.provider.switch.request"
+                | "agent.queue.promote.request"
+                | "agent.timeline.rewind.request"
+                | "agent.fork.request"
                 | "daemon.config.update.request"
         )
 }
@@ -3281,37 +3291,28 @@ async fn dispatch_admitted_inner(
             };
             // The response is sent when the turn settles; stream events
             // reach subscribers through the core event bus meanwhile.
-            // Running in a spawned task keeps this connection responsive
-            // to pings and other RPCs during a long turn.
-            let core = ctx.core.clone();
-            let out = out.clone();
-            let request_id = request_id.map(str::to_string);
-            tokio::spawn(async move {
-                match core.run_agent(&agent_id, &prompt).await {
-                    Ok(result) => send(
-                        &out,
-                        rpc_response(
-                            "agent.run",
-                            request_id.as_deref(),
-                            json!({
-                                "agentId": agent_id,
-                                "finalText": result.final_text,
-                                "canceled": result.canceled,
-                                "error": result.error,
-                                "code": result.code,
-                                "usage": result.usage,
-                                "timelineCount": result.timeline.len(),
-                            }),
-                        ),
+            // A long RPC: dispatch spawns it (capped per connection),
+            // keeping this connection responsive to pings and other
+            // RPCs during a long turn.
+            match ctx.core.run_agent(&agent_id, &prompt).await {
+                Ok(result) => send(
+                    out,
+                    rpc_response(
+                        "agent.run",
+                        request_id,
+                        json!({
+                            "agentId": agent_id,
+                            "finalText": result.final_text,
+                            "canceled": result.canceled,
+                            "error": result.error,
+                            "code": result.code,
+                            "usage": result.usage,
+                            "timelineCount": result.timeline.len(),
+                        }),
                     ),
-                    Err(e) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_run_failed",
-                        &e.to_string(),
-                    ),
-                }
-            });
+                ),
+                Err(e) => err(out, request_id, "agent_run_failed", &e.to_string()),
+            }
         }
         "agent.prompt.request" => {
             // Acceptance-acknowledged prompt (issue #3): unlike
@@ -3592,65 +3593,60 @@ async fn dispatch_admitted_inner(
                 thinking_option_id: req_str(body, "thinkingOptionId")
                     .filter(|v| !v.trim().is_empty()),
             };
-            // Spawned like agent.run: a synchronous idle dispatch
-            // must not block this connection's other RPCs.
-            let core = ctx.core.clone();
-            let out = out.clone();
-            let request_id = request_id.map(str::to_string);
-            tokio::spawn(async move {
-                let receipt = match core
-                    .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
-                    .await
-                {
-                    Ok(receipt) if promote && receipt.queued => {
-                        core.promote_provider_switch(&agent_id, &receipt.message_id)
-                            .await
-                    }
-                    other => other,
-                };
-                match receipt {
-                    Ok(receipt) => send(
-                        &out,
-                        rpc_response(
-                            "agent.provider.switch",
-                            request_id.as_deref(),
-                            json!({
-                                "agentId": agent_id,
-                                "accepted": true,
-                                "queued": receipt.queued,
-                                "messageId": receipt.message_id,
-                                "provider": provider,
-                                "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
-                                // Settled outcome, like agent.run:
-                                // a dispatched switch whose turn
-                                // settled in error/canceled must not
-                                // read as success to CLI scripts.
-                                "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
-                                "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
-                                "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
-                            }),
-                        ),
-                    ),
-                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_not_found",
-                        &format!("no agent '{id}'"),
-                    ),
-                    Err(agents_core::AgentsError::ProviderUnavailable(message)) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "provider_unavailable",
-                        &message,
-                    ),
-                    Err(e) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_provider_switch_failed",
-                        &e.to_string(),
-                    ),
+            // Long RPC (spawned by dispatch, capped per
+            // connection): a synchronous idle dispatch must not
+            // block this connection's other RPCs.
+            let receipt = match ctx
+                .core
+                .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
+                .await
+            {
+                Ok(receipt) if promote && receipt.queued => {
+                    ctx.core
+                        .promote_provider_switch(&agent_id, &receipt.message_id)
+                        .await
                 }
-            });
+                other => other,
+            };
+            match receipt {
+                Ok(receipt) => send(
+                    out,
+                    rpc_response(
+                        "agent.provider.switch",
+                        request_id,
+                        json!({
+                            "agentId": agent_id,
+                            "accepted": true,
+                            "queued": receipt.queued,
+                            "messageId": receipt.message_id,
+                            "provider": provider,
+                            "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                            // Settled outcome, like agent.run:
+                            // a dispatched switch whose turn
+                            // settled in error/canceled must not
+                            // read as success to CLI scripts.
+                            "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                            "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                            "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
+                        }),
+                    ),
+                ),
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
+                ),
+                Err(agents_core::AgentsError::ProviderUnavailable(message)) => {
+                    err(out, request_id, "provider_unavailable", &message)
+                }
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "agent_provider_switch_failed",
+                    &e.to_string(),
+                ),
+            }
         }
         "agent.queue.list.request" => {
             // Queue track read (docs/agent-lifecycle.md): held
@@ -3804,38 +3800,32 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let core = ctx.core.clone();
-            let out = out.clone();
-            let request_id = request_id.map(str::to_string);
-            tokio::spawn(async move {
-                match core.promote_queued(&agent_id, &message_id, behavior).await {
-                    Ok(receipt) => send(
-                        &out,
-                        rpc_response(
-                            "agent.queue.promote",
-                            request_id.as_deref(),
-                            json!({
-                                "agentId": agent_id,
-                                "accepted": true,
-                                "messageId": receipt.message_id,
-                                "behavior": receipt.behavior.as_str(),
-                                "queued": receipt.queued,
-                                "status": receipt.status.as_str(),
-                                "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
-                                "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
-                                "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
-                                "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
-                            }),
-                        ),
+            match ctx
+                .core
+                .promote_queued(&agent_id, &message_id, behavior)
+                .await
+            {
+                Ok(receipt) => send(
+                    out,
+                    rpc_response(
+                        "agent.queue.promote",
+                        request_id,
+                        json!({
+                            "agentId": agent_id,
+                            "accepted": true,
+                            "messageId": receipt.message_id,
+                            "behavior": receipt.behavior.as_str(),
+                            "queued": receipt.queued,
+                            "status": receipt.status.as_str(),
+                            "finalText": receipt.result.as_ref().map(|r| r.final_text.clone()),
+                            "error": receipt.result.as_ref().and_then(|r| r.error.clone()),
+                            "code": receipt.result.as_ref().and_then(|r| r.code.clone()),
+                            "canceled": receipt.result.as_ref().map(|r| r.canceled).unwrap_or(false),
+                        }),
                     ),
-                    Err(e) => queue_rpc_error(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_queue_promote_failed",
-                        &e,
-                    ),
-                }
-            });
+                ),
+                Err(e) => queue_rpc_error(out, request_id, "agent_queue_promote_failed", &e),
+            }
         }
         "agent.timeline.rewind.request" => {
             // Conversation rewind (docs/timeline-sync.md): cut the
@@ -3885,65 +3875,46 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
-            // Spawned like agent.run: interrupting a running turn
-            // must not block this connection's other RPCs.
-            let core = ctx.core.clone();
-            let out = out.clone();
-            let request_id = request_id.map(str::to_string);
-            tokio::spawn(async move {
-                match core.rewind_agent(&agent_id, &message_id).await {
-                    Ok(retired) => send(
-                        &out,
-                        rpc_response(
-                            "agent.timeline.rewind",
-                            request_id.as_deref(),
-                            json!({ "agentId": agent_id, "retired": retired }),
-                        ),
+            // Long RPC (spawned by dispatch, capped per
+            // connection): interrupting a running turn must not
+            // block this connection's other RPCs.
+            match ctx.core.rewind_agent(&agent_id, &message_id).await {
+                Ok(retired) => send(
+                    out,
+                    rpc_response(
+                        "agent.timeline.rewind",
+                        request_id,
+                        json!({ "agentId": agent_id, "retired": retired }),
                     ),
-                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_not_found",
-                        &format!("no agent '{id}'"),
-                    ),
-                    Err(e @ agents_core::AgentsError::RewindUnsupported { .. }) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "rewind_unsupported",
-                        &e.to_string(),
-                    ),
-                    Err(e @ agents_core::AgentsError::RewindMessageNotFound { .. }) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "message_not_found",
-                        &e.to_string(),
-                    ),
-                    Err(e @ agents_core::AgentsError::RewindAmbiguous { .. }) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "rewind_ambiguous",
-                        &e.to_string(),
-                    ),
-                    Err(e @ agents_core::AgentsError::RewindNotApplied) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "rewind_not_applied",
-                        &e.to_string(),
-                    ),
-                    Err(agents_core::AgentsError::ProviderUnavailable(message)) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "provider_unavailable",
-                        &message,
-                    ),
-                    Err(e) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_timeline_rewind_failed",
-                        &e.to_string(),
-                    ),
+                ),
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
+                ),
+                Err(e @ agents_core::AgentsError::RewindUnsupported { .. }) => {
+                    err(out, request_id, "rewind_unsupported", &e.to_string())
                 }
-            });
+                Err(e @ agents_core::AgentsError::RewindMessageNotFound { .. }) => {
+                    err(out, request_id, "message_not_found", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::RewindAmbiguous { .. }) => {
+                    err(out, request_id, "rewind_ambiguous", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::RewindNotApplied) => {
+                    err(out, request_id, "rewind_not_applied", &e.to_string())
+                }
+                Err(agents_core::AgentsError::ProviderUnavailable(message)) => {
+                    err(out, request_id, "provider_unavailable", &message)
+                }
+                Err(e) => err(
+                    out,
+                    request_id,
+                    "agent_timeline_rewind_failed",
+                    &e.to_string(),
+                ),
+            }
         }
         "agent.fork.request" => {
             // Fork at current context, native provider fork only
@@ -3977,43 +3948,30 @@ async fn dispatch_admitted_inner(
                 return;
             }
             let title = req_str(body, "title").map(|v| v.to_string());
-            let core = ctx.core.clone();
-            let out = out.clone();
-            let request_id = request_id.map(str::to_string);
-            tokio::spawn(async move {
-                match core.fork_agent(&agent_id, title).await {
-                    Ok(forked) => send(
-                        &out,
-                        rpc_response(
-                            "agent.fork",
-                            request_id.as_deref(),
-                            json!({
-                                "agentId": forked.id,
-                                "sourceAgentId": agent_id,
-                                "agent": forked,
-                            }),
-                        ),
+            match ctx.core.fork_agent(&agent_id, title).await {
+                Ok(forked) => send(
+                    out,
+                    rpc_response(
+                        "agent.fork",
+                        request_id,
+                        json!({
+                            "agentId": forked.id,
+                            "sourceAgentId": agent_id,
+                            "agent": forked,
+                        }),
                     ),
-                    Err(e @ agents_core::AgentsError::ForkUnsupported { .. }) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "fork_unsupported",
-                        &e.to_string(),
-                    ),
-                    Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_not_found",
-                        &format!("no agent '{id}'"),
-                    ),
-                    Err(e) => err(
-                        &out,
-                        request_id.as_deref(),
-                        "agent_fork_failed",
-                        &e.to_string(),
-                    ),
+                ),
+                Err(e @ agents_core::AgentsError::ForkUnsupported { .. }) => {
+                    err(out, request_id, "fork_unsupported", &e.to_string())
                 }
-            });
+                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
+                    out,
+                    request_id,
+                    "agent_not_found",
+                    &format!("no agent '{id}'"),
+                ),
+                Err(e) => err(out, request_id, "agent_fork_failed", &e.to_string()),
+            }
         }
         "agent.logs.request" => {
             if !require_any(
@@ -7322,6 +7280,14 @@ mod hostlink_daemon_tests {
             "agent.skills.uninstall.request",
             "agent.skills.save_selection.request",
             "agent.skills.import_legacy_selection.request",
+            // Settle-answered agent operations: spawned by
+            // dispatch under the per-connection cap, not by an
+            // unbounded detached task inside the handler.
+            "agent.run.request",
+            "agent.provider.switch.request",
+            "agent.queue.promote.request",
+            "agent.timeline.rewind.request",
+            "agent.fork.request",
         ] {
             assert!(is_long_rpc(msg_type), "{msg_type} must spawn");
         }
@@ -7331,8 +7297,9 @@ mod hostlink_daemon_tests {
             "agent.subscribe.request",
             "daemon.config.get.request",
             "workspace.list.request",
-            // Settle-answered handlers spawn their own task.
-            "agent.run.request",
+            // Admission-acknowledged: dispatch is the core's
+            // spawned drain, admission itself is bounded work.
+            "agent.prompt.request",
         ] {
             assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
         }

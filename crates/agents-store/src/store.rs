@@ -9,8 +9,8 @@
 //! to one WAL-mode file are safe; both backends set a 5 s busy timeout.
 
 use crate::error::StoreError;
-use crate::queue_store::SqliteAgentMessageQueueStore;
-use crate::receipts::ReceiptStore;
+use crate::queue_store::{EnqueueStoreInput, EnqueueStoreResult, SqliteAgentMessageQueueStore};
+use crate::receipts::{ReceiptClaim, ReceiptState, ReceiptStore};
 use crate::timeline_backend::SqliteTimelineBackend;
 use std::path::{Path, PathBuf};
 
@@ -124,6 +124,69 @@ impl SqliteStore {
         &self.receipts
     }
 
+    /// Claim a receipt and replace one recipient's queue rows in
+    /// ONE transaction on the queue connection (both tables live
+    /// in the same database file). Admission used to claim the
+    /// receipt and persist the queue as two writes: a crash
+    /// between them left an `admitted` receipt with no queue row,
+    /// and the client's retry was acked `duplicate` for a prompt
+    /// that never ran. Here either both land or neither does.
+    ///
+    /// `Ok(Existing(..))` means the key was already claimed; the
+    /// queue replace was rolled back untouched.
+    /// `Err(ClaimQueueError::Queue(..))` is a queue Conflict/Full:
+    /// rolled back too, so the key stays retryable.
+    ///
+    /// File-backed stores only: the in-memory store's modules are
+    /// separate databases, so the receipt table is absent on the
+    /// queue connection and this errors instead of splitting.
+    #[allow(clippy::too_many_arguments)] // receipt claim fields + queue replace
+    pub fn claim_receipt_and_replace_queue(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+        recipient_id: &str,
+        inputs: &[EnqueueStoreInput],
+    ) -> Result<ReceiptClaim, ClaimQueueError> {
+        if self.path.is_none() {
+            return Err(ClaimQueueError::Store(StoreError::Message(
+                "claim+queue atomic commit needs a file-backed store".into(),
+            )));
+        }
+        let conn = self.queue.connection();
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(StoreError::from)?;
+        let claim = crate::receipts::claim_on(
+            &tx,
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            result_json,
+            now,
+            ReceiptState::Admitted,
+        )?;
+        if matches!(claim, ReceiptClaim::Existing(_)) {
+            return Ok(claim); // drop tx: queue untouched
+        }
+        match self
+            .queue
+            .replace_recipient_in_tx(&tx, recipient_id, inputs)
+            .map_err(|e| ClaimQueueError::Store(e.into()))?
+        {
+            None => {
+                tx.commit().map_err(StoreError::from)?;
+                Ok(claim)
+            }
+            Some(outcome) => Err(ClaimQueueError::Queue(Box::new(outcome))), // drop tx: both roll back
+        }
+    }
+
     /// `(module, version, min_reader_version)` rows in `schema_versions`,
     /// ordered by module. Expected: `[("agent_message_queues", 1, 1),
     /// ("agent_request_receipts", 1, 1), ("timeline", 2, 2)]` (see
@@ -146,6 +209,32 @@ impl SqliteStore {
         Ok(out)
     }
 }
+
+/// Failure of [`SqliteStore::claim_receipt_and_replace_queue`]:
+/// either the store itself, or the queue replace refusing
+/// (Conflict/Full) with the receipt claim rolled back with it.
+#[derive(Debug)]
+pub enum ClaimQueueError {
+    Store(StoreError),
+    Queue(Box<EnqueueStoreResult>),
+}
+
+impl From<StoreError> for ClaimQueueError {
+    fn from(e: StoreError) -> Self {
+        ClaimQueueError::Store(e)
+    }
+}
+
+impl std::fmt::Display for ClaimQueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClaimQueueError::Store(e) => write!(f, "{e}"),
+            ClaimQueueError::Queue(outcome) => write!(f, "queue replace refused: {outcome:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ClaimQueueError {}
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,6 +264,96 @@ mod tests {
         assert!(store
             .create_timeline("agent-1", crate::TimelineSeed::default())
             .is_err());
+    }
+
+    fn queue_input(id: &str, fingerprint: &str) -> EnqueueStoreInput {
+        EnqueueStoreInput {
+            id: id.into(),
+            recipient_id: "agt-1".into(),
+            enqueued_at: "2026-12-16T00:00:00Z".into(),
+            text: "hello".into(),
+            attachments: serde_json::json!([]),
+            source: None,
+            session_mode: None,
+            provider_switch: None,
+            unarchive: false,
+            clear_pending_permissions: false,
+            urgency: None,
+            held: false,
+            fingerprint: Some(fingerprint.into()),
+            insert_before_id: None,
+        }
+    }
+
+    #[test]
+    fn claim_and_queue_replace_commit_or_roll_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        let now = "2026-12-16T00:00:00Z";
+        // Claim + queue row land together.
+        let claim = store
+            .claim_receipt_and_replace_queue(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                "hash",
+                None,
+                now,
+                "agt-1",
+                &[queue_input("m1", "fp1")],
+            )
+            .unwrap();
+        assert!(matches!(claim, ReceiptClaim::Claimed(_)));
+        assert_eq!(
+            store
+                .queue_store()
+                .list_by_recipient("agt-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        // Existing claim: queue replace rolled back, rows untouched.
+        let claim = store
+            .claim_receipt_and_replace_queue(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                "hash",
+                None,
+                now,
+                "agt-1",
+                &[queue_input("m2", "fp2")],
+            )
+            .unwrap();
+        assert!(matches!(claim, ReceiptClaim::Existing(_)));
+        let rows = store.queue_store().list_by_recipient("agt-1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "m1");
+        // Queue conflict (same id, different fingerprint in one
+        // replace): the receipt claim rolls back with it, so the
+        // key stays retryable instead of acking a lost prompt.
+        let err = store
+            .claim_receipt_and_replace_queue(
+                "agent.prompt",
+                "agt-1",
+                "m3",
+                "hash",
+                None,
+                now,
+                "agt-1",
+                &[queue_input("m3", "fp-a"), queue_input("m3", "fp-b")],
+            )
+            .unwrap_err();
+        assert!(matches!(err, ClaimQueueError::Queue(_)), "{err}");
+        assert!(store
+            .receipts()
+            .get("agent.prompt", "agt-1", "m3")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.queue_store().list_by_recipient("agt-1").unwrap()[0].id,
+            "m1"
+        );
     }
 
     #[test]

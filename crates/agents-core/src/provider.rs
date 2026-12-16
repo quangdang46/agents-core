@@ -736,7 +736,13 @@ pub trait AgentSession: Send + Sync {
     /// describes it. The default is a typed refusal: a session
     /// only overrides this when it can really cut provider
     /// history, and only then may it advertise
-    /// `supports_rewind_conversation: Some(true)`.
+    /// `supports_rewind_conversation: Some(true)`. The cut must
+    /// be fork-style: the previously persisted handle stays
+    /// valid until the returned handle is adopted, because the
+    /// core journals the intent before this call and discards a
+    /// `prepared` journal after a crash (the provider outcome
+    /// was never journaled, so the old conversation must still
+    /// be resumable).
     async fn rewind_conversation(
         &self,
         _target: &RewindTarget,

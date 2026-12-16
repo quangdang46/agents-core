@@ -1450,6 +1450,7 @@ impl PluginManager {
             // of orphaning them in the workspace.
             #[cfg(unix)]
             cmd.process_group(0);
+            agents_core::subprocess::die_with_parent(&mut cmd);
             for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
                 let value = if key == "PATH" {
                     Ok(agents_core::subprocess::sanitized_path())

@@ -82,12 +82,16 @@ reads, or sibling virtual channels on the same connection:
 `forge.*`, `plugin.*`, `agent.skills.*`, `provider.list`,
 `usage.list_reports`, `host.call`, `host.probe`,
 `workspace.git.status`, `workspace.create`, `agent.create`,
-`agent.archive`, `agent.delete`, and `daemon.config.update`.
+`agent.archive`, `agent.delete`, `daemon.config.update`, and the
+settle-answered agent operations (`agent.run`,
+`agent.queue.promote`, `agent.provider.switch`, `agent.fork`,
+`agent.timeline.rewind`).
 At most 16 spawned RPCs are in flight per session; past that
-the daemon answers `resource_limit` instead of queueing.
-Settle-answered handlers (`agent.run`, `agent.queue.promote`,
-`agent.provider.switch`, `agent.fork`, `agent.timeline.rewind`)
-spawn their own task the same way.
+the daemon answers `resource_limit` instead of queueing. The
+settle-answered operations run under that same cap: they used
+to spawn unbounded detached tasks inside the handler, so one
+connection could queue unlimited stale runs behind an agent's
+operation lock and disconnect.
 
 Responses may therefore arrive out of order; correlate by
 `requestId`. A pipelined call is **not** ordered behind a
