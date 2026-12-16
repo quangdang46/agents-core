@@ -802,6 +802,44 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             _ => {}
         }
     }
+    if name == "schedule_create" {
+        // Conditional required (schema allOf): cadence is
+        // cron xor everyMs; target is agentId xor
+        // provider+cwd. Protocol error here, not executor
+        // isError after the call was accepted.
+        let present = |field: &str| matches!(obj.get(field), Some(v) if !v.is_null());
+        match (present("cron"), present("everyMs")) {
+            (true, true) => {
+                return Err(ToolCallError(
+                    "tool 'schedule_create' arguments 'cron' and 'everyMs' are mutually exclusive; provide exactly one"
+                        .to_string(),
+                ));
+            }
+            (false, false) => {
+                return Err(ToolCallError(
+                    "tool 'schedule_create' argument 'cron' is required (or 'everyMs')".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        if present("agentId") {
+            for field in ["provider", "cwd"] {
+                if present(field) {
+                    return Err(ToolCallError(format!(
+                        "tool 'schedule_create' arguments 'agentId' and '{field}' are mutually exclusive"
+                    )));
+                }
+            }
+        } else {
+            for field in ["provider", "cwd"] {
+                if !present(field) {
+                    return Err(ToolCallError(format!(
+                        "tool 'schedule_create' argument '{field}' is required when 'agentId' is absent"
+                    )));
+                }
+            }
+        }
+    }
     if let Some(notify) = obj.get("notifyAgentId") {
         // Durable finish notification only exists for a remote
         // child: without serverId the field was silently ignored
@@ -1848,29 +1886,45 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["workspaceId", "script"],
         ),
-        "schedule_create" => object(
-            json!({
-                "prompt": { "type": "string" },
-                "name": { "type": "string" },
-                "cron": { "type": "string", "description": "Five-field cron (xor everyMs)" },
-                "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
-                "maxRuns": { "type": "integer", "minimum": 0, "maximum": 4294967295u64 },
-                "agentId": { "type": "string" },
-                "provider": { "type": "string" },
-                "cwd": { "type": "string" },
-                "model": { "type": "string" },
-                "modeId": { "type": "string" },
-                "thinkingOptionId": { "type": "string", "description": "Thinking option for each run's new agent" },
-                "title": { "type": "string", "description": "Title for each run's new agent (defaults to the schedule name)" },
-                "providerOptions": { "type": "object", "description": "Opaque provider options for each run's new agent" },
-                "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
-                "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent" },
-                "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
-                "timezone": { "type": "string" },
-                "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
-            }),
-            &["prompt"],
-        ),
+        "schedule_create" => {
+            let mut schema = object(
+                json!({
+                    "prompt": { "type": "string" },
+                    "name": { "type": "string" },
+                    "cron": { "type": "string", "description": "Five-field cron (xor everyMs)" },
+                    "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                    "maxRuns": { "type": "integer", "minimum": 0, "maximum": 4294967295u64 },
+                    "agentId": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "model": { "type": "string" },
+                    "modeId": { "type": "string" },
+                    "thinkingOptionId": { "type": "string", "description": "Thinking option for each run's new agent" },
+                    "title": { "type": "string", "description": "Title for each run's new agent (defaults to the schedule name)" },
+                    "providerOptions": { "type": "object", "description": "Opaque provider options for each run's new agent" },
+                    "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent" },
+                    "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
+                    "timezone": { "type": "string" },
+                    "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
+                }),
+                &["prompt"],
+            );
+            schema["allOf"] = json!([
+                { "oneOf": [
+                    { "required": ["cron"], "not": { "required": ["everyMs"] } },
+                    { "required": ["everyMs"], "not": { "required": ["cron"] } }
+                ]},
+                { "oneOf": [
+                    { "required": ["agentId"], "not": { "anyOf": [
+                        { "required": ["provider"] }, { "required": ["cwd"] }
+                    ]}},
+                    { "required": ["provider", "cwd"],
+                      "not": { "required": ["agentId"] } }
+                ]}
+            ]);
+            schema
+        }
         "respond_to_permission" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -2008,9 +2062,32 @@ impl McpServer {
     /// responses to stdout. Runs until stdin closes.
     pub async fn serve_stdio(&self) -> std::io::Result<()> {
         use tokio::io::{AsyncWriteExt, BufReader};
+        // Concurrent dispatch: a long tools/call must not block
+        // ping/tools/list behind it. Responses correlate by
+        // JSON-RPC id, so completion order may differ from
+        // request order. Bounded in-flight (32) so a flooding
+        // client cannot spawn unbounded tasks; the reader
+        // backpressures on the semaphore.
+        let server = std::sync::Arc::new(McpServer {
+            catalog: self.catalog.clone(),
+            executor: self.executor.clone(),
+        });
         let stdin = tokio::io::stdin();
         let mut reader = BufReader::new(stdin);
-        let mut stdout = tokio::io::stdout();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let writer = tokio::spawn(async move {
+            let mut stdout = tokio::io::stdout();
+            while let Some(response) = rx.recv().await {
+                if stdout.write_all(response.as_bytes()).await.is_err()
+                    || stdout.write_all(b"\n").await.is_err()
+                    || stdout.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
             let line = match agents_core::line_reader::read_line_bounded(
                 &mut reader,
@@ -2021,24 +2098,35 @@ impl McpServer {
                 agents_core::line_reader::BoundedLine::Line(line) => line,
                 agents_core::line_reader::BoundedLine::TooLong => {
                     agents_core::line_reader::discard_until_newline(&mut reader).await?;
-                    let response = error_response(None, -32700, "line exceeds 100 MiB cap");
-                    stdout.write_all(response.as_bytes()).await?;
-                    stdout.write_all(b"\n").await?;
-                    stdout.flush().await?;
+                    let _ = tx
+                        .send(error_response(None, -32700, "line exceeds 100 MiB cap"))
+                        .await;
                     continue;
                 }
                 agents_core::line_reader::BoundedLine::Eof => break,
             };
-            let trimmed = line.trim();
+            let trimmed = line.trim().to_string();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(response) = self.handle_request(trimmed).await {
-                stdout.write_all(response.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
-            }
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore open");
+            let server = server.clone();
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Some(response) = server.handle_request(&trimmed).await {
+                    let _ = tx.send(response).await;
+                }
+            });
+            while tasks.try_join_next().is_some() {}
         }
+        while tasks.join_next().await.is_some() {}
+        drop(tx);
+        let _ = writer.await;
         Ok(())
     }
 }

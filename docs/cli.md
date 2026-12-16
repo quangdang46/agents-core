@@ -63,6 +63,7 @@ as a positional, so its paths below omit it; see
 | `host ls` | in-process |
 | `host probe` | daemon if it holds home |
 | `host remove` | in-process |
+| `host update` | daemon if it holds home |
 | `inspect` | in-process |
 | `logs` | in-process |
 | `ls` | in-process |

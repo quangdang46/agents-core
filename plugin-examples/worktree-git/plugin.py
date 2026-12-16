@@ -285,9 +285,23 @@ class WorktreeGit(Plugin):
             "existed": False,
         }
 
+    def bound_managed_path(self, request, path):
+        # Bind the worktree to the requesting repo: a managed
+        # path belonging to another repo must not be removable
+        # or restorable through this repo's request.
+        repo = self.repo_root(request.get("cwd"))
+        root = os.path.realpath(self.managed_root(repo))
+        if path == root or not path.startswith(root + os.sep):
+            raise PluginError(
+                -32602,
+                f"worktreeRoot {path!r} is not managed for repo "
+                f"{repo!r}")
+        return repo
+
     def remove(self, request):
         path = self.checked_managed_path(
             request.get("worktreeRoot") or request.get("cwd"))
+        self.bound_managed_path(request, path)
         if not os.path.isdir(path):
             raise PluginError(-32602,
                               f"worktreeRoot {path!r} does not exist")
@@ -315,6 +329,7 @@ class WorktreeGit(Plugin):
 
     def restore(self, request):
         path = self.checked_managed_path(request.get("worktreeRoot"))
+        self.bound_managed_path(request, path)
         if os.path.isdir(path):
             return {"worktreeRoot": path, "cwd": path,
                     "existed": True}

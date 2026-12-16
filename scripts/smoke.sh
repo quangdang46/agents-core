@@ -14,7 +14,18 @@ cat > "$HOME_DIR/config.json" <<EOF
 EOF
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" daemon start --port "$PORT" &
 DAEMON_PID=$!
-sleep 2
+# Poll readiness instead of a fixed sleep: slow CI made the
+# fixed 2s flaky, fast machines wasted it.
+i=0
+until AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" \
+    "$BIN" --json status >/dev/null 2>&1; do
+  i=$((i + 1))
+  if [ "$i" -ge 100 ]; then
+    echo "daemon did not become ready" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json plugin ls

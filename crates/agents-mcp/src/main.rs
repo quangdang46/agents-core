@@ -44,9 +44,15 @@ async fn main() -> std::io::Result<()> {
         }
     };
     let core = AgentsCore::new(CoreConfig::new(home));
-    let config = core.load_daemon_config().map_err(|e| {
-        std::io::Error::other(format!("config load failed, refusing to serve tools: {e}"))
-    })?;
+    // Startup exit codes match the CLI matrix (docs/cli.md):
+    // invalid config is 2, generic startup failure is 1.
+    let config = match core.load_daemon_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("agents-mcp: config load failed, refusing to serve tools: {e}");
+            std::process::exit(2);
+        }
+    };
     let policy = agents_core::tools::ToolPolicy::resolve_daemon(
         &config.daemon,
         cli.provider
@@ -66,9 +72,10 @@ async fn main() -> std::io::Result<()> {
     // Secondary: the injected MCP server shares the daemon's
     // home. Explicit tool calls may mutate, but startup must not
     // repair/resume/dispatch/tick against the running daemon.
-    core.start_with_mode(StartMode::Secondary)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if let Err(e) = core.start_with_mode(StartMode::Secondary).await {
+        eprintln!("agents-mcp: core start failed: {e}");
+        std::process::exit(1);
+    }
     let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);
     server.serve_stdio().await
 }

@@ -231,7 +231,10 @@ impl Daemon {
         // Record the actually-bound address so routed CLI
         // commands find this daemon even on --port 0 / overrides
         // that appear nowhere in config.
-        let _ = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id);
+        if let Err(e) = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id)
+        {
+            eprintln!("daemon: warning: could not write discovery file: {e}");
+        }
         Ok(listener)
     }
 
@@ -351,7 +354,10 @@ impl Daemon {
             // Embedder supplied its own listener without bind().
             let _ = self.auth.write_local_credential();
         }
-        let _ = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id);
+        if let Err(e) = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id)
+        {
+            eprintln!("daemon: warning: could not write discovery file: {e}");
+        }
         let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plugins = Arc::new(agents_plugins::PluginManager::new(
             Some(Arc::new(DaemonPluginHost {

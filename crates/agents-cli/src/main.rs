@@ -415,9 +415,31 @@ enum HostCommands {
         auth_kind: Option<String>,
         /// Replace the saved registration for this source key when
         /// the input changed (without it, changed input is an
-        /// error). There is no separate host update command.
+        /// error). Use `host update` for label/enabled changes.
         #[arg(long)]
         update: bool,
+    },
+    /// Update a registered host's label/enabled state (routed
+    /// through the daemon when it holds the home, so its cached
+    /// link invalidates; otherwise direct registry update).
+    Update {
+        /// Registration id from `host ls` (not the serverId).
+        registration_id: String,
+        /// New display label.
+        #[arg(long, conflicts_with = "clear_label")]
+        label: Option<String>,
+        /// Clear the display label.
+        #[arg(long)]
+        clear_label: bool,
+        /// Enable the host.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable the host (routed calls refuse).
+        #[arg(long)]
+        disable: bool,
+        /// Replace the pinned server identity on next probe.
+        #[arg(long)]
+        replace_identity: bool,
     },
     /// Probe a registered host: connect, pin its server
     /// identity, and report link grants + multiplexing.
@@ -864,9 +886,13 @@ fn parse_mcp_servers_flag(
 /// it: a secondary core has no live session/queue, so e.g.
 /// `stop` would report success while the daemon turn runs on.
 fn daemon_holds_home(home: &std::path::Path) -> bool {
+    // Fail closed: a lock-probe error (permissions, IO) must
+    // not read as "no daemon" and let this process run a
+    // second core against a daemon-owned home. Routing to
+    // the daemon then fails honestly if none is there.
     ["agents-core.pid", "paseo.pid"]
         .iter()
-        .any(|name| agents_fs::file_lock::is_exclusively_locked(&home.join(name)).unwrap_or(false))
+        .any(|name| agents_fs::file_lock::is_exclusively_locked(&home.join(name)).unwrap_or(true))
 }
 
 /// Resolve daemon URL: flag/env > trusted discovery file >
@@ -2393,6 +2419,64 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         println!(
                             "{}  {}  {}",
                             host.registration_id, host.source_key, host.status
+                        );
+                    }
+                    Ok(())
+                }
+                HostCommands::Update {
+                    registration_id,
+                    label,
+                    clear_label,
+                    enable,
+                    disable,
+                    replace_identity,
+                } => {
+                    let label_value: Option<Option<String>> = if clear_label {
+                        Some(None)
+                    } else {
+                        label.map(Some)
+                    };
+                    let enabled = if enable {
+                        Some(true)
+                    } else if disable {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if label_value.is_none() && enabled.is_none() && !replace_identity {
+                        return Err(agents_core::AgentsError::InvalidConfig(
+                            "host update requires --label, --clear-label, --enable, --disable, or --replace-identity"
+                                .to_string(),
+                        ));
+                    }
+                    let mut params = serde_json::json!({
+                        "registrationId": registration_id,
+                        "replaceIdentity": replace_identity,
+                    });
+                    if let Some(label) = &label_value {
+                        params["label"] = serde_json::json!(label);
+                    }
+                    if let Some(enabled) = enabled {
+                        params["enabled"] = serde_json::json!(enabled);
+                    }
+                    let host = match routed(&home, &daemon_url, "host.update", params, 40).await? {
+                        Some(payload) => payload["host"].clone(),
+                        None => serde_json::to_value(registry.update(
+                            &registration_id,
+                            label_value,
+                            enabled,
+                            replace_identity,
+                        )?)
+                        .unwrap_or_default(),
+                    };
+                    if json_mode {
+                        print_json(true, &host);
+                    } else {
+                        println!(
+                            "{}  {}  {}",
+                            host["registrationId"].as_str().unwrap_or_default(),
+                            host["sourceKey"].as_str().unwrap_or_default(),
+                            host["status"].as_str().unwrap_or_default()
                         );
                     }
                     Ok(())
