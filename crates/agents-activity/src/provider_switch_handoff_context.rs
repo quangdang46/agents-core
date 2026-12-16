@@ -66,7 +66,7 @@ fn wrap_handoff_context_text(
     cwd: Option<&str>,
 ) -> String {
     let mut header = vec![format!(
-        "Chat history from this Paseo conversation before switching from {} to {}.",
+        "Chat history from this agents-core conversation before switching from {} to {}.",
         from_provider, to_provider
     )];
     if let Some(title) = trim_metadata(agent_title) {

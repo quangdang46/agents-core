@@ -44,7 +44,7 @@ pub fn resolve_provider_and_model(
             "MISSING_PROVIDER",
             "Provider is required",
             Some(
-                "Pass --provider <provider> or --provider <provider>/<model>. Use `paseo provider ls` to see providers and `paseo provider models <provider>` to see models."
+                "Pass --provider <provider> or --provider <provider>/<model>. Use `agents provider ls` to see providers and `agents provider catalog <provider>` to see models."
                     .to_string(),
             ),
         ));
