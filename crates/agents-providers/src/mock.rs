@@ -223,6 +223,10 @@ struct MockState {
     turn_counter: AtomicU64,
     cancelled: AtomicBool,
     closed: AtomicBool,
+    /// A `run` turn is executing (steer only lands then).
+    active: AtomicBool,
+    /// Prompts accepted by `steer_active_turn`, in order.
+    steered: Mutex<Vec<String>>,
     mode: Mutex<String>,
     model: Mutex<Option<String>>,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
@@ -265,6 +269,8 @@ impl MockSession {
                 turn_counter: AtomicU64::new(0),
                 cancelled: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                steered: Mutex::new(Vec::new()),
                 mode: Mutex::new(
                     config
                         .mode_id
@@ -331,6 +337,17 @@ impl AgentSession for MockSession {
             .unwrap()
             .push(prompt.to_string());
         self.state.cancelled.store(false, Ordering::SeqCst);
+        // Active for the whole turn (incl. run_delay) so steer
+        // lands mid-turn and is refused idle; cleared on every
+        // exit path by the guard.
+        struct ActiveGuard<'a>(&'a AtomicBool);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.state.active.store(true, Ordering::SeqCst);
+        let _active = ActiveGuard(&self.state.active);
         if !self.run_delay.is_zero() {
             tokio::time::sleep(self.run_delay).await;
         }
@@ -420,11 +437,20 @@ impl AgentSession for MockSession {
         Ok(crate::common::mint_turn(&self.state.turn_counter, "mock"))
     }
 
-    async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        // The mock can always steer: the steered text is answered by the
-        // next run's reply prefix in a real integration; here we report
-        // acceptance and let the orchestrator withdraw the queued message.
+    async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        // Idle guard (same contract as the real providers): a
+        // steer with no running turn is not accepted and not
+        // recorded — the caller queues instead of the message
+        // vanishing into a turn that does not exist.
+        if !self.state.active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.state.steered.lock().unwrap().push(prompt.to_string());
         Ok(true)
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.state.active.load(Ordering::SeqCst)
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -632,6 +658,43 @@ mod tests {
         assert_ne!(seen[0].1, seen[1].1, "message ids reused across resume");
         assert_eq!(seen[0].1, format!("{}-msg", seen[0].0));
         assert_eq!(seen[1].1, format!("{}-msg", seen[1].0));
+    }
+
+    #[tokio::test]
+    async fn mock_steer_idle_refused_active_accepted() {
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let mut session = MockSession::new(&config);
+        session.run_delay = std::time::Duration::from_millis(200);
+        let session = Arc::new(session);
+        // Idle: refused, nothing recorded.
+        assert!(!session.steer_active_turn("too soon", "t").await.unwrap());
+        assert!(session.state.steered.lock().unwrap().is_empty());
+        assert!(!session.is_turn_active());
+        // Active (inside run_delay): accepted and recorded.
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        for _ in 0..100 {
+            if session.is_turn_active() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(session.is_turn_active());
+        assert!(session.steer_active_turn("more", "t").await.unwrap());
+        assert_eq!(
+            session.state.steered.lock().unwrap().clone(),
+            vec!["more".to_string()]
+        );
+        run.await.unwrap().unwrap();
+        // Settled: idle again, steer refused.
+        assert!(!session.is_turn_active());
+        assert!(!session.steer_active_turn("late", "t").await.unwrap());
+        assert_eq!(session.state.steered.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

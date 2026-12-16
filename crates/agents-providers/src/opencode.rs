@@ -42,6 +42,15 @@
 //! opencode 1.19.6 with a custom provider endpoint. The one-shot
 //! `opencode run` path stays in `cli.rs` unregistered.
 //!
+//! Modes: `plan` runs the serve `plan` agent, `build` the
+//! `build` agent and surfaces every `permission.asked` for a
+//! human answer, and `full-access` also runs `build` but
+//! auto-replies each permission request `once` (never `always`:
+//! a persistent grant would leak into a later `build` turn).
+//! Switching to `full-access` mid-turn also answers permissions
+//! already pending. An auto-reply that fails on the wire falls
+//! back to surfacing the request instead of dropping it.
+//!
 //! MCP: serve has no per-session MCP surface — servers come from
 //! the global/project `opencode.json` (`mcp` config) shared by
 //! every session on the server, so per-session paseo injection
@@ -1349,17 +1358,44 @@ impl OpenCodeSession {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
 
+    /// Reply `once` to one permission request; true on a 2xx.
+    async fn reply_permission_once(&self, request_id: &str) -> bool {
+        let path = format!(
+            "/permission/{}/reply",
+            agents_js::js_text::encode_uri_component(request_id)
+        );
+        self.http()
+            .request(
+                "POST",
+                &path,
+                Some(json!({ "reply": "once" })),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .map(|(status, _)| (200..300).contains(&status))
+            .unwrap_or(false)
+    }
+
     /// Admit a permission request under the pending cap and
     /// surface it. Past the cap (or a duplicate id) the request
     /// is auto-rejected over HTTP instead of stored/surfaced, so
     /// the pending list stays bounded and the asking session
-    /// gets a deny answer rather than hanging unseen.
+    /// gets a deny answer rather than hanging unseen. In
+    /// `full-access` mode the request (own or child session) is
+    /// auto-replied `once` and never stored/surfaced; only a
+    /// failed auto-reply falls through to surfacing, so the
+    /// turn cannot hang on an unanswered ask nobody saw.
     async fn admit_permission(
         &self,
         request: AgentPermissionRequest,
         turn_id: &str,
         events: &AgentEventSink,
     ) {
+        if self.mode.lock().unwrap().as_str() == "full-access"
+            && self.reply_permission_once(&request.id).await
+        {
+            return;
+        }
         let admitted = {
             let mut pending = self.pending_permissions.lock().unwrap();
             if pending.len() >= agents_core::MAX_PENDING_PERMISSIONS
@@ -1791,6 +1827,10 @@ impl AgentSession for OpenCodeSession {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
             supports_mcp_servers: false,
+            // Mode is read per prompt (serve agent) and per
+            // permission ask (full-access auto-reply), so a
+            // live set_mode applies from the next ask/turn.
+            supports_dynamic_modes: true,
             supports_reasoning_stream: true,
             supports_rewind_conversation: Some(false),
             supports_fork_current: Some(false),
@@ -2085,6 +2125,14 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
+        // Idle guard: prompt_async on an idle session starts a
+        // turn nobody is streaming, so the steered text would
+        // run unseen (and its session.idle could settle the
+        // next real turn). Refuse without touching the wire;
+        // the caller queues instead.
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         // Queue a follow-up via prompt_async; the SSE stream picks it up.
         match self
             .http()
@@ -2153,6 +2201,18 @@ impl AgentSession for OpenCodeSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         *self.mode.lock().unwrap() = mode_id.to_string();
+        if mode_id == "full-access" {
+            // Unblock a turn already waiting on surfaced
+            // permissions; a failed reply re-queues its request
+            // so it stays answerable instead of vanishing.
+            let pending: Vec<AgentPermissionRequest> =
+                self.pending_permissions.lock().unwrap().drain(..).collect();
+            for request in pending {
+                if !self.reply_permission_once(&request.id).await {
+                    self.pending_permissions.lock().unwrap().push(request);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2336,6 +2396,161 @@ mod tests {
         assert!(session.get_pending_permissions().is_empty());
     }
 
+    /// Recording mock serve: every request line + body lands in
+    /// the shared log; `status` is answered to all of them.
+    async fn recording_server(status: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_task = log.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    log.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, log)
+    }
+
+    fn test_session(port: u16, mode: &str, active: bool) -> OpenCodeSession {
+        OpenCodeSession {
+            provider_id: "opencode".into(),
+            modes: Vec::new(),
+            session_id: Mutex::new("ses_1".into()),
+            http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
+            server: None,
+            cwd: "/tmp".into(),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            active: AtomicBool::new(active),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new(mode.into()),
+            provider_options: None,
+            pending_permissions: Mutex::new(Vec::new()),
+            assistant_messages: Mutex::new(std::collections::HashSet::new()),
+            part_seen: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn permission_event(session_id: &str, id: &str) -> OpenCodeEvent {
+        OpenCodeEvent {
+            event_type: "permission.asked".into(),
+            session_id: Some(session_id.into()),
+            properties: json!({ "sessionID": session_id, "id": id, "permission": "bash" }),
+            directory: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_access_auto_replies_once_build_surfaces() {
+        let (port, log) = recording_server(200).await;
+        let session = test_session(port, "full-access", true);
+        session
+            .children
+            .lock()
+            .unwrap()
+            .insert("ses_child".into(), (None, None));
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let mut final_text = String::new();
+        // Own + child asks auto-reply `once`: not stored, not surfaced.
+        for (ses, id) in [("ses_1", "perm-1"), ("ses_child", "perm-2")] {
+            session
+                .map_event(&permission_event(ses, id), "turn-1", &tx, &mut final_text)
+                .await;
+        }
+        assert!(session.get_pending_permissions().is_empty());
+        assert!(rx.try_recv().is_err(), "full-access must not surface");
+        let wire = log.lock().unwrap().join("\n");
+        assert!(wire.contains("POST /permission/perm-1/reply"), "{wire}");
+        assert!(wire.contains("POST /permission/perm-2/reply"), "{wire}");
+        assert_eq!(wire.matches(r#"{"reply":"once"}"#).count(), 2, "{wire}");
+        assert!(!wire.contains("always"), "never a persistent grant: {wire}");
+
+        // Build surfaces instead: pending + event, no wire reply.
+        session.set_mode("build").await.unwrap();
+        session
+            .map_event(
+                &permission_event("ses_1", "perm-3"),
+                "turn-1",
+                &tx,
+                &mut final_text,
+            )
+            .await;
+        let pending = session.get_pending_permissions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "perm-3");
+        match rx.try_recv() {
+            Ok(AgentStreamEvent::PermissionRequested { request, .. }) => {
+                assert_eq!(request.id, "perm-3");
+            }
+            other => panic!("build must surface the permission, got {other:?}"),
+        }
+        assert_eq!(log.lock().unwrap().len(), 2, "build sent a reply");
+
+        // Switching to full-access answers the pending ask once.
+        session.set_mode("full-access").await.unwrap();
+        assert!(session.get_pending_permissions().is_empty());
+        let wire = log.lock().unwrap().join("\n");
+        assert!(wire.contains("POST /permission/perm-3/reply"), "{wire}");
+        assert_eq!(wire.matches(r#"{"reply":"once"}"#).count(), 3, "{wire}");
+    }
+
+    #[tokio::test]
+    async fn full_access_failed_auto_reply_surfaces_instead_of_dropping() {
+        let (port, _log) = recording_server(500).await;
+        let session = test_session(port, "full-access", true);
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let mut final_text = String::new();
+        session
+            .map_event(
+                &permission_event("ses_1", "perm-9"),
+                "turn-1",
+                &tx,
+                &mut final_text,
+            )
+            .await;
+        assert_eq!(session.get_pending_permissions().len(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentStreamEvent::PermissionRequested { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn steer_idle_refused_without_wire_active_sends_prompt_async() {
+        let (port, log) = recording_server(204).await;
+        let session = test_session(port, "build", false);
+        assert!(!session.steer_active_turn("too soon", "t").await.unwrap());
+        // Give a wrongly-sent request a chance to land.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(log.lock().unwrap().is_empty(), "idle steer hit the wire");
+        session.active.store(true, Ordering::SeqCst);
+        assert!(session.steer_active_turn("more", "t").await.unwrap());
+        let wire = log.lock().unwrap().join("\n");
+        assert!(wire.contains("POST /session/ses_1/prompt_async"), "{wire}");
+        assert!(wire.contains("more"), "{wire}");
+    }
+
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[test]
@@ -2385,6 +2600,10 @@ mod tests {
         assert_eq!(body["agent"], "plan");
         assert_eq!(body["model"]["providerID"], "ultra");
         assert_eq!(prompt_body("hi", None, None)["agent"], "build");
+        assert_eq!(
+            prompt_body("hi", None, Some("full-access"))["agent"],
+            "build"
+        );
         assert_eq!(
             message_error(&json!({"info":{"error":{"name":"APIError",
                 "data":{"message":"Unauthorized"}}}}))

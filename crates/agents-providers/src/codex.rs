@@ -31,6 +31,18 @@
 //! status, rate-limit usage, and the `exec`/`fileChange` output deltas
 //! (ignored here; they are command output, not assistant text).
 //!
+//! Modes: the mode preset (`approvalPolicy` + `sandbox`) is a
+//! thread property sent on `thread/start` / `thread/resume` /
+//! `thread/fork`. No `turn/start` sandbox shape is documented
+//! or present in this codebase (`sandboxPolicy` appears
+//! nowhere), so a live `set_mode` does not invent one: it
+//! flags a respawn, and the next turn first kills the
+//! AppServer child and `thread/resume`s the same thread in a
+//! fresh process with the new preset (the Claude
+//! respawn-on-mode-change pattern, using only wire shapes
+//! already proven here). `providerOptions`
+//! `sandbox_mode`/`approval_policy` still override the preset.
+//!
 //! This AppServer client is the registered default for `codex`
 //! (and custom providers extending it): turn, steer, interrupt and
 //! cross-process resume were proven against codex-cli 0.164 with a
@@ -255,6 +267,33 @@ pub fn apply_codex_endpoint(
     }
 }
 
+/// Build `thread/resume` params: the mode preset's
+/// `approvalPolicy`/`sandbox` (same shape `thread/start`
+/// carries, and the shape `providerOptions` overrides already
+/// wrote here), then options + endpoint config. Used by
+/// cross-process resume and by the mode-change respawn, so a
+/// resumed thread always runs under the requested mode instead
+/// of whatever the thread was created with.
+pub fn thread_resume_params(
+    thread_id: &str,
+    mode: Option<&str>,
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+    provider_id: &str,
+    label: &str,
+    env: &HashMap<String, String>,
+) -> Value {
+    let (approval, sandbox) = mode_policy(mode);
+    let mut params = json!({
+        "threadId": thread_id,
+        "approvalPolicy": approval,
+        "sandbox": sandbox,
+    });
+    apply_codex_options(&mut params, options, mcp_servers);
+    apply_codex_endpoint(&mut params, provider_id, label, env);
+    params
+}
+
 /// Approval-style server requests the client can surface as a
 /// pending permission instead of declining outright.
 pub fn is_approval_request(method: &str) -> bool {
@@ -395,6 +434,40 @@ pub struct CodexClient {
     modes: Vec<AgentMode>,
 }
 
+/// Spawn one AppServer child and run the initialize handshake.
+/// Shared by session create/resume and the mode-change respawn.
+async fn spawn_initialized(
+    binary: &std::path::Path,
+    args: &[String],
+    cwd: &str,
+    provider_id: &str,
+    env: &HashMap<String, String>,
+) -> Result<(
+    Arc<JsonRpcTransport>,
+    crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+)> {
+    let (transport, mut incoming) =
+        JsonRpcTransport::spawn_with_env(binary, args, cwd, provider_id, env).await?;
+    // Drain setup-phase incoming so a flooding child cannot
+    // fill the bounded channel and strand the response.
+    let initialized = crate::jsonrpc::drain_while(
+        &mut incoming,
+        transport.request("initialize", initialize_params()),
+    )
+    .await;
+    if let Err(e) = initialized {
+        transport.kill_child();
+        return Err(e);
+    }
+    // Real AppServer (verified codex-cli 0.164) expects the
+    // `initialized` notification before thread/* requests.
+    if let Err(e) = transport.notify("initialized", json!({})).await {
+        transport.kill_child();
+        return Err(e);
+    }
+    Ok((transport, incoming))
+}
+
 impl CodexClient {
     // new() scans PATH/env for the provider binary; Default would hide that.
     #[allow(clippy::new_without_default)]
@@ -452,20 +525,7 @@ impl CodexClient {
                 self.id, self.binary_name
             ))
         })?;
-        let (transport, mut incoming) =
-            JsonRpcTransport::spawn_with_env(&binary, &self.args, &config.cwd, &self.id, &self.env)
-                .await?;
-        // Drain setup-phase incoming so a flooding child cannot
-        // fill the bounded channel and strand the response.
-        crate::jsonrpc::drain_while(
-            &mut incoming,
-            transport.request("initialize", initialize_params()),
-        )
-        .await?;
-        // Real AppServer (verified codex-cli 0.164) expects the
-        // `initialized` notification before thread/* requests.
-        transport.notify("initialized", json!({})).await?;
-        Ok((transport, incoming))
+        spawn_initialized(&binary, &self.args, &config.cwd, &self.id, &self.env).await
     }
 
     fn session(
@@ -480,8 +540,11 @@ impl CodexClient {
             label: self.label.clone(),
             env: self.env.clone(),
             modes: self.modes.clone(),
+            binary: self.binary.clone().unwrap_or_default(),
+            args: self.args.clone(),
             thread_id: Mutex::new(thread_id),
-            transport,
+            transport: Mutex::new(transport),
+            respawn_needed: AtomicBool::new(false),
             incoming: Mutex::new(Some(incoming)),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -578,13 +641,15 @@ impl AgentClient for CodexClient {
             overrides.provider_options.as_ref(),
         )?;
         let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
-        let mut resume_params = json!({ "threadId": handle.session_id });
-        apply_codex_options(
-            &mut resume_params,
+        let resume_params = thread_resume_params(
+            &handle.session_id,
+            overrides.mode_id.as_deref(),
             overrides.provider_options.as_ref(),
             overrides.mcp_servers.as_ref(),
+            &self.id,
+            &self.label,
+            &self.env,
         );
-        apply_codex_endpoint(&mut resume_params, &self.id, &self.label, &self.env);
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
             transport.request("thread/resume", resume_params.clone()),
@@ -627,8 +692,15 @@ pub struct CodexSession {
     label: String,
     env: HashMap<String, String>,
     modes: Vec<AgentMode>,
+    /// Spawn identity for the mode-change respawn.
+    binary: PathBuf,
+    args: Vec<String>,
     thread_id: Mutex<String>,
-    transport: Arc<JsonRpcTransport>,
+    /// Swapped by the mode-change respawn (next turn).
+    transport: Mutex<Arc<JsonRpcTransport>>,
+    /// `set_mode` changed the mode: respawn + `thread/resume`
+    /// with the new preset before the next turn.
+    respawn_needed: AtomicBool,
     incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
@@ -651,6 +723,10 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
+    fn transport(&self) -> Arc<JsonRpcTransport> {
+        self.transport.lock().unwrap().clone()
+    }
+
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
@@ -667,21 +743,83 @@ impl CodexSession {
         params: Value,
         limit: Duration,
     ) -> std::result::Result<Result<Value>, tokio::time::error::Elapsed> {
+        let transport = self.transport();
         let mut incoming = self.incoming.lock().unwrap().take();
         let result = match incoming.as_mut() {
             Some(rx) => {
-                crate::jsonrpc::drain_while(
-                    rx,
-                    timeout(limit, self.transport.request(method, params)),
-                )
-                .await
+                crate::jsonrpc::drain_while(rx, timeout(limit, transport.request(method, params)))
+                    .await
             }
-            None => timeout(limit, self.transport.request(method, params)).await,
+            None => timeout(limit, transport.request(method, params)).await,
         };
         if incoming.is_some() {
             *self.incoming.lock().unwrap() = incoming;
         }
         result
+    }
+
+    /// Mode-change respawn (Claude pattern): kill the AppServer
+    /// child first so the thread has one owner, spawn a fresh
+    /// process, and `thread/resume` the same thread with the
+    /// new mode preset. The caller (`run`) already holds the
+    /// old incoming receiver, so no other turn can be running.
+    /// On failure the old child is already gone and the new
+    /// one is killed too: `is_dead` evicts the session and the
+    /// orchestrator resumes the thread (with the persisted new
+    /// mode) in a fresh process instead of reusing a session
+    /// whose mode is fiction.
+    async fn respawn_for_mode_change(
+        &self,
+    ) -> Result<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>> {
+        self.transport().kill_child();
+        self.pending_permissions.lock().unwrap().clear();
+        *self.native_turn_id.lock().unwrap() = None;
+        let (transport, mut incoming) = spawn_initialized(
+            &self.binary,
+            &self.args,
+            &self.cwd,
+            &self.provider_id,
+            &self.env,
+        )
+        .await?;
+        let thread_id = self.thread_id.lock().unwrap().clone();
+        let params = thread_resume_params(
+            &thread_id,
+            Some(&self.mode.lock().unwrap().clone()),
+            self.provider_options.as_ref(),
+            self.mcp_servers.as_ref(),
+            &self.provider_id,
+            &self.label,
+            &self.env,
+        );
+        let resumed = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request("thread/resume", params.clone()),
+        )
+        .await;
+        if resumed.is_err() {
+            let _ = crate::jsonrpc::drain_while(
+                &mut incoming,
+                transport.request("thread/unarchive", json!({ "threadId": thread_id })),
+            )
+            .await;
+            if let Err(e) = crate::jsonrpc::drain_while(
+                &mut incoming,
+                transport.request("thread/resume", params),
+            )
+            .await
+            {
+                transport.kill_child();
+                // Adopt the dead transport so is_dead reports
+                // this session, not the already-killed old one
+                // by accident of ordering.
+                *self.transport.lock().unwrap() = transport;
+                return Err(e);
+            }
+        }
+        *self.transport.lock().unwrap() = transport;
+        self.respawn_needed.store(false, Ordering::SeqCst);
+        Ok(incoming)
     }
 }
 
@@ -698,6 +836,9 @@ impl AgentSession for CodexSession {
     fn capabilities(&self) -> &AgentCapabilityFlags {
         static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
         CAPS.get_or_init(|| AgentCapabilityFlags {
+            // Dynamic via respawn + thread/resume on the next
+            // turn (module docs), never a turn/start field.
+            supports_dynamic_modes: true,
             supports_rewind_conversation: Some(true),
             supports_fork_current: Some(true),
             ..Default::default()
@@ -720,12 +861,33 @@ impl AgentSession for CodexSession {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
-            AgentsError::provider(
-                &self.provider_id,
-                "AppServer session already has a running turn",
-            )
-        })?;
+        let mut incoming = match self.incoming.lock().unwrap().take() {
+            Some(incoming) => incoming,
+            None => {
+                // Another turn owns the receiver; do not clear
+                // its active marker or respawn under it.
+                return Err(AgentsError::provider(
+                    &self.provider_id,
+                    "AppServer session already has a running turn",
+                ));
+            }
+        };
+        if self.respawn_needed.load(Ordering::SeqCst) {
+            match self.respawn_for_mode_change().await {
+                Ok(new_incoming) => incoming = new_incoming,
+                Err(e) => {
+                    *self.incoming.lock().unwrap() = Some(incoming);
+                    *self.active_turn_id.lock().unwrap() = None;
+                    let _ = events.send(AgentStreamEvent::TurnFailed {
+                        provider: self.provider_id.clone(),
+                        error: e.to_string(),
+                        code: None,
+                        turn_id: Some(turn_id),
+                    });
+                    return Err(e);
+                }
+            }
+        }
         let thread_id = self.thread_id.lock().unwrap().clone();
         let model = self.model.lock().unwrap().clone();
         // Turn acceptance runs concurrently with incoming
@@ -742,7 +904,8 @@ impl AgentSession for CodexSession {
         // the session stays usable instead of bricking on
         // "already has a running turn" (and the reader killing
         // the child when the dropped receiver is noticed).
-        let mut acceptance = Some(Box::pin(self.transport.request(
+        let transport = self.transport();
+        let mut acceptance = Some(Box::pin(transport.request(
             "turn/start",
             turn_start_params_with_tier(
                 &thread_id,
@@ -770,7 +933,7 @@ impl AgentSession for CodexSession {
                 // with a turn possibly starting behind us.
                 let seen = *cancel_seen_at.get_or_insert_with(tokio::time::Instant::now);
                 if seen.elapsed() > Duration::from_secs(10) {
-                    self.transport.kill_child();
+                    self.transport().kill_child();
                     interrupted = true;
                     break;
                 }
@@ -785,7 +948,8 @@ impl AgentSession for CodexSession {
                 // being discarded and waited for again.
                 let mut saw_completed = false;
                 if let Some(native) = native {
-                    let mut ack = Box::pin(self.transport.request_timeout(
+                    let transport = self.transport();
+                    let mut ack = Box::pin(transport.request_timeout(
                         "turn/interrupt",
                         json!({ "threadId": thread_id, "turnId": native.clone() }),
                         Duration::from_secs(5),
@@ -807,7 +971,7 @@ impl AgentSession for CodexSession {
                                     break;
                                 }
                                 Some(JsonRpcIncoming::Request { id, .. }) => {
-                                    self.transport.respond_detached(id, json!({ "decision": "decline" }));
+                                    self.transport().respond_detached(id, json!({ "decision": "decline" }));
                                 }
                                 Some(_) => {}
                                 None => break,
@@ -836,7 +1000,7 @@ impl AgentSession for CodexSession {
                             break;
                         }
                         Ok(Some(JsonRpcIncoming::Request { id, .. })) => {
-                            self.transport
+                            self.transport()
                                 .respond_detached(id, json!({ "decision": "decline" }));
                         }
                         Ok(None) => break,
@@ -845,7 +1009,7 @@ impl AgentSession for CodexSession {
                             // reusing this session would let its
                             // stale completion settle the next
                             // turn. Kill; is_dead evicts/respawns.
-                            self.transport.kill_child();
+                            self.transport().kill_child();
                             break;
                         }
                         _ => {}
@@ -1076,11 +1240,11 @@ impl AgentSession for CodexSession {
                                 turn_id: Some(turn_id.clone()),
                             });
                         } else {
-                            self.transport
+                            self.transport()
                                 .respond_detached(id, json!({ "decision": "decline" }));
                         }
                     } else {
-                        self.transport.respond_error_detached(
+                        self.transport().respond_error_detached(
                             id,
                             -32601,
                             "method not supported by agents-core",
@@ -1103,7 +1267,7 @@ impl AgentSession for CodexSession {
         // idle collection or be answered into a later turn, and
         // decline outstanding server requests detached.
         for (_, (id, _)) in self.pending_permissions.lock().unwrap().drain() {
-            self.transport
+            self.transport()
                 .respond_detached(id, json!({ "decision": "decline" }));
         }
         *self.active_turn_id.lock().unwrap() = None;
@@ -1178,7 +1342,7 @@ impl AgentSession for CodexSession {
                 // other providers, so promote answers queued
                 // instead of erroring with the row still queued.
                 match self
-                    .transport
+                    .transport()
                     .request_timeout(
                         "turn/steer",
                         json!({
@@ -1206,7 +1370,7 @@ impl AgentSession for CodexSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
-        self.transport.kill_child();
+        self.transport().kill_child();
         Ok(())
     }
 
@@ -1229,7 +1393,16 @@ impl AgentSession for CodexSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
-        *self.mode.lock().unwrap() = mode_id.to_string();
+        let mut mode = self.mode.lock().unwrap();
+        if mode.as_str() != mode_id {
+            *mode = mode_id.to_string();
+            // Mode is a thread property (approvalPolicy/sandbox
+            // on thread/start|resume); no turn/start shape is
+            // documented, so apply it by respawn + thread/resume
+            // before the next turn. A turn already running
+            // keeps the mode it started under.
+            self.respawn_needed.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1253,7 +1426,7 @@ impl AgentSession for CodexSession {
     /// answer retains the runtime. Background terminals are
     /// not ported yet (module docs), so they cannot veto here.
     fn is_dead(&self) -> bool {
-        self.transport.is_closed()
+        self.transport().is_closed()
     }
 
     async fn can_stop_runtime(&self) -> Result<bool> {
@@ -1272,7 +1445,7 @@ impl AgentSession for CodexSession {
                 AgentPermissionResponse::Allow { .. } => "accept",
                 AgentPermissionResponse::Deny { .. } => "decline",
             };
-            self.transport
+            self.transport()
                 .respond(&id, json!({ "decision": decision }))
                 .await?;
         }
@@ -1564,8 +1737,11 @@ mod tests {
             label: "Codex".into(),
             env: HashMap::new(),
             modes: Vec::new(),
+            binary: PathBuf::from("/bin/cat"),
+            args: Vec::new(),
             thread_id: Mutex::new("thread-1".into()),
-            transport,
+            transport: Mutex::new(transport),
+            respawn_needed: AtomicBool::new(false),
             incoming: Mutex::new(Some(incoming)),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1924,6 +2100,139 @@ done
             "/bin/agents-mcp"
         );
         assert_eq!(params_for("turn/start")["serviceTier"], "fast");
+    }
+
+    /// Mode change respawns: set_mode to a different mode kills
+    /// the AppServer child and the next turn runs in a fresh
+    /// process that `thread/resume`s the same thread with the
+    /// new preset. Same-mode set_mode does not respawn, and no
+    /// `sandboxPolicy`/sandbox field is invented on turn/start.
+    #[tokio::test]
+    async fn mode_change_respawns_and_resumes_with_new_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.log");
+        let script_text = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*|*'"method":"thread/resume"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"thread-9\"}}}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"itemId":"i1","delta":"ok","threadId":"thread-9"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9"}}}}'
+      ;;
+  esac
+done
+"#,
+            log.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "mock-codex.sh", &script_text);
+        let client = CodexClient::with_command(script.clone(), vec![]);
+        assert!(client.capabilities().supports_dynamic_modes);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            mode_id: Some("auto".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert!(session.capabilities().supports_dynamic_modes);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        session.run("hi", &tx).await.unwrap();
+        // Same mode: no respawn.
+        session.set_mode("auto").await.unwrap();
+        session.run("hi again", &tx).await.unwrap();
+        // Different mode: respawn + resume with read-only.
+        session.set_mode("plan").await.unwrap();
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+        session.run("plan it", &tx).await.unwrap();
+        // And back out to full-access.
+        session.set_mode("full-access").await.unwrap();
+        session.run("go", &tx).await.unwrap();
+        let handle = session.describe_persistence().unwrap();
+        session.close().await.unwrap();
+        // Cross-process resume also carries the requested preset.
+        let client2 = CodexClient::with_command(script, vec![]);
+        let resume_config = AgentSessionConfig {
+            mode_id: Some("plan".into()),
+            ..config.clone()
+        };
+        let resumed = client2
+            .resume_session(&handle, &resume_config)
+            .await
+            .unwrap();
+        resumed.close().await.unwrap();
+
+        let wire: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let methods: Vec<&str> = wire
+            .iter()
+            .filter_map(|msg| msg["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "initialized",
+                "thread/start",
+                "turn/start",
+                "turn/start",
+                "initialize",
+                "initialized",
+                "thread/resume",
+                "turn/start",
+                "initialize",
+                "initialized",
+                "thread/resume",
+                "turn/start",
+                "initialize",
+                "initialized",
+                "thread/resume",
+            ],
+            "{wire:?}"
+        );
+        let params_for = |method: &str| -> Vec<Value> {
+            wire.iter()
+                .filter(|msg| msg["method"] == method)
+                .map(|msg| msg["params"].clone())
+                .collect()
+        };
+        assert_eq!(params_for("thread/start")[0]["sandbox"], "workspace-write");
+        let resumes = params_for("thread/resume");
+        assert_eq!(resumes.len(), 3);
+        for (resume, sandbox) in
+            resumes
+                .iter()
+                .zip(["read-only", "danger-full-access", "read-only"])
+        {
+            assert_eq!(resume["threadId"], "thread-9");
+            assert_eq!(resume["sandbox"], sandbox);
+            assert_eq!(resume["approvalPolicy"], "never");
+        }
+        for turn in params_for("turn/start") {
+            assert!(turn.get("sandbox").is_none(), "{turn}");
+            assert!(turn.get("sandboxPolicy").is_none(), "{turn}");
+            assert!(turn.get("approvalPolicy").is_none(), "{turn}");
+        }
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("sandboxPolicy"),
+            "no invented turn/start sandbox shape"
+        );
     }
 
     #[test]
