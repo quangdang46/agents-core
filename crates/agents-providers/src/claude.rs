@@ -906,8 +906,33 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
 /// orchestrator already reported the agent idle.
 const DEFAULT_INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// After a turn result, how long to wait for a steered
+/// follow-up turn to show activity before concluding Claude
+/// folded the steer into the finished turn (or dropped it).
+/// Real dogfood: a steer turn never settled (>207s) because
+/// the run loop waited for one extra `result` per steer
+/// forever. Any assistant/system/stream activity after the
+/// result proves the queued turn started and clears the
+/// deadline; silence past the grace settles the run with the
+/// text already collected instead of hanging.
+const DEFAULT_STEER_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Does this stream-json line prove a new turn started?
+/// Assistant/stream frames and system init/task frames do;
+/// control responses and results do not.
+fn line_activity_starts_turn(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    matches!(
+        value.get("type").and_then(|v| v.as_str()),
+        Some("assistant" | "stream_event" | "system" | "user")
+    )
+}
+
 pub struct ClaudeClient {
     interrupt_grace: std::time::Duration,
+    steer_grace: std::time::Duration,
     id: String,
     binary: Option<PathBuf>,
     binary_name: String,
@@ -921,6 +946,7 @@ impl ClaudeClient {
     pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         ClaudeClient {
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
+            steer_grace: DEFAULT_STEER_GRACE,
             id: spec.id.to_string(),
             binary: crate::process::find_binary(spec.binary),
             binary_name: spec.binary.to_string(),
@@ -934,6 +960,7 @@ impl ClaudeClient {
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         ClaudeClient {
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
+            steer_grace: DEFAULT_STEER_GRACE,
             id: "claude".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
@@ -962,6 +989,7 @@ impl ClaudeClient {
         })?;
         Ok(Arc::new(ClaudeSession {
             interrupt_grace: self.interrupt_grace,
+            steer_grace: self.steer_grace,
             provider_id: self.id.clone(),
             binary,
             extra_args: self.args.clone(),
@@ -994,6 +1022,7 @@ impl ClaudeClient {
             session_id: Mutex::new(resume),
             task_state: Mutex::new(ClaudeTaskState::default()),
             mcp_config_file: Mutex::new(None),
+            stderr_tail: Mutex::new(std::sync::Arc::new(Mutex::new(String::new()))),
         }))
     }
 }
@@ -1053,6 +1082,12 @@ impl AgentClient for ClaudeClient {
 
 pub struct ClaudeSession {
     interrupt_grace: std::time::Duration,
+    steer_grace: std::time::Duration,
+    /// Bounded stderr tail of the current child, shared with
+    /// the drain task. Discarding it left process-death errors
+    /// opaque ("ended mid-turn" with the real auth/CLI error
+    /// only on stderr).
+    stderr_tail: Mutex<std::sync::Arc<Mutex<String>>>,
     provider_id: String,
     binary: PathBuf,
     extra_args: Vec<String>,
@@ -1106,6 +1141,18 @@ fn spawn_command(
 }
 
 impl ClaudeSession {
+    fn stderr_suffix(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap().lock().unwrap().clone();
+        let tail = tail.trim();
+        if tail.is_empty() {
+            return String::new();
+        }
+        format!(
+            "; stderr: {}",
+            agents_core::subprocess::redact_cli_stderr(tail)
+        )
+    }
+
     async fn ensure_process(&self) -> Result<()> {
         if self.stdin.lock().await.is_some() && !self.respawn_needed.load(Ordering::SeqCst) {
             return Ok(());
@@ -1135,7 +1182,8 @@ impl ClaudeSession {
         })
         .await
         .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
-        let _ = crate::process::drain_child_stderr(&mut child);
+        let (_stderr_task, stderr_shared) = crate::process::drain_child_stderr(&mut child);
+        *self.stderr_tail.lock().unwrap() = stderr_shared;
         let stdin = child.stdin.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdin on Claude process")
         })?;
@@ -1222,6 +1270,9 @@ impl AgentSession for ClaudeSession {
     fn has_pending_wakeup(&self) -> bool {
         self.task_state.lock().unwrap().has_running()
     }
+    fn is_turn_active(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(!self.has_pending_wakeup())
     }
@@ -1275,7 +1326,10 @@ impl AgentSession for ClaudeSession {
                             let Some(line) = line else {
                                 return Err(AgentsError::provider(
                                     self.provider_id.clone(),
-                                    "Claude process ended mid-turn",
+                                    format!(
+                                        "Claude process ended mid-turn{}",
+                                        self.stderr_suffix()
+                                    ),
                                 ));
                             };
                             for event in mapper.feed(&line, &self.provider_id, &turn_id) {
@@ -1308,6 +1362,7 @@ impl AgentSession for ClaudeSession {
             // their results into this run so the next prompt does
             // not consume a steer reply as its own.
             let mut results_left = 1u64;
+            let mut steer_deadline: Option<tokio::time::Instant> = None;
             loop {
                 if self.cancelled.load(Ordering::SeqCst) && !interrupt_sent {
                     interrupt_sent = true;
@@ -1345,9 +1400,20 @@ impl AgentSession for ClaudeSession {
                         let Some(line) = line else {
                             return Err(AgentsError::provider(
                                 self.provider_id.clone(),
-                                "Claude process ended mid-turn",
+                                format!(
+                                    "Claude process ended mid-turn{}",
+                                    self.stderr_suffix()
+                                ),
                             ));
                         };
+                        // Activity after a result proves a
+                        // queued steer turn actually started;
+                        // clear the folded-steer deadline.
+                        if steer_deadline.is_some()
+                            && line_activity_starts_turn(&line)
+                        {
+                            steer_deadline = None;
+                        }
                         for event in mapper.feed(&line, &self.provider_id, &turn_id) {
                             let _ = events.send(event);
                         }
@@ -1378,6 +1444,15 @@ impl AgentSession for ClaudeSession {
                                     break;
                                 }
                                 results_left = steers;
+                                // Bounded wait for the steer
+                                // turn(s) to show activity: a
+                                // folded/dropped steer produces
+                                // no further result, and waiting
+                                // forever hung the turn (>207s
+                                // real dogfood).
+                                steer_deadline = Some(
+                                    tokio::time::Instant::now() + self.steer_grace,
+                                );
                             }
                             mapper.reset_turn();
                         }
@@ -1387,6 +1462,18 @@ impl AgentSession for ClaudeSession {
                             .map(|d| tokio::time::Instant::now() >= d)
                             .unwrap_or(false)
                         {
+                            break;
+                        }
+                        if steer_deadline
+                            .map(|d| tokio::time::Instant::now() >= d)
+                            .unwrap_or(false)
+                        {
+                            // No steer-turn activity: Claude
+                            // folded the steer into the
+                            // finished turn (its text is in
+                            // the segments) or dropped it.
+                            // Settle instead of hanging.
+                            self.pending_steers.store(0, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -2015,6 +2102,63 @@ done
             String::from_utf8_lossy(&explicit.unwrap().stdout).trim(),
             "paseo=absent gh=explicit"
         );
+    }
+
+    #[tokio::test]
+    async fn folded_steer_settles_and_stderr_surfaces() {
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-folded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Steer line gets no separate result (folded into the
+        // running turn); the run must settle after the grace,
+        // not hang. A later prompt kills the child with a
+        // stderr message that must surface in the error.
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *die*) echo "auth exploded: token=sekrit" >&2; exit 3 ;;
+    *steered*) : ;;
+    *slow*)
+      sleep 1
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"slow-done"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-fold"}'
+      ;;
+  esac
+done
+"#,
+        );
+        let mut client = ClaudeClient::with_command(script, Vec::new());
+        client.steer_grace = std::time::Duration::from_millis(300);
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let steer_session = session.clone();
+        let run_fut = session.run("slow please", &tx);
+        let steer_fut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            steer_session.steer_active_turn("steered", "t").await
+        };
+        let (result, steered) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run_fut, steer_fut)
+        })
+        .await
+        .expect("folded steer must settle, not hang");
+        assert!(steered.unwrap());
+        assert_eq!(result.unwrap().final_text, "slow-done");
+
+        let err = session.run("die now", &tx).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("auth exploded"), "stderr missing: {text}");
+        assert!(!text.contains("sekrit"), "stderr not redacted: {text}");
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
