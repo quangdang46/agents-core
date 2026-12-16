@@ -590,6 +590,42 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
     }
 }
 
+/// A checkout's `.git/config` must not redirect the pinned origin:
+/// `url.*.insteadOf`/`pushInsteadOf` rewrite the fetch target away
+/// from the configured URL the origin check compares against,
+/// `core.sshCommand`/`core.gitProxy`/`credential.helper` turn the
+/// fetch into local code execution / credential disclosure, and
+/// `include.path` smuggles any of those in from another file.
+/// Global operator config is untouched; only local keys refuse.
+fn is_local_git_config_redirect_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    (lower.starts_with("url.")
+        && (lower.ends_with(".insteadof") || lower.ends_with(".pushinsteadof")))
+        || matches!(
+            lower.as_str(),
+            "core.sshcommand" | "core.gitproxy" | "credential.helper" | "include.path"
+        )
+        || (lower.starts_with("includeif.") && lower.ends_with(".path"))
+}
+
+fn reject_local_git_config_redirects(plugin_id: &str, checkout: &str) -> Result<()> {
+    let keys = run_git(
+        plugin_id,
+        &["-C", checkout, "config", "--local", "--list", "--name-only"],
+    )?;
+    for key in keys.lines().map(str::trim) {
+        if is_local_git_config_redirect_key(key) {
+            return Err(install_error(
+                plugin_id,
+                format!(
+                    "installed plugin checkout .git/config sets '{key}', which can redirect                      the pinned origin or execute on fetch; refusing to update it"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn install_git_plugin(
     core_home: &Path,
     plugin_id: &str,
@@ -623,6 +659,7 @@ fn install_git_plugin(
     let checkout = installs.join(plugin_id);
     let checkout_str = checkout.display().to_string();
     if checkout.join(".git").exists() {
+        reject_local_git_config_redirects(plugin_id, &checkout_str)?;
         let origin = run_git(
             plugin_id,
             &["-C", &checkout_str, "remote", "get-url", "origin"],
@@ -719,6 +756,23 @@ fn install_git_plugin(
     )?;
 
     let directory = checkout.join(subdir);
+    // Symlink containment: a `subdir` symlink (or a symlinked
+    // component inside the checkout) must not resolve the plugin
+    // directory outside the pinned checkout.
+    if let (Ok(root), Ok(resolved)) = (
+        std::fs::canonicalize(&checkout),
+        std::fs::canonicalize(&directory),
+    ) {
+        if !resolved.starts_with(&root) {
+            return Err(install_error(
+                plugin_id,
+                format!(
+                    "git plugin subdir '{subdir}' resolves outside the checkout ({}); refusing",
+                    resolved.display()
+                ),
+            ));
+        }
+    }
     if !manifest_path(&directory).is_file() {
         return Err(install_error(
             plugin_id,
@@ -5704,5 +5758,70 @@ for line in sys.stdin:
         assert!(info.tools.iter().any(|t| t.name == "echo2"));
         assert!(!info.tools.iter().any(|t| t.name == "echo"));
         manager.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_install_rejects_config_redirect_and_symlink_subdir() {
+        fn git(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join(MANIFEST_FILENAME),
+            json!({
+                "id": "test-plugin", "command": ["python3", "plugin.py"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("linked")).unwrap();
+        std::fs::write(
+            repo.path().join(MANIFEST_FILENAME),
+            json!({
+                "id": "test-plugin", "command": ["python3", "plugin.py"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo.path(), &["init", "--quiet", "-b", "main"]);
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "v1"]);
+        let home = tempfile::tempdir().unwrap();
+        let entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+            "source": "git", "url": repo.path().display().to_string(),
+            "subdir": "linked", "enabled": true
+        }))
+        .unwrap();
+        let err = resolve_plugin_source(home.path(), "test-plugin", &entry).unwrap_err();
+        assert!(err.to_string().contains("outside the checkout"), "{err}");
+        // Redirect keys are refused by predicate (integration via a
+        // real .git/config is environment-dependent: some git
+        // wrappers strip such keys before any reader sees them).
+        for key in [
+            "url.https://evil.example/.insteadOf",
+            "url.https://evil.example/.pushInsteadOf",
+            "core.sshCommand",
+            "core.gitProxy",
+            "credential.helper",
+            "include.path",
+            "includeIf.gitdir:/tmp/.path",
+        ] {
+            assert!(is_local_git_config_redirect_key(key), "{key}");
+        }
+        for key in ["remote.origin.url", "core.bare", "branch.main.remote"] {
+            assert!(!is_local_git_config_redirect_key(key), "{key}");
+        }
     }
 }
