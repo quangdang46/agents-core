@@ -346,6 +346,16 @@ fn install_error(plugin_id: &str, message: String) -> PluginError {
     }
 }
 
+/// Last stderr line, credential-redacted and length-bounded:
+/// git errors echo remote URLs (a planted origin or a redirect
+/// target may carry credentials) and a single line can be
+/// arbitrarily long, and the detail crosses into plugin
+/// start errors shown to less-trusted callers.
+fn git_stderr_detail(stderr: &str) -> String {
+    let detail = stderr.trim().lines().last().unwrap_or("git failed");
+    agents_core::subprocess::redact_cli_stderr(detail)
+}
+
 /// Run one `git` argv (never a shell) with terminal prompts disabled
 /// so a credential prompt cannot hang daemon startup.
 fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
@@ -359,12 +369,12 @@ fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
         .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim().lines().last().unwrap_or("git failed");
         return Err(install_error(
             plugin_id,
             format!(
-                "git {} failed: {detail}",
-                args.first().copied().unwrap_or("")
+                "git {} failed: {}",
+                args.first().copied().unwrap_or(""),
+                git_stderr_detail(&stderr)
             ),
         ));
     }
@@ -596,16 +606,35 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
 /// `core.sshCommand`/`core.gitProxy`/`credential.helper` turn the
 /// fetch into local code execution / credential disclosure, and
 /// `include.path` smuggles any of those in from another file.
-/// Global operator config is untouched; only local keys refuse.
+/// The subsection forms execute just the same and are refused
+/// too: `credential.<context>.helper` on fetch,
+/// `filter.<name>.clean`/`smudge`/`process` on checkout/status,
+/// `merge.<name>.driver` on merge, and
+/// `diff.<name>.textconv`/`command` on diff. A subsection may
+/// itself contain dots (`credential.https://host.helper`), so
+/// the check is prefix + non-empty middle + suffix, never a
+/// fixed segment count. Global operator config is untouched;
+/// only local keys refuse.
 fn is_local_git_config_redirect_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    (lower.starts_with("url.")
-        && (lower.ends_with(".insteadof") || lower.ends_with(".pushinsteadof")))
+    let subsection = |prefix: &str, suffixes: &[&str]| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            suffixes.iter().any(|suffix| {
+                rest.strip_suffix(suffix)
+                    .is_some_and(|middle| !middle.is_empty())
+            })
+        })
+    };
+    subsection("url.", &[".insteadof", ".pushinsteadof"])
+        || subsection("credential.", &[".helper"])
+        || subsection("filter.", &[".clean", ".smudge", ".process"])
+        || subsection("merge.", &[".driver"])
+        || subsection("diff.", &[".textconv", ".command"])
         || matches!(
             lower.as_str(),
             "core.sshcommand" | "core.gitproxy" | "credential.helper" | "include.path"
         )
-        || (lower.starts_with("includeif.") && lower.ends_with(".path"))
+        || subsection("includeif.", &[".path"])
 }
 
 fn reject_local_git_config_redirects(plugin_id: &str, checkout: &str) -> Result<()> {
@@ -805,6 +834,18 @@ fn host_method_permission(method: &str) -> Option<&'static str> {
 
 const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_TUNNEL_EXPOSURES: usize = 64;
+
+/// One tracked tunnel exposure. `live` is false while the
+/// opening request is still in flight: the slot is reserved
+/// (it counts against [`MAX_TUNNEL_EXPOSURES`]) before the
+/// request is sent, so concurrent opens cannot all pass the
+/// cap check and then insert past it, but a reserved exposure
+/// cannot be closed until the open settles.
+struct TunnelExposure {
+    plugin_id: String,
+    provider_id: String,
+    live: bool,
+}
 
 struct Pending {
     tx: oneshot::Sender<std::result::Result<Value, (i64, String)>>,
@@ -1015,11 +1056,15 @@ pub struct PluginManager {
     pub write_timeout: Duration,
     pub auto_restart: bool,
     next_exposure: AtomicU64,
-    /// Live tunnel exposures by id: (plugin, provider).
-    /// Close only ever targets an exposure this manager
-    /// opened for that plugin/provider; unknown ids refuse
-    /// instead of forwarding a guess to the plugin.
-    exposures: Mutex<HashMap<String, (String, String)>>,
+    /// Tunnel exposures by id, reserved and live. Close only
+    /// ever targets a live exposure this manager opened for
+    /// that plugin/provider; unknown ids refuse instead of
+    /// forwarding a guess to the plugin. Entries are cleared
+    /// when their plugin stops/restarts/is replaced, and all
+    /// of them on `shutdown_all`: the generation that owned
+    /// the exposure is gone, so the id must not stay closable
+    /// (or keep consuming the cap) against a new generation.
+    exposures: Mutex<HashMap<String, TunnelExposure>>,
     /// Bumped when `shutdown_all` begins; a start that entered
     /// before the bump aborts instead of registering a plugin
     /// the shutdown snapshot never saw. A start issued after
@@ -1934,6 +1979,17 @@ impl PluginManager {
         reports
     }
 
+    /// Drop every exposure (reserved or live) owned by one
+    /// plugin: its generation is stopping, restarting, or
+    /// being replaced, so none of its exposure ids may stay
+    /// closable against whatever generation comes next.
+    async fn clear_exposures_for(&self, plugin_id: &str) {
+        self.exposures
+            .lock()
+            .await
+            .retain(|_, exposure| exposure.plugin_id != plugin_id);
+    }
+
     async fn tunnel_provider(
         &self,
         plugin_id: &str,
@@ -2060,18 +2116,43 @@ impl PluginManager {
                     .to_string(),
             });
         }
+        let cap_error = || PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32000,
+            message: format!("too many open tunnel exposures ({MAX_TUNNEL_EXPOSURES})"),
+        };
+        // Fast fail before authorizing (which may respawn a
+        // crashed plugin); the reservation below re-checks
+        // atomically and is the authoritative cap gate.
         if self.exposures.lock().await.len() >= MAX_TUNNEL_EXPOSURES {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32000,
-                message: format!("too many open tunnel exposures ({MAX_TUNNEL_EXPOSURES})"),
-            });
+            return Err(cap_error());
         }
         let (process, _provider) = self
             .tunnel_provider(plugin_id, provider_id, caller_permissions)
             .await?;
         let exposure_id = format!("exp-{}", self.next_exposure.fetch_add(1, Ordering::SeqCst));
-        let result = self
+        // Reserve the slot atomically with the cap check,
+        // before the request: checking the length, awaiting
+        // the plugin, and only then inserting let every
+        // concurrent open pass the check and insert past the
+        // cap. The reservation is released on every failure
+        // below, including a result that fails stamp
+        // validation, so a failed open never leaks cap.
+        {
+            let mut exposures = self.exposures.lock().await;
+            if exposures.len() >= MAX_TUNNEL_EXPOSURES {
+                return Err(cap_error());
+            }
+            exposures.insert(
+                exposure_id.clone(),
+                TunnelExposure {
+                    plugin_id: plugin_id.to_string(),
+                    provider_id: provider_id.to_string(),
+                    live: false,
+                },
+            );
+        }
+        let result = match self
             .request(
                 &process,
                 "plugin.tunnel.open",
@@ -2082,12 +2163,40 @@ impl PluginManager {
                 }),
                 self.request_timeout,
             )
-            .await?;
-        self.exposures.lock().await.insert(
-            exposure_id.clone(),
-            (plugin_id.to_string(), provider_id.to_string()),
-        );
-        Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)
+            .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                self.exposures.lock().await.remove(&exposure_id);
+                return Err(e);
+            }
+        };
+        let stamped =
+            match Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result) {
+                Ok(stamped) => stamped,
+                Err(e) => {
+                    self.exposures.lock().await.remove(&exposure_id);
+                    return Err(e);
+                }
+            };
+        // Promote the reservation to live. If it is gone, a
+        // stop/restart/replace/shutdown cleared it while the
+        // request was in flight: the owning generation is
+        // gone, so report the failure instead of handing out
+        // an exposure id nothing tracks any more.
+        {
+            let mut exposures = self.exposures.lock().await;
+            match exposures.get_mut(&exposure_id) {
+                Some(exposure) => exposure.live = true,
+                None => {
+                    return Err(PluginError::NotRunning {
+                        plugin: plugin_id.to_string(),
+                        message: "plugin stopped while the tunnel exposure was opening".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(stamped)
     }
 
     /// Close one tunnel exposure previously opened through
@@ -2109,7 +2218,10 @@ impl PluginManager {
         {
             let exposures = self.exposures.lock().await;
             match exposures.get(exposure_id) {
-                Some((plugin, provider)) if plugin == plugin_id && provider == provider_id => {}
+                Some(exposure)
+                    if exposure.live
+                        && exposure.plugin_id == plugin_id
+                        && exposure.provider_id == provider_id => {}
                 _ => {
                     return Err(PluginError::Rpc {
                         plugin: plugin_id.to_string(),
@@ -2629,6 +2741,10 @@ impl PluginManager {
         }
         process.terminal.store(false, Ordering::SeqCst);
         process.inner.lock().await.auto_restarts.clear();
+        // The old generation's exposures die with it; clear
+        // before teardown so an in-flight open cannot promote
+        // its reservation into the new generation.
+        self.clear_exposures_for(&process.id).await;
         shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         // A settings-seed failure is retryable here too.
         if let Err(e) = self.seed_initial_settings(&process) {
@@ -2711,7 +2827,12 @@ impl PluginManager {
         };
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
+            self.clear_exposures_for(expected_id).await;
             shutdown_process_inner_locked(old.clone(), self.write_timeout, true).await;
+        } else {
+            // No registration to stop, but stale exposures for
+            // this id (if any) must not carry into the new one.
+            self.clear_exposures_for(expected_id).await;
         }
         let process = Arc::new(PluginProcess {
             id: manifest.id.clone(),
@@ -2758,6 +2879,7 @@ impl PluginManager {
     pub async fn stop(&self, id: &str) -> Result<PluginInfo> {
         let process = self.get(id).await?;
         let _lifecycle = process.lifecycle.lock().await;
+        self.clear_exposures_for(&process.id).await;
         shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
         Ok(process.info().await)
     }
@@ -2773,6 +2895,11 @@ impl PluginManager {
     pub async fn shutdown_all(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
         self.shutdown_active.fetch_add(1, Ordering::SeqCst);
+        // Every exposure's owning generation is stopping.
+        // Clear up front so in-flight opens cannot promote,
+        // and again at the end for any reservation made
+        // while the shutdown was draining.
+        self.exposures.lock().await.clear();
         // Close + abort the hook worker first so no new hook
         // starts against stopping plugins; queued hooks drop.
         *self.hook_tx.lock().unwrap() = None;
@@ -2789,6 +2916,7 @@ impl PluginManager {
             });
         }
         while set.join_next().await.is_some() {}
+        self.exposures.lock().await.clear();
         self.shutdown_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -3896,7 +4024,7 @@ for line in sys.stdin:
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
         if mode in ("usage", "usage-crash-initfail"):
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
-        if mode == "tunnel":
+        if mode.startswith("tunnel"):
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         if mode == "provider":
             result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"hasSession":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
@@ -3965,6 +4093,18 @@ for line in sys.stdin:
     elif method == "plugin.tunnel.status":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.tunnel.open":
+        if mode == "tunnel-slow":
+            time.sleep(0.5)
+        if mode == "tunnel-flaky":
+            with open("tunnel-open-count", "a") as f:
+                f.write("1\n")
+            attempt = len(open("tunnel-open-count").readlines())
+            if attempt == 1:
+                send({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"open boom"}})
+                continue
+            if attempt == 2:
+                send({"jsonrpc":"2.0","id":msg["id"],"result":"not-an-object"})
+                continue
         t = msg["params"]["target"]
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
     elif method == "plugin.tunnel.close":
@@ -4457,6 +4597,206 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
         manager.shutdown_all().await;
+    }
+
+    fn tunnel_target() -> Value {
+        json!({"id": "web", "host": "127.0.0.1", "port": 3000})
+    }
+
+    async fn fill_exposures(manager: &PluginManager, count: usize) {
+        let mut exposures = manager.exposures.lock().await;
+        for i in 0..count {
+            exposures.insert(
+                format!("exp-dummy-{i}"),
+                TunnelExposure {
+                    plugin_id: "test-plugin".to_string(),
+                    provider_id: "edge".to_string(),
+                    live: true,
+                },
+            );
+        }
+    }
+
+    async fn open_exposure(manager: &PluginManager) -> String {
+        manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap()["exposureId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn tunnel_open_cap_reservation_is_atomic_under_concurrency() {
+        // One slot left, four concurrent slow opens: exactly
+        // one reserves it and succeeds; the rest refuse at
+        // the cap instead of all passing the check, awaiting
+        // the plugin, and inserting past the cap.
+        let dir = write_plugin("tunnel-slow", &["daemon.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        fill_exposures(&manager, MAX_TUNNEL_EXPOSURES - 1).await;
+        let mut opens = Vec::new();
+        for _ in 0..4 {
+            let manager = manager.clone();
+            opens.push(tokio::spawn(async move {
+                manager
+                    .tunnel_open(
+                        "test-plugin",
+                        "edge",
+                        tunnel_target(),
+                        &perms(&["daemon.read"]),
+                    )
+                    .await
+            }));
+        }
+        let mut succeeded = 0;
+        let mut capped = 0;
+        for open in opens {
+            match open.await.unwrap() {
+                Ok(_) => succeeded += 1,
+                Err(e) => {
+                    assert!(e.to_string().contains("too many open"), "{e}");
+                    capped += 1;
+                }
+            }
+        }
+        assert_eq!(succeeded, 1);
+        assert_eq!(capped, 3);
+        assert_eq!(manager.exposures.lock().await.len(), MAX_TUNNEL_EXPOSURES);
+        manager.shutdown_all().await;
+        assert!(manager.exposures.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tunnel_open_reservation_released_on_error_and_stamp_failure() {
+        // One slot left. Attempt 1: plugin error. Attempt 2:
+        // non-object result (stamp validation). Neither may
+        // leak the reserved slot: attempt 3 still gets it,
+        // and only then is the cap full.
+        let dir = write_plugin("tunnel-flaky", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        fill_exposures(&manager, MAX_TUNNEL_EXPOSURES - 1).await;
+        let err = manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("open boom"), "{err}");
+        assert_eq!(
+            manager.exposures.lock().await.len(),
+            MAX_TUNNEL_EXPOSURES - 1,
+            "plugin error leaked the reservation"
+        );
+        let err = manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("non-object"), "{err}");
+        assert_eq!(
+            manager.exposures.lock().await.len(),
+            MAX_TUNNEL_EXPOSURES - 1,
+            "stamp failure leaked the reservation"
+        );
+        manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.exposures.lock().await.len(), MAX_TUNNEL_EXPOSURES);
+        let err = manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too many open"), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_exposures_cleared_on_stop_restart_replace_and_shutdown() {
+        let dir = write_plugin("tunnel", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // Stop clears; the old id is no longer closable, and
+        // a restart revives the plugin with a clean slate.
+        let exposure = open_exposure(&manager).await;
+        manager.stop("test-plugin").await.unwrap();
+        assert!(
+            manager.exposures.lock().await.is_empty(),
+            "stop kept exposures"
+        );
+        manager.restart("test-plugin").await.unwrap();
+        assert!(
+            manager
+                .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+                .await
+                .is_err(),
+            "pre-stop exposure still closable after restart"
+        );
+        // Restart clears.
+        let exposure = open_exposure(&manager).await;
+        manager.restart("test-plugin").await.unwrap();
+        assert!(
+            manager.exposures.lock().await.is_empty(),
+            "restart kept exposures"
+        );
+        assert!(
+            manager
+                .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+                .await
+                .is_err(),
+            "pre-restart exposure still closable"
+        );
+        // Replace-registration (reload) clears.
+        let exposure = open_exposure(&manager).await;
+        manager
+            .replace_registration(dir.path(), "test-plugin", None, None)
+            .await
+            .unwrap();
+        assert!(
+            manager.exposures.lock().await.is_empty(),
+            "replace_registration kept exposures"
+        );
+        assert!(
+            manager
+                .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+                .await
+                .is_err(),
+            "pre-replace exposure still closable"
+        );
+        // Shutdown clears everything.
+        open_exposure(&manager).await;
+        assert_eq!(manager.exposures.lock().await.len(), 1);
+        manager.shutdown_all().await;
+        assert!(
+            manager.exposures.lock().await.is_empty(),
+            "shutdown kept exposures"
+        );
     }
 
     #[tokio::test]
@@ -6013,11 +6353,52 @@ for line in sys.stdin:
             "credential.helper",
             "include.path",
             "includeIf.gitdir:/tmp/.path",
+            // Subsection forms execute the same way; the
+            // subsection may itself contain dots.
+            "credential.https://evil.example.helper",
+            "credential.example.com.helper",
+            "filter.lfs.clean",
+            "filter.lfs.smudge",
+            "filter.my.filter.process",
+            "merge.mine.driver",
+            "diff.mine.textconv",
+            "diff.my.diff.command",
+            "FILTER.LFS.CLEAN",
+            "Credential.Example.Helper",
         ] {
             assert!(is_local_git_config_redirect_key(key), "{key}");
         }
-        for key in ["remote.origin.url", "core.bare", "branch.main.remote"] {
+        for key in [
+            "remote.origin.url",
+            "core.bare",
+            "branch.main.remote",
+            "credential.username",
+            "credential.https://example.com.username",
+            "filter.lfs.required",
+            "merge.mine.name",
+            "diff.mine.binary",
+            // Empty subsection is not a subsection form.
+            "filter..clean",
+            "merge..driver",
+        ] {
             assert!(!is_local_git_config_redirect_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn git_stderr_detail_redacts_and_bounds() {
+        let detail = git_stderr_detail(
+            "cloning into 'x'...\nfatal: unable to access \
+             'https://user:pw123@example.invalid/r.git/': denied token=abc123secret",
+        );
+        assert!(!detail.contains("pw123"), "{detail}");
+        assert!(!detail.contains("abc123secret"), "{detail}");
+        assert!(detail.contains("[redacted]"), "{detail}");
+        // One arbitrarily long line is bounded.
+        let long = format!("fatal: {}", "x".repeat(100_000));
+        let detail = git_stderr_detail(&long);
+        assert!(detail.len() <= 512, "unbounded: {}", detail.len());
+        assert_eq!(git_stderr_detail(""), "git failed");
+        assert_eq!(git_stderr_detail("  \n"), "git failed");
     }
 }

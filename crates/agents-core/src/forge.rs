@@ -159,13 +159,33 @@ pub fn cloud_hosts_for(forge_id: &str) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
+/// Forge trust-gate field caps (bytes), shared by the daemon
+/// dispatch gate and the CLI parity gate: caller strings ride
+/// into forge CLI argv, so an unbounded repo/title/body is an
+/// unbounded argv (and error echo) from a less-trusted caller.
+pub const MAX_FORGE_REPO_BYTES: usize = 512;
+pub const MAX_FORGE_TITLE_BYTES: usize = 1024;
+pub const MAX_FORGE_BODY_BYTES: usize = 64 * 1024;
+
+/// Refuse one forge text field over its cap. The error names
+/// the field and the cap, never the value.
+pub fn validate_forge_field_cap(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
+    if value.len() > max_bytes {
+        return Err(format!("forge '{field}' exceeds {max_bytes} byte limit"));
+    }
+    Ok(())
+}
+
 /// Validate a forge repository path from an untrusted caller.
 /// GitHub/Gitea: exactly `owner/name`. GitLab: `group[/subgroup…]/project`.
 /// Host-qualified paths (`host/owner/repo`), URLs, flag-shaped
 /// (`-…`), whitespace/control, `@`/`:` and `.`/`..` segments are
 /// refused: the host is never caller-selected through the repo
-/// string (trust gate, docs/forge-providers.md).
+/// string (trust gate, docs/forge-providers.md). The error
+/// never echoes the repo: it is caller-controlled and, before
+/// the cap, arbitrarily long.
 pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
+    validate_forge_field_cap("repo", repo, MAX_FORGE_REPO_BYTES)?;
     let segments: Vec<&str> = repo.split('/').collect();
     let count_ok = match forge_id {
         "gitlab" => segments.len() >= 2,
@@ -182,7 +202,7 @@ pub fn validate_forge_repo(forge_id: &str, repo: &str) -> Result<(), String> {
     };
     if !count_ok || !segments.iter().all(|part| part_ok(part)) {
         return Err(format!(
-            "invalid {forge_id} repo '{repo}': expected {}",
+            "invalid {forge_id} repo: expected {}",
             if forge_id == "gitlab" {
                 "group[/subgroup]/project"
             } else {
@@ -517,5 +537,41 @@ mod tests {
         assert!(validate_forge_host("gitea", "gitea.com").is_err());
         assert!(validate_forge_host("codeberg", "codeberg.org").is_err());
         assert!(validate_forge_host("github", "ssh.github.com").is_err());
+    }
+
+    #[test]
+    fn forge_gate_field_caps_and_repo_error_never_echoes() {
+        // Repo at the cap validates; one byte over refuses,
+        // for the plain and the nested (GitLab) shape alike.
+        let owner = "a".repeat(255);
+        let name = "b".repeat(256);
+        let at_cap = format!("{owner}/{name}");
+        assert_eq!(at_cap.len(), MAX_FORGE_REPO_BYTES);
+        assert!(validate_forge_repo("github", &at_cap).is_ok());
+        let over_cap = format!("{at_cap}c");
+        let err = validate_forge_repo("github", &over_cap).unwrap_err();
+        assert!(err.contains("512"), "{err}");
+        assert!(!err.contains(&over_cap), "repo echoed: {err}");
+        assert!(validate_forge_repo("gitlab", &over_cap).is_err());
+        // A malformed repo is not echoed either, however long.
+        let malformed = format!("{}/../{}", "x".repeat(200), "y".repeat(200));
+        let err = validate_forge_repo("github", &malformed).unwrap_err();
+        assert!(!err.contains(&malformed), "repo echoed: {err}");
+        assert!(err.len() < 128, "error unbounded: {err}");
+        // Title/body/comment caps at their boundaries; the
+        // error names the field, never the value.
+        for (field, max) in [
+            ("title", MAX_FORGE_TITLE_BYTES),
+            ("body", MAX_FORGE_BODY_BYTES),
+            ("comment", MAX_FORGE_BODY_BYTES),
+        ] {
+            assert!(validate_forge_field_cap(field, &"x".repeat(max), max).is_ok());
+            let over = "x".repeat(max + 1);
+            let err = validate_forge_field_cap(field, &over, max).unwrap_err();
+            assert!(err.contains(field), "{err}");
+            assert!(!err.contains(&over), "value echoed: {err}");
+        }
+        assert_eq!(MAX_FORGE_TITLE_BYTES, 1024);
+        assert_eq!(MAX_FORGE_BODY_BYTES, 64 * 1024);
     }
 }

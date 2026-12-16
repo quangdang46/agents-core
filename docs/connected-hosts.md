@@ -153,7 +153,9 @@ and duplicate-delivery semantics. Concurrent prompts gain no turn attribution.
 
 The Rust host-link manager (`crates/agents-host-link`) owns each connection attempt, including a fresh
 SSH process; target grammar validation lives in the `agents-host` kernel helpers. SSH reaches an
-already running daemon. The link manager owns physical reconnect and keepalive; the registry
+already running daemon. The SSH argv is a plain `-W` pipe: agent and X11 forwarding, local
+commands, and connection multiplexing are disabled on the command line, so user ssh config
+cannot widen the link. The link manager owns physical reconnect and keepalive; the registry
 retains configuration, identity acceptance, and recovery status. Unreachable registrations remain saved. Identity is pinned when discovered. Self and duplicate
 registrations remain inspectable; a changed destination requires explicit identity replacement.
 

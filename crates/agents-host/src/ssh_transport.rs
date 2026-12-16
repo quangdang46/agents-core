@@ -261,6 +261,19 @@ pub fn build_ssh_tunnel_args(target: &Value) -> Result<Vec<String>, String> {
         "ConnectTimeout=10".to_string(),
         "-o".to_string(),
         "ClearAllForwardings=yes".to_string(),
+        // The tunnel is a plain `-W` pipe to the daemon port:
+        // user ssh config must not widen it into agent/X11
+        // forwarding, a local command on connect, or a shared
+        // multiplexed master other sessions could ride
+        // (command-line options win over config files).
+        "-o".to_string(),
+        "ForwardAgent=no".to_string(),
+        "-o".to_string(),
+        "ForwardX11=no".to_string(),
+        "-o".to_string(),
+        "PermitLocalCommand=no".to_string(),
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
         "-o".to_string(),
         "ExitOnForwardFailure=yes".to_string(),
         // The hello credential rides this tunnel: host-key

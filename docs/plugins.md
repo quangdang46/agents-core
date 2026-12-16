@@ -97,9 +97,15 @@ helper or SSH keys instead. Git runs as argv with terminal prompts
 disabled, each git command with a 300s timeout (per command, not per
 resolution). An install whose origin URL no longer matches config, or
 with local modifications, fails to start instead of being reset —
-remove the install directory to reinstall. Registry sources are not
-implemented; unknown `source` values are rejected at startup with a
-log line.
+remove the install directory to reinstall. An existing checkout whose
+local `.git/config` sets a redirect or execute-on-fetch/checkout key
+(`url.*.insteadOf`, `core.sshCommand`, `credential.*.helper`,
+`filter.*.clean`/`smudge`/`process`, `merge.*.driver`,
+`diff.*.textconv`/`command`, `include.path`, and kin) is refused
+before any fetch or checkout runs it; your global git config is not
+inspected. Git error output in start failures is credential-redacted
+and length-bounded. Registry sources are not implemented; unknown
+`source` values are rejected at startup with a log line.
 
 Scaffold and validate without the daemon (neither needs
 `pluginsEnabled` nor starts a plugin process):
@@ -315,6 +321,12 @@ the plugin returns one settled object, for example
 Closing sends `plugin.tunnel.close` with
 `{providerId, exposureId}`. Results must be objects; the host
 stamps `pluginId`/`providerId` (and `exposureId` on open/close).
+At most 64 exposures may be open across all plugins; an opening
+exposure reserves its slot before the plugin is asked and
+releases it if the open fails. Stopping, restarting, or
+reloading a plugin (and daemon shutdown) forgets its
+exposures: ids from the previous generation are no longer
+closable.
 The calling session and the plugin grant must both hold the
 provider's `requiredPermissions`. Daemon RPCs:
 `plugin.tunnel.status.request` (`daemon.read`),

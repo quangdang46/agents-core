@@ -4297,15 +4297,17 @@ async fn run_forge(
                 }
                 let mut parsed = Vec::new();
                 for raw in targets.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    // Errors never echo the target: it carries
+                    // the caller-supplied repo, unbounded here.
                     let (repo, number) = raw.rsplit_once('#').ok_or_else(|| {
-                        agents_core::AgentsError::InvalidConfig(format!(
-                            "poll target '{raw}' must be owner/repo#number"
-                        ))
+                        agents_core::AgentsError::InvalidConfig(
+                            "poll target must be owner/repo#number".into(),
+                        )
                     })?;
                     let number: u64 = number.parse().map_err(|_| {
-                        agents_core::AgentsError::InvalidConfig(format!(
-                            "poll target '{raw}' number must be a positive integer"
-                        ))
+                        agents_core::AgentsError::InvalidConfig(
+                            "poll target number must be a positive integer".into(),
+                        )
                     })?;
                     gate(repo, Some(number), &host)?;
                     parsed.push(agents_core::forge_github::PollTarget {
@@ -4331,6 +4333,18 @@ async fn run_forge(
                 host,
             }) => {
                 gate(&repo, None, &host)?;
+                agents_core::forge::validate_forge_field_cap(
+                    "title",
+                    &title,
+                    agents_core::forge::MAX_FORGE_TITLE_BYTES,
+                )
+                .map_err(agents_core::AgentsError::InvalidConfig)?;
+                agents_core::forge::validate_forge_field_cap(
+                    "body",
+                    &body,
+                    agents_core::forge::MAX_FORGE_BODY_BYTES,
+                )
+                .map_err(agents_core::AgentsError::InvalidConfig)?;
                 let url = match forge.as_str() {
                     "github" => match &host {
                         Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
@@ -4351,6 +4365,14 @@ async fn run_forge(
                 host,
             }) => {
                 gate(&repo, Some(number), &host)?;
+                if let Some(comment) = &comment {
+                    agents_core::forge::validate_forge_field_cap(
+                        "comment",
+                        comment,
+                        agents_core::forge::MAX_FORGE_BODY_BYTES,
+                    )
+                    .map_err(agents_core::AgentsError::InvalidConfig)?;
+                }
                 if forge != "github" {
                     return Err(agents_core::AgentsError::InvalidConfig(
                         "forge issue close is GitHub-only (daemon parity)".into(),
