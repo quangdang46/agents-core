@@ -15,6 +15,10 @@ on:
       - ".github/workflows/rust.yml"
       - ".tool-versions"
       - "docs/rpc-index.md"
+      - "docs/cli.md"
+      - "docs/mcp.md"
+      - "plugin-examples/**"
+      - "scripts/smoke.sh"
   pull_request:
     branches: [main]
     paths:
@@ -24,6 +28,10 @@ on:
       - ".github/workflows/rust.yml"
       - ".tool-versions"
       - "docs/rpc-index.md"
+      - "docs/cli.md"
+      - "docs/mcp.md"
+      - "plugin-examples/**"
+      - "scripts/smoke.sh"
   workflow_dispatch:
 
 permissions:

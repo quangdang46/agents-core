@@ -1179,6 +1179,20 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             )));
         }
     }
+    // Idempotency keys are 1..=256 bytes everywhere else
+    // (core admission, daemon RPCs); a blank or oversized
+    // optional key must fail here as -32602, not reach the
+    // executor and surface as an isError tool result (or,
+    // worse, be treated as absent and lose dedupe).
+    for field in ["idempotencyKey", "messageId"] {
+        if let Some(value) = obj.get(field).and_then(|v| v.as_str()) {
+            if value.trim().is_empty() || value.len() > 256 {
+                return Err(ToolCallError(format!(
+                    "tool '{name}' argument '{field}' must be 1..=256 bytes and non-blank"
+                )));
+            }
+        }
+    }
     if obj
         .get("serverId")
         .and_then(|v| v.as_str())
@@ -2084,7 +2098,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
-                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
+                "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
@@ -2140,7 +2154,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
                 "activeTurnBehavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "description": "How to deliver relative to a running turn; default steer for agent callers, interrupt for humans" },
-                "messageId": { "type": "string", "description": "Idempotency key; a retry returns duplicate status" },
+                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Idempotency key; a retry returns duplicate status" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
@@ -2190,7 +2204,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "withdraw_queued_message" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "messageId"],
@@ -2198,7 +2212,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "promote_queued_message" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
                 "activeTurnBehavior": { "type": "string", "enum": ["steer", "interrupt"], "description": "Absent/steer enters the running turn (stays queued when the provider cannot steer); interrupt cuts it and dispatches in queue order. Provider-switch rows always promote through the switch path" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
@@ -2207,7 +2221,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "rewind_agent" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "description": "Timeline id of the user message to rewind to before (that message and everything after it leave the conversation)" },
+                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Timeline id of the user message to rewind to before (that message and everything after it leave the conversation)" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "messageId"],
@@ -2227,7 +2241,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                 "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
-                "idempotencyKey": { "type": "string", "description": "Daemon-wide creation key; a retry returns the same workspace" }
+                "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Daemon-wide creation key; a retry returns the same workspace" }
             }),
             &["cwd"],
         ),
@@ -3514,6 +3528,49 @@ mod tests {
             assert_eq!(v["error"]["code"], -32602, "{name} {args}: {v}");
             assert!(v["result"].is_null(), "{name} {args}: {v}");
         }
+        // Blank/oversized idempotency keys are -32602 too,
+        // optional (create/send) and required (withdraw)
+        // alike; a 256-byte key still validates.
+        let oversized = "k".repeat(257);
+        for (name, args) in [
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "  " }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": oversized }),
+            ),
+            (
+                "create_workspace",
+                json!({ "cwd": "/tmp", "idempotencyKey": "" }),
+            ),
+            (
+                "send_agent_message",
+                json!({ "agentId": "a", "message": "hi", "messageId": " " }),
+            ),
+            (
+                "send_agent_message",
+                json!({ "agentId": "a", "message": "hi", "messageId": oversized }),
+            ),
+            (
+                "withdraw_queued_message",
+                json!({ "agentId": "a", "messageId": oversized }),
+            ),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": name, "arguments": args },
+            });
+            let resp = server.handle_request(&req.to_string()).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["error"]["code"], -32602, "{name} {args}: {v}");
+        }
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "k".repeat(256) })
+        )
+        .is_ok());
         // The message alias alone satisfies the one-of, and
         // notifyAgentId with a serverId passes validation.
         assert!(validate_tool_args(

@@ -35,7 +35,11 @@ use std::time::Duration;
 )]
 struct Cli {
     /// Core home directory (state: agents/, timeline/, projects/, schedules/).
-    #[arg(long, global = true, env = "AGENTS_CORE_HOME")]
+    /// Default: $AGENTS_CORE_HOME, else legacy $PASEO_HOME, else
+    /// ~/.agents-core (resolved in core so CLI/daemon/MCP agree;
+    /// clap `env` here would shadow the legacy alias with a
+    /// blank primary).
+    #[arg(long, global = true)]
     home: Option<PathBuf>,
 
     /// Print machine-readable JSON instead of human text.
@@ -720,8 +724,10 @@ enum WorkspaceCommands {
         /// Base ref (branch-off) or existing branch (checkout).
         #[arg(long)]
         ref_name: Option<String>,
-        #[arg(long, default_value = "branch-off", value_parser = ["branch-off", "checkout"])]
-        action: String,
+        /// Native worktree action (default branch-off); only
+        /// valid with --kind worktree and --slug.
+        #[arg(long, value_parser = ["branch-off", "checkout"])]
+        action: Option<String>,
         /// Idempotency key (1..=256 bytes): retrying with the
         /// same key and arguments returns the same workspace
         /// (daemon or local), a different payload conflicts.
@@ -1293,6 +1299,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
         E::ProjectNotFound(_) => ("project_not_found", 3),
         E::ScheduleNotFound(_) => ("schedule_not_found", 3),
         E::HostNotFound(_) => ("host_not_found", 3),
+        E::PluginNotFound(_) => ("plugin_not_found", 3),
         E::PermissionRequestNotFound(_) => ("permission_request_not_found", 3),
         E::WorkspaceLabelNotFound(_) => ("workspace_label_not_found", 3),
         E::QueuedMessageNotFound { .. } => ("queue_message_not_found", 3),
@@ -1327,6 +1334,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
                 ("project_not_found", 3),
                 ("schedule_not_found", 3),
                 ("host_not_found", 3),
+                ("plugin_not_found", 3),
                 ("permission_request_not_found", 3),
                 ("workspace_label_not_found", 3),
                 ("queue_message_not_found", 3),
@@ -1440,6 +1448,29 @@ fn argv_requests_json(args: impl IntoIterator<Item = std::ffi::OsString>) -> boo
     false
 }
 
+/// Commands that spawn a child process and may write to its
+/// stdin: provider turns (`run`/`create`/`switch`/`fork`/
+/// `rewind`), forge CLIs, workspace git, host ssh/probe,
+/// provider probes, plugins, and the daemon. These re-ignore
+/// SIGPIPE (see `main`) so child death is an EPIPE error,
+/// never exit 141.
+fn command_spawns_children(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Run { .. }
+            | Commands::Create { .. }
+            | Commands::Switch { .. }
+            | Commands::Fork { .. }
+            | Commands::Rewind { .. }
+            | Commands::Forge { .. }
+            | Commands::Workspace(_)
+            | Commands::Host(_)
+            | Commands::Provider(_)
+            | Commands::Plugin(_)
+            | Commands::Daemon(_)
+    )
+}
+
 #[tokio::main]
 async fn main() {
     // Rust ignores SIGPIPE: `agents ls | head` panicked with
@@ -1487,14 +1518,13 @@ async fn main() {
             std::process::exit(error.exit_code());
         }
     };
-    // Plugin/daemon processes write to plugin stdin: a plugin
-    // that exits before `initialize` must surface as a failed
-    // entry (EPIPE), not kill the CLI/daemon with SIGPIPE.
+    // Child-spawning commands write to child stdin (provider,
+    // plugin, git, forge CLI, ssh): a child that dies mid-write
+    // must surface as an EPIPE error document, not kill the CLI
+    // with SIGPIPE (exit 141). Read-only commands keep SIG_DFL
+    // so `agents ls | head` still dies quietly.
     #[cfg(unix)]
-    if matches!(
-        cli.command,
-        Some(Commands::Plugin(_)) | Some(Commands::Daemon(_))
-    ) {
+    if cli.command.as_ref().is_some_and(command_spawns_children) {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
@@ -2613,14 +2643,27 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     {
                         Some(payload) => payload,
                         None => {
-                            let server_id =
-                                agents_core::load_or_create_server_id(&home).unwrap_or_default();
+                            // Fail closed on a corrupt server-id /
+                            // invalid AGENTS_CORE_SERVER_ID: probing
+                            // with an empty identity would pin the
+                            // peer against the wrong self id.
+                            let server_id = agents_core::load_or_create_server_id(&home)?;
                             let links = agents_daemon::host_link::HostLinkManager::new(
                                 std::sync::Arc::new(agents_core::HostRegistry::new(&home)),
                                 server_id,
                             );
                             links.probe(&registration_id).await.map_err(|e| {
-                                agents_core::AgentsError::Other(format!("host probe failed: {e}"))
+                                // Unknown registration is
+                                // host_not_found/exit 3, same as
+                                // the routed probe; connect
+                                // failures stay generic.
+                                if e == format!("no host registration '{registration_id}'") {
+                                    agents_core::AgentsError::HostNotFound(registration_id.clone())
+                                } else {
+                                    agents_core::AgentsError::Other(format!(
+                                        "host probe failed: {e}"
+                                    ))
+                                }
                             })?
                         }
                     };
@@ -3121,6 +3164,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             println!("{}", serde_json::to_string_pretty(&result).unwrap());
                             Ok(())
                         }
+                        Err(agents_plugins::PluginError::NotFound(id)) => {
+                            Err(agents_core::AgentsError::PluginNotFound(id))
+                        }
                         Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
                     }
                 }
@@ -3249,6 +3295,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             message,
                             ..
                         }) => Err(agents_core::AgentsError::InvalidConfig(message)),
+                        Err(agents_plugins::PluginError::NotFound(id)) => {
+                            Err(agents_core::AgentsError::PluginNotFound(id))
+                        }
                         Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
                     }
                 }
@@ -3885,12 +3934,30 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "--slug/--ref-name require --kind worktree".into(),
                 ));
             }
+            // An explicit --action with nothing to act on was
+            // silently dropped on both paths; reject before
+            // routing so local and daemon-held homes agree
+            // (exit 2 either way).
+            if action.is_some()
+                && (kind != "worktree" || slug.as_deref().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "--action requires --kind worktree and --slug".into(),
+                ));
+            }
+            // Routed params carry only the explicit action
+            // (null = daemon default); the local native path
+            // defaults here. Sending the defaulted value for a
+            // directory workspace would trip the daemon's
+            // action-requires-worktree validation.
+            let explicit_action = action.clone();
+            let action = action.unwrap_or_else(|| "branch-off".to_string());
             if let Some(payload) = routed(
                 &home,
                 &daemon_url,
                 "workspace.create",
                 serde_json::json!({"cwd": path, "kind": kind, "worktreeSlug": slug,
-                    "refName": ref_name, "action": action,
+                    "refName": ref_name, "action": explicit_action,
                     "idempotencyKey": idempotency_key}),
                 600,
             )
@@ -4685,6 +4752,10 @@ mod cli_taxonomy_tests {
                 "message_not_found",
             ),
             (E::HostNotFound("h".into()), "host_not_found"),
+            (E::PluginNotFound("p".into()), "plugin_not_found"),
+            (E::AgentNotFound("a".into()), "agent_not_found"),
+            (E::WorkspaceNotFound("w".into()), "workspace_not_found"),
+            (E::ScheduleNotFound("s".into()), "schedule_not_found"),
         ] {
             assert_eq!(error_code_exit(&error), (code, 3));
         }
@@ -4694,6 +4765,14 @@ mod cli_taxonomy_tests {
             "message_not_found: rewind target message not found: m",
             "workspace_label_not_found: workspace label not found: x",
             "daemon holds this home but routing host.update failed (host_not_found: no host registration 'h'); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            // Routed archive/delete/workspace/plugin/schedule
+            // not-found: same code/exit as the local path.
+            "daemon holds this home but routing agent.archive failed (agent_not_found: agent not found: a); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            "daemon holds this home but routing agent.delete failed (agent_not_found: agent not found: a); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            "daemon holds this home but routing workspace.archive failed (workspace_not_found: workspace not found: w); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            "daemon holds this home but routing host.probe failed (host_not_found: no host registration 'h'); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+            "plugin_not_found: plugin 'p' not found",
+            "schedule_not_found: schedule not found: s",
         ] {
             let (code, exit) = error_code_exit(&E::Other(message.into()));
             assert_eq!(exit, 3, "{message}");
@@ -4716,6 +4795,48 @@ mod cli_taxonomy_tests {
             error_code_exit(&E::Other("provider said agent_not_found: nope".into())),
             ("error", 1)
         );
+    }
+
+    #[test]
+    fn sigpipe_reignored_for_child_spawning_commands_only() {
+        // Provider/forge/git/ssh/plugin/daemon children: death
+        // mid-write is EPIPE, never exit 141. Read-only
+        // commands keep SIG_DFL (`ls | head` dies quietly).
+        for args in [
+            vec!["agents", "run", "hi"],
+            vec!["agents", "create"],
+            vec!["agents", "switch", "a", "mock", "--prompt", "hi"],
+            vec!["agents", "fork", "a"],
+            vec!["agents", "rewind", "a", "m"],
+            vec![
+                "agents", "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
+            ],
+            vec!["agents", "workspace", "ls"],
+            vec!["agents", "host", "ls"],
+            vec!["agents", "provider", "ls"],
+            vec!["agents", "plugin", "ls"],
+            vec!["agents", "daemon", "principals"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(
+                command_spawns_children(cli.command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["agents", "ls"],
+            vec!["agents", "logs", "a"],
+            vec!["agents", "status"],
+            vec!["agents", "inspect", "a"],
+            vec!["agents", "archive", "a"],
+            vec!["agents", "delete", "a"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(
+                !command_spawns_children(cli.command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

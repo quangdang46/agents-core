@@ -268,7 +268,10 @@ include `unknown_rpc` (unrecognized `type`), `invalid_json`,
 `invalid_request` (malformed parameters), `unauthorized`
 (message before hello), `permission_denied`, and
 `attachments_unsupported`; domain failures use their own codes
-(`agent_not_found`, `provider_unavailable`, `forge_error`,
-`host_not_found`, `host_error`, `plugin_error`, `schedule_error`, `skills_error`,
-and per-operation `*_failed` codes). Branch on `code`, not on
+(`agent_not_found`, `workspace_not_found`, `schedule_not_found`,
+`host_not_found`, `plugin_not_found` — typed not-found codes are
+never flattened into a per-operation failure code —
+`provider_unavailable`, `forge_error`, `host_error`,
+`plugin_error`, `schedule_error`, `skills_error`, and
+per-operation `*_failed` codes for unmapped failures). Branch on `code`, not on
 the human-readable `message`.

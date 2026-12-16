@@ -7496,17 +7496,12 @@ impl AgentsCore {
         Ok(())
     }
 
-    fn native_worktrees_root(&self) -> PathBuf {
-        self.load_daemon_config()
-            .ok()
-            .and_then(|c| {
-                c.extra
-                    .get("worktrees")
-                    .and_then(|w| w.get("root"))
-                    .and_then(|r| r.as_str())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.home().join("worktrees"))
+    fn native_worktrees_root(&self) -> Result<PathBuf> {
+        let config = self.load_daemon_config()?;
+        resolve_worktrees_root(
+            self.home(),
+            config.extra.get("worktrees").and_then(|w| w.get("root")),
+        )
     }
 
     /// Native git worktree creation (no plugin manager):
@@ -7645,7 +7640,7 @@ impl AgentsCore {
         background: Option<bool>,
         reuse_existing: bool,
     ) -> Result<Workspace> {
-        let root = self.native_worktrees_root();
+        let root = self.native_worktrees_root()?;
         let (cwd_owned, slug_owned, ref_owned, action_owned) = (
             cwd.to_string(),
             slug.to_string(),
@@ -8908,6 +8903,43 @@ pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
 
 /// `git worktree add` for the native path. Returns
 /// (path, branch, base_branch, main_repo_root).
+/// Resolve config `worktrees.root`: absent/null is
+/// `<home>/worktrees`; a relative root resolves against the
+/// core home (never the process cwd, which differs between
+/// the daemon and a CLI invocation); blank, tilde, or
+/// non-string roots are invalid config, not a silent
+/// cwd-relative or literal-`~` checkout root.
+fn resolve_worktrees_root(
+    home: &std::path::Path,
+    root: Option<&serde_json::Value>,
+) -> Result<PathBuf> {
+    match root {
+        None | Some(serde_json::Value::Null) => Ok(home.join("worktrees")),
+        Some(serde_json::Value::String(root)) => {
+            if root.trim().is_empty() {
+                return Err(AgentsError::InvalidConfig(
+                    "worktrees.root must not be empty; omit it for <home>/worktrees".into(),
+                ));
+            }
+            if root == "~" || root.starts_with("~/") || root.starts_with("~\\") {
+                return Err(AgentsError::InvalidConfig(format!(
+                    "worktrees.root {root:?} is not expanded by agents; \
+                     pass an absolute path or a home-relative path"
+                )));
+            }
+            let path = PathBuf::from(root);
+            Ok(if path.is_absolute() {
+                path
+            } else {
+                home.join(path)
+            })
+        }
+        Some(_) => Err(AgentsError::InvalidConfig(
+            "worktrees.root must be a string or null".into(),
+        )),
+    }
+}
+
 fn native_worktree_add(
     cwd: &str,
     root: &std::path::Path,
@@ -13130,6 +13162,32 @@ mod queue_track_tests {
         }
         secondary.stop().await.unwrap();
         core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn worktrees_root_relative_is_home_relative_blank_and_tilde_rejected() {
+        let home = std::path::Path::new("/data/home");
+        let resolve =
+            |root: Option<serde_json::Value>| super::resolve_worktrees_root(home, root.as_ref());
+        assert_eq!(resolve(None).unwrap(), home.join("worktrees"));
+        assert_eq!(
+            resolve(Some(serde_json::Value::Null)).unwrap(),
+            home.join("worktrees")
+        );
+        assert_eq!(
+            resolve(Some(serde_json::json!("/abs/wt"))).unwrap(),
+            PathBuf::from("/abs/wt")
+        );
+        // Relative resolves against the core home, never cwd.
+        assert_eq!(
+            resolve(Some(serde_json::json!("wt"))).unwrap(),
+            home.join("wt")
+        );
+        for bad in ["", "   ", "~", "~/wt"] {
+            let err = resolve(Some(serde_json::json!(bad))).unwrap_err();
+            assert!(err.to_string().contains("worktrees.root"), "{bad:?}: {err}");
+        }
+        assert!(resolve(Some(serde_json::json!(42))).is_err());
     }
 
     #[tokio::test]

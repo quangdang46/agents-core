@@ -901,6 +901,22 @@ fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
                     }
                     if let Some(root) = worktrees.get("root") {
                         check_string(root, "worktrees.root")?;
+                        // Blank/tilde roots would land checkouts
+                        // in the cwd or a literal `~` directory;
+                        // a relative root is home-relative
+                        // (resolve_worktrees_root).
+                        if let Some(root) = root.as_str() {
+                            if root.trim().is_empty()
+                                || root == "~"
+                                || root.starts_with("~/")
+                                || root.starts_with("~\\")
+                            {
+                                return Err(invalid(
+                                    "worktrees.root",
+                                    "a non-empty absolute or home-relative path or null",
+                                ));
+                            }
+                        }
                     }
                     if let Some(ports) = worktrees.get("servicePorts") {
                         if let Some(ports) = check_object(ports, "worktrees.servicePorts")? {
@@ -1627,6 +1643,27 @@ mod tests {
             .apply_patch(&json!({"daemon": {"terminalProfiles": []}}))
             .unwrap();
         assert_eq!(stored(home.path())["daemon"]["terminalProfiles"], json!([]));
+    }
+
+    #[test]
+    fn worktrees_root_blank_or_tilde_patch_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), None);
+        for bad in ["", "   ", "~", "~/wt"] {
+            assert!(
+                store
+                    .apply_patch(&json!({ "worktrees": { "root": bad } }))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        // Relative (home-relative) and absolute roots store.
+        for good in ["wt", "/abs/wt"] {
+            store
+                .apply_patch(&json!({ "worktrees": { "root": good } }))
+                .unwrap();
+            assert_eq!(stored(home.path())["worktrees"]["root"], json!(good));
+        }
     }
 
     #[test]

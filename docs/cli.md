@@ -2,7 +2,13 @@
 
 `agents` is the thin headless CLI over the core
 (`crates/agents-cli`). Global flags work on every command:
-`--home <dir>` (or `$AGENTS_CORE_HOME`, default `~/.agents-core`),
+`--home <dir>` (or `$AGENTS_CORE_HOME`, else legacy
+`$PASEO_HOME`, default `~/.agents-core`; the same resolution
+in the CLI, daemon, and MCP binaries — a blank
+`AGENTS_CORE_HOME` falls back to a usable `PASEO_HOME` and
+is otherwise a usage error, and a `~/...` value from any
+source is rejected rather than creating a literal `~`
+directory),
 `--json`, and `--daemon-url <ws-url>` (or `$AGENTS_DAEMON_URL`,
 loopback only — the local credential it uses is owner-equivalent).
 No command starts the core primary: reads load read-only, mutations
@@ -178,19 +184,34 @@ The matrix in detail:
 - `wait` settling in `error`/`closed` is `1`; its `--json` result
   is `{agentId, status, error, code}` (error/code null when idle).
   `wait` past `--timeout-secs` is `124`.
-- Not found is `3`: agent, workspace, project, schedule, host
-  update/remove (`host_not_found` for update), daemon revoke of
+- Not found is `3` with the entity code (`agent_not_found`,
+  `workspace_not_found`, `project_not_found`,
+  `schedule_not_found`, `host_not_found`, `plugin_not_found`,
+  `workspace_label_not_found`, `queue_message_not_found`,
+  `message_not_found`): agent archive/delete and every other
+  agent command, workspace archive/restore/inspect, schedule
+  pause/resume/delete/update, host probe/update/remove,
+  plugin commands naming an unknown plugin, daemon revoke of
   an unknown/already-revoked principal/credential, workspace
-  label, queued message, and rewind target message — local and
-  routed (the routed wire code prefix, e.g.
-  `queue_message_not_found`, maps back to `3`).
+  label, queued message, and rewind target message — local
+  and routed alike (the daemon keeps the typed wire code
+  instead of a per-operation `*_failed` code, and the routed
+  prefix maps back to `3`).
 - CLI validation is `2`: clap usage errors (`code: "usage"`
   under `--json`) plus empty
   `switch` prompt/provider, unparseable plugin JSON arguments
   (`plugin call`/`settings set`/`provider session-run`/`worktree`
   requests, routed or local), `daemon pair` permission/kind/ttl
-  validation, forge repo/host/number trust-gate refusals, and
-  `host add --credential-env` naming an unset/empty variable.
+  validation, forge repo/host/number trust-gate refusals,
+  `host add --credential-env` naming an unset/empty variable,
+  `workspace create --action` without `--kind worktree` and
+  `--slug` (local and routed; the daemon rejects a bare
+  `action` the same way), a blank/tilde `--home` or home env
+  value, and a corrupt `server-id` / invalid
+  `AGENTS_CORE_SERVER_ID` on the local `host probe` path
+  (fail closed, never an empty identity). A relative
+  `worktrees.root` in config.json resolves against the core
+  home; blank/tilde roots are invalid config.
 - `provider doctor <id>` for one bad provider prints its one
   report document and exits `1`; `provider doctor` with no id is
   a survey of all providers and exits `0`, each row carrying its
@@ -201,3 +222,10 @@ The matrix in detail:
   `missing-env`, never `ok`; auth itself is not checked.
 - `stop` on a known idle agent is idempotent success
   (`interrupted: false`); an unknown agent is `3`.
+- Child-spawning commands (`run`, `create`, `switch`, `fork`,
+  `rewind`, `forge`, `workspace`, `host`, `provider`,
+  `plugin`, `daemon`) ignore SIGPIPE: a provider/plugin/git/
+  forge/ssh child that dies mid-write is an EPIPE error
+  document (exit `1` under `--json`), never exit `141`.
+  Read-only commands keep the default disposition, so
+  `agents ls | head` dies quietly.

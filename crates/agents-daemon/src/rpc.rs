@@ -662,13 +662,72 @@ fn req_u64(body: &Value, field: &str, default: u64) -> u64 {
 /// Schedule core error to wire code: not-found and validation
 /// keep their taxonomy instead of a generic `schedule_error`.
 fn schedule_error_code(error: &agents_core::AgentsError) -> &'static str {
+    core_error_code(error, "schedule_error")
+}
+
+/// Map a typed core error to its wire code, keeping the
+/// not-found taxonomy (and archived/invalid/permission/
+/// canceled/timeout) instead of flattening it into the
+/// per-operation `fallback`. Routed CLI callers map these
+/// codes back to the same exit as the local path (not-found
+/// is 3; docs/cli.md matrix), so `agent.archive` of an
+/// unknown agent and local `agents archive` agree.
+fn core_error_code(error: &agents_core::AgentsError, fallback: &'static str) -> &'static str {
     use agents_core::AgentsError;
     match error {
-        AgentsError::ScheduleNotFound(_) => "schedule_not_found",
         AgentsError::AgentNotFound(_) => "agent_not_found",
+        AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
+        AgentsError::ProjectNotFound(_) => "project_not_found",
+        AgentsError::ScheduleNotFound(_) => "schedule_not_found",
+        AgentsError::HostNotFound(_) => "host_not_found",
+        AgentsError::PluginNotFound(_) => "plugin_not_found",
+        AgentsError::PermissionRequestNotFound(_) => "permission_request_not_found",
+        AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
+        AgentsError::QueuedMessageNotFound { .. } => "queue_message_not_found",
+        AgentsError::RewindMessageNotFound { .. } => "message_not_found",
         AgentsError::AgentArchived(_) => "agent_archived",
-        AgentsError::InvalidConfig(_) => "invalid_request",
-        _ => "schedule_error",
+        AgentsError::InvalidConfig(_) | AgentsError::WorkspaceLabelInvalid(_) => "invalid_request",
+        AgentsError::PermissionDenied(_) => "permission_denied",
+        AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
+        AgentsError::QueueBytesExceeded { .. } => "resource_limit",
+        AgentsError::TurnStartCanceled | AgentsError::WorkspaceArchiveCanceled => "canceled",
+        AgentsError::Timeout { .. } => "timeout",
+        _ => fallback,
+    }
+}
+
+/// Plugin manager error to wire code: unknown plugin is
+/// `plugin_not_found` (CLI exit 3 routed, matching local),
+/// permission refusals keep `permission_denied`, anything
+/// else is the caller's fallback (`plugin_error` normally,
+/// `workspace_create_failed` for the worktree-manager path).
+fn plugin_rpc_error(
+    out: &Out,
+    request_id: Option<&str>,
+    fallback: &'static str,
+    error: &agents_plugins::PluginError,
+) {
+    use agents_plugins::PluginError;
+    match error {
+        PluginError::NotFound(_) => err(out, request_id, "plugin_not_found", &error.to_string()),
+        PluginError::PermissionDenied { message, .. } => {
+            err(out, request_id, "permission_denied", message)
+        }
+        _ => err(out, request_id, fallback, &error.to_string()),
+    }
+}
+
+/// Host-link errors are strings; the unknown-registration
+/// message is the `HostNotFound` display text, and it keeps
+/// the `host_not_found` code (CLI exit 3) instead of
+/// flattening into `host_error`.
+fn host_string_error_code(message: &str) -> &'static str {
+    if message.starts_with("no host registration '") {
+        "host_not_found"
+    } else if message.starts_with("permission_denied") {
+        "permission_denied"
+    } else {
+        "host_error"
     }
 }
 
@@ -718,17 +777,17 @@ fn queue_rpc_error(
 fn workspace_label_rpc_error(
     out: &Out,
     request_id: Option<&str>,
-    fallback: &str,
+    fallback: &'static str,
     error: &agents_core::AgentsError,
 ) {
-    use agents_core::AgentsError;
     let code = match error {
-        AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
-        AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
-        AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
-        AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
-        AgentsError::WorkspaceLabelStorageUncertain => "workspace_label_storage_uncertain",
-        _ => fallback,
+        agents_core::AgentsError::WorkspaceLabelStorageUncertain => {
+            "workspace_label_storage_uncertain"
+        }
+        // Label-invalid keeps its specific code, not the
+        // generic invalid_request core_error_code would pick.
+        agents_core::AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
+        _ => core_error_code(error, fallback),
     };
     err(out, request_id, code, &error.to_string());
 }
@@ -3295,7 +3354,12 @@ async fn dispatch_admitted_inner(
                 Err(e @ agents_core::AgentsError::InvalidConfig(_)) => {
                     err(out, request_id, "invalid_request", &e.to_string())
                 }
-                Err(e) => err(out, request_id, "agent_create_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_create_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.run.request" => {
@@ -3355,7 +3419,12 @@ async fn dispatch_admitted_inner(
                 Err(e @ agents_core::AgentsError::AgentNotFound(_)) => {
                     err(out, request_id, "agent_not_found", &e.to_string())
                 }
-                Err(e) => err(out, request_id, "agent_run_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_run_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.prompt.request" => {
@@ -3543,7 +3612,12 @@ async fn dispatch_admitted_inner(
                     "agent_request_outcome_unknown",
                     &e.to_string(),
                 ),
-                Err(e) => err(out, request_id, "agent_prompt_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_prompt_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.provider.switch.request" => {
@@ -3693,7 +3767,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "agent_provider_switch_failed",
+                    core_error_code(&e, "agent_provider_switch_failed"),
                     &e.to_string(),
                 ),
             }
@@ -3961,7 +4035,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "agent_timeline_rewind_failed",
+                    core_error_code(&e, "agent_timeline_rewind_failed"),
                     &e.to_string(),
                 ),
             }
@@ -4020,7 +4094,12 @@ async fn dispatch_admitted_inner(
                     "agent_not_found",
                     &format!("no agent '{id}'"),
                 ),
-                Err(e) => err(out, request_id, "agent_fork_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_fork_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.logs.request" => {
@@ -4203,11 +4282,7 @@ async fn dispatch_admitted_inner(
                     ),
                 ),
                 Err(e) => {
-                    let code = if matches!(e, agents_core::AgentsError::AgentNotFound(_)) {
-                        "agent_not_found"
-                    } else {
-                        "agent_stop_failed"
-                    };
+                    let code = core_error_code(&e, "agent_stop_failed");
                     err(out, request_id, code, &e.to_string())
                 }
             }
@@ -4261,7 +4336,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "agent_metadata_update_failed",
+                    core_error_code(&e, "agent_metadata_update_failed"),
                     &e.to_string(),
                 ),
             }
@@ -4339,7 +4414,12 @@ async fn dispatch_admitted_inner(
                     "agent_not_found",
                     &format!("no agent '{id}'"),
                 ),
-                Err(e) => err(out, request_id, "agent_lifecycle_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_lifecycle_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.archive.request" => {
@@ -4371,7 +4451,12 @@ async fn dispatch_admitted_inner(
                     };
                     send(out, rpc_response("agent.archive", request_id, payload));
                 }
-                Err(e) => err(out, request_id, "agent_archive_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_archive_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.delete.request" => {
@@ -4393,7 +4478,12 @@ async fn dispatch_admitted_inner(
                     out,
                     rpc_response("agent.delete", request_id, json!({ "agentId": record.id })),
                 ),
-                Err(e) => err(out, request_id, "agent_delete_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "agent_delete_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.subscribe.request" => {
@@ -4630,7 +4720,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "workspace_metadata_update_failed",
+                    core_error_code(&e, "workspace_metadata_update_failed"),
                     &e.to_string(),
                 ),
             }
@@ -4692,7 +4782,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "workspace_title_set_failed",
+                    core_error_code(&e, "workspace_title_set_failed"),
                     &e.to_string(),
                 ),
             }
@@ -4979,7 +5069,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "workspace_git_status_failed",
+                    core_error_code(&e, "workspace_git_status_failed"),
                     &e.to_string(),
                 ),
             }
@@ -5023,11 +5113,7 @@ async fn dispatch_admitted_inner(
             match result {
                 Ok(payload) => send(out, rpc_response(rpc_name, request_id, payload)),
                 Err(e) => {
-                    let code = if matches!(e, agents_core::AgentsError::WorkspaceArchiveCanceled) {
-                        "canceled"
-                    } else {
-                        "workspace_recovery_failed"
-                    };
+                    let code = core_error_code(&e, "workspace_recovery_failed");
                     err(out, request_id, code, &e.to_string())
                 }
             }
@@ -5137,6 +5223,54 @@ async fn dispatch_admitted_inner(
                 }
                 let _ = plugin_id;
             }
+            // Native-worktree fields with nothing to act on are
+            // invalid, not silently dropped (CLI parity: an
+            // explicit --action without worktree+slug is exit
+            // 2 local and routed). Validated before
+            // create_project persists anything.
+            {
+                let slug = req_str(body, "worktreeSlug").filter(|slug| !slug.trim().is_empty());
+                let action = body.get("action").filter(|v| !v.is_null());
+                if action.is_some()
+                    && (kind != agents_core::WorkspaceKind::Worktree
+                        || slug.is_none()
+                        || req_str(body, "worktreeManagerPluginId").is_some())
+                {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.create 'action' requires kind 'worktree' with 'worktreeSlug' (native worktree, no worktreeManagerPluginId)",
+                    );
+                    return;
+                }
+                if let Some(action) = action {
+                    if !matches!(
+                        action.as_str(),
+                        Some("branch-off") | Some("checkout") | Some("checkout-branch")
+                    ) {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "workspace.create 'action' must be 'branch-off' or 'checkout'",
+                        );
+                        return;
+                    }
+                }
+                if kind != agents_core::WorkspaceKind::Worktree
+                    && (body.get("worktreeSlug").is_some_and(|v| !v.is_null())
+                        || body.get("refName").is_some_and(|v| !v.is_null()))
+                {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "workspace.create 'worktreeSlug'/'refName' require kind 'worktree'",
+                    );
+                    return;
+                }
+            }
             // projectId selects an existing project on this daemon;
             // omission opens (find-or-create) the project rooted at
             // cwd, which is what a routed caller on another host can
@@ -5146,7 +5280,12 @@ async fn dispatch_admitted_inner(
                 None => match ctx.core.create_project(&cwd).await {
                     Ok(project) => project.project_id,
                     Err(e) => {
-                        err(out, request_id, "workspace_create_failed", &e.to_string());
+                        err(
+                            out,
+                            request_id,
+                            core_error_code(&e, "workspace_create_failed"),
+                            &e.to_string(),
+                        );
                         return;
                     }
                 },
@@ -5200,12 +5339,8 @@ async fn dispatch_admitted_inner(
                     .await
                 {
                     Ok(result) => result,
-                    Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
-                        err(out, request_id, "permission_denied", &message);
-                        return;
-                    }
                     Err(e) => {
-                        err(out, request_id, "workspace_create_failed", &e.to_string());
+                        plugin_rpc_error(out, request_id, "workspace_create_failed", &e);
                         return;
                     }
                 };
@@ -5247,7 +5382,12 @@ async fn dispatch_admitted_inner(
                             {
                                 Ok(w) => w,
                                 Err(e) => {
-                                    err(out, request_id, "workspace_create_failed", &e.to_string());
+                                    err(
+                                        out,
+                                        request_id,
+                                        core_error_code(&e, "workspace_create_failed"),
+                                        &e.to_string(),
+                                    );
                                     return;
                                 }
                             },
@@ -5262,7 +5402,12 @@ async fn dispatch_admitted_inner(
                             ),
                         )
                     }
-                    Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
+                    Err(e) => err(
+                        out,
+                        request_id,
+                        core_error_code(&e, "workspace_create_failed"),
+                        &e.to_string(),
+                    ),
                 }
                 return;
             }
@@ -5323,7 +5468,7 @@ async fn dispatch_admitted_inner(
                                         err(
                                             out,
                                             request_id,
-                                            "workspace_create_failed",
+                                            core_error_code(&e, "workspace_create_failed"),
                                             &e.to_string(),
                                         );
                                         return;
@@ -5349,7 +5494,12 @@ async fn dispatch_admitted_inner(
                             "agent_request_outcome_unknown",
                             &e.to_string(),
                         ),
-                        Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
+                        Err(e) => err(
+                            out,
+                            request_id,
+                            core_error_code(&e, "workspace_create_failed"),
+                            &e.to_string(),
+                        ),
                     }
                     return;
                 }
@@ -5400,7 +5550,12 @@ async fn dispatch_admitted_inner(
                     "agent_request_outcome_unknown",
                     &e.to_string(),
                 ),
-                Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "workspace_create_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.skills.get_status.request" => {
@@ -5515,7 +5670,7 @@ async fn dispatch_admitted_inner(
                 Err(e) => err(
                     out,
                     request_id,
-                    "agent_permission_respond_failed",
+                    core_error_code(&e, "agent_permission_respond_failed"),
                     &e.to_string(),
                 ),
             }
@@ -5714,7 +5869,12 @@ async fn dispatch_admitted_inner(
                         json!({ "hosts": hosts, "selfServerId": ctx.server_id }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "host_error"),
+                    &e.to_string(),
+                ),
             }
         }
         "host.add.request" => {
@@ -5764,7 +5924,12 @@ async fn dispatch_admitted_inner(
                         rpc_response("host.add", request_id, json!({ "host": host })),
                     )
                 }
-                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "host_error"),
+                    &e.to_string(),
+                ),
             }
         }
         "host.update.request" => {
@@ -5817,7 +5982,12 @@ async fn dispatch_admitted_inner(
                 Err(e @ agents_core::AgentsError::HostNotFound(_)) => {
                     err(out, request_id, "host_not_found", &e.to_string())
                 }
-                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "host_error"),
+                    &e.to_string(),
+                ),
             }
         }
         "host.remove.request" => {
@@ -5845,7 +6015,12 @@ async fn dispatch_admitted_inner(
                         ),
                     )
                 }
-                Err(e) => err(out, request_id, "host_error", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "host_error"),
+                    &e.to_string(),
+                ),
             }
         }
         "host.probe.request" => {
@@ -5863,7 +6038,7 @@ async fn dispatch_admitted_inner(
             };
             match ctx.host_links.probe(&registration_id).await {
                 Ok(payload) => send(out, rpc_response("host.probe", request_id, payload)),
-                Err(e) => err(out, request_id, "host_error", &e),
+                Err(e) => err(out, request_id, host_string_error_code(&e), &e),
             }
         }
         "host.call.request" => {
@@ -5908,7 +6083,7 @@ async fn dispatch_admitted_inner(
                 Err(e) if e.starts_with("permission_denied") => {
                     err(out, request_id, "permission_denied", &e)
                 }
-                Err(e) => err(out, request_id, "host_error", &e),
+                Err(e) => err(out, request_id, host_string_error_code(&e), &e),
             }
         }
         "forge.github.pull_request.request" => {
@@ -6415,7 +6590,7 @@ async fn dispatch_admitted_inner(
                         json!({ "pluginId": plugin_id, "lines": lines }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.tool.call.request" => {
@@ -6450,7 +6625,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.settings.get.request" => {
@@ -6477,7 +6652,7 @@ async fn dispatch_admitted_inner(
                         json!({ "pluginId": plugin_id, "settings": settings }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.settings.set.request" => {
@@ -6503,7 +6678,7 @@ async fn dispatch_admitted_inner(
                         json!({ "pluginId": plugin_id, "settings": settings }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.usage.check.request" => {
@@ -6538,7 +6713,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "usage.list_reports.request" => {
@@ -6602,7 +6777,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.tunnel.open.request" => {
@@ -6638,7 +6813,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.tunnel.close.request" => {
@@ -6675,7 +6850,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.provider.status.request" | "plugin.provider.catalog.request" => {
@@ -6720,7 +6895,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.provider.session.run.request" => {
@@ -6756,7 +6931,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.worktree.create.request" => {
@@ -6790,7 +6965,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.worktree.remove.request" => {
@@ -6824,7 +6999,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.worktree.restore.request" => {
@@ -6858,7 +7033,7 @@ async fn dispatch_admitted_inner(
                 Err(agents_plugins::PluginError::PermissionDenied { message, .. }) => {
                     err(out, request_id, "permission_denied", &message)
                 }
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.stop.request" => {
@@ -6883,7 +7058,7 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "plugin.restart.request" => {
@@ -6908,7 +7083,7 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
 
@@ -6932,7 +7107,12 @@ async fn dispatch_admitted_inner(
             let config = match ctx.core.load_daemon_config() {
                 Ok(config) => config,
                 Err(e) => {
-                    err(out, request_id, "plugin_error", &e.to_string());
+                    err(
+                        out,
+                        request_id,
+                        core_error_code(&e, "plugin_error"),
+                        &e.to_string(),
+                    );
                     return;
                 }
             };
@@ -6949,7 +7129,7 @@ async fn dispatch_admitted_inner(
                 err(
                     out,
                     request_id,
-                    "plugin_error",
+                    "plugin_not_found",
                     &format!("no plugin '{plugin_id}' in config.json"),
                 );
                 return;
@@ -6996,7 +7176,7 @@ async fn dispatch_admitted_inner(
             let directory = match resolved {
                 Ok(directory) => directory,
                 Err(e) => {
-                    err(out, request_id, "plugin_error", &e.to_string());
+                    plugin_rpc_error(out, request_id, "plugin_error", &e);
                     return;
                 }
             };
@@ -7018,7 +7198,7 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "plugin_error", &e.to_string()),
+                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
             }
         }
         "server.info.request" => {
@@ -7070,6 +7250,43 @@ mod bounds_tests {
             parse_freshness_subscriptions(&over_cap).err(),
             Some("subscriptions must contain at most 1024 entries")
         );
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::*;
+    use agents_core::AgentsError as E;
+
+    #[test]
+    fn not_found_taxonomy_survives_operation_fallbacks() {
+        // Every entity family's not-found keeps its own wire
+        // code instead of the per-operation fallback, so the
+        // routed CLI exit matches the local one (3).
+        for (error, code) in [
+            (E::AgentNotFound("a".into()), "agent_not_found"),
+            (E::WorkspaceNotFound("w".into()), "workspace_not_found"),
+            (E::ProjectNotFound("p".into()), "project_not_found"),
+            (E::ScheduleNotFound("s".into()), "schedule_not_found"),
+            (E::HostNotFound("h".into()), "host_not_found"),
+            (E::PluginNotFound("pl".into()), "plugin_not_found"),
+        ] {
+            assert_eq!(core_error_code(&error, "agent_archive_failed"), code);
+            assert_eq!(schedule_error_code(&error), code);
+        }
+        assert_eq!(
+            core_error_code(&E::InvalidConfig("x".into()), "workspace_create_failed"),
+            "invalid_request"
+        );
+        assert_eq!(
+            core_error_code(&E::Other("boom".into()), "agent_delete_failed"),
+            "agent_delete_failed"
+        );
+        assert_eq!(
+            host_string_error_code("no host registration 'h1'"),
+            "host_not_found"
+        );
+        assert_eq!(host_string_error_code("connect refused"), "host_error");
     }
 }
 

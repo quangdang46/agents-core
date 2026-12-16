@@ -4,7 +4,10 @@
 (`crates/agents-mcp`, catalog in `crates/agents-core/src/tools.rs`).
 It speaks newline-delimited JSON-RPC 2.0 on stdin/stdout — no
 HTTP/SSE transport. Usage:
-`agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`.
+`agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`
+(home resolution matches the CLI/daemon: `--home`, else
+`$AGENTS_CORE_HOME`, else legacy `$PASEO_HOME`, else
+`~/.agents-core`; blank/tilde values are startup errors).
 The daemon injects one per agent session with `--caller-agent`, so
 agent-scoped identity (parent stamping, message attribution, finish
 notifications) comes from the injection argv, never from
@@ -23,7 +26,9 @@ newline.
 Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
 method, `-32602` invalid params (unknown tool, or arguments that
 fail the tool's schema validation — missing/empty required
-arguments are refused before the executor runs), `-32603` internal
+arguments, and blank or over-256-byte `idempotencyKey` /
+`messageId` values, are refused before the executor runs),
+`-32603` internal
 error. A tool that runs and fails is not a JSON-RPC error: it
 answers a normal result with `isError: true` and the message as
 text content. Successful results carry the JSON value both as text

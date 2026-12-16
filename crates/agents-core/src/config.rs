@@ -77,42 +77,46 @@ fn default_true() -> bool {
 }
 
 impl CoreConfig {
-    /// Canonical home resolution for every binary: `$AGENTS_CORE_HOME`
-    /// when set, else `~/.agents-core`. One implementation so the
+    /// Canonical home resolution for every binary: `--home`,
+    /// else `$AGENTS_CORE_HOME`, else legacy `$PASEO_HOME`,
+    /// else `~/.agents-core`. One implementation so the
     /// daemon, CLI, and MCP server cannot drift (Docker sets
-    /// `AGENTS_CORE_HOME=/data`).
+    /// `AGENTS_CORE_HOME=/data`). Infallible fallback for
+    /// embedders (`Default`): a blank/tilde env value never
+    /// becomes a literal `~`/cwd home here either; binaries
+    /// use [`Self::resolve_home_arg`], which reports it.
     pub fn default_home() -> PathBuf {
-        home_from_env(
-            agents_config::env_alias::var("HOME"),
+        resolve_home_from_env(
+            None,
+            std::env::var("AGENTS_CORE_HOME").ok(),
+            std::env::var("PASEO_HOME").ok(),
             std::env::var("HOME").ok(),
         )
+        .unwrap_or_else(|_| home_from_env(None, std::env::var("HOME").ok()))
     }
 
-    /// Resolve a `--home` flag value (or its env spelling) for
-    /// every binary. An empty/whitespace value is a usage
-    /// error, never a relative home in the current directory:
-    /// `AGENTS_CORE_HOME=` exported empty, or `--home ""` from a
-    /// script, otherwise scatters state into the cwd and
-    /// bypasses daemon-home detection. A quoted `~/...` is the
-    /// same class of typo — no shell expanded it, and creating
-    /// a literal `~` directory is never what was meant.
+    /// Resolve the home for every binary from the `--home`
+    /// flag (explicit value wins) or the environment. An
+    /// empty/whitespace explicit value is a usage error,
+    /// never a relative home in the current directory:
+    /// `--home ""` from a script otherwise scatters state
+    /// into the cwd and bypasses daemon-home detection. A
+    /// quoted `~/...` is the same class of typo — no shell
+    /// expanded it, and creating a literal `~` directory is
+    /// never what was meant, from the flag or either env
+    /// spelling. Env parity: a blank `AGENTS_CORE_HOME`
+    /// does not shadow a usable legacy `PASEO_HOME` (the
+    /// alias rule), but with no legacy home to fall back to
+    /// it is the same usage error in every binary, not a
+    /// silent default in one and an error in another. A
+    /// blank legacy value alone is simply unset.
     pub fn resolve_home_arg(home: Option<PathBuf>) -> Result<PathBuf, String> {
-        let Some(home) = home else {
-            return Ok(Self::default_home());
-        };
-        let text = home.to_string_lossy();
-        if text.trim().is_empty() {
-            return Err("--home must not be empty (check AGENTS_CORE_HOME); \
-                 omit it for the default ~/.agents-core"
-                .to_string());
-        }
-        if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
-            return Err(format!(
-                "--home {text:?} is not expanded by agents; \
-                 pass an absolute path or omit --home for ~/.agents-core"
-            ));
-        }
-        Ok(home)
+        resolve_home_from_env(
+            home,
+            std::env::var("AGENTS_CORE_HOME").ok(),
+            std::env::var("PASEO_HOME").ok(),
+            std::env::var("HOME").ok(),
+        )
     }
 
     #[allow(deprecated)] // constructs the deprecated no-op fields at their defaults
@@ -180,10 +184,78 @@ pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+fn is_tilde_home(text: &str) -> bool {
+    text == "~" || text.starts_with("~/") || text.starts_with("~\\")
+}
+
+fn check_home_value(source: &str, text: &str) -> Result<PathBuf, String> {
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{source} must not be empty; omit it for the default ~/.agents-core"
+        ));
+    }
+    if is_tilde_home(text) {
+        return Err(format!(
+            "{source} {text:?} is not expanded by agents; \
+             pass an absolute path or omit it for ~/.agents-core"
+        ));
+    }
+    Ok(PathBuf::from(text))
+}
+
+/// Pure home resolution (env values as parameters so tests do
+/// not mutate process env): explicit `--home` wins, then a
+/// non-blank `AGENTS_CORE_HOME`, then a non-blank legacy
+/// `PASEO_HOME`, then `~/.agents-core`. A blank primary with
+/// no usable legacy value is an error (see
+/// [`CoreConfig::resolve_home_arg`]); a blank legacy value
+/// alone is unset. Tilde values error from every source.
+fn resolve_home_from_env(
+    explicit: Option<PathBuf>,
+    primary: Option<String>,
+    legacy: Option<String>,
+    home: Option<String>,
+) -> Result<PathBuf, String> {
+    if let Some(home) = explicit {
+        // Keep the historical flag wording: scripts and tests
+        // branch on `--home` appearing in the message.
+        let text = home.to_string_lossy();
+        if text.trim().is_empty() {
+            return Err("--home must not be empty (check AGENTS_CORE_HOME); \
+                 omit it for the default ~/.agents-core"
+                .to_string());
+        }
+        if is_tilde_home(&text) {
+            return Err(format!(
+                "--home {text:?} is not expanded by agents; \
+                 pass an absolute path or omit --home for ~/.agents-core"
+            ));
+        }
+        return Ok(home);
+    }
+    let legacy = legacy.filter(|v| !v.trim().is_empty());
+    match primary {
+        Some(value) if !value.trim().is_empty() => check_home_value("AGENTS_CORE_HOME", &value),
+        Some(_) => match legacy {
+            // Blank primary does not shadow the legacy alias.
+            Some(value) => check_home_value("PASEO_HOME", &value),
+            None => Err(
+                "AGENTS_CORE_HOME must not be empty; unset it or set PASEO_HOME, \
+                 or omit both for the default ~/.agents-core"
+                    .to_string(),
+            ),
+        },
+        None => match legacy {
+            Some(value) => check_home_value("PASEO_HOME", &value),
+            None => Ok(home_from_env(None, home)),
+        },
+    }
+}
+
 /// Pure home resolution (env values as parameters so tests do not
 /// mutate process env).
 fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> PathBuf {
-    if let Some(dir) = agents_core_home.filter(|v| !v.is_empty()) {
+    if let Some(dir) = agents_core_home.filter(|v| !v.trim().is_empty() && !is_tilde_home(v)) {
         return PathBuf::from(dir);
     }
     match home.filter(|v| !v.is_empty()) {
@@ -194,7 +266,7 @@ fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> Path
 
 #[cfg(test)]
 mod home_tests {
-    use super::{ensure_core_home, home_from_env, CoreConfig};
+    use super::{ensure_core_home, home_from_env, resolve_home_from_env, CoreConfig};
     use std::path::PathBuf;
 
     #[test]
@@ -229,6 +301,74 @@ mod home_tests {
         assert_eq!(
             CoreConfig::resolve_home_arg(Some(PathBuf::from("relative-home"))).unwrap(),
             PathBuf::from("relative-home")
+        );
+    }
+
+    #[test]
+    fn env_home_parity_empty_legacy_and_tilde() {
+        let resolve = |primary: Option<&str>, legacy: Option<&str>| {
+            resolve_home_from_env(
+                None,
+                primary.map(str::to_string),
+                legacy.map(str::to_string),
+                Some("/home/u".into()),
+            )
+        };
+        // Primary wins; legacy is the fallback; neither is the
+        // default under $HOME.
+        assert_eq!(
+            resolve(Some("/data"), Some("/legacy")).unwrap(),
+            PathBuf::from("/data")
+        );
+        assert_eq!(
+            resolve(None, Some("/legacy")).unwrap(),
+            PathBuf::from("/legacy")
+        );
+        assert_eq!(
+            resolve(None, None).unwrap(),
+            PathBuf::from("/home/u/.agents-core")
+        );
+        // Blank primary does not shadow a usable legacy home,
+        // in either spelling of blank.
+        for blank in ["", "   "] {
+            assert_eq!(
+                resolve(Some(blank), Some("/legacy")).unwrap(),
+                PathBuf::from("/legacy"),
+                "{blank:?}"
+            );
+            // ...but with no legacy home it is an error naming
+            // the primary, never a silent default.
+            let err = resolve(Some(blank), None).unwrap_err();
+            assert!(err.contains("AGENTS_CORE_HOME"), "{err}");
+            assert!(resolve(Some(blank), Some("")).is_err());
+        }
+        // Blank legacy alone is unset.
+        assert_eq!(
+            resolve(None, Some("  ")).unwrap(),
+            PathBuf::from("/home/u/.agents-core")
+        );
+        // Tilde from either env spelling errors naming that
+        // variable; no literal `~` home is ever produced.
+        for (primary, legacy, name) in [
+            (Some("~/agents"), None, "AGENTS_CORE_HOME"),
+            (Some("~"), Some("/legacy"), "AGENTS_CORE_HOME"),
+            (None, Some("~/agents"), "PASEO_HOME"),
+            (Some(""), Some("~/agents"), "PASEO_HOME"),
+        ] {
+            let err = resolve(primary, legacy).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("not expanded"), "{err}");
+        }
+        // Explicit --home still wins over both env spellings.
+        assert_eq!(
+            resolve_home_from_env(
+                Some(PathBuf::from("/explicit")),
+                Some("".into()),
+                Some("~/agents".into()),
+                None,
+            )
+            .unwrap(),
+            PathBuf::from("/explicit")
         );
     }
 

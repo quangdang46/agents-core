@@ -692,13 +692,30 @@ fn switch_settled_error_and_wait_error_code() {
                 "write a file",
             ]);
             let promote = run_routed(&["--json", "queue", "promote", &id, "no-such-message"]);
-            results = Some((back, routed, promote));
+            // Routed not-found parity: archive/delete/
+            // workspace/host/plugin unknown ids are exit 3
+            // with the entity code, same as local.
+            let not_found: Vec<(&[&str], &str)> = vec![
+                (&["--json", "archive", "nope"], "agent_not_found"),
+                (&["--json", "delete", "nope"], "agent_not_found"),
+                (
+                    &["--json", "workspace", "archive", "nope"],
+                    "workspace_not_found",
+                ),
+                (&["--json", "host", "probe", "nope"], "host_not_found"),
+                (&["--json", "plugin", "logs", "nope"], "plugin_not_found"),
+            ];
+            let not_found: Vec<(Output, &str)> = not_found
+                .into_iter()
+                .map(|(args, code)| (run_routed(args), code))
+                .collect();
+            results = Some((back, routed, promote, not_found));
             break;
         }
     }
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let (back, routed, promote) = results.expect("daemon came up");
+    let (back, routed, promote, not_found) = results.expect("daemon came up");
     assert_eq!(
         back.status.code(),
         Some(0),
@@ -730,6 +747,17 @@ fn switch_settled_error_and_wait_error_code() {
     );
     let doc: serde_json::Value = serde_json::from_slice(&promote.stdout).unwrap();
     assert_eq!(doc["code"], "queue_message_not_found", "{doc}");
+    for (out, code) in not_found {
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{code}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], code, "{doc}");
+    }
 }
 
 #[test]
@@ -762,13 +790,227 @@ fn empty_home_and_daemon_url_are_usage_errors() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--daemon-url"));
-    // Empty env spelling takes the same path.
+    // Empty env spelling takes the same path (no legacy home
+    // to fall back to), and tilde env spellings error instead
+    // of creating a literal `~` directory. Same resolution
+    // in daemon/MCP (their binary tests cover those).
+    for (primary, legacy, needle) in [
+        ("", None, "AGENTS_CORE_HOME"),
+        ("   ", None, "AGENTS_CORE_HOME"),
+        ("~/agents", None, "AGENTS_CORE_HOME"),
+        ("", Some("~/agents"), "PASEO_HOME"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents"));
+        cmd.env("AGENTS_CORE_HOME", primary).arg("ls");
+        match legacy {
+            Some(legacy) => {
+                cmd.env("PASEO_HOME", legacy);
+            }
+            None => {
+                cmd.env_remove("PASEO_HOME");
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{primary:?} {legacy:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{primary:?} {legacy:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Blank primary does not shadow a usable legacy home.
+    let legacy_home = TempHome::new();
     let out = Command::new(env!("CARGO_BIN_EXE_agents"))
         .env("AGENTS_CORE_HOME", "")
-        .arg("ls")
+        .env("PASEO_HOME", legacy_home.path())
+        .args(["--json", "ls"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "empty primary + legacy home: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Local not-found is exit 3 with the entity code for every
+/// family (routed parity is covered by the daemon mapper
+/// tests + taxonomy unit test); `--action` without
+/// worktree+slug is exit 2; a corrupt server-id fails the
+/// local host probe closed naming AGENTS_CORE_SERVER_ID.
+#[test]
+fn not_found_matrix_action_validation_and_corrupt_server_id() {
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"pluginsEnabled": true}"#,
+    )
+    .unwrap();
+    for (args, code) in [
+        (vec!["--json", "archive", "nope"], "agent_not_found"),
+        (vec!["--json", "delete", "nope"], "agent_not_found"),
+        (
+            vec!["--json", "workspace", "archive", "nope"],
+            "workspace_not_found",
+        ),
+        (vec!["--json", "host", "probe", "nope"], "host_not_found"),
+        (
+            vec!["--json", "plugin", "settings", "get", "nope"],
+            "plugin_not_found",
+        ),
+        (
+            vec!["--json", "schedule", "delete", "nope"],
+            "schedule_not_found",
+        ),
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], code, "{args:?}: {doc}");
+    }
+    // --action without worktree+slug: exit 2, no workspace.
+    let scratch = home.path().join("ws");
+    std::fs::create_dir_all(&scratch).unwrap();
+    for args in [
+        vec![
+            "--json",
+            "workspace",
+            "create",
+            scratch.to_str().unwrap(),
+            "--action",
+            "checkout",
+        ],
+        vec![
+            "--json",
+            "workspace",
+            "create",
+            scratch.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--action",
+            "branch-off",
+        ],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+        assert!(doc["error"].as_str().unwrap().contains("--action"), "{doc}");
+    }
+    let out = agents(home.path(), &["--json", "workspace", "ls"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    // Corrupt server-id: probe fails closed (exit 2) naming
+    // the env override, never probes with an empty identity.
+    std::fs::write(home.path().join("server-id"), "bad id with spaces\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["--json", "host", "probe", "nope"])
+        .env_remove("AGENTS_CORE_SERVER_ID")
+        .env_remove("PASEO_SERVER_ID")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("AGENTS_CORE_SERVER_ID"),
+        "{doc}"
+    );
+    // Invalid env override names itself the same way.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["--json", "host", "probe", "nope"])
+        .env("AGENTS_CORE_SERVER_ID", "bad id")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("AGENTS_CORE_SERVER_ID"),
+        "{doc}"
+    );
+}
+
+/// A provider child that dies before reading its prompt is an
+/// EPIPE error document (exit 1), never SIGPIPE death (141):
+/// child-spawning commands re-ignore SIGPIPE.
+#[cfg(unix)]
+#[test]
+fn dying_provider_is_epipe_json_error_not_sigpipe() {
+    let home = TempHome::new();
+    let script = home.path().join("dying-claude.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({"agents": {"providers": {"dying": {
+            "extends": "claude",
+            "command": [script.to_str().unwrap()],
+            "models": ["xxx"],
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    // Prompt larger than the pipe buffer: the write cannot
+    // complete into a dead child's stdin.
+    let prompt = "x".repeat(100 * 1024);
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            &prompt,
+            "--provider",
+            "dying",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON error doc");
+    assert!(
+        doc["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{doc}"
+    );
 }
 
 /// `--json` usage errors are one JSON document (code `usage`,
