@@ -2517,11 +2517,30 @@ async fn dispatch_admitted_inner(
         .and_then(|rest| rest.split('.').next())
     {
         let gate = (|| -> Result<(), String> {
-            for field in ["repo", "host", "method", "title", "body"] {
+            for field in ["repo", "host", "method", "title", "body", "comment"] {
                 if let Some(value) = body.get(field) {
                     if !value.is_string() {
                         return Err(format!("forge '{field}' must be a string"));
                     }
+                }
+            }
+            // Caller strings ride into forge CLI argv: cap
+            // them at the gate (repo is capped inside
+            // `validate_forge_repo`, incl. poll targets).
+            if let Some(title) = req_str(body, "title") {
+                agents_core::forge::validate_forge_field_cap(
+                    "title",
+                    &title,
+                    agents_core::forge::MAX_FORGE_TITLE_BYTES,
+                )?;
+            }
+            for field in ["body", "comment"] {
+                if let Some(text) = req_str(body, field) {
+                    agents_core::forge::validate_forge_field_cap(
+                        field,
+                        &text,
+                        agents_core::forge::MAX_FORGE_BODY_BYTES,
+                    )?;
                 }
             }
             for field in ["deleteBranch", "squash"] {

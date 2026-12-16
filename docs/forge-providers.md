@@ -64,7 +64,11 @@ Execution bounds: daemon forge RPCs share a concurrency cap of 8
 in-flight operations; a ninth concurrent call is refused with
 `forge_error` ("too many concurrent forge operations"), not
 queued. The CLI runs forge operations in-process with no such cap
-(one operation per CLI process). Non-checkout operations run the
+(one operation per CLI process). Both gates cap caller text
+before it reaches forge CLI argv: `repo` at most 512 bytes,
+issue `title` at most 1024 bytes, issue `body` and close
+`comment` at most 64 KiB; gate errors name the field and cap
+and never echo the repo or text. Non-checkout operations run the
 forge CLI in a neutral directory (`std::env::temp_dir`), never the
 daemon/CLI process cwd — every operation names its repository
 explicitly, so the checkout the operator happens to sit in must
