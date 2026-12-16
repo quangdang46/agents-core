@@ -623,6 +623,110 @@ fn generate_server_password() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `{env:NAME}` templates in an OpenCode config text, in order,
+/// deduplicated. OpenCode substitutes these from the serve
+/// child's environment at config load; a name the child does not
+/// receive substitutes empty, which surfaces upstream only as
+/// `Unauthorized: API key required` with no hint which variable
+/// was missing (loop29 audit B: a project `opencode.json` found
+/// by walking up from the workspace overrode the operator
+/// config's `apiKey` template to a variable the secret-env strip
+/// had removed from the child).
+fn env_templates(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{env:") {
+        rest = &rest[start + 5..];
+        let Some(end) = rest.find('}') else { break };
+        let name = &rest[..end];
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !out.iter().any(|seen| seen == name)
+        {
+            out.push(name.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+/// Will the serve child actually receive `name`? Explicit
+/// provider env wins; otherwise inheritance survives only when
+/// the secret-env strip keeps it (provider API keys by exact
+/// name). `OPENCODE_SERVER_PASSWORD` is set per-spawn by us.
+fn child_receives_env(name: &str, extra_env: &HashMap<String, String>) -> bool {
+    if name == "OPENCODE_SERVER_PASSWORD" {
+        return true;
+    }
+    if extra_env.get(name).is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+        && (!agents_core::is_secret_env_key(name)
+            || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&name))
+}
+
+/// Warn (never auto-pass: a repo-controlled project config must
+/// not be able to pull arbitrary daemon secrets into the child
+/// by naming them in a template) about `{env:NAME}` templates
+/// in the configs serve will load — operator `OPENCODE_CONFIG` /
+/// `OPENCODE_CONFIG_CONTENT`, the global config under the
+/// child's HOME, and project `opencode.json` files walking up
+/// from the workspace — whose variable the child will not
+/// receive. The operator fix is declaring the name in the
+/// provider's `envPassThrough` (or setting it in provider
+/// `env`); the warning names the variable and the file so the
+/// upstream `Unauthorized` is diagnosable.
+fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    if let Some(content) = extra_env.get("OPENCODE_CONFIG_CONTENT") {
+        sources.push(("OPENCODE_CONFIG_CONTENT".to_string(), content.clone()));
+    }
+    if let Some(path) = extra_env.get("OPENCODE_CONFIG") {
+        if let Ok(text) =
+            agents_core::read_to_string_capped(std::path::Path::new(path), 1024 * 1024)
+        {
+            sources.push((path.clone(), text));
+        }
+    }
+    let home = extra_env
+        .get("HOME")
+        .cloned()
+        .or_else(|| std::env::var("HOME").ok());
+    if let Some(home) = home {
+        for name in ["opencode.json", "opencode.jsonc", "config.json"] {
+            let path = std::path::Path::new(&home)
+                .join(".config/opencode")
+                .join(name);
+            if let Ok(text) = agents_core::read_to_string_capped(&path, 1024 * 1024) {
+                sources.push((path.display().to_string(), text));
+            }
+        }
+    }
+    let mut dir = Some(std::path::Path::new(cwd));
+    while let Some(current) = dir {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let path = current.join(name);
+            if let Ok(text) = agents_core::read_to_string_capped(&path, 1024 * 1024) {
+                sources.push((path.display().to_string(), text));
+            }
+        }
+        dir = current.parent();
+    }
+    let mut warned: Vec<String> = Vec::new();
+    for (source, text) in &sources {
+        for name in env_templates(text) {
+            if child_receives_env(&name, extra_env) || warned.contains(&name) {
+                continue;
+            }
+            warned.push(name.clone());
+            eprintln!(
+                "opencode serve: config {source} references {{env:{name}}}, but the serve                  child will not receive {name} (unset, or stripped as a secret); the                  substitution will be empty and the provider will likely answer                  Unauthorized. Declare it in the provider's envPassThrough or set it                  in the provider env to pass it deliberately."
+            );
+        }
+    }
+}
+
 pub async fn spawn_server(
     binary: &std::path::Path,
     cwd: &str,
@@ -636,6 +740,7 @@ pub async fn spawn_server_with_env(
     extra_env: &HashMap<String, String>,
     extra_args: &[String],
 ) -> Result<(OpenCodeHttp, tokio::process::Child)> {
+    warn_missing_env_templates(cwd, extra_env);
     let port = free_port().await?;
     let port_arg = port.to_string();
     let password = generate_server_password();
@@ -2381,5 +2486,32 @@ mod tests {
         assert_eq!(child_events[0]["descriptor"]["status"], "running");
         assert_eq!(child_events[1]["item"]["text"], "child hi");
         assert_eq!(child_events[2]["descriptor"]["status"], "completed");
+    }
+
+    #[test]
+    fn env_templates_extract_and_child_receipt() {
+        let text = r#"{"apiKey":"{env:PROVIDER_API_KEY}","base":"{env:BASE_URL}",
+            "again":"{env:PROVIDER_API_KEY}","bad":"{env:NOT-A-NAME}","empty":"{env:}"}"#;
+        assert_eq!(env_templates(text), vec!["PROVIDER_API_KEY", "BASE_URL"]);
+        // Explicit provider env (envPassThrough resolves into it)
+        // reaches the child; a stripped secret name does not,
+        // even when present in this process's environment.
+        let extra: HashMap<String, String> =
+            [("PROVIDER_API_KEY".to_string(), "k".to_string())].into();
+        assert!(child_receives_env("PROVIDER_API_KEY", &extra));
+        assert!(child_receives_env(
+            "OPENCODE_SERVER_PASSWORD",
+            &HashMap::new()
+        ));
+        std::env::set_var("LOOP29_STRIPPED_API_KEY", "secret");
+        assert!(!child_receives_env(
+            "LOOP29_STRIPPED_API_KEY",
+            &HashMap::new()
+        ));
+        std::env::remove_var("LOOP29_STRIPPED_API_KEY");
+        assert!(!child_receives_env(
+            "LOOP29_DEFINITELY_UNSET_XYZ",
+            &HashMap::new()
+        ));
     }
 }
