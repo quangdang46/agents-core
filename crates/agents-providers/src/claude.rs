@@ -423,6 +423,8 @@ pub struct ClaudeLineMapper {
     error_text: Option<String>,
     permission_denials: Vec<String>,
     saw_result: bool,
+    result_num_turns: Option<u64>,
+    saw_unfinished_at_resume: bool,
     tasks: ClaudeTaskState,
 }
 
@@ -436,6 +438,8 @@ impl ClaudeLineMapper {
             error_text: None,
             permission_denials: Vec::new(),
             saw_result: false,
+            result_num_turns: None,
+            saw_unfinished_at_resume: false,
             tasks: ClaudeTaskState::default(),
         }
     }
@@ -467,6 +471,39 @@ impl ClaudeLineMapper {
         self.error_text = None;
         self.permission_denials.clear();
         self.saw_result = false;
+        self.result_num_turns = None;
+        self.saw_unfinished_at_resume = false;
+    }
+
+    /// The segment ended in a `result` for a turn that never
+    /// ran: resuming a session whose background tasks were
+    /// still pending at crash/restart makes Claude emit
+    /// `task_notification` (`unfinished_at_resume`) frames, an
+    /// init, then a success `result` with `num_turns: 0`, zero
+    /// usage and empty (or replayed previous) text before it
+    /// processes the queued user prompt (proven real
+    /// 2026-12-16, kill -9 daemon with a background shell
+    /// pending). Counting that result as the new prompt's
+    /// settles it empty with 0 tokens and leaves its real
+    /// answer to be consumed by the next prompt, lagging every
+    /// later turn by one. Error results stay terminal: a turn
+    /// that failed before running must not hang waiting for a
+    /// second result. A non-empty `num_turns: 0` result with
+    /// no unfinished-at-resume notification is a local-command
+    /// style answer and also stays terminal.
+    pub fn saw_stale_result(&self) -> bool {
+        self.saw_result
+            && !self.is_error
+            && self.result_num_turns == Some(0)
+            && (self.final_text.is_empty() || self.saw_unfinished_at_resume)
+    }
+
+    /// Drop a stale/backlog segment: like `reset_turn`, plus
+    /// its usage, which describes the discarded segment and
+    /// must not be reported as this prompt's.
+    pub fn discard_stale_result(&mut self) {
+        self.reset_turn();
+        self.usage = None;
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -605,12 +642,14 @@ impl ClaudeLineMapper {
                     session_id,
                     text,
                     is_error,
+                    num_turns,
                     usage,
                     permission_denials,
                     ..
                 } => {
                     self.permission_denials = permission_denials;
                     self.saw_result = true;
+                    self.result_num_turns = num_turns;
                     if session_id.is_some() {
                         self.session_id = session_id;
                     }
@@ -682,6 +721,9 @@ impl ClaudeLineMapper {
         provider: &str,
     ) -> Vec<AgentStreamEvent> {
         let mut out = Vec::new();
+        if frame.get("reason").and_then(|v| v.as_str()) == Some("unfinished_at_resume") {
+            self.saw_unfinished_at_resume = true;
+        }
         let task_id = frame
             .get("task_id")
             .and_then(|v| v.as_str())
@@ -928,6 +970,27 @@ fn line_activity_starts_turn(line: &str) -> bool {
         value.get("type").and_then(|v| v.as_str()),
         Some("assistant" | "stream_event" | "system" | "user")
     )
+}
+
+/// Does this line open a turn segment (as opposed to task
+/// bookkeeping)? Used to tell a background-wakeup segment that
+/// started before the prompt was sent from the prompt's own
+/// segment: task notifications and init alone open no
+/// segment (the next result is still the prompt's; a resume
+/// reconcile segment is caught by its `num_turns: 0` result),
+/// thinking/assistant/stream/tool-result frames do.
+fn line_opens_turn_segment(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match value.get("type").and_then(|v| v.as_str()) {
+        Some("assistant" | "stream_event" | "user") => true,
+        Some("system") => matches!(
+            value.get("subtype").and_then(|v| v.as_str()),
+            Some("thinking_tokens")
+        ),
+        _ => false,
+    }
 }
 
 pub struct ClaudeClient {
@@ -1306,53 +1369,6 @@ impl AgentSession for ClaudeSession {
         let outcome = async {
             let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone())
                 .with_task_state(self.task_state.lock().unwrap().clone());
-            // Send concurrently with draining stdout: a prompt
-            // larger than the stdin pipe buffer blocks until the
-            // child reads, and a child flooding stdout while not
-            // reading stdin deadlocks against a send-first loop.
-            // Lines arriving during the send are idle backlog /
-            // task traffic and feed the mapper exactly as the
-            // main loop would have.
-            {
-                let mut send = Box::pin(self.send_line(Self::user_message(prompt)));
-                loop {
-                    tokio::select! {
-                        biased;
-                        sent = &mut send => {
-                            sent?;
-                            break;
-                        }
-                        line = lines.recv() => {
-                            let Some(line) = line else {
-                                return Err(AgentsError::provider(
-                                    self.provider_id.clone(),
-                                    format!(
-                                        "Claude process ended mid-turn{}",
-                                        self.stderr_suffix()
-                                    ),
-                                ));
-                            };
-                            for event in mapper.feed(&line, &self.provider_id, &turn_id) {
-                                let _ = events.send(event);
-                            }
-                        }
-                        // A wedged child that never reads stdin
-                        // blocks the send on a full pipe; the
-                        // interrupt must still land. Dropping the
-                        // send may leave a partial line, so the
-                        // Err path kills the child (cancelled
-                        // outcome below) instead of reusing it.
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                            if self.cancelled.load(Ordering::SeqCst) {
-                                return Err(AgentsError::provider(
-                                    self.provider_id.clone(),
-                                    "turn interrupted while sending prompt",
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
             let mut segments: Vec<String> = Vec::new();
             let mut interrupt_sent = false;
             let mut interrupt_deadline: Option<tokio::time::Instant> = None;
@@ -1363,15 +1379,75 @@ impl AgentSession for ClaudeSession {
             // not consume a steer reply as its own.
             let mut results_left = 1u64;
             let mut steer_deadline: Option<tokio::time::Instant> = None;
+            // A turn segment that opened before this prompt was
+            // sent (idle background-task wakeup, resume
+            // reconcile) cannot be this prompt's answer: its
+            // result is discarded and the loop keeps waiting
+            // for the prompt's own segment. Counting it settles
+            // the prompt with the stale segment (empty / replayed
+            // previous text, 0 tokens after a crash) and leaves
+            // the real answer for the next prompt. Bounded so a
+            // child emitting endless stale results settles
+            // instead of hanging the turn.
+            let mut backlog_segment_open = false;
+            let mut stale_discards = 0u32;
+            const MAX_STALE_DISCARDS: u32 = 16;
+            // Drain lines already queued before sending: they
+            // predate the prompt by construction. Completed
+            // backlog segments are discarded here; an open one
+            // is remembered so its result is discarded below.
+            // Capped (and interrupt-checked) so an idle stdout
+            // flood cannot starve the send forever; the unified
+            // loop below keeps draining while sending.
+            for _ in 0..8192 {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Err(AgentsError::provider(
+                        self.provider_id.clone(),
+                        "turn interrupted while sending prompt",
+                    ));
+                }
+                let Ok(line) = lines.try_recv() else { break };
+                if line_opens_turn_segment(&line) {
+                    backlog_segment_open = true;
+                }
+                for event in mapper.feed(&line, &self.provider_id, &turn_id) {
+                    let _ = events.send(event);
+                }
+                if mapper.saw_result() {
+                    mapper.discard_stale_result();
+                    backlog_segment_open = false;
+                }
+            }
+            // Send concurrently with draining stdout: a prompt
+            // larger than the stdin pipe buffer blocks until the
+            // child reads, and a child flooding stdout while not
+            // reading stdin deadlocks against a send-first loop.
+            // One unified loop so every line's result is handled
+            // exactly once, in order, whether it arrives before
+            // or after the send completes.
+            let mut send = Box::pin(self.send_line(Self::user_message(prompt)));
+            let mut sent = false;
             loop {
-                if self.cancelled.load(Ordering::SeqCst) && !interrupt_sent {
+                if self.cancelled.load(Ordering::SeqCst) && !sent {
+                    // A wedged child that never reads stdin
+                    // blocks the send on a full pipe; the
+                    // interrupt must still land. Dropping the
+                    // send may leave a partial line, so the
+                    // Err path kills the child (cancelled
+                    // outcome below) instead of reusing it.
+                    return Err(AgentsError::provider(
+                        self.provider_id.clone(),
+                        "turn interrupted while sending prompt",
+                    ));
+                }
+                if self.cancelled.load(Ordering::SeqCst) && sent && !interrupt_sent {
                     interrupt_sent = true;
                     interrupt_deadline = Some(tokio::time::Instant::now() + self.interrupt_grace);
                     // Bounded: a child not reading stdin must not
                     // park the run loop in the interrupt write
                     // itself. A timed-out write may be partial;
                     // the expired path kills the child.
-                    let sent = tokio::time::timeout(
+                    let interrupt = tokio::time::timeout(
                         self.interrupt_grace,
                         self.send_line(serde_json::json!({
                             "type": "control_request",
@@ -1380,7 +1456,7 @@ impl AgentSession for ClaudeSession {
                         })),
                     )
                     .await;
-                    if sent.is_err() {
+                    if interrupt.is_err() {
                         interrupt_expired = true;
                         break;
                     }
@@ -1396,6 +1472,11 @@ impl AgentSession for ClaudeSession {
                     break;
                 }
                 tokio::select! {
+                    biased;
+                    sent_result = &mut send, if !sent => {
+                        sent_result?;
+                        sent = true;
+                    }
                     line = lines.recv() => {
                         let Some(line) = line else {
                             return Err(AgentsError::provider(
@@ -1414,10 +1495,30 @@ impl AgentSession for ClaudeSession {
                         {
                             steer_deadline = None;
                         }
+                        if !sent && line_opens_turn_segment(&line) {
+                            backlog_segment_open = true;
+                        }
                         for event in mapper.feed(&line, &self.provider_id, &turn_id) {
                             let _ = events.send(event);
                         }
                         if mapper.saw_result() {
+                            if (!sent
+                                || backlog_segment_open
+                                || mapper.saw_stale_result())
+                                && stale_discards < MAX_STALE_DISCARDS
+                            {
+                                // Stale/backlog segment (see
+                                // above): not this prompt's
+                                // answer. Its timeline rows
+                                // were already emitted; drop
+                                // its text/usage and keep
+                                // waiting for the own segment.
+                                mapper.discard_stale_result();
+                                backlog_segment_open = false;
+                                stale_discards += 1;
+                                continue;
+                            }
+                            backlog_segment_open = false;
                             segments.push(mapper.final_text().to_string());
                             if self.cancelled.load(Ordering::SeqCst) {
                                 // Interrupt result is is_error; a
@@ -2278,6 +2379,188 @@ done
                 .expect("respawned turn must not hang")
                 .unwrap();
         assert_eq!(result.final_text, "hello");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_result_criteria() {
+        // Resume reconcile segment: unfinished-at-resume
+        // notification, then a num_turns:0 success result.
+        let mut mapper = ClaudeLineMapper::new(Some("sess-r".into()));
+        mapper.feed(
+            r#"{"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped","reason":"unfinished_at_resume","summary":"Background shell command didn't finish before the previous session ended","session_id":"sess-r"}"#,
+            "claude",
+            "t-1",
+        );
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","session_id":"sess-r","usage":{"input_tokens":0,"output_tokens":0}}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(mapper.saw_stale_result());
+        mapper.discard_stale_result();
+        assert!(!mapper.saw_result());
+        assert!(mapper.usage().is_none());
+        // Replayed previous text in the stale segment is stale too.
+        let mut mapper = ClaudeLineMapper::new(Some("sess-r".into()));
+        mapper.feed(
+            r#"{"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped","reason":"unfinished_at_resume","session_id":"sess-r"}"#,
+            "claude",
+            "t-1",
+        );
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"previous","session_id":"sess-r"}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(mapper.saw_stale_result());
+        // A num_turns:0 result with text and no unfinished
+        // notification is a local-command answer: terminal.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"local answer","session_id":"sess-r"}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(!mapper.saw_stale_result());
+        // Error results stay terminal even at num_turns:0.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"result","subtype":"error","is_error":true,"num_turns":0,"result":"boom","session_id":"sess-r"}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(!mapper.saw_stale_result());
+        // A real turn result is never stale.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-r","usage":{"input_tokens":10,"output_tokens":1}}"#,
+            "claude",
+            "t-1",
+        );
+        assert!(!mapper.saw_stale_result());
+    }
+
+    #[tokio::test]
+    async fn resume_stale_result_does_not_swallow_first_prompt() {
+        // Crash/restart with a background task pending: Claude
+        // emits unfinished_at_resume notifications and a
+        // num_turns:0 empty result before answering the queued
+        // prompt. The first prompt must settle with its own
+        // answer (not empty/0 tokens), and the next prompt must
+        // not replay it (lag-by-one).
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-resume-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  if [ $n -eq 1 ]; then
+    echo '{"type":"system","subtype":"task_notification","task_id":"bg1","status":"stopped","reason":"unfinished_at_resume","summary":"Background shell command did not finish","session_id":"sess-r"}'
+    echo '{"type":"system","subtype":"init","session_id":"sess-r"}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","session_id":"sess-r","usage":{"input_tokens":0,"output_tokens":0}}'
+    echo '{"type":"system","subtype":"init","session_id":"sess-r"}'
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"charlie"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"charlie","session_id":"sess-r","usage":{"input_tokens":100,"output_tokens":2}}'
+  else
+    echo '{"type":"system","subtype":"init","session_id":"sess-r"}'
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"delta"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"delta","session_id":"sess-r","usage":{"input_tokens":110,"output_tokens":2}}'
+  fi
+done
+"#,
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let handle = agents_core::PersistenceHandle {
+            provider: "claude".into(),
+            session_id: "sess-r".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let session = client.resume_session(&handle, &config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("charlie please", &tx),
+        )
+        .await
+        .expect("first prompt after resume must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "charlie");
+        assert_eq!(result.usage.unwrap().input_tokens, Some(100));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("delta please", &tx),
+        )
+        .await
+        .expect("second prompt must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "delta");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_background_wakeup_backlog_does_not_swallow_next_prompt() {
+        // A background-task wakeup turn completes while idle;
+        // its assistant+result sit in the lines channel. The
+        // next prompt must settle with its own answer, not the
+        // wakeup segment.
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-wakeup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  if [ $n -eq 1 ]; then
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"hello","session_id":"sess-w"}'
+    echo '{"type":"system","subtype":"init","session_id":"sess-w"}'
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"wakeup"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"wakeup","session_id":"sess-w"}'
+  else
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello2"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"hello2","session_id":"sess-w"}'
+  fi
+done
+"#,
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        // Let the wakeup backlog land in the channel.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("hi again", &tx),
+        )
+        .await
+        .expect("prompt after wakeup backlog must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "hello2");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
