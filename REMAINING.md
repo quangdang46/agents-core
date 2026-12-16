@@ -1,11 +1,41 @@
 # Remaining work
 
-Resumed 2026-12-15; loop 28 stacked on main `7cf8828`.
+Resumed 2026-12-16; loop 29 stacked on main `ed46da5`.
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 29 (2026-12-16, stacked on main `ed46da5`): plugin
+  config typo fail-closed (no silent grant-all), git plugin
+  resolve off-executor + checkout redirect/symlink
+  containment; OpenCode env-template Unauthorized warning;
+  daemon admission (limiter split, legacy password migration,
+  pre-auth bounds, virtual nested admission, loopback unify);
+  host-link channel LRU/close-signal/pin-race/SSH strict,
+  routed archive `workspace.manage`, host URL query
+  reject/redact, workspace.create validate-before-side-effect;
+  plugin pre-init callback gate, pending/tunnel caps,
+  worktree result path validation, forge host normalize +
+  stderr redact; explicit `plugin.reload` RPC+CLI
+  (`daemon.manage`, logs preserved); dogfood lifecycle
+  (Claude folded-steer settle bound + stderr surfacing,
+  OpenCode serve respawn on death + shutdown kill, persisted
+  agent permission/prompt truth, stop interrupted truth,
+  provider-name errors, WS idle docs); `host update` CLI,
+  MCP schedule conditional schema + concurrent stdio,
+  discovery warnings, pid lock fail-closed, smoke readiness
+  poll, tunnel/worktree example bounds, de-Paseo strings;
+  Claude crash-resume stale `num_turns: 0` result (pending
+  background task at kill -9) no longer swallows the first
+  prompt or lags later turns by one.
+  Tests 1099 passed / 0 failed / 2 ignored at stack head.
+  Real dogfood: plugin reload, host update, MCP schedule,
+  tunnel example, smoke, and OpenCode file-edit/serve-death
+  respawn/shutdown-orphan via mock upstream (dummy keys)
+  PASS; Claude crash-resume retest PASS with real key
+  (env-only, model `xxx`); broader real-key provider retest
+  still owed.
 - Loop 28 (2026-12-15, stacked on main `7cf8828`):
   crash/corrupt honesty — schedule claim-wedge reclaim +
   interrupted-run repair, sqlite corrupt fail-closed/frozen
@@ -57,7 +87,7 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1089 passed / 0 failed / 2 ignored (measured, loop 28 stack).
+- Tests: 1099 passed / 0 failed / 2 ignored (measured, loop 29 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
