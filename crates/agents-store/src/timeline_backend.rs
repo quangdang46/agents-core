@@ -300,6 +300,12 @@ impl SqliteTimelineBackend {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        // No autocheckpoint on writer connections: the
+        // checkpoint stall lands on whichever turn crosses the
+        // page threshold. The core's passive-checkpoint worker
+        // (own connection, spawn_blocking) folds the WAL
+        // instead; last-connection close still checkpoints.
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", "0");
         // One IMMEDIATE transaction for check -> DDL -> stamp: a crash
         // mid-migration must not leave partial DDL with the old version
         // stamp (the next open would re-run DDL and brick the DB), and

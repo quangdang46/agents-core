@@ -297,6 +297,15 @@ struct AuthStore {
     /// passwords are never written here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_hash: Option<String>,
+    /// Tombstone: a legacy `daemon.auth.password` in
+    /// config.json was migrated (or a password was set/cleared
+    /// through the auth store), so a legacy hash that later
+    /// reappears in config.json — restored backup, racing
+    /// writer, hand edit — must never resurrect as a live
+    /// password. Set a password via `daemon.auth.password.set`
+    /// instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_password_retired: bool,
 }
 
 fn default_store_version() -> u32 {
@@ -502,6 +511,7 @@ struct LimiterState {
 }
 
 pub const MAX_CONCURRENT_VERIFIES: usize = 2;
+pub const MAX_CONCURRENT_CREDENTIAL_AUTHS: usize = 8;
 pub const MAX_QUEUED_VERIFIES: usize = 16;
 pub const FREE_FAILURES: u32 = 3;
 
@@ -602,6 +612,12 @@ pub struct AuthManager {
     /// reset the other's failure backoff.
     pub password_limiter: AttemptLimiter,
     pub pairing_limiter: AttemptLimiter,
+    /// Bounds concurrent credential authentications (hello):
+    /// each reloads the auth store from disk, so unbounded
+    /// parallel hellos would pin async workers on file IO.
+    /// No failure backoff — credential lookup is not a
+    /// guessable-secret verify like bcrypt/password.
+    pub credential_slots: Arc<Semaphore>,
 }
 
 impl AuthManager {
@@ -613,6 +629,7 @@ impl AuthManager {
             store_lock: Mutex::new(()),
             password_limiter: AttemptLimiter::new(),
             pairing_limiter: AttemptLimiter::new(),
+            credential_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CREDENTIAL_AUTHS)),
         };
         manager.migrate_legacy_config_password();
         manager
@@ -631,6 +648,12 @@ impl AuthManager {
     /// Best-effort: on any failure the legacy hash remains
     /// readable as a verify/configured fallback below.
     fn migrate_legacy_config_password(&self) {
+        if self.legacy_password_retired() {
+            // Tombstoned: still scrub a reappeared legacy hash
+            // from config.json, but never migrate it back in.
+            let _ = self.remove_legacy_config_password();
+            return;
+        }
         let Some(legacy) = self.legacy_config_password() else {
             return;
         };
@@ -642,12 +665,15 @@ impl AuthManager {
             return;
         }
         let migrated = self.with_store(|store| {
-            if store.password_hash.is_none() {
+            if store.password_hash.is_none() && !store.legacy_password_retired {
                 store.password_hash = Some(legacy.clone());
-                Ok((true, true))
-            } else {
-                Ok((false, false))
             }
+            // Tombstone in the same write as the migration:
+            // even if the config cleanup below fails or races,
+            // the legacy hash can never resurrect.
+            let dirty = !store.legacy_password_retired;
+            store.legacy_password_retired = true;
+            Ok((true, dirty))
         });
         match migrated {
             Ok(_) => {
@@ -659,6 +685,11 @@ impl AuthManager {
             }
             Err(e) => eprintln!("daemon auth: legacy password migration failed: {e}"),
         }
+    }
+
+    fn legacy_password_retired(&self) -> bool {
+        self.read_store(|s| s.legacy_password_retired)
+            .unwrap_or(false)
     }
 
     fn legacy_config_password(&self) -> Option<String> {
@@ -678,28 +709,27 @@ impl AuthManager {
     }
 
     fn remove_legacy_config_password(&self) -> AuthResult<()> {
+        // Under the same cross-process config flock a config
+        // patch takes (reload -> mutate -> atomic rename): an
+        // unflocked read-modify-write raced patches — the
+        // patch's rename could resurrect the removed password
+        // or this removal could clobber the patch's fields.
         let path = self.home.join("config.json");
-        let text =
-            match agents_core::read_to_string_capped(&path, agents_core::MAX_STATE_FILE_BYTES) {
-                Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(AuthError::Io(e)),
-            };
-        let mut value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| AuthError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        let removed = value
-            .get_mut("daemon")
-            .and_then(|d| d.get_mut("auth"))
-            .and_then(|a| a.as_object_mut())
-            .map(|auth| auth.remove("password").is_some())
-            .unwrap_or(false);
-        if !removed {
-            return Ok(());
-        }
-        let rendered = serde_json::to_string_pretty(&value)
-            .map_err(|e| AuthError::Io(std::io::Error::other(e.to_string())))?;
-        agents_fs::atomic_file::write_file_atomic_private(&path, rendered.as_bytes())
-            .map_err(AuthError::Io)
+        agents_fs::file_lock::update_json_atomic(
+            &path,
+            agents_core::MAX_STATE_FILE_BYTES,
+            std::time::Duration::from_secs(10),
+            serde_json::Value::Object(serde_json::Map::new()),
+            |value: &mut serde_json::Value| {
+                let removed = value
+                    .get_mut("daemon")
+                    .and_then(|d| d.get_mut("auth"))
+                    .and_then(|a| a.as_object_mut())
+                    .map(|auth| auth.remove("password").is_some())
+                    .unwrap_or(false);
+                Ok::<_, AuthError>(((), removed))
+            },
+        )
     }
 
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
@@ -837,9 +867,10 @@ impl AuthManager {
         }
         self.read_store(|s| s.password_hash.is_some())
             .unwrap_or(false)
-            || self
-                .legacy_config_password()
-                .is_some_and(|v| is_bcrypt_hash(&v))
+            || (!self.legacy_password_retired()
+                && self
+                    .legacy_config_password()
+                    .is_some_and(|v| is_bcrypt_hash(&v)))
     }
 
     /// Verify a password candidate. bcrypt is deliberately slow — call
@@ -858,7 +889,11 @@ impl AuthManager {
             .read_store(|s| s.password_hash.clone())
             .ok()
             .flatten()
-            .or_else(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)));
+            .or_else(|| {
+                (!self.legacy_password_retired())
+                    .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
+                    .flatten()
+            });
         match hash {
             Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
             None => false,
@@ -882,6 +917,7 @@ impl AuthManager {
         }
         self.with_store(|store| {
             store.password_hash = hash;
+            store.legacy_password_retired = true;
             Ok(((), true))
         })?;
         // A legacy config hash must not resurrect after a
@@ -1668,6 +1704,23 @@ mod tests {
         auth.set_password_hash(None).unwrap();
         assert!(!auth.password_configured());
         assert!(!auth.verify_password("correct horse"));
+        // Tombstone: even if the legacy hash reappears in
+        // config.json (restored backup / racing writer), a new
+        // manager must not migrate or honour it — and scrubs it.
+        let hash2 = AuthManager::hash_password("correct horse").unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": hash2}}}).to_string(),
+        )
+        .unwrap();
+        let auth2 = AuthManager::new(home.path().to_path_buf(), None);
+        assert!(!auth2.password_configured());
+        assert!(!auth2.verify_password("correct horse"));
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(config["daemon"]["auth"].get("password").is_none());
     }
 
     #[tokio::test]

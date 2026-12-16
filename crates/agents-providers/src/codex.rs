@@ -598,6 +598,24 @@ impl CodexClient {
     }
 }
 
+/// Single capability constructor: client and session advertise
+/// the same flags (dynamic modes via respawn + thread/resume
+/// on the next turn, never a turn/start field).
+fn codex_caps() -> &'static AgentCapabilityFlags {
+    static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| AgentCapabilityFlags {
+        supports_session_persistence: true,
+        supports_dynamic_modes: true,
+        supports_reasoning_stream: true,
+        // Rewind via `thread/fork { beforeTurnId }`, proven
+        // against codex-cli 0.164 on 2026-12-13 (alpha kept,
+        // beta cut; first-turn cut forks an empty thread).
+        supports_rewind_conversation: Some(true),
+        supports_fork_current: Some(true),
+        ..Default::default()
+    })
+}
+
 #[async_trait]
 impl AgentClient for CodexClient {
     fn provider(&self) -> &str {
@@ -605,18 +623,7 @@ impl AgentClient for CodexClient {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
-            supports_dynamic_modes: true,
-            supports_reasoning_stream: true,
-            // Rewind via `thread/fork { beforeTurnId }`, proven
-            // against codex-cli 0.164 on 2026-12-13 (alpha kept,
-            // beta cut; first-turn cut forks an empty thread).
-            supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(true),
-            ..Default::default()
-        })
+        codex_caps()
     }
 
     fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
@@ -661,11 +668,14 @@ impl AgentClient for CodexClient {
                 transport.request("thread/unarchive", json!({ "threadId": handle.session_id })),
             )
             .await;
+            // Only a definitive gone-thread is stale (fresh
+            // fallback); auth/config errors propagate.
             crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.request("thread/resume", resume_params),
+                transport.request_raw("thread/resume", resume_params),
             )
-            .await?;
+            .await
+            .map_err(|e| crate::common::resume_rpc_error(&self.id, &e))?;
         }
         Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
     }
@@ -834,15 +844,7 @@ impl AgentSession for CodexSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            // Dynamic via respawn + thread/resume on the next
-            // turn (module docs), never a turn/start field.
-            supports_dynamic_modes: true,
-            supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(true),
-            ..Default::default()
-        })
+        codex_caps()
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
@@ -852,6 +854,18 @@ impl AgentSession for CodexSession {
                 "session is closed",
             ));
         }
+        // Claim the turn slot (the incoming receiver) before
+        // resetting `cancelled`/ids: a concurrent run must not
+        // disturb the turn in flight or its active marker.
+        let mut incoming = match self.incoming.lock().unwrap().take() {
+            Some(incoming) => incoming,
+            None => {
+                return Err(AgentsError::provider(
+                    &self.provider_id,
+                    "AppServer session already has a running turn",
+                ));
+            }
+        };
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("codex", turn_no);
@@ -861,17 +875,6 @@ impl AgentSession for CodexSession {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming = match self.incoming.lock().unwrap().take() {
-            Some(incoming) => incoming,
-            None => {
-                // Another turn owns the receiver; do not clear
-                // its active marker or respawn under it.
-                return Err(AgentsError::provider(
-                    &self.provider_id,
-                    "AppServer session already has a running turn",
-                ));
-            }
-        };
         if self.respawn_needed.load(Ordering::SeqCst) {
             match self.respawn_for_mode_change().await {
                 Ok(new_incoming) => incoming = new_incoming,
@@ -1429,9 +1432,12 @@ impl AgentSession for CodexSession {
         self.transport().is_closed()
     }
 
+    fn is_turn_active(&self) -> bool {
+        self.active_turn_id.lock().unwrap().is_some()
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
-        Ok(self.active_turn_id.lock().unwrap().is_none()
-            && self.pending_permissions.lock().unwrap().is_empty())
+        Ok(!self.is_turn_active() && self.pending_permissions.lock().unwrap().is_empty())
     }
 
     async fn respond_to_permission(
@@ -2144,6 +2150,9 @@ done
         };
         let session = client.create_session(&config).await.unwrap();
         assert!(session.capabilities().supports_dynamic_modes);
+        assert_eq!(client.capabilities(), session.capabilities());
+        assert!(!session.is_turn_active());
+        assert!(session.can_stop_runtime().await.unwrap());
         let (tx, _rx) = agents_core::agent_event_channel();
         session.run("hi", &tx).await.unwrap();
         // Same mode: no respawn.

@@ -204,19 +204,25 @@ pub struct CliProviderClient {
     binary_path: Option<PathBuf>,
 }
 
+/// Single capability constructor from the spec: client and
+/// session advertise the same flags.
+fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
+    AgentCapabilityFlags {
+        supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
+        supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
+        supports_reasoning_stream: spec.base_id == "claude",
+        // One-shot CLIs (Claude included) have no wired
+        // conversation rewind.
+        supports_rewind_conversation: Some(false),
+        supports_fork_current: Some(false),
+        ..Default::default()
+    }
+}
+
 impl CliProviderClient {
     pub fn new(spec: ProviderSpec) -> Self {
         let binary_path = find_binary(spec.binary);
-        let capabilities = AgentCapabilityFlags {
-            supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
-            supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
-            supports_reasoning_stream: spec.base_id == "claude",
-            // One-shot CLIs (Claude included) have no wired
-            // conversation rewind.
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        };
+        let capabilities = cli_capabilities(&spec);
         CliProviderClient {
             spec,
             capabilities,
@@ -526,7 +532,9 @@ pub struct CliSession {
     spec: ProviderSpec,
     binary: PathBuf,
     config: AgentSessionConfig,
+    capabilities: AgentCapabilityFlags,
     cancelled: AtomicBool,
+    active: AtomicBool,
     mode: Mutex<String>,
     model: Mutex<Option<String>>,
     turn_counter: std::sync::atomic::AtomicU64,
@@ -542,11 +550,14 @@ impl CliSession {
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let model = config.model.clone();
+        let capabilities = cli_capabilities(&spec);
         CliSession {
             spec,
             binary,
             config,
+            capabilities,
             cancelled: AtomicBool::new(false),
+            active: AtomicBool::new(false),
             mode: Mutex::new(mode),
             model: Mutex::new(model),
             turn_counter: std::sync::atomic::AtomicU64::new(0),
@@ -718,15 +729,23 @@ impl AgentSession for CliSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        })
+        &self.capabilities
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(!self.is_turn_active())
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
+        // Claim the turn slot before any shared flag reset
+        // (incl. run_claude's): a concurrent run errors
+        // instead of clearing `cancelled` under this turn or
+        // spawning a second one-shot child on one session.
+        let _turn_claim = crate::common::claim_turn(&self.active, self.spec.id, "CLI")?;
         // Claude runs in stream-json mode (see claude.rs): streaming text,
         // tool calls, and a resumable provider session id.
         if self.spec.base_id == "claude" {

@@ -913,6 +913,13 @@ struct Inner {
     /// record.
     schedule_running: Arc<std::sync::Mutex<HashSet<String>>>,
     providers: RwLock<ProviderRegistry>,
+    /// Clients retired by a registry replace (provider
+    /// removed/disabled, or same id rebuilt from new config).
+    /// Their shared resources (OpenCode serve) may still back
+    /// live sessions, so they shut down at core stop, not at
+    /// replace time — without this a removed provider's serve
+    /// orphaned on daemon shutdown.
+    retired_clients: Mutex<Vec<Arc<dyn AgentClient>>>,
     bus: EventBus,
     lifecycle: std::sync::Mutex<LifecycleState>,
     /// Held across a whole start or stop (see [`CoreLifecycle`]).
@@ -985,6 +992,7 @@ impl AgentsCore {
                 schedules_io: Mutex::new(()),
                 schedule_running: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 providers: RwLock::new(ProviderRegistry::new()),
+                retired_clients: Mutex::new(Vec::new()),
                 bus: EventBus::new(),
                 lifecycle: std::sync::Mutex::new(LifecycleState {
                     phase: CoreLifecycle::Stopped,
@@ -1063,11 +1071,59 @@ impl AgentsCore {
 
     /// Replace the whole provider registry (config live reload):
     /// providers removed/disabled in config disappear instead of
-    /// lingering from the launch registry. Live sessions keep
-    /// their already-spawned provider processes; the new
-    /// registry governs new sessions and catalogs.
+    /// lingering from the launch registry. Idle sessions of a
+    /// removed provider are evicted and closed (a disabled
+    /// provider must not keep serving turns from cache); a
+    /// session mid-turn or holding pending permissions finishes
+    /// its turn, and `ensure_session` evicts it once idle.
+    /// Retired clients (removed, or same id rebuilt) shut down
+    /// at core stop: their shared resources may still back
+    /// live sessions until then.
     pub async fn replace_provider_registry(&self, registry: ProviderRegistry) {
-        *self.inner.providers.write().await = registry;
+        let (removed, retired) = {
+            let mut current = self.inner.providers.write().await;
+            let removed: Vec<String> = current
+                .clients
+                .keys()
+                .filter(|id| !registry.clients.contains_key(*id))
+                .cloned()
+                .collect();
+            let retired: Vec<Arc<dyn AgentClient>> = current
+                .clients
+                .iter()
+                .filter(|(id, client)| {
+                    registry
+                        .clients
+                        .get(*id)
+                        .is_none_or(|next| !Arc::ptr_eq(client, next))
+                })
+                .map(|(_, client)| client.clone())
+                .collect();
+            *current = registry;
+            (removed, retired)
+        };
+        if !retired.is_empty() {
+            self.inner.retired_clients.lock().await.extend(retired);
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let evicted: Vec<Arc<dyn AgentSession>> = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| {
+                    removed.iter().any(|id| id == session.provider())
+                        && !session.is_turn_active()
+                        && session.get_pending_permissions().is_empty()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        for session in evicted {
+            let _ = session.close().await;
+        }
     }
 
     pub async fn providers(&self) -> Vec<String> {
@@ -1402,8 +1458,36 @@ impl AgentsCore {
                 }
             };
             if let Some(store) = opened {
+                let checkpoint_path = if mode.is_read_only() {
+                    None
+                } else {
+                    store.path().map(|path| path.to_path_buf())
+                };
                 *self.inner.sqlite_timeline.lock().await =
                     Some(crate::store::SqliteTimeline::from_store(store));
+                // Passive WAL checkpoint worker: writer
+                // connections run wal_autocheckpoint=0 so no
+                // turn pays the checkpoint stall; this worker
+                // folds the WAL every 30s on its own connection
+                // via spawn_blocking. Read-only cores never
+                // checkpoint (it writes). Generation-guarded
+                // like the other tickers.
+                if let Some(path) = checkpoint_path {
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            if !core.is_current_generation(generation) {
+                                break;
+                            }
+                            let path = path.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                agents_store::SqliteStore::checkpoint_passive(&path)
+                            })
+                            .await;
+                        }
+                    });
+                }
             }
         }
         // Only the primary migrates legacy record files; a
@@ -1762,7 +1846,7 @@ impl AgentsCore {
         // child) outlive individual sessions; without this the
         // serve process orphans on daemon shutdown, holding its
         // port and per-spawn password.
-        let clients: Vec<Arc<dyn AgentClient>> = self
+        let mut clients: Vec<Arc<dyn AgentClient>> = self
             .inner
             .providers
             .read()
@@ -1771,8 +1855,35 @@ impl AgentsCore {
             .values()
             .cloned()
             .collect();
+        // Retired clients (registry replace) shut down here
+        // too, once each even if a reload retired the same
+        // instance repeatedly or it is somehow current again.
+        for client in self.inner.retired_clients.lock().await.drain(..) {
+            if !clients.iter().any(|c| Arc::ptr_eq(c, &client)) {
+                clients.push(client);
+            }
+        }
         for client in clients {
             let _ = client.shutdown().await;
+        }
+        // Final passive checkpoint so a clean stop leaves a
+        // folded WAL (the periodic worker is generation-dead
+        // by now). Writable cores only: checkpointing writes.
+        #[cfg(feature = "sqlite")]
+        if !self.is_read_only() {
+            let path = self
+                .inner
+                .sqlite_timeline
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|timeline| timeline.store().path().map(|p| p.to_path_buf()));
+            if let Some(path) = path {
+                let _ = tokio::task::spawn_blocking(move || {
+                    agents_store::SqliteStore::checkpoint_passive(&path)
+                })
+                .await;
+            }
         }
         Ok(())
     }
@@ -2372,7 +2483,34 @@ impl AgentsCore {
         // the eviction re-lock below.
         let cached = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = cached {
-            if !session.is_dead() {
+            // A session whose provider was removed/disabled by
+            // a registry replace while it was mid-turn is
+            // evicted once idle instead of serving new turns
+            // from cache forever; the lookup below then fails
+            // ProviderUnavailable. Mid-turn/pending sessions
+            // keep serving their current turn.
+            let provider_gone = self
+                .inner
+                .providers
+                .read()
+                .await
+                .get(session.provider())
+                .is_none();
+            if provider_gone
+                && !session.is_turn_active()
+                && session.get_pending_permissions().is_empty()
+            {
+                let removed = {
+                    let mut sessions = self.inner.sessions.lock().await;
+                    match sessions.get(id) {
+                        Some(existing) if Arc::ptr_eq(existing, &session) => sessions.remove(id),
+                        _ => None,
+                    }
+                };
+                if let Some(evicted) = removed {
+                    let _ = evicted.close().await;
+                }
+            } else if !session.is_dead() {
                 return Ok(session);
             }
             dead_handle = session.describe_persistence();
@@ -2413,7 +2551,19 @@ impl AgentsCore {
         let session = if let Some(handle) = &handle {
             match client.resume_session(handle, &config).await {
                 Ok(session) => session,
-                Err(_) => client.create_session(&config).await?,
+                // Only a typed stale handle falls back to a fresh
+                // session (logged: history continuity is lost).
+                // Auth/config/transport failures propagate —
+                // falling back would mask them and silently drop
+                // the provider conversation.
+                Err(e) if e.is_stale_session_handle() => {
+                    eprintln!(
+                        "agents-core: agent {id} resume failed ({e}); starting a fresh {} session",
+                        record.provider
+                    );
+                    client.create_session(&config).await?
+                }
+                Err(e) => return Err(e),
             }
         } else {
             client.create_session(&config).await?
@@ -9534,12 +9684,19 @@ mod start_mode_tests {
         /// `shutdown_started` and waits until `shutdown_release`.
         shutdown_started: Arc<AtomicBool>,
         shutdown_release: Arc<AtomicBool>,
+        /// Resume failure mode: 0 = resume ok, 1 = typed stale
+        /// handle, 2 = auth/config provider error.
+        resume_failure: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
     }
 
     struct CountingSession {
         turns: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
         dead: bool,
+        closes: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -9579,7 +9736,11 @@ mod start_mode_tests {
             Ok(())
         }
         async fn close(&self) -> Result<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        fn is_turn_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
         }
         async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
             Ok(RuntimeInfo {
@@ -9636,6 +9797,8 @@ mod start_mode_tests {
                 turns: self.turns.clone(),
                 flags: self.flags.clone(),
                 dead: self.dead_first && generation == 0,
+                closes: self.closes.clone(),
+                active: self.active.clone(),
             }))
         }
         async fn resume_session(
@@ -9643,7 +9806,11 @@ mod start_mode_tests {
             _h: &crate::PersistenceHandle,
             c: &AgentSessionConfig,
         ) -> Result<Arc<dyn AgentSession>> {
-            self.create_session(c).await
+            match self.resume_failure.load(Ordering::SeqCst) {
+                1 => Err(AgentsError::stale_session_handle("mock", "session gone")),
+                2 => Err(AgentsError::provider("mock", "unauthorized: bad api key")),
+                _ => self.create_session(c).await,
+            }
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
             Ok(Default::default())
@@ -9745,6 +9912,9 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
         }))
         .await;
         (core, sessions, turns)
@@ -9849,6 +10019,9 @@ mod start_mode_tests {
             dead_first: true,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -9872,6 +10045,106 @@ mod start_mode_tests {
         core.run_agent(&record.id, "third").await.unwrap();
         assert_eq!(sessions.load(Ordering::SeqCst), 2);
         core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_fallback_only_for_typed_stale_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let resume_failure = Arc::new(AtomicUsize::new(1));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: sessions.clone(),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_release: Arc::new(AtomicBool::new(true)),
+            resume_failure: resume_failure.clone(),
+            closes: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
+        }))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Persist a handle so ensure_session resumes.
+        {
+            let mut registry = core.inner.registry.write().await;
+            registry.get_mut(&record.id).unwrap().persistence = Some(crate::PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "old".into(),
+                native_handle: None,
+                metadata: None,
+            });
+        }
+        // Stale handle: fresh session fallback, turn runs.
+        core.run_agent(&record.id, "hello").await.unwrap();
+        assert_eq!(sessions.load(Ordering::SeqCst), 1);
+        // Auth/config resume failure propagates; no fresh
+        // session masks it. Evict the cached session first.
+        core.inner.sessions.lock().await.remove(&record.id);
+        resume_failure.store(2, Ordering::SeqCst);
+        let err = core.run_agent(&record.id, "again").await.unwrap_err();
+        assert!(err.to_string().contains("unauthorized"), "{err}");
+        assert_eq!(sessions.load(Ordering::SeqCst), 1, "no fallback session");
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_replace_evicts_idle_removed_and_retired_shuts_down_at_stop() {
+        let home = tempfile::tempdir().unwrap();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started: shutdown_started.clone(),
+            shutdown_release: Arc::new(AtomicBool::new(true)),
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes: closes.clone(),
+            active: active.clone(),
+        }))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        // Mid-turn session of a removed provider is not evicted.
+        active.store(true, Ordering::SeqCst);
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert!(core.inner.sessions.lock().await.contains_key(&record.id));
+        // Once idle, the next ensure evicts it and the removed
+        // provider is unavailable — no cache serving forever.
+        active.store(false, Ordering::SeqCst);
+        let err = core.run_agent(&record.id, "again").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::ProviderUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        // Retired client shuts down at stop, not at replace.
+        assert!(!shutdown_started.load(Ordering::SeqCst));
+        core.stop().await.unwrap();
+        assert!(shutdown_started.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -10256,6 +10529,9 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: shutdown_started.clone(),
             shutdown_release: shutdown_release.clone(),
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
         }))
         .await;
         core.start().await.unwrap();

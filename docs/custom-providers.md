@@ -12,9 +12,12 @@
 > `options.supportsMcpServers: false` opts out. Check
 > `agents provider ls` for what the current build offers. A
 > `daemon.config.update` patch touching `agents.providers` rebuilds
-> the provider registry live (new/changed/removed providers apply
-> to new sessions and catalogs without a daemon restart; live
-> sessions keep their spawned processes). Editing `config.json`
+> the provider registry live (new/changed providers apply to new
+> sessions and catalogs without a daemon restart; idle sessions of
+> a removed/disabled provider are evicted and closed, a mid-turn
+> session finishes its turn and is evicted once idle, and retired
+> clients shut down at daemon stop so shared processes such as
+> OpenCode serve do not orphan). Editing `config.json`
 > directly still needs a restart to rebuild the registry.
 > `enabled: false` hides a provider; `models` accepts bare ids
 > or `{id, label, description, isDefault, thinkingOptions}`

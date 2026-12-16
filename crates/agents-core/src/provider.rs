@@ -34,7 +34,7 @@ pub const PROVIDER_ACP: &str = "acp";
 pub const PROVIDER_MOCK: &str = "mock";
 
 /// Capability flags a provider reports for a session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilityFlags {
     pub supports_streaming: bool,

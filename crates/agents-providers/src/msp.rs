@@ -356,6 +356,19 @@ impl MspClient {
     }
 }
 
+/// Single capability constructor: client and session advertise
+/// the same flags.
+fn msp_caps() -> &'static AgentCapabilityFlags {
+    static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| AgentCapabilityFlags {
+        supports_session_persistence: true,
+        supports_dynamic_modes: true,
+        supports_rewind_conversation: Some(false),
+        supports_fork_current: Some(false),
+        ..Default::default()
+    })
+}
+
 #[async_trait]
 impl AgentClient for MspClient {
     fn provider(&self) -> &str {
@@ -363,14 +376,7 @@ impl AgentClient for MspClient {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
-            supports_dynamic_modes: true,
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        })
+        msp_caps()
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
@@ -454,7 +460,8 @@ impl AgentClient for MspClient {
                 json!({ "sessionId": handle.session_id, "config": { "mcpServers": [] } }),
             ),
         )
-        .await?;
+        .await
+        .map_err(|e| crate::common::resume_error("muse", e))?;
         let native_id = resumed
             .get("session")
             .and_then(|s| s.get("sessionId"))
@@ -718,28 +725,25 @@ impl AgentSession for MspSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        })
+        msp_caps()
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider("muse", "session is closed"));
         }
+        // Claim the turn slot before resetting shared flags.
+        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider("muse", "MSP session already has a running turn")
+        })?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("muse", turn_no);
+        *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: "muse".to_string(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
-            AgentsError::provider("muse", "MSP session already has a running turn")
-        })?;
         // Acceptance is awaited concurrently with incoming
         // processing in the loop below (same flood residual as
         // Codex): awaiting it without consuming incoming strands
@@ -747,7 +751,6 @@ impl AgentSession for MspSession {
         // discarding pre-acceptance traffic could lose view
         // events or the completion itself. Failure restores the
         // receiver via the shared outcome path.
-        *self.active_turn_id.lock().unwrap() = Some(turn_id.clone());
         let mut acceptance = Some(Box::pin(self.transport.command(
             "turn/start",
             json!({
@@ -1044,6 +1047,14 @@ impl AgentSession for MspSession {
         _response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.active_turn_id.lock().unwrap().is_some()
+    }
+
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(!self.is_turn_active())
     }
 
     fn describe_persistence(&self) -> Option<PersistenceHandle> {

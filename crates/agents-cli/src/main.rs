@@ -1297,7 +1297,9 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
         E::TurnStartCanceled | E::WorkspaceArchiveCanceled => ("canceled", 130),
         E::InvalidConfig(_) => ("invalid_config", 2),
         E::PermissionDenied(_) => ("permission_denied", 1),
-        E::Provider { .. } | E::ProviderUnavailable(_) => ("provider_error", 1),
+        E::Provider { .. } | E::ProviderUnavailable(_) | E::StaleSessionHandle { .. } => {
+            ("provider_error", 1)
+        }
         E::Other(message) => {
             // Routed RPC errors keep their wire code as a
             // prefix: direct daemon calls flatten to
@@ -1677,9 +1679,29 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 let pid = child.id().ok_or_else(|| {
                     agents_core::AgentsError::Other("could not spawn worker".into())
                 })?;
-                std::fs::create_dir_all(home.join("workers"))?;
+                // The worker claims the pid file itself (flock,
+                // refuse-double); the parent must not write it —
+                // an overwrite here is how two detached workers
+                // for one agent used to both run. Wait briefly
+                // for the claim so `stop` right after detach
+                // finds it, and so a refused double-detach is an
+                // error here instead of a silent no-op worker.
                 if let Some(pid_file) = worker_pid_file(&home, &agent_id) {
-                    std::fs::write(pid_file, pid.to_string())?;
+                    for _ in 0..100 {
+                        let claimed = std::fs::read_to_string(&pid_file)
+                            .ok()
+                            .and_then(|text| parse_worker_pid(&text))
+                            == Some(pid);
+                        if claimed {
+                            break;
+                        }
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return Err(agents_core::AgentsError::Other(format!(
+                                "detached worker exited before claiming {agent_id} (status {status}); another worker may already be running"
+                            )));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
                 }
                 // Detach: do not wait.
                 drop(child);
@@ -4544,22 +4566,60 @@ fn pid_is_worker(pid: u32, agent_id: &str) -> bool {
     }
 }
 
+/// Claim the worker pid file for `agent_id`: exclusive flock
+/// held for the worker's lifetime, own pid as contents. A
+/// second detached worker for the same agent is refused
+/// instead of both running (and the pid file naming only
+/// one). A stale file (dead pid, no lock) is reclaimed. A
+/// live pre-flock worker named in the file also refuses.
+fn claim_worker_pid_file(
+    home: &std::path::Path,
+    agent_id: &str,
+) -> Result<(PathBuf, agents_fs::file_lock::FileLock), agents_core::AgentsError> {
+    let pid_file = worker_pid_file(home, agent_id).ok_or_else(|| {
+        agents_core::AgentsError::Other(format!("invalid agent id for worker: {agent_id}"))
+    })?;
+    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+        if let Some(pid) = parse_worker_pid(&text) {
+            if pid != std::process::id() && pid_is_worker(pid, agent_id) {
+                return Err(agents_core::AgentsError::Other(format!(
+                    "detached worker {pid} already running for agent {agent_id}"
+                )));
+            }
+        }
+    }
+    let mut lock = agents_fs::file_lock::FileLock::try_acquire(&pid_file)?.ok_or_else(|| {
+        agents_core::AgentsError::Other(format!(
+            "detached worker already running for agent {agent_id}"
+        ))
+    })?;
+    lock.write_contents(std::process::id().to_string().as_bytes())?;
+    Ok((pid_file, lock))
+}
+
+/// Remove the pid file only when it still names this process:
+/// a successor's claim must survive our exit.
+fn release_worker_pid_file(pid_file: &std::path::Path) {
+    let ours = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| parse_worker_pid(&text))
+        == Some(std::process::id());
+    if ours {
+        let _ = std::fs::remove_file(pid_file);
+    }
+}
+
 /// Detached worker: run one turn for an existing agent, then exit.
 async fn run_worker(
     home: PathBuf,
     agent_id: String,
     prompt: String,
 ) -> Result<(), agents_core::AgentsError> {
-    let core = build_core(home.clone(), StartMode::Secondary).await?;
     std::fs::create_dir_all(home.join("workers"))?;
-    let pid_file = worker_pid_file(&home, &agent_id);
-    if let Some(pid_file) = &pid_file {
-        std::fs::write(pid_file, std::process::id().to_string())?;
-    }
+    let (pid_file, _claim) = claim_worker_pid_file(&home, &agent_id)?;
+    let core = build_core(home.clone(), StartMode::Secondary).await?;
     let result = core.run_agent(&agent_id, &prompt).await;
-    if let Some(pid_file) = &pid_file {
-        let _ = std::fs::remove_file(pid_file);
-    }
+    release_worker_pid_file(&pid_file);
     match result {
         Ok(r) => match r.error {
             Some(e) => Err(agents_core::AgentsError::Other(e)),
@@ -4745,6 +4805,34 @@ mod worker_pid_tests {
         for bad in ["-1", "0", "1", "12x", "", "1 2", "+12"] {
             assert_eq!(parse_worker_pid(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn worker_claim_refuses_double_and_release_only_own() {
+        let home = std::env::temp_dir().join(format!(
+            "agents-worker-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("workers")).unwrap();
+        let (pid_file, claim) = claim_worker_pid_file(&home, "abc-123").unwrap();
+        assert_eq!(
+            parse_worker_pid(&std::fs::read_to_string(&pid_file).unwrap()),
+            Some(std::process::id())
+        );
+        // Second claim while the flock is held: refused.
+        assert!(claim_worker_pid_file(&home, "abc-123").is_err());
+        // Release removes only our own record.
+        std::fs::write(&pid_file, "424242").unwrap();
+        release_worker_pid_file(&pid_file);
+        assert!(pid_file.exists(), "successor record must survive");
+        drop(claim);
+        // Stale unlocked file is reclaimed.
+        let (_pid_file, _claim2) = claim_worker_pid_file(&home, "abc-123").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

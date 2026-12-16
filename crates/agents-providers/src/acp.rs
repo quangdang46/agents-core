@@ -431,6 +431,14 @@ impl AcpTransport {
         self.inner.request(method, params).await
     }
 
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, Value> {
+        self.inner.request_raw(method, params).await
+    }
+
     /// `request` with a deadline and pending-waiter cleanup.
     pub async fn request_timeout(
         &self,
@@ -473,10 +481,18 @@ impl AcpTransport {
     }
 }
 
-fn acp_capabilities() -> AgentCapabilityFlags {
+/// Single capability constructor for client and session.
+/// `load_session`/`fork` are learned from `initialize`
+/// (`agentCapabilities.loadSession` / `sessionCapabilities.fork`);
+/// the client advertises the optimistic pre-initialize view
+/// (`load_session: true`, fork unknown) and each session the
+/// learned truth, so a no-load agent never claims persistence
+/// it cannot resume.
+fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFlags {
     AgentCapabilityFlags {
         supports_streaming: true,
-        supports_session_persistence: true,
+        supports_session_persistence: load_session,
+        supports_fork_current: fork,
         supports_dynamic_modes: true,
         supports_mcp_servers: true,
         supports_reasoning_stream: true,
@@ -507,25 +523,33 @@ impl AcpClient {
         let binary_path = crate::process::find_binary(spec.binary);
         AcpClient {
             spec,
-            capabilities: acp_capabilities(),
+            capabilities: acp_capabilities(true, None),
             binary_path,
             catalog_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
 
+/// Capabilities learned from `initialize`:
+/// `sessionCapabilities.close` / `.fork` and top-level
+/// `agentCapabilities.loadSession`.
+#[derive(Clone, Copy)]
+struct AcpLearnedCaps {
+    close: bool,
+    fork: bool,
+    load_session: bool,
+}
+
 impl AcpClient {
     /// Spawn + `initialize`. Returns the transport, the incoming
-    /// channel, and whether the agent advertised
-    /// `sessionCapabilities.close`.
+    /// channel, and the learned capabilities.
     async fn spawn_initialized(
         &self,
         config: &AgentSessionConfig,
     ) -> Result<(
         Arc<AcpTransport>,
         crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
-        bool,
-        bool,
+        AcpLearnedCaps,
     )> {
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
@@ -555,23 +579,37 @@ impl AcpClient {
             ),
         )
         .await?;
-        let session_caps = initialized
+        let agent_caps = initialized
             .get("agentCapabilities")
-            .or_else(|| initialized.get("capabilities"))
-            .and_then(|caps| caps.get("sessionCapabilities"));
+            .or_else(|| initialized.get("capabilities"));
+        let session_caps = agent_caps.and_then(|caps| caps.get("sessionCapabilities"));
         let advertised = |name: &str| {
             session_caps
                 .and_then(|caps| caps.get(name))
                 .is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
         };
-        Ok((transport, incoming, advertised("close"), advertised("fork")))
+        // `loadSession` is a top-level agent capability, not a
+        // sessionCapabilities entry; absent/false means
+        // `session/load` must not be attempted.
+        let load_session = agent_caps
+            .and_then(|caps| caps.get("loadSession"))
+            .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
+        Ok((
+            transport,
+            incoming,
+            AcpLearnedCaps {
+                close: advertised("close"),
+                fork: advertised("fork"),
+                load_session,
+            },
+        ))
     }
 
     /// Test constructor with an explicit binary path.
     pub fn with_binary(spec: AcpSpec, binary_path: PathBuf) -> Self {
         AcpClient {
             spec,
-            capabilities: acp_capabilities(),
+            capabilities: acp_capabilities(true, None),
             binary_path: Some(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
         }
@@ -582,8 +620,7 @@ impl AcpClient {
         session_id: String,
         transport: Arc<AcpTransport>,
         incoming: crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
-        supports_close: bool,
-        supports_fork: bool,
+        learned: AcpLearnedCaps,
         config_options: Vec<AcpConfigOption>,
     ) -> Arc<AcpSession> {
         let session = Arc::new(AcpSession {
@@ -594,15 +631,11 @@ impl AcpClient {
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            supports_close,
-            supports_fork,
+            supports_close: learned.close,
+            supports_fork: learned.fork,
             config_options: Mutex::new(config_options),
             catalog_cache: self.catalog_cache.clone(),
-            capabilities: {
-                let mut caps = acp_capabilities();
-                caps.supports_fork_current = Some(supports_fork);
-                caps
-            },
+            capabilities: acp_capabilities(learned.load_session, Some(learned.fork)),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: Mutex::new(HashMap::new()),
@@ -624,8 +657,7 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        let (transport, mut incoming, supports_close, supports_fork) =
-            self.spawn_initialized(config).await?;
+        let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
             transport.request(
@@ -652,8 +684,7 @@ impl AgentClient for AcpClient {
             session_id,
             transport,
             incoming,
-            supports_close,
-            supports_fork,
+            learned,
             parse_config_options(&new_session),
         );
         // Requested model/mode apply through set_config_option; a
@@ -676,25 +707,32 @@ impl AgentClient for AcpClient {
         // drain below discards that replay (the owned timeline
         // already holds the history) instead of letting it fill
         // the bounded channel and strand the load response, or
-        // leak into the first turn as fresh text. On failure
-        // the error propagates; the orchestrator falls back to a fresh
-        // session (ensure_session), so a stale handle never wedges an
-        // agent.
+        // leak into the first turn as fresh text. Only a typed
+        // stale handle (empty id, no `loadSession`, session
+        // gone) falls back to a fresh session in
+        // ensure_session; auth/config/transport errors
+        // propagate instead of being masked by a fresh start.
         let session_id = handle
             .native_handle
             .clone()
             .unwrap_or_else(|| handle.session_id.clone());
         if session_id.is_empty() {
-            return Err(AgentsError::provider(
+            return Err(AgentsError::stale_session_handle(
                 self.spec.id,
                 "ACP resume handle has no session id",
             ));
         }
-        let (transport, mut incoming, supports_close, supports_fork) =
-            self.spawn_initialized(overrides).await?;
+        let (transport, mut incoming, learned) = self.spawn_initialized(overrides).await?;
+        if !learned.load_session {
+            transport.kill_child();
+            return Err(AgentsError::stale_session_handle(
+                self.spec.id,
+                "ACP agent does not advertise loadSession; cannot resume",
+            ));
+        }
         let loaded = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request(
+            transport.request_raw(
                 "session/load",
                 json!({
                     "sessionId": session_id,
@@ -707,13 +745,13 @@ impl AgentClient for AcpClient {
                 }),
             ),
         )
-        .await?;
+        .await
+        .map_err(|e| crate::common::resume_rpc_error(self.spec.id, &e))?;
         let session = self.build_session(
             session_id,
             transport,
             incoming,
-            supports_close,
-            supports_fork,
+            learned,
             parse_config_options(&loaded),
         );
         if let Err(e) = session.apply_config(overrides).await {
@@ -1133,6 +1171,12 @@ impl AgentSession for AcpSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(&self.provider, "session is closed"));
         }
+        // Claim the turn slot (the incoming receiver) before
+        // resetting shared flags: a concurrent run must not
+        // clear `cancelled` under the turn in flight.
+        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider(&self.provider, "ACP session already has a running turn")
+        })?;
         self.cancelled.store(false, Ordering::SeqCst);
         self.cancel_notified.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1141,9 +1185,6 @@ impl AgentSession for AcpSession {
             provider: self.provider.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
-            AgentsError::provider(&self.provider, "ACP session already has a running turn")
-        })?;
         let session_id = self.session_id.clone();
         let prompt_value = json!({
             "sessionId": session_id,
@@ -1418,8 +1459,13 @@ impl AgentSession for AcpSession {
         self.transport.is_closed()
     }
 
+    fn is_turn_active(&self) -> bool {
+        // The running turn owns the incoming receiver.
+        self.incoming.lock().unwrap().is_none()
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
-        Ok(self.incoming.lock().unwrap().is_some()
+        Ok(!self.is_turn_active()
             && self.pending_permissions.lock().unwrap().is_empty()
             && self.server_requests.lock().unwrap().is_empty())
     }
@@ -1510,7 +1556,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
-            capabilities: acp_capabilities(),
+            capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: Mutex::new(HashMap::new()),
@@ -1571,7 +1617,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
-            capabilities: acp_capabilities(),
+            capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: Mutex::new(HashMap::new()),
@@ -1627,7 +1673,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
-            capabilities: acp_capabilities(),
+            capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: Mutex::new(HashMap::new()),
@@ -2073,7 +2119,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"
       ;;
     *'"method":"session/load"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
@@ -2120,7 +2166,64 @@ done
             session_id: "nope".into(),
             ..handle
         };
-        assert!(client.resume_session(&bad, &config).await.is_err());
+        let err = client.resume_session(&bad, &config).await.err().unwrap();
+        assert!(err.is_stale_session_handle(), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_without_load_session_advertises_no_persistence_and_resume_is_stale() {
+        // initialize advertises no loadSession: the session
+        // must not claim persistence, and resume must refuse
+        // typed-stale without attempting session/load.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\"}}"
+      ;;
+    *'"method":"session/load"'*)
+      echo "session/load must not be attempted" >&2
+      exit 1
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-noload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: "mock-acp",
+            label: "Mock ACP",
+            binary: "mock-acp",
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert!(!session.capabilities().supports_session_persistence);
+        assert_eq!(session.capabilities().supports_fork_current, Some(false));
+        let handle = PersistenceHandle {
+            provider: "mock-acp".into(),
+            session_id: "acp-sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let err = client.resume_session(&handle, &config).await.err().unwrap();
+        assert!(err.is_stale_session_handle(), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

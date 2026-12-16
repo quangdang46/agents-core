@@ -99,8 +99,23 @@ Rules that hold for every adapter:
   recovered turn does not settle failed on the stale error.
 - **Resume is provider-owned.** The core stores the persistence handle
   and hands it back; restoring the conversation is the adapter's job.
-  If resume cannot restore, fail loudly instead of starting a fresh
-  conversation under the old agent's identity.
+  Only a typed stale handle (`AgentsError::StaleSessionHandle`: the
+  session/thread is definitively gone, the handle is empty or for
+  another provider, or the provider cannot load it — e.g. an ACP
+  agent without `agentCapabilities.loadSession`) falls back to a
+  fresh session, and that fallback is logged. Auth, config, and
+  transport resume failures propagate: starting fresh would mask
+  them and silently drop the conversation.
+- **One turn slot, claimed first.** `run` claims the session's turn
+  slot (receiver take or an atomic claim) before resetting any
+  shared per-turn state (`cancelled`, active ids, part tracking),
+  so a concurrent `run` errors without disturbing the turn in
+  flight. `is_turn_active` reports that slot, and
+  `can_stop_runtime` is false while it is held (pending
+  permissions/wakeups may also veto).
+- **Client and session capabilities come from one constructor.**
+  The two must not drift; where a flag is learned at spawn (ACP
+  `loadSession`/fork), the session advertises the learned value.
 - **Errors name the provider.** A spawn failure, a missing binary, and
   an auth failure are different errors with different fixes. Keep them
   distinct all the way to the caller.

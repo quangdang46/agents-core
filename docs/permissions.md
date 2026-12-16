@@ -90,7 +90,14 @@ Daemon configuration follows the table directly: `daemon.config.get` needs `daem
 returns the stored config with the auth password and provider `env` values redacted;
 `daemon.config.update` needs `daemon.manage` and applies a sparse patch through the config
 store. The password itself is never patchable through config — `daemon.auth.password.set`
-keeps its `daemon.manage` + `access.manage` gate. Config RPCs are not forwarded over
+keeps its `daemon.manage` + `access.manage` gate. A legacy bcrypt hash at
+`daemon.auth.password` in `config.json` migrates into `daemon-auth.json`
+once and is scrubbed from config under the config flock; the auth store
+records a tombstone (`legacyPasswordRetired`) in the same write, so a
+legacy hash that later reappears in `config.json` is scrubbed and never
+honoured again. Credential hello and pairing redeem run off the async
+workers under concurrency semaphores (credential: 8, pairing: the attempt
+limiter), closing `1013` when saturated. Config RPCs are not forwarded over
 connected-host links. See [data-model.md](data-model.md) §2.
 
 Owner, operator, and viewer are UI presets expanded into explicit permissions. Do not persist them as roles. Adding a permission must not silently widen an existing principal.

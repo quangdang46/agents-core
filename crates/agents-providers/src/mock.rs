@@ -76,6 +76,19 @@ impl Default for MockClient {
     }
 }
 
+/// Single capability constructor: client and session advertise
+/// the same flags.
+fn mock_capabilities() -> AgentCapabilityFlags {
+    AgentCapabilityFlags {
+        supports_dynamic_modes: true,
+        // The mock holds no provider history, so a rewind
+        // is trivially applied (recorded for assertions).
+        supports_rewind_conversation: Some(true),
+        supports_fork_current: Some(true),
+        ..Default::default()
+    }
+}
+
 impl MockClient {
     pub fn new() -> Self {
         MockClient::with_provider(agents_core::provider::PROVIDER_MOCK)
@@ -84,12 +97,7 @@ impl MockClient {
     pub fn with_provider(provider: impl Into<String>) -> Self {
         MockClient {
             provider: provider.into(),
-            capabilities: AgentCapabilityFlags {
-                supports_dynamic_modes: true,
-                supports_rewind_conversation: Some(true),
-                supports_fork_current: Some(true),
-                ..Default::default()
-            },
+            capabilities: mock_capabilities(),
             available: true,
             fail_create: false,
             run_delay: std::time::Duration::ZERO,
@@ -257,14 +265,7 @@ impl MockSession {
             provider: config.provider.clone(),
             id: Some(format!("mock-session-{}", uuid::Uuid::new_v4())),
             cwd: config.cwd.clone(),
-            capabilities: AgentCapabilityFlags {
-                supports_dynamic_modes: true,
-                // The mock holds no provider history, so a rewind
-                // is trivially applied (recorded for assertions).
-                supports_rewind_conversation: Some(true),
-                supports_fork_current: Some(true),
-                ..Default::default()
-            },
+            capabilities: mock_capabilities(),
             state: MockState {
                 turn_counter: AtomicU64::new(0),
                 cancelled: AtomicBool::new(false),
@@ -331,23 +332,18 @@ impl AgentSession for MockSession {
                 "session is closed",
             ));
         }
+        // Claim the turn slot before recording/resetting: a
+        // concurrent run errors instead of clearing
+        // `cancelled` under the turn in flight. Active for
+        // the whole turn (incl. run_delay) so steer lands
+        // mid-turn and is refused idle.
+        let _turn_claim = crate::common::claim_turn(&self.state.active, &self.provider, "Mock")?;
         self.recorder
             .prompts
             .lock()
             .unwrap()
             .push(prompt.to_string());
         self.state.cancelled.store(false, Ordering::SeqCst);
-        // Active for the whole turn (incl. run_delay) so steer
-        // lands mid-turn and is refused idle; cleared on every
-        // exit path by the guard.
-        struct ActiveGuard<'a>(&'a AtomicBool);
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        self.state.active.store(true, Ordering::SeqCst);
-        let _active = ActiveGuard(&self.state.active);
         if !self.run_delay.is_zero() {
             tokio::time::sleep(self.run_delay).await;
         }
@@ -545,7 +541,7 @@ impl AgentSession for MockSession {
     }
 
     async fn can_stop_runtime(&self) -> Result<bool> {
-        Ok(true)
+        Ok(!self.is_turn_active())
     }
 
     async fn rewind_conversation(
@@ -685,14 +681,23 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(session.is_turn_active());
+        assert!(!session.can_stop_runtime().await.unwrap());
+        // Concurrent run is refused by the turn claim and does
+        // not reset `cancelled` under the active turn.
+        session.state.cancelled.store(true, Ordering::SeqCst);
+        let (tx2, _rx2) = agents_core::agent_event_channel();
+        assert!(session.run("second", &tx2).await.is_err());
+        assert!(session.state.cancelled.load(Ordering::SeqCst));
+        session.state.cancelled.store(false, Ordering::SeqCst);
         assert!(session.steer_active_turn("more", "t").await.unwrap());
         assert_eq!(
             session.state.steered.lock().unwrap().clone(),
             vec!["more".to_string()]
         );
         run.await.unwrap().unwrap();
-        // Settled: idle again, steer refused.
+        // Settled: idle again, steer refused, runtime stoppable.
         assert!(!session.is_turn_active());
+        assert!(session.can_stop_runtime().await.unwrap());
         assert!(!session.steer_active_turn("late", "t").await.unwrap());
         assert_eq!(session.state.steered.lock().unwrap().len(), 1);
     }
@@ -700,6 +705,14 @@ mod tests {
     #[tokio::test]
     async fn mock_catalog() {
         let client = MockClient::new();
+        // Client and session caps come from one constructor.
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(client.capabilities(), session.capabilities());
         assert!(client.is_available().await);
         let catalog = client.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models.len(), 1);

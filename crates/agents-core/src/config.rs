@@ -137,13 +137,23 @@ impl Default for CoreConfig {
     }
 }
 
-/// Ensure the core home directory exists. A newly created home is
-/// mode 0700 on Unix (it holds prompts, config, credentials-adjacent
-/// state); an existing home is never chmodded — the operator may
-/// have deliberately chosen its mode, and record files inside are
-/// 0600 regardless. Only the leaf gets 0700, not parent chains.
+/// Ensure the core home directory exists, mode 0700 on Unix
+/// (it holds prompts, config, credentials-adjacent state). An
+/// existing home with group/other access is tightened to 0700:
+/// a loose home (created by an older build, a tarball extract,
+/// a shared volume) exposes every 0600 file's existence and
+/// any file a writer forgot to tighten. Only the leaf gets
+/// 0700, not parent chains.
 pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
     if home.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         return Ok(());
     }
     if let Some(parent) = home.parent() {
@@ -224,7 +234,7 @@ mod home_tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_home_is_0700_existing_home_untouched() {
+    fn new_home_is_0700_existing_loose_home_tightened() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("ensure-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -232,11 +242,11 @@ mod home_tests {
         ensure_core_home(&home).unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        // Existing home keeps operator-chosen mode.
+        // Existing loose home is tightened to 0700.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
         ensure_core_home(&home).unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+        assert_eq!(mode, 0o700);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
