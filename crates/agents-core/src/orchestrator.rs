@@ -1500,6 +1500,22 @@ impl AgentsCore {
         for session in sessions {
             let _ = session.close().await;
         }
+        // Provider-level shared resources (OpenCode's serve
+        // child) outlive individual sessions; without this the
+        // serve process orphans on daemon shutdown, holding its
+        // port and per-spawn password.
+        let clients: Vec<Arc<dyn AgentClient>> = self
+            .inner
+            .providers
+            .read()
+            .await
+            .clients
+            .values()
+            .cloned()
+            .collect();
+        for client in clients {
+            let _ = client.shutdown().await;
+        }
         self.inner.started.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -4375,6 +4391,10 @@ impl AgentsCore {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
         let session = self.inner.sessions.lock().await.get(id).cloned();
+        let session_active = session
+            .as_ref()
+            .map(|s| s.is_turn_active())
+            .unwrap_or(false);
         if let Some(session) = session {
             session.interrupt().await?;
         }
@@ -4392,9 +4412,13 @@ impl AgentsCore {
             self.publish_queue_changed(id);
         }
         let mut machines = self.inner.machines.lock().await;
-        let interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
+        let machine_interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
+        drop(machines);
+        // The provider session is ground truth for a live turn:
+        // a machine settled early (prior interrupt) or a turn
+        // the machine never saw must not report false.
+        let interrupted = machine_interrupted || session_active;
         if interrupted {
-            drop(machines);
             self.set_status(id, AgentStatus::Idle, None).await?;
         }
         Ok(interrupted)
@@ -4692,7 +4716,7 @@ impl AgentsCore {
             }
         }
         let behavior = behavior.unwrap_or_else(|| sender.default_behavior());
-        let status = self
+        let mut status = self
             .inner
             .registry
             .read()
@@ -4700,6 +4724,31 @@ impl AgentsCore {
             .get(id)
             .map(|r| r.last_status)
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if status == AgentStatus::Running {
+            // Stale `running` with no live turn (persisted
+            // record after restart, machine settled by an
+            // interrupt the registry save missed): admitting
+            // as running queues/steers into a turn that will
+            // never settle, so the prompt never dispatches.
+            // The machine + session activity are ground truth.
+            let machine_running = self
+                .inner
+                .machines
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|m| m.status == AgentStatus::Running);
+            let session_active = self
+                .inner
+                .sessions
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|s| s.is_turn_active());
+            if !machine_running && !session_active {
+                status = AgentStatus::Idle;
+            }
+        }
         // Claim before dispatch (and before queue admission, so a
         // concurrent retry can never slip a second copy in).
         if let Some(message_id) = message_id {
@@ -5080,6 +5129,13 @@ impl AgentsCore {
     ) -> Result<Option<String>> {
         self.require_started()?;
         self.require_writable("respond_to_permission")?;
+        // A persisted agent with no live session (daemon
+        // restarted, runtime collected) is not `agent_not_found`:
+        // the agent exists, the permission request died with the
+        // old process. Only a truly unknown agent is not-found.
+        if self.snapshot(id).is_none() {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
         let session = self
             .inner
             .sessions
@@ -5087,7 +5143,7 @@ impl AgentsCore {
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+            .ok_or_else(|| AgentsError::PermissionRequestNotFound(request_id.to_string()))?;
         let known = self
             .inner
             .pending_permissions

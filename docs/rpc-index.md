@@ -64,6 +64,14 @@ every method below checks the session's effective permissions.
 `ping` (needs `daemon.read`) is answered with `pong`; it is not
 a `.request` method and so is not in the table.
 
+Idle connections: after admission the daemon sends a WebSocket
+ping every 30s and closes the socket with code 1001
+(`idle timeout`) when no inbound frame — pong included —
+arrives for 90s. Clients must answer pings (standard WebSocket
+libraries do) or send traffic at least that often; a client
+that only reads events and never pongs is disconnected after
+90s and must reconnect + re-hello.
+
 ## Methods (101)
 
 <!-- rpc-index:begin -->

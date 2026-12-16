@@ -222,6 +222,9 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 /// Minimal HTTP client for a localhost OpenCode server.
 #[derive(Debug, Clone)]
 pub struct OpenCodeHttp {
+    /// Owning provider id (custom providers extending opencode
+    /// keep their own name in errors, not bare `opencode`).
+    pub provider: String,
     pub host: String,
     pub port: u16,
     /// `opencode:<password>` Basic auth, when the server has a password.
@@ -233,6 +236,7 @@ pub struct OpenCodeHttp {
 impl OpenCodeHttp {
     pub fn new(host: &str, port: u16) -> Self {
         OpenCodeHttp {
+            provider: "opencode".to_string(),
             host: host.to_string(),
             port,
             password: None,
@@ -252,7 +256,7 @@ impl OpenCodeHttp {
     async fn connect(&self) -> Result<TcpStream> {
         TcpStream::connect((self.host.as_str(), self.port))
             .await
-            .map_err(|e| AgentsError::provider("opencode", e.to_string()))
+            .map_err(|e| AgentsError::provider(self.provider.clone(), e.to_string()))
     }
 
     /// One request/response round trip. Returns `(status, body)`.
@@ -920,13 +924,88 @@ pub fn message_error(value: &Value) -> Option<String> {
 pub struct OpenCodeClient {
     id: String,
     fixed_http: Option<OpenCodeHttp>,
-    binary: Option<PathBuf>,
+    models: Vec<agents_core::provider::AgentModelDefinition>,
+    modes: Vec<AgentMode>,
+    server: Option<std::sync::Arc<OpenCodeServer>>,
+}
+
+/// Shared `opencode serve` child for one provider. Sessions
+/// hold a handle too, so a serve death between turns respawns
+/// on the next run instead of bricking the session on a stale
+/// port/password, and daemon shutdown can kill the child
+/// instead of orphaning it.
+pub struct OpenCodeServer {
+    id: String,
+    binary: Mutex<Option<PathBuf>>,
     binary_name: String,
     extra_args: Vec<String>,
     env: HashMap<String, String>,
-    models: Vec<agents_core::provider::AgentModelDefinition>,
-    modes: Vec<AgentMode>,
     server: tokio::sync::Mutex<Option<(OpenCodeHttp, tokio::process::Child)>>,
+}
+
+impl OpenCodeServer {
+    async fn ensure_http(&self, cwd: &str) -> Result<OpenCodeHttp> {
+        let mut guard = self.server.lock().await;
+        if let Some((http, child)) = guard.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                let mut http = http.clone();
+                http.directory = Some(cwd.to_string());
+                return Ok(http);
+            }
+            *guard = None; // server died; respawn below
+        }
+        // Re-resolve the binary when it was missing at
+        // registration (installed since) instead of caching
+        // the None forever.
+        let binary = {
+            let mut slot = self.binary.lock().unwrap();
+            if slot.is_none() {
+                *slot = crate::process::find_binary(&self.binary_name);
+            }
+            slot.clone().ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.id, self.binary_name
+                ))
+            })?
+        };
+        let spawned = spawn_server_with_env(&binary, cwd, &self.env, &self.extra_args).await;
+        let (mut http, child) = match spawned {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Stale cached path (binary moved/replaced):
+                // re-resolve once and retry.
+                let fresh = crate::process::find_binary(&self.binary_name);
+                match fresh {
+                    Some(fresh) if fresh != binary => {
+                        *self.binary.lock().unwrap() = Some(fresh.clone());
+                        spawn_server_with_env(&fresh, cwd, &self.env, &self.extra_args).await?
+                    }
+                    _ => spawned?,
+                }
+            }
+        };
+        http.provider = self.id.clone();
+        let mut scoped = http.clone();
+        scoped.directory = Some(cwd.to_string());
+        *guard = Some((http, child));
+        Ok(scoped)
+    }
+
+    async fn shutdown(&self) {
+        if let Some((_http, mut child)) = self.server.lock().await.take() {
+            crate::process::kill_child_group(&mut child);
+            let _ = child.wait().await;
+        }
+    }
+
+    fn binary_available(&self) -> bool {
+        let mut slot = self.binary.lock().unwrap();
+        if slot.is_none() {
+            *slot = crate::process::find_binary(&self.binary_name);
+        }
+        slot.is_some()
+    }
 }
 
 impl OpenCodeClient {
@@ -934,13 +1013,9 @@ impl OpenCodeClient {
         OpenCodeClient {
             id: "opencode".to_string(),
             fixed_http: Some(http),
-            binary: None,
-            binary_name: "opencode".to_string(),
-            extra_args: Vec::new(),
-            env: HashMap::new(),
             models: Vec::new(),
             modes: Vec::new(),
-            server: tokio::sync::Mutex::new(None),
+            server: None,
         }
     }
 
@@ -956,43 +1031,33 @@ impl OpenCodeClient {
         OpenCodeClient {
             id: spec.id.to_string(),
             fixed_http: None,
-            binary: crate::process::find_binary(spec.binary),
-            binary_name: spec.binary.to_string(),
-            extra_args: spec.extra_args.clone(),
-            env: spec.env.clone(),
             models: spec.models.clone(),
             modes: spec.modes.clone(),
-            server: tokio::sync::Mutex::new(None),
+            server: Some(std::sync::Arc::new(OpenCodeServer {
+                id: spec.id.to_string(),
+                binary: Mutex::new(crate::process::find_binary(spec.binary)),
+                binary_name: spec.binary.to_string(),
+                extra_args: spec.extra_args.clone(),
+                env: spec.env.clone(),
+                server: tokio::sync::Mutex::new(None),
+            })),
         }
     }
 
     async fn ensure_http(&self, cwd: &str) -> Result<OpenCodeHttp> {
         if let Some(http) = &self.fixed_http {
             let mut http = http.clone();
+            http.provider = self.id.clone();
             http.directory = Some(cwd.to_string());
             return Ok(http);
         }
-        let mut guard = self.server.lock().await;
-        if let Some((http, child)) = guard.as_mut() {
-            if child.try_wait().ok().flatten().is_none() {
-                let mut http = http.clone();
-                http.directory = Some(cwd.to_string());
-                return Ok(http);
-            }
-            *guard = None; // server died; respawn below
+        match &self.server {
+            Some(server) => server.ensure_http(cwd).await,
+            None => Err(AgentsError::ProviderUnavailable(format!(
+                "provider '{}' has no OpenCode server",
+                self.id
+            ))),
         }
-        let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.id, self.binary_name
-            ))
-        })?;
-        let (http, child) =
-            spawn_server_with_env(&binary, cwd, &self.env, &self.extra_args).await?;
-        let mut scoped = http.clone();
-        scoped.directory = Some(cwd.to_string());
-        *guard = Some((http, child));
-        Ok(scoped)
     }
 
     fn session(
@@ -1004,8 +1069,10 @@ impl OpenCodeClient {
         Arc::new(OpenCodeSession {
             provider_id: self.id.clone(),
             modes: self.modes.clone(),
-            session_id,
-            http,
+            session_id: Mutex::new(session_id),
+            http: Mutex::new(http),
+            server: self.server.clone(),
+            cwd: config.cwd.clone(),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -1133,7 +1200,17 @@ impl AgentClient for OpenCodeClient {
                 .map(|(status, _)| (200..300).contains(&status))
                 .unwrap_or(false);
         }
-        self.binary.is_some()
+        self.server
+            .as_ref()
+            .map(|s| s.binary_available())
+            .unwrap_or(false)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        if let Some(server) = &self.server {
+            server.shutdown().await;
+        }
+        Ok(())
     }
 }
 
@@ -1144,8 +1221,10 @@ type ChildSessions = HashMap<String, (Option<String>, Option<String>)>;
 pub struct OpenCodeSession {
     provider_id: String,
     modes: Vec<AgentMode>,
-    session_id: String,
-    http: OpenCodeHttp,
+    session_id: Mutex<String>,
+    http: Mutex<OpenCodeHttp>,
+    server: Option<std::sync::Arc<OpenCodeServer>>,
+    cwd: String,
     cancelled: AtomicBool,
     closed: AtomicBool,
     /// Server death observed mid-turn (event stream ended /
@@ -1209,6 +1288,63 @@ fn cumulative_suffix(
 }
 
 impl OpenCodeSession {
+    fn http(&self) -> OpenCodeHttp {
+        self.http.lock().unwrap().clone()
+    }
+    fn session_id(&self) -> String {
+        self.session_id.lock().unwrap().clone()
+    }
+
+    /// Serve death between turns: health-check the cached
+    /// endpoint and respawn through the shared server handle
+    /// when it is gone, then rebind the session (the serve
+    /// session persists on disk under the same HOME; if it is
+    /// gone, create a fresh one rather than failing forever).
+    async fn ensure_server_alive(&self) -> Result<()> {
+        let Some(server) = &self.server else {
+            return Ok(());
+        };
+        let healthy = self
+            .http()
+            .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
+            .await
+            .map(|(status, _)| (200..300).contains(&status))
+            .unwrap_or(false);
+        if healthy {
+            self.dead.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        let http = server.ensure_http(&self.cwd).await?;
+        *self.http.lock().unwrap() = http.clone();
+        let session_id = self.session_id();
+        let exists = http
+            .request(
+                "GET",
+                &session_path(&session_id, ""),
+                None,
+                Some(DEFAULT_TIMEOUT),
+            )
+            .await
+            .map(|(status, _)| (200..300).contains(&status))
+            .unwrap_or(false);
+        if !exists {
+            let (status, value) = http
+                .request("POST", "/session", Some(json!({})), Some(DEFAULT_TIMEOUT))
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(AgentsError::provider(
+                    &self.provider_id,
+                    format!("POST /session failed with HTTP {status} after serve respawn"),
+                ));
+            }
+            if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+                *self.session_id.lock().unwrap() = id.to_string();
+            }
+        }
+        self.dead.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
     }
@@ -1247,7 +1383,7 @@ impl OpenCodeSession {
                 agents_js::js_text::encode_uri_component(&request.id)
             );
             let _ = self
-                .http
+                .http()
                 .request(
                     "POST",
                     &path,
@@ -1265,7 +1401,7 @@ impl OpenCodeSession {
     /// so the tool cannot proceed.
     async fn deny_unidentifiable_permission(&self, session_id: &str) {
         let _ = self
-            .http
+            .http()
             .request(
                 "POST",
                 "/permission//reply",
@@ -1274,7 +1410,7 @@ impl OpenCodeSession {
             )
             .await;
         let _ = self
-            .http
+            .http()
             .request(
                 "POST",
                 &session_path(session_id, "/abort"),
@@ -1402,7 +1538,7 @@ impl OpenCodeSession {
                 let child_id = info.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let parent_id = info.get("parentID").and_then(|v| v.as_str());
                 let parent_subagent = match parent_id {
-                    Some(p) if p == self.session_id => Some(None),
+                    Some(p) if p == self.session_id() => Some(None),
                     Some(p) if self.children.lock().unwrap().contains_key(p) => {
                         Some(Some(p.to_string()))
                     }
@@ -1434,7 +1570,8 @@ impl OpenCodeSession {
             }
             return false;
         }
-        let is_own = event.session_id.as_deref() == Some(self.session_id.as_str());
+        let own_id = self.session_id();
+        let is_own = event.session_id.as_deref() == Some(own_id.as_str());
         let child_id = event
             .session_id
             .as_deref()
@@ -1619,7 +1756,7 @@ impl OpenCodeSession {
                     };
                     self.admit_permission(request, turn_id, events).await;
                 } else {
-                    let session_id = self.session_id.clone();
+                    let session_id = self.session_id();
                     self.deny_unidentifiable_permission(&session_id).await;
                 }
                 false
@@ -1647,7 +1784,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     fn id(&self) -> Option<String> {
-        Some(self.session_id.clone())
+        Some(self.session_id())
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -1669,12 +1806,18 @@ impl AgentSession for OpenCodeSession {
             ));
         }
         self.cancelled.store(false, Ordering::SeqCst);
+        // Respawn a dead serve before the turn instead of
+        // failing on the stale endpoint (and every later turn).
+        if let Err(e) = self.ensure_server_alive().await {
+            self.dead.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
         // Per-turn part/message tracking must not leak across
         // turns (stale ids suppress or mis-slice new text).
         self.part_seen.lock().unwrap().clear();
         self.assistant_messages.lock().unwrap().clear();
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = crate::unique_turn_id("opencode", turn_no);
+        let turn_id = crate::unique_turn_id(&self.provider_id, turn_no);
         self.active.store(true, Ordering::SeqCst);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.provider_id.clone(),
@@ -1689,7 +1832,7 @@ impl AgentSession for OpenCodeSession {
         // left `active` set). Stall/total-turn deadlines are a
         // policy value with no documented precedent — not
         // invented here; interrupt/close remain the escape.
-        let mut stream = match timeout(DEFAULT_TIMEOUT, self.http.event_stream()).await {
+        let mut stream = match timeout(DEFAULT_TIMEOUT, self.http().event_stream()).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 self.dead.store(true, Ordering::SeqCst);
@@ -1737,8 +1880,8 @@ impl AgentSession for OpenCodeSession {
                 }
             }
         });
-        let session_id = self.session_id.clone();
-        let http = self.http.clone();
+        let session_id = self.session_id();
+        let http = self.http();
         let model = self.model.lock().unwrap().clone();
         let mode = self.mode.lock().unwrap().clone();
         let body = prompt_body_with_options(
@@ -1878,7 +2021,7 @@ impl AgentSession for OpenCodeSession {
                 agents_js::js_text::encode_uri_component(&request.id)
             );
             let _ = self
-                .http
+                .http()
                 .request(
                     "POST",
                     &path,
@@ -1935,16 +2078,19 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, "opencode"))
+        Ok(crate::common::mint_turn(
+            &self.turn_counter,
+            &self.provider_id,
+        ))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // Queue a follow-up via prompt_async; the SSE stream picks it up.
         match self
-            .http
+            .http()
             .request(
                 "POST",
-                &session_path(&self.session_id, "/prompt_async"),
+                &session_path(&self.session_id(), "/prompt_async"),
                 Some({
                     let model = self.model.lock().unwrap().clone();
                     let mode = self.mode.lock().unwrap().clone();
@@ -1968,10 +2114,10 @@ impl AgentSession for OpenCodeSession {
         self.cancelled.store(true, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) {
             let _ = self
-                .http
+                .http()
                 .request(
                     "POST",
-                    &session_path(&self.session_id, "/abort"),
+                    &session_path(&self.session_id(), "/abort"),
                     None,
                     Some(DEFAULT_TIMEOUT),
                 )
@@ -1990,7 +2136,7 @@ impl AgentSession for OpenCodeSession {
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
         Ok(crate::common::runtime_info(
             self.provider_id.clone(),
-            Some(self.session_id.clone()),
+            Some(self.session_id()),
             self.model.lock().unwrap().clone(),
             None,
             Some(self.mode.lock().unwrap().clone()),
@@ -2029,6 +2175,10 @@ impl AgentSession for OpenCodeSession {
         self.dead.load(Ordering::SeqCst)
     }
 
+    fn is_turn_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(!self.active.load(Ordering::SeqCst)
             && self.pending_permissions.lock().unwrap().is_empty())
@@ -2048,7 +2198,7 @@ impl AgentSession for OpenCodeSession {
             agents_js::js_text::encode_uri_component(request_id)
         );
         let (status, _) = self
-            .http
+            .http()
             .request(
                 "POST",
                 &path,
@@ -2072,7 +2222,7 @@ impl AgentSession for OpenCodeSession {
     fn describe_persistence(&self) -> Option<PersistenceHandle> {
         Some(crate::common::persistence_handle(
             self.provider_id.clone(),
-            self.session_id.clone(),
+            self.session_id(),
         ))
     }
 }
@@ -2086,8 +2236,10 @@ mod tests {
         let session = OpenCodeSession {
             provider_id: "opencode".into(),
             modes: Vec::new(),
-            session_id: "ses_1".into(),
-            http: OpenCodeHttp::new("127.0.0.1", 1),
+            session_id: Mutex::new("ses_1".into()),
+            http: Mutex::new(OpenCodeHttp::new("127.0.0.1", 1)),
+            server: None,
+            cwd: "/tmp".into(),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -2148,8 +2300,10 @@ mod tests {
         let session = OpenCodeSession {
             provider_id: "opencode".into(),
             modes: Vec::new(),
-            session_id: "ses_1".into(),
-            http: OpenCodeHttp::new("127.0.0.1", port),
+            session_id: Mutex::new("ses_1".into()),
+            http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
+            server: None,
+            cwd: "/tmp".into(),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -2330,6 +2484,90 @@ mod tests {
         assert_eq!(event.event_type, "server.connected");
         assert!(parse_sse_block("event: server.heartbeat\n").is_none());
         assert!(parse_sse_block("").is_none());
+    }
+
+    #[tokio::test]
+    async fn serve_death_respawns_and_shutdown_kills_child() {
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("oc-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "opencode",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, body, ctype="application/json"):
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path.startswith("/event"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            time.sleep(0.4)
+            self.wfile.write(b'data: {"type":"session.idle","properties":{"sessionID":"ses_1"}}\n\n')
+        else:
+            self.reply('{"id":"ses_1","healthy":true}')
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length: self.rfile.read(length)
+        if self.path.endswith("/message"):
+            self.reply(json.dumps({"parts":[{"type":"text","text":"hi"}]}))
+        else:
+            self.reply('{"id":"ses_1"}')
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+        );
+        let binary: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let client = OpenCodeClient::from_spec(ProviderSpec {
+            id: "opencode-ultra",
+            base_id: "opencode",
+            extra_args: Vec::new(),
+            label: "OpenCode Ultra",
+            binary,
+            one_shot_args: None,
+            prompt_via_stdin: false,
+            session_dir: None,
+            modes: Vec::new(),
+            models: Vec::new(),
+            env: HashMap::new(),
+            rpc_timeout_ms: None,
+        });
+        let config = AgentSessionConfig {
+            provider: "opencode-ultra".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let first = session.run("hi", &tx).await.unwrap();
+        assert_eq!(first.final_text, "hi");
+        // Kill the serve child out from under the session.
+        let server = client.server.clone().unwrap();
+        let pid = {
+            let mut guard = server.server.lock().await;
+            let (_, child) = guard.as_mut().unwrap();
+            let pid = child.id().unwrap();
+            child.kill().await.unwrap();
+            pid
+        };
+        // Next turn respawns serve instead of failing forever.
+        let second = session.run("hi again", &tx).await.unwrap();
+        assert_eq!(second.final_text, "hi");
+        // Shutdown kills the respawned child (no orphan).
+        client.shutdown().await.unwrap();
+        assert!(server.server.lock().await.is_none());
+        let _ = pid;
     }
 
     /// Spin a mock OpenCode server on localhost and run a full turn

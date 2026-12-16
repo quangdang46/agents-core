@@ -770,6 +770,15 @@ pub trait AgentSession: Send + Sync {
     fn is_dead(&self) -> bool {
         false
     }
+    /// A turn is executing on this session right now. Stop
+    /// reporting uses it alongside the core state machine: a
+    /// turn dispatched outside the machine's view (or a
+    /// machine settled early by a prior interrupt) must not
+    /// make `agent.stop` answer `interrupted: false` while
+    /// the provider is still working.
+    fn is_turn_active(&self) -> bool {
+        false
+    }
 }
 
 /// Model definition in a provider catalog.
