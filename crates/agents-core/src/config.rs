@@ -684,6 +684,36 @@ pub struct PluginSourceConfig {
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
+pub const PLUGIN_SOURCE_KEYS: &[&str] = &[
+    "source",
+    "path",
+    "url",
+    "ref",
+    "revision",
+    "subdir",
+    "enabled",
+    "permissions",
+    "settings",
+];
+
+impl PluginSourceConfig {
+    /// Near-miss unknown keys in this entry, as `(written, suggested)`.
+    /// A typo such as `permission: []` or `enable: false` lands in
+    /// `extra` and is otherwise ignored: `permissions` stays `None`
+    /// (grant everything the manifest requests) and `enabled` stays
+    /// true. Callers must fail closed (refuse to start the plugin)
+    /// when this is non-empty, never start it as written.
+    pub fn typo_keys(&self) -> Vec<(String, String)> {
+        self.extra
+            .keys()
+            .filter_map(|key| {
+                near_miss_config_key(key, PLUGIN_SOURCE_KEYS)
+                    .map(|suggested| (key.clone(), suggested.to_string()))
+            })
+            .collect()
+    }
+}
+
 fn default_plugin_source() -> String {
     "directory".to_string()
 }
@@ -1340,5 +1370,32 @@ mod tests {
             over.effective_options().unwrap()["disallowedTools"],
             serde_json::json!(["Bash"])
         );
+    }
+
+    #[test]
+    fn plugin_source_typo_keys_fail_closed() {
+        // `permission`/`enable` typos would otherwise leave
+        // permissions=None (grant all) and enabled=true.
+        let entry: PluginSourceConfig = serde_json::from_value(serde_json::json!({
+            "source": "directory", "path": "/tmp/p",
+            "permission": [], "enable": false
+        }))
+        .unwrap();
+        assert!(entry.permissions.is_none() && entry.enabled);
+        let typos = entry.typo_keys();
+        assert!(
+            typos.contains(&("permission".into(), "permissions".into())),
+            "{typos:?}"
+        );
+        assert!(
+            typos.contains(&("enable".into(), "enabled".into())),
+            "{typos:?}"
+        );
+        let clean: PluginSourceConfig = serde_json::from_value(serde_json::json!({
+            "source": "directory", "path": "/tmp/p", "permissions": [],
+            "futureField": true
+        }))
+        .unwrap();
+        assert!(clean.typo_keys().is_empty());
     }
 }

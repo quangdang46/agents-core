@@ -2813,7 +2813,44 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if !entry.enabled {
                     continue;
                 }
-                let directory = match agents_plugins::resolve_plugin_source(&home, id, entry) {
+                let typos = entry.typo_keys();
+                if !typos.is_empty() {
+                    let detail = typos
+                        .iter()
+                        .map(|(written, suggested)| {
+                            format!("'{written}' (did you mean '{suggested}'?)")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let error = format!("plugin config has unknown near-miss key(s): {detail}");
+                    eprintln!("plugin '{id}' refused: {error}");
+                    manager
+                        .record_failed(
+                            id,
+                            &agents_plugins::plugin_source_directory(&home, id, entry),
+                            &error,
+                        )
+                        .await;
+                    continue;
+                }
+                let resolve_home = home.clone();
+                let resolve_id = id.clone();
+                let resolve_entry = entry.clone();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    agents_plugins::resolve_plugin_source(
+                        &resolve_home,
+                        &resolve_id,
+                        &resolve_entry,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(agents_plugins::PluginError::Io {
+                        plugin: id.clone(),
+                        message: format!("plugin source resolve task: {e}"),
+                    })
+                });
+                let directory = match resolved {
                     Ok(directory) => directory,
                     Err(e) => {
                         eprintln!("plugin '{id}' failed to resolve source: {e}");

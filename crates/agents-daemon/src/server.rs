@@ -1213,7 +1213,42 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
         if !entry.enabled {
             continue;
         }
-        let directory = match agents_plugins::resolve_plugin_source(core.home(), id, entry) {
+        let typos = entry.typo_keys();
+        if !typos.is_empty() {
+            // Fail closed: a typo'd `permission`/`enable` would
+            // otherwise grant everything / stay enabled.
+            let detail = typos
+                .iter()
+                .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let error = format!("plugin config has unknown near-miss key(s): {detail}");
+            eprintln!("daemon: plugin '{id}' refused: {error}");
+            plugins
+                .record_failed(
+                    id,
+                    &agents_plugins::plugin_source_directory(core.home(), id, entry),
+                    &error,
+                )
+                .await;
+            continue;
+        }
+        // Git clone/fetch is blocking subprocess + filesystem work;
+        // never run it on the daemon executor.
+        let resolve_home = core.home().clone();
+        let resolve_id = id.clone();
+        let resolve_entry = entry.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            agents_plugins::resolve_plugin_source(&resolve_home, &resolve_id, &resolve_entry)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(agents_plugins::PluginError::Io {
+                plugin: id.clone(),
+                message: format!("plugin source resolve task: {e}"),
+            })
+        });
+        let directory = match resolved {
             Ok(directory) => directory,
             Err(e) => {
                 eprintln!("daemon: plugin '{id}' failed to resolve source: {e}");
