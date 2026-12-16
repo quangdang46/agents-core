@@ -1370,6 +1370,152 @@ async fn bearer_header_and_subprotocol_admit() {
 }
 
 #[tokio::test]
+async fn malformed_hello_closes_invalid_hello_without_bearer_fallback() {
+    let daemon = start_daemon().await;
+    let token = local_credential(&daemon.home);
+
+    // A valid upgrade bearer must not admit a hello whose known
+    // fields are wrong-typed: no default-hello fallback.
+    for hello in [
+        json!({ "type": "hello", "clientId": 123 }),
+        json!({ "type": "hello", "protocolVersion": "1" }),
+        json!({ "type": "hello", "sessionPermissions": "daemon.read" }),
+        json!({ "type": "hello", "sessionPermissions": [123] }),
+    ] {
+        let mut client = Client::connect_with_headers(
+            &daemon.url,
+            &[("authorization", format!("Bearer {token}"))],
+        )
+        .await;
+        client.send(hello).await;
+        client.expect_close(4002).await;
+    }
+
+    // An evolvable client learns the reason before the close.
+    let mut client =
+        Client::connect_with_headers(&daemon.url, &[("authorization", format!("Bearer {token}"))])
+            .await;
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": 123,
+            "capabilities": ["evolvable_hello_rejection"],
+        }))
+        .await;
+    let rejected = client.next().await;
+    assert_eq!(rejected["type"], "hello.rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "invalid_hello", "{rejected}");
+    client.expect_close(4002).await;
+
+    // Unknown keys stay ignored: a well-typed hello with an
+    // extra field still admits on the bearer.
+    let mut client =
+        Client::connect_with_headers(&daemon.url, &[("authorization", format!("Bearer {token}"))])
+            .await;
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "bearer-extra",
+            "futureField": { "nested": true },
+        }))
+        .await;
+    let resp = client.next().await;
+    assert_eq!(resp["message"]["payload"]["status"], "server_info");
+    client.close().await;
+
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
+async fn daemon_array_bounds_reject_oversized_inputs() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+
+    // timeline.set_subscription: 1025 entries (all duplicates of
+    // one agent, so the session cap alone would not trip) is
+    // invalid_request; 1024 entries answers one result per entry.
+    client
+        .send(json!({
+            "type": "agent.timeline.set_subscription.request",
+            "requestId": "bounds-subs-over",
+            "subscriptions": (0..1025)
+                .map(|_| json!({ "agentId": "bounds-agent", "cursor": null }))
+                .collect::<Vec<_>>(),
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    client
+        .send(json!({
+            "type": "agent.timeline.set_subscription.request",
+            "requestId": "bounds-subs-at",
+            "subscriptions": (0..1024)
+                .map(|_| json!({ "agentId": "bounds-agent", "cursor": null }))
+                .collect::<Vec<_>>(),
+        }))
+        .await;
+    let resp = client
+        .next_of_type("agent.timeline.set_subscription.response")
+        .await;
+    assert_eq!(resp["payload"]["results"].as_array().unwrap().len(), 1024);
+
+    // workspace.labels.set: 1025 names is invalid_request before
+    // any catalog/workspace lookup; 1024 names reaches the core
+    // (unknown workspace), proving the boundary.
+    client
+        .send(json!({
+            "type": "workspace.labels.set.request",
+            "requestId": "bounds-labels-over",
+            "workspaceId": "no-such-workspace",
+            "labels": (0..1025).map(|i| format!("label-{i}")).collect::<Vec<_>>(),
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    assert!(
+        err["error"]["message"].as_str().unwrap().contains("1024"),
+        "{err}"
+    );
+    client
+        .send(json!({
+            "type": "workspace.labels.set.request",
+            "requestId": "bounds-labels-at",
+            "workspaceId": "no-such-workspace",
+            "labels": (0..1024).map(|i| format!("label-{i}")).collect::<Vec<_>>(),
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_ne!(err["error"]["code"], "invalid_request", "{err}");
+
+    // pairing.create: 65 permission entries is invalid_request;
+    // 64 entries (duplicates collapse) still mints.
+    client
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "bounds-pairing-over",
+            "permissions": (0..65).map(|_| "daemon.read").collect::<Vec<_>>(),
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    client
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "bounds-pairing-at",
+            "permissions": (0..64).map(|_| "daemon.read").collect::<Vec<_>>(),
+        }))
+        .await;
+    let created = client
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    assert_eq!(created["payload"]["permissions"], json!(["daemon.read"]));
+
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn non_loopback_bind_policy() {
     async fn try_bind(configure: impl FnOnce(&mut DaemonConfig)) -> std::io::Result<()> {
         let home = tempfile::tempdir().unwrap();

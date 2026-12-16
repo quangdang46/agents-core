@@ -55,6 +55,7 @@ use crate::protocol::{
 use agents_core::provider::AgentSessionConfig;
 use agents_core::timeline::DEFAULT_FETCH_PAGE;
 use agents_core::AgentsCore;
+use serde::Deserialize as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -397,16 +398,35 @@ struct FreshnessSubscription {
     cursor: Option<(String, i64, Option<i64>)>, // (epoch, seq, retirementCount)
 }
 
+/// Entry cap for one `agent.timeline.set_subscription` request,
+/// checked before any entry is parsed: the admitted frame cap is
+/// sized for attachments, so without this a single request could
+/// carry millions of entries to clone, attach-check, and answer.
+/// Matches the per-session subscription cap enforced at attach.
+const MAX_FRESHNESS_SUBSCRIPTION_ENTRIES: usize = 1024;
+/// Entry cap for one `workspace.labels.set` request, checked
+/// before any name is cloned or looked up in the catalog.
+const MAX_WORKSPACE_LABELS_SET_ENTRIES: usize = 1024;
+/// Entry cap for permission arrays (`daemon.auth.pairing.create`
+/// `permissions`, hello `sessionPermissions`), checked before any
+/// entry is cloned or validated; the permission universe is far
+/// smaller than the cap.
+const MAX_PERMISSION_ENTRIES: usize = 64;
+
 /// Validate the whole `subscriptions` array before anything is
 /// attached, so one malformed entry rejects the request atomically.
 /// Bounds mirror `agent.subscribe`: ids/epochs at most 256 bytes;
-/// `seq`/`retirementCount` are non-negative integers. The
-/// 1024-subscription cap (including existing ones) is checked under
-/// the session lock at attach time.
+/// `seq`/`retirementCount` are non-negative integers. The entry
+/// count is capped before parsing; the 1024-subscription cap
+/// (including existing ones) is checked under the session lock
+/// at attach time.
 fn parse_freshness_subscriptions(body: &Value) -> Result<Vec<FreshnessSubscription>, &'static str> {
     let Some(entries) = body.get("subscriptions").and_then(Value::as_array) else {
         return Err("agent.timeline.set_subscription requires 'subscriptions' array");
     };
+    if entries.len() > MAX_FRESHNESS_SUBSCRIPTION_ENTRIES {
+        return Err("subscriptions must contain at most 1024 entries");
+    }
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -1391,7 +1411,46 @@ async fn handle_hello(
     out: &Out,
     body: &Value,
 ) {
-    let hello: HelloMessage = serde_json::from_value(body.clone()).unwrap_or_default();
+    // A wrong-typed hello field rejects the whole hello. Falling
+    // back to a default hello would silently drop the client's
+    // stated identity/attenuation and still admit it on the
+    // upgrade bearer token, which is exactly the confusion the
+    // strict envelope parse exists to prevent. Unknown keys stay
+    // ignored (protocol compatibility); only known fields with
+    // wrong types fail. Deserialize from the borrowed body so a
+    // large frame is not cloned whole just to read the hello.
+    let hello: HelloMessage = match HelloMessage::deserialize(body) {
+        Ok(hello) => hello,
+        Err(_) => {
+            // Best-effort capability read for the rejection
+            // frame: an evolvable client still learns
+            // `invalid_hello`. Only the one flag is extracted;
+            // the malformed body is never cloned into the reply.
+            let evolvable = match body.get("capabilities") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .any(|v| v.as_str() == Some("evolvable_hello_rejection")),
+                Some(Value::Object(map)) => map
+                    .get("evolvable_hello_rejection")
+                    .is_some_and(|v| *v != Value::Bool(false)),
+                _ => false,
+            };
+            let fallback = HelloMessage {
+                capabilities: evolvable.then(|| json!(["evolvable_hello_rejection"])),
+                ..Default::default()
+            };
+            reject_hello_close(
+                ctx,
+                session,
+                out,
+                &fallback,
+                "invalid_hello",
+                close_code::INVALID_HELLO,
+            )
+            .await;
+            return;
+        }
+    };
     // Field bounds: identity/capability strings are stored on
     // the session and echoed in server_info; cap them (and the
     // auth secret) instead of retaining frame-sized strings.
@@ -1412,21 +1471,23 @@ async fn handle_hello(
         Some(_) => false,
     };
     let auth_ok = hello.auth.as_ref().is_none_or(|auth| {
-        ["password", "token"].iter().all(|field| {
-            auth.get(field)
-                .and_then(|v| v.as_str())
-                .is_none_or(|v| v.len() <= 4096)
-        })
+        auth.get("kind")
+            .and_then(|v| v.as_str())
+            .is_none_or(|v| v.len() <= 64)
+            && ["password", "token"].iter().all(|field| {
+                auth.get(field)
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|v| v.len() <= 4096)
+            })
     });
     if !bounded(&hello.client_id, 256)
         || !bounded(&hello.client_type, 256)
         || !bounded(&hello.app_version, 256)
         || !capabilities_ok
         || !auth_ok
-        || hello
-            .session_permissions
-            .as_ref()
-            .is_some_and(|perms| perms.len() > 64)
+        || hello.session_permissions.as_ref().is_some_and(|perms| {
+            perms.len() > MAX_PERMISSION_ENTRIES || perms.iter().any(|perm| perm.len() > 128)
+        })
     {
         close_session(
             session,
@@ -1771,10 +1832,25 @@ async fn handle_pairing_create(
             );
             return;
         };
-        let mut perms = Vec::new();
+        // Cap before cloning any entry; duplicates collapse
+        // here instead of in auth validation downstream.
+        if items.len() > MAX_PERMISSION_ENTRIES {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                "permissions must contain at most 64 entries",
+            );
+            return;
+        }
+        let mut perms: Vec<String> = Vec::new();
         for item in items {
             match item.as_str() {
-                Some(p) => perms.push(p.to_string()),
+                Some(p) => {
+                    if !perms.iter().any(|existing| existing == p) {
+                        perms.push(p.to_string());
+                    }
+                }
                 None => {
                     err(
                         out,
@@ -4070,11 +4146,29 @@ async fn dispatch_admitted_inner(
                     s.subscriptions.insert(Some(sub.agent_id.clone()));
                 }
             }
+            // Duplicate agentIds each keep their own result row
+            // (cursors may differ), but the snapshot/head reads
+            // behind them run once per distinct agent.
+            let mut facts: HashMap<
+                String,
+                (
+                    Option<agents_core::AgentSnapshot>,
+                    Option<agents_core::TimelineHeadInfo>,
+                ),
+            > = HashMap::new();
+            for sub in &subscriptions {
+                if !facts.contains_key(&sub.agent_id) {
+                    let snapshot = ctx.core.snapshot(&sub.agent_id);
+                    let head = ctx.core.timeline_head(&sub.agent_id).await;
+                    facts.insert(sub.agent_id.clone(), (snapshot, head));
+                }
+            }
             let mut results = Vec::with_capacity(subscriptions.len());
             for sub in &subscriptions {
-                let snapshot = ctx.core.snapshot(&sub.agent_id);
-                let head = ctx.core.timeline_head(&sub.agent_id).await;
-                let current = match (&snapshot, &head, &sub.cursor) {
+                let (snapshot, head) = facts
+                    .get(&sub.agent_id)
+                    .expect("facts fetched for every subscription");
+                let current = match (snapshot, head, &sub.cursor) {
                     (Some(_), Some(head), Some((epoch, seq, retirement_count))) => {
                         head.live_session_loaded
                             && *epoch == head.epoch
@@ -4090,13 +4184,13 @@ async fn dispatch_admitted_inner(
                     "status": if current { "current" } else { "behind" },
                 });
                 let obj = result.as_object_mut().expect("result object");
-                if let Some(head) = &head {
+                if let Some(head) = head {
                     obj.insert("epoch".to_string(), json!(head.epoch));
                     obj.insert("seq".to_string(), json!(head.seq));
                     obj.insert("retirementCount".to_string(), json!(head.retirement_count));
                 }
                 if current {
-                    if let Some(snapshot) = &snapshot {
+                    if let Some(snapshot) = snapshot {
                         obj.insert("agent".to_string(), agent_json(snapshot));
                     }
                 }
@@ -4464,7 +4558,19 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let mut names = Vec::new();
+            // Cap before cloning or catalog lookup; exact
+            // duplicates collapse here (core collapses the
+            // normalized forms), order preserved.
+            if raw.len() > MAX_WORKSPACE_LABELS_SET_ENTRIES {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.labels.set 'labels' must contain at most 1024 entries",
+                );
+                return;
+            }
+            let mut names: Vec<String> = Vec::new();
             for entry in raw {
                 let Some(name) = entry.as_str() else {
                     err(
@@ -4475,7 +4581,9 @@ async fn dispatch_admitted_inner(
                     );
                     return;
                 };
-                names.push(name.to_string());
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
             }
             match ctx.core.set_workspace_labels(&workspace_id, &names).await {
                 Ok(workspace) => send(
@@ -6547,6 +6655,37 @@ async fn dispatch_admitted_inner(
                 &format!("unknown message type '{other}'"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn freshness_subscriptions_entry_cap_precedes_parsing() {
+        // At the cap: parses, duplicates included.
+        let at_cap = json!({
+            "subscriptions": (0..MAX_FRESHNESS_SUBSCRIPTION_ENTRIES)
+                .map(|_| json!({ "agentId": "a1", "cursor": null }))
+                .collect::<Vec<_>>(),
+        });
+        assert_eq!(
+            parse_freshness_subscriptions(&at_cap).unwrap().len(),
+            MAX_FRESHNESS_SUBSCRIPTION_ENTRIES
+        );
+        // Past the cap: rejected on count alone, even when an
+        // entry is also malformed — the cap is checked before
+        // any entry is parsed.
+        let mut entries: Vec<Value> = (0..MAX_FRESHNESS_SUBSCRIPTION_ENTRIES)
+            .map(|_| json!({ "agentId": "a1", "cursor": null }))
+            .collect();
+        entries.push(json!({ "agentId": 123 }));
+        let over_cap = json!({ "subscriptions": entries });
+        assert_eq!(
+            parse_freshness_subscriptions(&over_cap).err(),
+            Some("subscriptions must contain at most 1024 entries")
+        );
     }
 }
 

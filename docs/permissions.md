@@ -115,6 +115,8 @@ purpose:
   Field types are strict: a present-but-wrong-typed `preset`, `label`,
   `ttlSecs`, `principalKind`, or `externalSubject` (including `null`)
   is `invalid_request`, never a silent fall-through to a default.
+  `permissions` holds at most 64 entries; more is `invalid_request`,
+  checked before any entry is read.
   `ttlSecs` defaults to 600 and must be an integer in 1..=3600.
 - **CLI** `agents daemon pair`: with no `--permissions` the grant is
   the **owner** preset — every permission, including `access.manage`

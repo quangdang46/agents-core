@@ -191,11 +191,13 @@ as `agent.list`) rides only on `current`, because the timeline fetch is also wha
 that row and the replica cache stores only part of it.
 
 The handler needs `workspace.read|hub.execute`, the same grant as `agent.subscribe`. It
-validates the whole array before attaching anything — `agentId` and `epoch` are 1–256 bytes,
+validates the whole array before attaching anything — at most 1024 entries (checked before
+any entry is parsed), `agentId` and `epoch` are 1–256 bytes,
 `seq` and `retirementCount` are non-negative integers, and the session's subscriptions
 (existing plus new) stay within 1024 — so one malformed entry rejects the request with
-`invalid_request` and attaches nothing. It then attaches before it compares, so an entry
-committed in between arrives live or counts as behind.
+`invalid_request` and attaches nothing. Duplicate `agentId` entries each get their own
+result row; the snapshot/head reads behind them run once per distinct agent. It then
+attaches before it compares, so an entry committed in between arrives live or counts as behind.
 
 Deviation from the name: attaching is additive only. `set_subscription` never removes a
 subscription and never touches the all-agents (`agentId`-less) subscription from

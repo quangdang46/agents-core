@@ -699,7 +699,8 @@ The catalog is served by `workspace.labels.list.request` (`workspace.read|hub.ex
 `workspace.labels.update.request` (`{name, newName?, color?}` — at least one edit field), and
 `workspace.labels.delete.request` (`{name}`), each answering `{label, labels}` with the whole
 catalog. Assignment is `workspace.labels.set.request` (`{workspaceId, labels}`, also
-`workspace.manage`): names are normalized and looked up case-insensitively, unknown names fail
+`workspace.manage`): at most 1024 names per request (more is `invalid_request`, checked
+before any lookup), names are normalized and looked up case-insensitively, unknown names fail
 with `workspace_label_not_found`, duplicates collapse, the stored names are the catalog display
 names, and an empty array clears the assignment back to absent. Duplicate creation or a rename
 onto an existing name fails with `workspace_label_already_exists`; an empty name or a colour
