@@ -6,7 +6,27 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 29 (2026-12-16, stacked on main `ed46da5`): plugin
+- Loop 30 (2026-12-16, stacked on main `e3c9df4`, 8 units):
+  daemon bounds `ec8d679` (malformed hello rejects, array and
+  notification bounds); plugin tunnel/git `65ab647` (reserve
+  tunnel exposures, block git subsection exec keys, harden ssh
+  and forge gates); provider lifecycle `edabe0a` (full-access
+  auto-reply, idle steer guards, fork and stop-reason outcomes,
+  Codex mode respawn); core concurrency `085c0d5` (serialize
+  start/stop lifecycle, corrupt-record and finish-observer
+  claims); host-link/daemon `3e406c1` (settle-RPC deadlines,
+  shared channel budget, plugin reload serialization, lagged
+  fan-out close); cli/mcp parity `5553ff5` (routed/local parity,
+  json usage errors, doctor missing-env); dispatch durability
+  `d219980` (dispatch durability, lock ordering, orphan
+  children); p2 clusters `35cd373` (stale-resume, turn claims,
+  registry eviction, WAL checkpoint, auth tombstone).
+  Tests 1160 passed / 0 failed / 2 ignored measured workspace.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi file-edit
+  exact content, model `xxx`, PASS; host update exit 3,
+  schedule list, and json usage real checks PASS.
+- Loop 29 (2026-12-16, merged to main; main head `e3c9df4`
+  before the loop 30 stack): plugin
   config typo fail-closed (no silent grant-all), git plugin
   resolve off-executor + checkout redirect/symlink
   containment; OpenCode env-template Unauthorized warning;
@@ -35,7 +55,7 @@ this file keeps only facts that are still load-bearing.
   respawn/shutdown-orphan via mock upstream (dummy keys)
   PASS; Claude crash-resume retest PASS with real key
   (env-only, model `xxx`); broader real-key provider retest
-  still owed.
+  done in loop 30 (above).
 - Loop 28 (2026-12-15, stacked on main `7cf8828`): crash/corrupt
   honesty units — orphaned schedule run-claim reclaim under the
   schedule flock + interrupted-run repair on Primary start +
@@ -267,8 +287,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1019 passed / 0 failed / 2 ignored** measured loop 22
-  (`cargo test --workspace` on the stacked loop-22 units). Kernel
+- Tests: **1160 passed / 0 failed / 2 ignored** measured loop 30
+  (`cargo test --workspace` on the stacked loop-30 units). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -313,7 +333,8 @@ this file keeps only facts that are still load-bearing.
   holding the home flock (`features.cliAgentRouting`,
   fail-closed); primary merge-refresh sees secondary-created
   agents/workspaces on list RPCs; plugin examples suite
-  (`plugin-examples/`, 9 examples, manager dogfood tests);
+  (`plugin-examples/`, 9 examples then, 10 with tunnel-ssh
+  from loop 27; manager dogfood tests);
   de-Paseo rename (crate `agents-protocol`, `AGENTS_CORE_*`
   env, `agents-core.db`/`.pid`/`agents-plugin.json`,
   `agents.*` wire names — all with compat alias/migration).
@@ -406,10 +427,11 @@ this file keeps only facts that are still load-bearing.
   workspace `local_checkout` alias, gating fail-closed on
   malformed config; `agents provider doctor` version probe;
   `scripts/smoke.sh` daemon+mock+plugin+MCP.
-  Residuals: service-principal self-management guard, CLI
+  Residuals then: service-principal self-management guard, CLI
   revocation evicting live sessions, host-link plain-frame
   nested-permission bypass, forge read scoping, plugin
-  stop/reload, long-RPC connection serialization.
+  stop/reload (reload since landed loop 29, serialized
+  loop 30), long-RPC connection serialization.
 
 ## Open issues
 

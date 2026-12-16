@@ -1,12 +1,33 @@
 # Remaining work
 
-Resumed 2026-12-16; loop 29 stacked on main `ed46da5`.
+Resumed 2026-12-16; loop 30 stacked on main `e3c9df4`
+(8 units, see Current state). Loop 29 is merged to main.
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 29 (2026-12-16, stacked on main `ed46da5`): plugin
+- Loop 30 (2026-12-16, stacked on main `e3c9df4`, 8 units):
+  daemon bounds `ec8d679` (malformed hello rejects, array and
+  notification bounds); plugin tunnel/git `65ab647` (reserve
+  tunnel exposures, block git subsection exec keys, harden ssh
+  and forge gates); provider lifecycle `edabe0a` (full-access
+  auto-reply, idle steer guards, fork and stop-reason outcomes,
+  Codex mode respawn); core concurrency `085c0d5` (serialize
+  start/stop lifecycle, corrupt-record and finish-observer
+  claims); host-link/daemon `3e406c1` (settle-RPC deadlines,
+  shared channel budget, plugin reload serialization, lagged
+  fan-out close); cli/mcp parity `5553ff5` (routed/local parity,
+  json usage errors, doctor missing-env); dispatch durability
+  `d219980` (dispatch durability, lock ordering, orphan
+  children); p2 clusters `35cd373` (stale-resume, turn claims,
+  registry eviction, WAL checkpoint, auth tombstone).
+  Tests 1160 passed / 0 failed / 2 ignored measured workspace.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi file-edit
+  exact content, model `xxx`, PASS; host update exit 3,
+  schedule list, and json usage real checks PASS.
+- Loop 29 (2026-12-16, merged to main; main head `e3c9df4`
+  before the loop 30 stack): plugin
   config typo fail-closed (no silent grant-all), git plugin
   resolve off-executor + checkout redirect/symlink
   containment; OpenCode env-template Unauthorized warning;
@@ -35,7 +56,7 @@ from scratch.
   respawn/shutdown-orphan via mock upstream (dummy keys)
   PASS; Claude crash-resume retest PASS with real key
   (env-only, model `xxx`); broader real-key provider retest
-  still owed.
+  done in loop 30 (above).
 - Loop 28 (2026-12-15, stacked on main `7cf8828`):
   crash/corrupt honesty — schedule claim-wedge reclaim +
   interrupted-run repair, sqlite corrupt fail-closed/frozen
@@ -87,7 +108,8 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1099 passed / 0 failed / 2 ignored (measured, loop 29 stack).
+- Tests: 1160 passed / 0 failed / 2 ignored (measured workspace,
+  loop 30 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
@@ -97,10 +119,11 @@ from scratch.
   MCP, plugins, skills, forge, hosts, schedule execution,
   workspace/worktree, fork/rewind, provider-switch, idempotency,
   CLI-through-daemon routing.
-- Plugin examples suite in `plugin-examples/` (reference-python
-  full-feature, webhook-notify, auto-check, git-tools,
-  usage-quota, provider-template, worktree-git, notify-shell,
-  echo-python minimal) plus `agents plugin validate|init`.
+- Plugin examples suite in `plugin-examples/` (10 examples:
+  reference-python full-feature, webhook-notify, auto-check,
+  git-tools, usage-quota, provider-template, worktree-git,
+  tunnel-ssh, notify-shell, echo-python minimal) plus
+  `agents plugin validate|init`.
 - De-Paseo done for internal names: crate `agents-protocol`,
   `AGENTS_CORE_*` env primary, `agents-core.db`/`.pid`,
   `agents-plugin.json`, `agents.*` labels/wire — all with legacy
@@ -110,25 +133,26 @@ from scratch.
   Apache-2.0; maintainer quangdang46, origin source Paseo).
 - Open issues: #1 provider proof, #3 connected hosts/relay,
   #4 kernel split/converge remainder.
-- Loop 24 was cancelled before producing any branch; its
-  residual list is the first section below. Nothing from loop 24
-  is half-applied: tree was clean on `main` when paused.
+- Loop 24 was paused, then resumed 2026-12-15 and shipped
+  (see `PORTING_STATUS.md`); it was not cancelled. Its
+  residuals were carried into later loops.
 
 ## Next implementable units (no owner decision needed)
 
-From loop 23 residual audit, in roughly this order:
+Plugin reload is done (explicit `plugin.reload` RPC+CLI in
+loop 29, config/manifest re-read + source re-resolve;
+concurrent reloads serialized in loop 30) and is no longer
+listed here. Remaining, in roughly this order:
 
 1. `workspace.create` gate vs permissions table — needs owner
    confirmation of intent before changing (see below).
-2. Plugin reload (config/manifest re-read); boot-fail entries
-   are now visible/retryable (loop 27), source re-resolve on
-   restart still open.
-3. Connected-host producer enforcement for host.update/remove
+2. Connected-host producer enforcement for host.update/remove
    (documented known gap loop 27; owner-confirm intent).
-4. Continue new-angle audits (docs-vs-code, security, dogfood)
+3. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 27 closed the docs/CLI/MCP/plugin drift list
-   (1053 tests, real plugin/MCP/CLI/Claude check).
+   Loop 30 closed the daemon/plugin/provider/core/host-link/
+   cli-mcp/dispatch/p2 clusters above (1160 tests, real
+   4-provider file-edit dogfood PASS).
 
 ## Owner / design decisions (do not invent)
 
