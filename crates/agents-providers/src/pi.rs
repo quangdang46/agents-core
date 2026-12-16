@@ -45,6 +45,17 @@
 //! dir / trusted project, no per-session flag), usage polling (usage is accumulated from
 //! `message_end` instead),
 //! and the `rpc-ui` mode (not in official Pi; OMP fork only).
+//!
+//! Lifecycle guards: `steer` is only sent while a turn is
+//! active (idle steer would queue into a turn nobody streams),
+//! and `fork_current` is refused mid-turn. A fork whose
+//! switch-back to the parent session fails or is cancelled
+//! leaves this process on the clone, so it errors and marks
+//! the session dead for eviction/resume of the parent instead
+//! of silently continuing on the fork. A `message_end` error
+//! is cleared by a later successful assistant `message_end`
+//! (`stop`/`toolUse`) or a successful auto-retry, so a
+//! recovered turn does not settle failed.
 
 use crate::process::find_binary;
 use agents_core::provider::{
@@ -528,6 +539,8 @@ impl PiClient {
             events: Mutex::new(Some(events)),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
                 config
@@ -631,6 +644,11 @@ pub struct PiSession {
     events: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<PiEvent>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
+    /// A `run` turn is executing (steer/fork guards).
+    active: AtomicBool,
+    /// Process state no longer matches the parent handle
+    /// (fork switch-back failed): evict, never reuse.
+    dead: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     modes: Vec<AgentMode>,
@@ -787,20 +805,43 @@ impl PiSession {
             }
             Some("message_end") => {
                 let message = event.get("message");
-                if message
+                match message
                     .and_then(|m| m.get("stopReason"))
                     .and_then(|r| r.as_str())
-                    == Some("error")
                 {
-                    *turn_error = Some(
-                        message
-                            .and_then(|m| m.get("errorMessage"))
-                            .and_then(|e| e.as_str())
-                            .unwrap_or("Pi turn failed")
-                            .to_string(),
-                    );
+                    Some("error") => {
+                        *turn_error = Some(
+                            message
+                                .and_then(|m| m.get("errorMessage"))
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("Pi turn failed")
+                                .to_string(),
+                        );
+                    }
+                    // A later successful assistant message (the
+                    // auto-retry recovered) clears the earlier
+                    // error: the turn must not settle failed on
+                    // a stale failure. `length`/`aborted` do not
+                    // clear — truncation/abort is not recovery.
+                    Some("stop" | "toolUse")
+                        if message.and_then(|m| m.get("role")).and_then(|r| r.as_str())
+                            == Some("assistant") =>
+                    {
+                        *turn_error = None;
+                    }
+                    _ => {}
                 }
                 self.map_event(event, turn_id, events, final_text);
+                false
+            }
+            Some("auto_retry_end") | Some("auto_retry_success") => {
+                if event.get("success").and_then(|v| v.as_bool()) == Some(true)
+                    || event.get("type").and_then(|t| t.as_str()) == Some("auto_retry_success")
+                {
+                    *turn_error = None;
+                } else if let Some(final_error) = event.get("finalError").and_then(|e| e.as_str()) {
+                    *turn_error = Some(final_error.to_string());
+                }
                 false
             }
             Some("extension_ui_request") => {
@@ -943,6 +984,29 @@ impl AgentSession for PiSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider("pi", "session is closed"));
         }
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                "pi",
+                "session is dead (fork switch-back failed); resume the parent session",
+            ));
+        }
+        // Claim the turn before touching shared flags: a second
+        // concurrent run must not reset `cancelled` under the
+        // turn already executing. The guard clears `active` on
+        // every exit path.
+        if self.active.swap(true, Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                "pi",
+                "Pi session already has a running turn",
+            ));
+        }
+        struct ActiveGuard<'a>(&'a AtomicBool);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _active = ActiveGuard(&self.active);
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("pi", turn_no);
@@ -1098,10 +1162,21 @@ impl AgentSession for PiSession {
                         }
                     }
                 }
-                // Drain events queued just before agent_settled.
+                // Drain events queued just before agent_settled
+                // through the same handler, so a successful
+                // message_end / retry success queued there still
+                // clears an earlier turn_error (and usage is not
+                // double-counted).
                 while let Ok(event) = incoming.try_recv() {
-                    Self::accumulate_usage(&event, &mut usage);
-                    self.map_event(&event, &turn_id, events, &mut final_text);
+                    self.handle_turn_event(
+                        &event,
+                        &turn_id,
+                        events,
+                        &mut final_text,
+                        &mut turn_error,
+                        &mut usage,
+                    )
+                    .await;
                 }
                 match turn_error {
                     Some(message) => Err(AgentsError::provider("pi", message)),
@@ -1177,8 +1252,14 @@ impl AgentSession for PiSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        // Pi steers by sending a follow-up prompt into the live turn; when
-        // no turn is live the request fails and the caller queues instead.
+        // Idle guard: Pi would queue an idle steer into a turn
+        // nobody is streaming (its output/settled would leak
+        // into the next real turn). Refuse without sending;
+        // the caller queues instead.
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        // Pi steers by sending a follow-up prompt into the live turn.
         match self
             .transport
             .request(
@@ -1261,7 +1342,15 @@ impl AgentSession for PiSession {
     }
 
     fn is_dead(&self) -> bool {
-        self.transport.is_closed()
+        self.dead.load(Ordering::SeqCst) || self.transport.is_closed()
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    async fn can_stop_runtime(&self) -> Result<bool> {
+        Ok(!self.active.load(Ordering::SeqCst))
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
@@ -1284,11 +1373,31 @@ impl AgentSession for PiSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentsError::provider("pi", "session is closed"));
         }
+        if self.active.load(Ordering::SeqCst) {
+            // Clone mid-turn would switch this process to the
+            // clone under the running turn. Refuse, no wire.
+            return Err(AgentsError::provider(
+                "pi",
+                "cannot fork while a turn is running",
+            ));
+        }
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                "pi",
+                "session is dead (fork switch-back failed); resume the parent session",
+            ));
+        }
         // Pi RPC `clone` duplicates the active branch into a new
         // session at the current position and switches this
         // process to the clone. Capture the parent handle first,
         // read the clone's handle, then switch back so the
-        // parent agent keeps its own session file.
+        // parent agent keeps its own session file. Any failure
+        // after the clone applied leaves this process on the
+        // clone (or in unknown state): mark dead and kill the
+        // child so the orchestrator evicts and resumes the
+        // parent handle, instead of the parent silently
+        // continuing on the fork. The error names the fork id
+        // when known so it can be resumed manually.
         let parent = self.persistence.lock().unwrap().clone();
         let cloned = self
             .request_draining(json!({ "type": "clone" }), Some(self.rpc_timeout))
@@ -1296,31 +1405,58 @@ impl AgentSession for PiSession {
         if cloned.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
             return Err(AgentsError::RewindNotApplied);
         }
-        let state = self
+        let mark_dead = |message: String| {
+            self.dead.store(true, Ordering::SeqCst);
+            self.transport.kill_child();
+            AgentsError::provider("pi", message)
+        };
+        let state = match self
             .request_draining(json!({ "type": "get_state" }), Some(self.rpc_timeout))
-            .await?;
-        let fork = persistence_from_state(&self.provider_id, &state)
-            .ok_or_else(|| AgentsError::provider("pi", "Pi clone gave no session handle"))?;
-        if let Some(parent_path) = parent
+            .await
+        {
+            Ok(state) => state,
+            Err(e) => {
+                return Err(mark_dead(format!(
+                    "Pi clone applied but reading the fork handle failed ({e}); session marked dead"
+                )));
+            }
+        };
+        let fork = match persistence_from_state(&self.provider_id, &state) {
+            Some(fork) => fork,
+            None => {
+                return Err(mark_dead(
+                    "Pi clone applied but gave no session handle; session marked dead".into(),
+                ));
+            }
+        };
+        let Some(parent_path) = parent
             .as_ref()
             .and_then(|handle| handle.native_handle.clone())
+        else {
+            return Err(mark_dead(format!(
+                "Pi clone applied (fork {}) but the parent session has no file to switch back to; session marked dead",
+                fork.session_id
+            )));
+        };
+        match self
+            .request_draining(
+                json!({ "type": "switch_session", "sessionPath": parent_path }),
+                Some(self.rpc_timeout),
+            )
+            .await
         {
-            let switched = self
-                .request_draining(
-                    json!({ "type": "switch_session", "sessionPath": parent_path }),
-                    Some(self.rpc_timeout),
-                )
-                .await;
-            match switched {
-                Ok(data) if data.get("cancelled").and_then(|c| c.as_bool()) != Some(true) => {}
-                _ => {
-                    eprintln!(
-                        "warning: Pi clone applied but switching back to the parent session failed"
-                    );
-                }
+            Ok(data) if data.get("cancelled").and_then(|c| c.as_bool()) != Some(true) => {
+                Ok(fork)
             }
+            Ok(_) => Err(mark_dead(format!(
+                "Pi clone applied (fork {}) but switching back to the parent session was cancelled; session marked dead",
+                fork.session_id
+            ))),
+            Err(e) => Err(mark_dead(format!(
+                "Pi clone applied (fork {}) but switching back to the parent session failed ({e}); session marked dead",
+                fork.session_id
+            ))),
         }
-        Ok(fork)
     }
 
     async fn rewind_conversation(
@@ -1642,6 +1778,260 @@ done
         .replace("__MESSAGES__", &messages_json.replace('"', "\\\""));
         let script = crate::write_mock_script(dir, "mock-pi.sh", &script_body);
         (script, log)
+    }
+
+    #[tokio::test]
+    async fn pi_steer_and_fork_idle_vs_active_guards() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("frames.log");
+        let script_body = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__LOG__'
+  id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-orig\",\"sessionFile\":\"/tmp/pi-orig.jsonl\"}}"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"working"}}'
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"
+      ;;
+    *'"type":"steer"'*)
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{}}"
+      ;;
+  esac
+done
+"#
+        .replace("__LOG__", &log.display().to_string());
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_body);
+        let client = PiClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        // Idle steer: refused, nothing sent.
+        assert!(!session.steer_active_turn("too soon", "t").await.unwrap());
+        let frames = std::fs::read_to_string(&log).unwrap();
+        assert!(!frames.contains(r#""type":"steer""#), "{frames}");
+
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        // TurnStarted is emitted after `active` is claimed.
+        loop {
+            match rx.recv().await {
+                Some(AgentStreamEvent::TurnStarted { .. }) => break,
+                Some(_) => continue,
+                None => panic!("event channel closed before TurnStarted"),
+            }
+        }
+        assert!(session.is_turn_active());
+        // Fork mid-turn: refused, no clone on the wire.
+        let err = session.fork_current().await.unwrap_err();
+        assert!(err.to_string().contains("turn is running"), "{err}");
+        let frames = std::fs::read_to_string(&log).unwrap();
+        assert!(!frames.contains(r#""type":"clone""#), "{frames}");
+        // Active steer: sent once, settles the turn.
+        assert!(session.steer_active_turn("more", "t").await.unwrap());
+        let result = run.await.unwrap().unwrap();
+        assert_eq!(result.final_text, "working");
+        assert!(!session.is_turn_active());
+        let frames = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(frames.matches(r#""type":"steer""#).count(), 1, "{frames}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pi_turn_error_cleared_by_recovery_not_by_failure() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "mock-pi.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-orig\",\"sessionFile\":\"/tmp/pi-orig.jsonl\"}}"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider exploded"}}'
+      case "$line" in
+        *recover-message*)
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"recovered"}}'
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+          ;;
+        *recover-retry*)
+          printf '%s\n' '{"type":"auto_retry_end","success":true,"attempt":1}'
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"retried"}}'
+          ;;
+        *retry-fails*)
+          printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"retry exhausted"}'
+          ;;
+      esac
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"
+      ;;
+  esac
+done
+"#,
+        );
+        let client = PiClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        for (prompt, expected) in [
+            ("recover-message", "recovered"),
+            ("recover-retry", "retried"),
+        ] {
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let result = session.run(prompt, &tx).await.unwrap();
+            assert_eq!(result.final_text, expected, "{prompt}");
+            drop(tx);
+            let mut completed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::TurnCompleted { .. } => completed = true,
+                    AgentStreamEvent::TurnFailed { error, .. } => {
+                        panic!("{prompt} must not fail after recovery: {error}")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(completed, "{prompt}");
+        }
+        // No recovery: the error still fails the turn, and a
+        // failed retry reports its final error.
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let err = session.run("still-fails", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("provider exploded"), "{err}");
+        drop(tx);
+        let mut failed = false;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentStreamEvent::TurnFailed { .. }) {
+                failed = true;
+            }
+        }
+        assert!(failed);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("retry-fails", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("retry exhausted"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock `pi` for fork_current: `clone` flips get_state to
+    /// the fork; `switch_session` behaves per `switch_mode`
+    /// (`ok` flips back, `cancelled`/`error` leave the process
+    /// on the clone). `clone-cancelled` refuses the clone.
+    fn fork_current_mock(dir: &std::path::Path, switch_mode: &str) -> (PathBuf, PathBuf) {
+        let log = dir.join("frames.log");
+        let script_body = r#"#!/bin/sh
+cloned=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__LOG__'
+  id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+  case "$line" in
+    *'"type":"get_state"'*)
+      if [ "$cloned" = 1 ]; then
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-fork\",\"sessionFile\":\"/tmp/pi-fork.jsonl\"}}"
+      else
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-orig\",\"sessionFile\":\"/tmp/pi-orig.jsonl\"}}"
+      fi
+      ;;
+    *'"type":"clone"'*)
+      if [ '__MODE__' = clone-cancelled ]; then
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"cancelled\":true}}"
+      else
+        cloned=1
+        printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"cancelled\":false}}"
+      fi
+      ;;
+    *'"type":"switch_session"'*)
+      case '__MODE__' in
+        ok)
+          cloned=0
+          printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"cancelled\":false}}"
+          ;;
+        cancelled)
+          printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"cancelled\":true}}"
+          ;;
+        *)
+          printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":false,\"error\":\"switch refused\"}"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__MODE__", switch_mode);
+        let script = crate::write_mock_script(dir, "mock-pi.sh", &script_body);
+        (script, log)
+    }
+
+    #[tokio::test]
+    async fn pi_fork_current_switch_back_outcomes() {
+        for mode in ["ok", "cancelled", "error", "clone-cancelled"] {
+            let dir =
+                std::env::temp_dir().join(format!("agents-pi-fork-{mode}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (script, log) = fork_current_mock(&dir, mode);
+            let client = PiClient::with_command(script, vec![]);
+            let config = AgentSessionConfig {
+                provider: "pi".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            };
+            let session = client.create_session(&config).await.unwrap();
+            let outcome = session.fork_current().await;
+            // Parent identity/handle never moves to the fork.
+            assert_eq!(session.id().as_deref(), Some("sess-orig"), "{mode}");
+            assert_eq!(
+                session.describe_persistence().unwrap().session_id,
+                "sess-orig",
+                "{mode}"
+            );
+            match mode {
+                "ok" => {
+                    let fork = outcome.unwrap();
+                    assert_eq!(fork.session_id, "sess-fork");
+                    assert_eq!(fork.native_handle.as_deref(), Some("/tmp/pi-fork.jsonl"));
+                    assert!(!session.is_dead());
+                    let frames = std::fs::read_to_string(&log).unwrap();
+                    assert!(
+                        frames.contains(
+                            r#""type":"switch_session","sessionPath":"/tmp/pi-orig.jsonl""#
+                        ),
+                        "{frames}"
+                    );
+                }
+                "clone-cancelled" => {
+                    assert!(
+                        matches!(outcome.unwrap_err(), AgentsError::RewindNotApplied),
+                        "{mode}"
+                    );
+                    assert!(!session.is_dead(), "cancelled clone leaves session usable");
+                }
+                _ => {
+                    let err = outcome.unwrap_err();
+                    assert!(err.to_string().contains("sess-fork"), "{mode}: {err}");
+                    assert!(err.to_string().contains("marked dead"), "{mode}: {err}");
+                    assert!(session.is_dead(), "{mode}: switch-back failure marks dead");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

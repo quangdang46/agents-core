@@ -10,6 +10,12 @@
 //! v1 implements the prompt/update/permission loop over stdio. Provider
 //! specifics (Cursor, Kimi, Kiro, Trae) differ only in binary + args and
 //! are configured through `AcpSpec`.
+//!
+//! Turn outcome follows the prompt result's `stopReason`:
+//! `end_turn` completes, `cancelled` cancels, and `refusal` /
+//! `max_tokens` / `max_turn_requests` fail the turn
+//! (`TurnFailed`) — the agent stopped without finishing, so
+//! reporting success would hide a truncated/refused answer.
 
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use agents_core::provider::{
@@ -270,6 +276,21 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
         models,
         modes,
     })
+}
+
+/// Failure message for a non-completing `stopReason`, else
+/// `None` (`end_turn`, `cancelled`, and unknown values keep
+/// their existing handling; unknown is not invented into a
+/// failure the agent did not declare).
+fn stop_reason_failure(stop_reason: &str) -> Option<String> {
+    match stop_reason {
+        "refusal" => Some("agent refused the prompt (stopReason: refusal)".into()),
+        "max_tokens" => Some("turn stopped at the token limit (stopReason: max_tokens)".into()),
+        "max_turn_requests" => {
+            Some("turn stopped at the request limit (stopReason: max_turn_requests)".into())
+        }
+        _ => None,
+    }
 }
 
 /// Usage from a `session/prompt` result (`usage: {inputTokens,
@@ -1199,7 +1220,21 @@ impl AgentSession for AcpSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("end_turn");
                 let usage = usage_from_result(&result);
-                if stop == "cancelled" || self.cancelled.load(Ordering::SeqCst) {
+                let failure = if self.cancelled.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    stop_reason_failure(stop)
+                };
+                if let Some(message) = failure {
+                    let error = AgentsError::provider(&self.provider, message);
+                    let _ = events.send(AgentStreamEvent::TurnFailed {
+                        provider: self.provider.clone(),
+                        error: error.to_string(),
+                        code: None,
+                        turn_id: Some(turn_id),
+                    });
+                    Err(error)
+                } else if stop == "cancelled" || self.cancelled.load(Ordering::SeqCst) {
                     let _ = events.send(AgentStreamEvent::TurnCanceled {
                         provider: self.provider.clone(),
                         reason: "cancelled".into(),
@@ -1951,6 +1986,84 @@ done
         // No fitting option -> cancelled.
         assert_eq!(choose_permission_option(&[], true, None), None);
         assert_eq!(choose_permission_option(&[], false, None), None);
+    }
+
+    #[tokio::test]
+    async fn acp_failure_stop_reasons_fail_the_turn() {
+        // Each non-completing stopReason on the mock wire:
+        // run errors and TurnFailed fires, never TurnCompleted.
+        // end_turn on the same session still succeeds after.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\"}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      stop=end_turn
+      case "$line" in
+        *refusal*) stop=refusal ;;
+        *max_tokens*) stop=max_tokens ;;
+        *max_turn_requests*) stop=max_turn_requests ;;
+      esac
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"$stop\"}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: "mock-acp",
+            label: "Mock ACP",
+            binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::new(spec);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        for stop in ["refusal", "max_tokens", "max_turn_requests"] {
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let err = session.run(stop, &tx).await.unwrap_err();
+            assert!(err.to_string().contains(stop), "{stop}: {err}");
+            drop(tx);
+            let mut failed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::TurnFailed { error, .. } => {
+                        assert!(error.contains(stop), "{stop}: {error}");
+                        failed = true;
+                    }
+                    AgentStreamEvent::TurnCompleted { .. } => {
+                        panic!("{stop} must not complete the turn")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(failed, "{stop} must emit TurnFailed");
+        }
+        assert_eq!(stop_reason_failure("end_turn"), None);
+        assert_eq!(stop_reason_failure("cancelled"), None);
+        // The session stays usable: a normal end_turn succeeds.
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hello", &tx).await.unwrap();
+        assert_eq!(result.final_text, "partial");
+        assert!(!result.canceled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

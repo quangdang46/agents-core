@@ -74,7 +74,29 @@ Rules that hold for every adapter:
 - **Capabilities are honest.** Declare only what the adapter implements
   (steering, permissions, resume, modes). The core gates features on
   capability flags; a flag that overclaims produces broken UI in
-  consumers, not a graceful fallback.
+  consumers, not a graceful fallback. A mode change must reach the
+  provider by a proven wire shape, never a local-only string: OpenCode
+  reads the mode per prompt and per permission ask (`full-access`
+  auto-replies each ask `once`, never `always`, so switching back to
+  `build` surfaces again; a failed auto-reply surfaces instead of
+  dropping), Codex respawns its AppServer child and `thread/resume`s
+  the same thread with the new `approvalPolicy`/`sandbox` preset
+  before the next turn (no `turn/start` sandbox shape is documented,
+  so none is invented), and Pi accepts only its `default` mode.
+- **Steer only into a live turn.** `steer_active_turn` with no turn
+  running returns `Ok(false)` without sending anything on the wire
+  (OpenCode `prompt_async`, Pi `steer`, mock alike); the caller queues
+  the message instead of it running unseen or leaking into the next
+  turn. Likewise a native fork is refused mid-turn, and a fork that
+  applied but could not restore the parent session (Pi clone
+  switch-back failure/cancellation) errors and marks the session dead
+  for eviction/resume rather than continuing on the fork.
+- **Terminal reasons are outcomes, not decoration.** ACP
+  `stopReason: refusal|max_tokens|max_turn_requests` fails the turn
+  (`TurnFailed`), only `end_turn` completes and `cancelled` cancels.
+  A Pi `message_end` error is cleared by a later successful assistant
+  `message_end` or successful auto-retry in the same turn, so a
+  recovered turn does not settle failed on the stale error.
 - **Resume is provider-owned.** The core stores the persistence handle
   and hands it back; restoring the conversation is the adapter's job.
   If resume cannot restore, fail loudly instead of starting a fresh
