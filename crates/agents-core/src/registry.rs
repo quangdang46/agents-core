@@ -26,6 +26,25 @@ pub struct AgentRegistry {
     /// instead of persisting a stale whole-record copy over
     /// that change.
     baseline: HashMap<String, serde_json::Value>,
+    /// Agent ids (record file stems) whose on-disk record was
+    /// present but unparseable at the last load/merge. A corrupt
+    /// record is not a deleted one: merges never tombstone these
+    /// ids, and saves against them refuse with
+    /// [`AgentsError::AgentRecordCorrupt`] instead of
+    /// `AgentNotFound`. The file is left untouched for manual
+    /// recovery; explicit `remove` still deletes it.
+    corrupt_ids: HashSet<String>,
+}
+
+/// What one record file on disk actually is. `Missing` and
+/// `Corrupt` must never be conflated: missing means another
+/// process deleted the agent (tombstone / do not resurrect),
+/// corrupt means the bytes are still there and may be
+/// recoverable (keep the in-memory record, refuse to overwrite).
+enum DiskRecord {
+    Missing,
+    Present(Box<AgentRecord>),
+    Corrupt { path: PathBuf, reason: String },
 }
 
 impl AgentRegistry {
@@ -34,6 +53,7 @@ impl AgentRegistry {
             root: home.into().join("agents"),
             agents: HashMap::new(),
             baseline: HashMap::new(),
+            corrupt_ids: HashSet::new(),
         }
     }
 
@@ -57,47 +77,66 @@ impl AgentRegistry {
     }
 
     fn load_from_disk_inner(&mut self, migrate_legacy: bool) -> Result<usize> {
-        self.agents.clear();
-        self.baseline.clear();
-        if !self.root.exists() {
-            return Ok(0);
-        }
-        // Records live in `agents/{sanitized-cwd}/{id}.json`; a few early
-        // records may sit directly under `agents/` (relative cwd) — read
-        // those too instead of dropping them.
-        let mut files = Vec::new();
-        for file in list_files(&self.root)? {
-            if file.extension().and_then(|e| e.to_str()) == Some("json") {
-                files.push(file);
-            }
-        }
-        for project_dir in list_dirs(&self.root)? {
-            for file in list_files(&project_dir)? {
+        // Build into locals and swap only on success: a load that
+        // fails midway (permission error, …) must not blank the
+        // records this instance already serves. A file or
+        // directory deleted by another process between listing
+        // and reading is `Missing`, not an error — the listing
+        // helpers and `read_file` classify it that way.
+        let mut agents: HashMap<String, AgentRecord> = HashMap::new();
+        let mut corrupt_ids: HashSet<String> = HashSet::new();
+        let mut loaded: Vec<(PathBuf, AgentRecord)> = Vec::new();
+        if self.root.exists() {
+            // Records live in `agents/{sanitized-cwd}/{id}.json`; a few early
+            // records may sit directly under `agents/` (relative cwd) — read
+            // those too instead of dropping them.
+            let mut files = Vec::new();
+            for file in list_files(&self.root)? {
                 if file.extension().and_then(|e| e.to_str()) == Some("json") {
                     files.push(file);
                 }
             }
-        }
-        // Canonical-path records win over legacy-named duplicates of
-        // the same agent, regardless of directory sort order.
-        let mut loaded: Vec<(PathBuf, AgentRecord)> = Vec::new();
-        for file in &files {
-            if let Some(record) = self.read_file(file)? {
-                loaded.push((file.clone(), record));
+            for project_dir in list_dirs(&self.root)? {
+                for file in list_files(&project_dir)? {
+                    if file.extension().and_then(|e| e.to_str()) == Some("json") {
+                        files.push(file);
+                    }
+                }
+            }
+            // Canonical-path records win over legacy-named duplicates of
+            // the same agent, regardless of directory sort order.
+            for file in &files {
+                match self.read_file(file)? {
+                    DiskRecord::Present(record) => loaded.push((file.clone(), *record)),
+                    DiskRecord::Corrupt { path, reason } => {
+                        eprintln!(
+                            "warning: skipping corrupt agent file {}: {}",
+                            path.display(),
+                            reason
+                        );
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            corrupt_ids.insert(stem.to_string());
+                        }
+                    }
+                    // Deleted between listing and reading.
+                    DiskRecord::Missing => {}
+                }
+            }
+            loaded.sort_by_key(|(file, record)| file != &self.path_for(record));
+            for (_, record) in &loaded {
+                agents
+                    .entry(record.id.clone())
+                    .or_insert_with(|| record.clone());
             }
         }
-        loaded.sort_by_key(|(file, record)| file != &self.path_for(record));
-        for (_, record) in &loaded {
-            self.agents
-                .entry(record.id.clone())
-                .or_insert_with(|| record.clone());
-        }
-        self.baseline = self
-            .agents
+        let baseline = agents
             .values()
             .map(|record| (record.id.clone(), record_json(record)))
             .collect();
-        let count = self.agents.len();
+        let count = agents.len();
+        self.agents = agents;
+        self.baseline = baseline;
+        self.corrupt_ids = corrupt_ids;
         if migrate_legacy {
             self.migrate_legacy_files(&loaded);
         }
@@ -136,21 +175,33 @@ impl AgentRegistry {
         }
     }
 
-    fn read_file(&self, file: &Path) -> Result<Option<AgentRecord>> {
-        let text = crate::read_to_string_capped(file, crate::MAX_STATE_FILE_BYTES)?;
-        match serde_json::from_str::<AgentRecord>(&text) {
-            Ok(record) => Ok(Some(record)),
-            Err(e) => {
-                // A corrupt record must not blank the whole registry;
-                // skip it and keep going (same policy as the TS
-                // daemon's tolerant registry reads).
-                eprintln!(
-                    "warning: skipping corrupt agent file {}: {}",
-                    file.display(),
-                    e
-                );
-                Ok(None)
+    /// Classify one record file. Not-found is `Missing` (deleted
+    /// mid-listing, or never written); unparseable, oversized, or
+    /// non-UTF-8 content is `Corrupt` (present, keep hands off);
+    /// other IO errors (permissions, …) propagate — they prove
+    /// neither absence nor corruption.
+    fn read_file(&self, file: &Path) -> Result<DiskRecord> {
+        let text = match crate::read_to_string_capped(file, crate::MAX_STATE_FILE_BYTES) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiskRecord::Missing),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Ok(DiskRecord::Corrupt {
+                    path: file.to_path_buf(),
+                    reason: e.to_string(),
+                });
             }
+            Err(e) => return Err(e.into()),
+        };
+        match serde_json::from_str::<AgentRecord>(&text) {
+            Ok(record) => Ok(DiskRecord::Present(Box::new(record))),
+            // A corrupt record must not blank the whole registry;
+            // the caller skips it and keeps going (same policy as
+            // the TS daemon's tolerant registry reads) — but it is
+            // recorded as corrupt, never as deleted.
+            Err(e) => Ok(DiskRecord::Corrupt {
+                path: file.to_path_buf(),
+                reason: e.to_string(),
+            }),
         }
     }
 
@@ -158,7 +209,10 @@ impl AgentRegistry {
     /// disk-only records appear, changed records update, and
     /// deleted records tombstone — except `live` ids (live
     /// session/active turn), whose in-memory record is never
-    /// clobbered. Returns (added, updated, removed) ids.
+    /// clobbered, and corrupt-on-disk ids, which are present but
+    /// unparseable and must never tombstone (the in-memory record
+    /// stays until the file is repaired or explicitly deleted).
+    /// Returns (added, updated, removed) ids.
     pub fn merge_from_disk(
         &mut self,
         live: &HashSet<String>,
@@ -167,6 +221,7 @@ impl AgentRegistry {
             root: self.root.clone(),
             agents: HashMap::new(),
             baseline: HashMap::new(),
+            corrupt_ids: HashSet::new(),
         };
         disk.load_from_disk_without_migration()?;
         let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
@@ -192,7 +247,11 @@ impl AgentRegistry {
         let gone: Vec<String> = self
             .agents
             .keys()
-            .filter(|id| !disk.agents.contains_key(*id) && !live.contains(*id))
+            .filter(|id| {
+                !disk.agents.contains_key(*id)
+                    && !disk.corrupt_ids.contains(*id)
+                    && !live.contains(*id)
+            })
             .cloned()
             .collect();
         for id in gone {
@@ -200,6 +259,7 @@ impl AgentRegistry {
             self.baseline.remove(&id);
             removed.push(id);
         }
+        self.corrupt_ids = disk.corrupt_ids;
         Ok((added, updated, removed))
     }
 
@@ -255,15 +315,25 @@ impl AgentRegistry {
         )?)
     }
 
-    /// Fresh disk record for `record`'s id (canonical path,
-    /// then legacy), if present and parseable.
-    fn read_disk_record(&self, record: &AgentRecord) -> Result<Option<AgentRecord>> {
-        for path in [self.path_for(record), self.legacy_path_for(record)] {
-            if path.exists() {
-                return self.read_file(&path);
-            }
+    /// Fresh disk state for `record`'s id: canonical path first,
+    /// legacy only when the canonical file is missing. A corrupt
+    /// canonical file is reported corrupt even if a legacy copy
+    /// parses — silently falling back would let a save overwrite
+    /// the corrupt bytes nobody has looked at yet.
+    fn read_disk_record(&self, record: &AgentRecord) -> Result<DiskRecord> {
+        match self.read_file(&self.path_for(record))? {
+            DiskRecord::Missing => self.read_file(&self.legacy_path_for(record)),
+            present_or_corrupt => Ok(present_or_corrupt),
         }
-        Ok(None)
+    }
+
+    fn corrupt_error(&mut self, id: &str, path: PathBuf, reason: String) -> AgentsError {
+        self.corrupt_ids.insert(id.to_string());
+        AgentsError::AgentRecordCorrupt {
+            id: id.to_string(),
+            path: path.display().to_string(),
+            reason,
+        }
     }
 
     fn conflict(&mut self, disk: AgentRecord) -> AgentsError {
@@ -281,14 +351,24 @@ impl AgentRegistry {
             return Err(AgentsError::AgentAlreadyExists(record.id.clone()));
         }
         let _lock = self.record_lock(&record)?;
-        if let Some(disk) = self.read_disk_record(&record)? {
-            let id = disk.id.clone();
-            self.baseline.insert(id.clone(), record_json(&disk));
-            self.agents.insert(id.clone(), disk);
-            return Err(AgentsError::AgentAlreadyExists(id));
+        match self.read_disk_record(&record)? {
+            DiskRecord::Present(disk) => {
+                let disk = *disk;
+                let id = disk.id.clone();
+                self.baseline.insert(id.clone(), record_json(&disk));
+                self.agents.insert(id.clone(), disk);
+                return Err(AgentsError::AgentAlreadyExists(id));
+            }
+            // Never overwrite a corrupt record with a fresh one:
+            // its bytes may be the only copy of that agent.
+            DiskRecord::Corrupt { path, reason } => {
+                return Err(self.corrupt_error(&record.id.clone(), path, reason));
+            }
+            DiskRecord::Missing => {}
         }
         record.touch();
         self.persist(&record)?;
+        self.corrupt_ids.remove(&record.id);
         self.baseline
             .insert(record.id.clone(), record_json(&record));
         self.agents.insert(record.id.clone(), record.clone());
@@ -297,14 +377,20 @@ impl AgentRegistry {
 
     /// Persist an already-known record after mutation. Refuses
     /// (and refreshes memory) when another process changed the
-    /// record since this instance loaded it.
+    /// record since this instance loaded it. A record deleted on
+    /// disk is `AgentNotFound` and leaves memory; a record
+    /// corrupt on disk is [`AgentsError::AgentRecordCorrupt`],
+    /// keeps the in-memory copy, and is never overwritten — the
+    /// two must not be conflated, or one bad write blanks the
+    /// agent everywhere.
     pub fn save(&mut self, record: &AgentRecord) -> Result<()> {
         if !self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
         }
         let _lock = self.record_lock(record)?;
         match self.read_disk_record(record)? {
-            Some(disk) => {
+            DiskRecord::Present(disk) => {
+                let disk = *disk;
                 let disk_json = record_json(&disk);
                 if self.baseline.get(&record.id) != Some(&disk_json)
                     && disk_json != record_json(record)
@@ -312,15 +398,20 @@ impl AgentRegistry {
                     return Err(self.conflict(disk));
                 }
             }
-            None if self.baseline.contains_key(&record.id) => {
+            DiskRecord::Corrupt { path, reason } => {
+                return Err(self.corrupt_error(&record.id.clone(), path, reason));
+            }
+            DiskRecord::Missing if self.baseline.contains_key(&record.id) => {
                 // Deleted by another process: do not resurrect.
                 self.agents.remove(&record.id);
                 self.baseline.remove(&record.id);
+                self.corrupt_ids.remove(&record.id);
                 return Err(AgentsError::AgentNotFound(record.id.clone()));
             }
-            None => {}
+            DiskRecord::Missing => {}
         }
         self.persist(record)?;
+        self.corrupt_ids.remove(&record.id);
         self.baseline.insert(record.id.clone(), record_json(record));
         self.agents.insert(record.id.clone(), record.clone());
         Ok(())
@@ -329,6 +420,10 @@ impl AgentRegistry {
     /// Remove a record entirely (delete). Archive is preferred; see
     /// [`crate::session`] and the orchestrator's `archive_agent`.
     /// Refuses when another process changed the record meanwhile.
+    /// An explicit delete also removes a corrupt record file —
+    /// that is the operator's cleanup path — and the files go
+    /// before the in-memory entry, so a failed removal leaves
+    /// the agent fully present instead of memory-gone/file-left.
     pub fn remove(&mut self, id: &str) -> Result<AgentRecord> {
         let record = self
             .agents
@@ -336,18 +431,21 @@ impl AgentRegistry {
             .cloned()
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         let _lock = self.record_lock(&record)?;
-        if let Some(disk) = self.read_disk_record(&record)? {
+        if let DiskRecord::Present(disk) = self.read_disk_record(&record)? {
             if self.baseline.get(id) != Some(&record_json(&disk)) {
-                return Err(self.conflict(disk));
+                return Err(self.conflict(*disk));
+            }
+        }
+        for path in [self.path_for(&record), self.legacy_path_for(&record)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         self.agents.remove(id);
         self.baseline.remove(id);
-        for path in [self.path_for(&record), self.legacy_path_for(&record)] {
-            if path.exists() {
-                std::fs::remove_file(&path)?;
-            }
-        }
+        self.corrupt_ids.remove(id);
         Ok(record)
     }
 
@@ -435,7 +533,11 @@ fn record_json(record: &AgentRecord) -> serde_json::Value {
     serde_json::to_value(record).unwrap_or(serde_json::Value::Null)
 }
 
-fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
+/// Directory listing that tolerates concurrent deletion: the
+/// directory itself, an entry, or an entry's file type vanishing
+/// mid-listing (`NotFound`) skips that piece instead of failing
+/// the whole registry load. Other IO errors propagate.
+fn list_entries(path: &Path, want_dir: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(path) {
         Ok(e) => e,
@@ -443,8 +545,17 @@ fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
         Err(e) => return Err(e.into()),
     };
     for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if file_type.is_dir() == want_dir && (want_dir || file_type.is_file()) {
             out.push(entry.path());
         }
     }
@@ -452,16 +563,12 @@ fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn list_dirs(path: &Path) -> Result<Vec<PathBuf>> {
+    list_entries(path, true)
+}
+
 fn list_files(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            out.push(entry.path());
-        }
-    }
-    out.sort();
-    Ok(out)
+    list_entries(path, false)
 }
 
 #[cfg(test)]
@@ -631,5 +738,110 @@ mod tests {
         std::fs::write(agents.join("bad.json"), "{not json").unwrap();
         let mut reg = AgentRegistry::new(dir.path());
         assert_eq!(reg.load_from_disk().unwrap(), 0);
+        assert!(reg.corrupt_ids.contains("bad"));
+    }
+
+    #[test]
+    fn corrupt_record_never_tombstones_on_merge_and_save_names_corrupt() {
+        let dir = tmp_home();
+        let mut reg = AgentRegistry::new(dir.path());
+        let record = reg
+            .insert(AgentRecord::new(
+                "a1".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        let path = reg.path_for(&record);
+        // Another process (or a torn write) corrupts the record.
+        std::fs::write(&path, "{not json").unwrap();
+
+        // Merge must not tombstone it: corrupt is not deleted.
+        let (added, updated, removed) = reg.merge_from_disk(&HashSet::new()).unwrap();
+        assert!(added.is_empty() && updated.is_empty());
+        assert!(removed.is_empty(), "corrupt record tombstoned: {removed:?}");
+        assert!(reg.get("a1").is_some(), "in-memory record kept");
+
+        // Save refuses as corrupt — not NotFound — keeps memory,
+        // and leaves the corrupt bytes untouched.
+        let mut edited = record.clone();
+        edited.title = Some("new".into());
+        let err = reg.save(&edited).unwrap_err();
+        assert!(
+            matches!(err, AgentsError::AgentRecordCorrupt { ref id, .. } if id == "a1"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("corrupt"), "{err}");
+        assert!(reg.get("a1").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+
+        // Repair the file: the same save now succeeds.
+        std::fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+        reg.save(&edited).unwrap();
+        assert_eq!(reg.get("a1").unwrap().title.as_deref(), Some("new"));
+
+        // Contrast: a genuinely deleted record still tombstones
+        // on merge and save reports NotFound.
+        std::fs::remove_file(&path).unwrap();
+        let err = reg.save(&edited).unwrap_err();
+        assert!(matches!(err, AgentsError::AgentNotFound(_)), "{err:?}");
+        assert!(reg.get("a1").is_none());
+    }
+
+    #[test]
+    fn insert_refuses_to_overwrite_corrupt_record() {
+        let dir = tmp_home();
+        let agents = dir.path().join("agents").join("tmp-w");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("a1.json"), "{not json").unwrap();
+        let mut reg = AgentRegistry::new(dir.path());
+        let err = reg
+            .insert(AgentRecord::new(
+                "a1".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::AgentRecordCorrupt { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(agents.join("a1.json")).unwrap(),
+            "{not json",
+            "corrupt bytes preserved"
+        );
+    }
+
+    #[test]
+    fn load_tolerates_files_deleted_mid_listing() {
+        // The pieces a concurrent delete can hit: the directory
+        // is gone before listing, and a listed file is gone
+        // before reading. Both classify Missing, never error.
+        let dir = tmp_home();
+        let gone_dir = dir.path().join("agents").join("gone");
+        assert!(list_files(&gone_dir).unwrap().is_empty());
+        assert!(list_dirs(&gone_dir).unwrap().is_empty());
+        let reg = AgentRegistry::new(dir.path());
+        assert!(matches!(
+            reg.read_file(&gone_dir.join("a1.json")).unwrap(),
+            DiskRecord::Missing
+        ));
+        // And a whole load over a vanished root is empty, while
+        // a corrupt sibling still loads the healthy records.
+        let agents = dir.path().join("agents").join("tmp-w");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("bad.json"), "{not json").unwrap();
+        let mut reg = AgentRegistry::new(dir.path());
+        reg.insert(AgentRecord::new(
+            "a1".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+        let mut reg2 = AgentRegistry::new(dir.path());
+        assert_eq!(reg2.load_from_disk_without_migration().unwrap(), 1);
+        assert!(reg2.get("a1").is_some());
+        assert!(reg2.corrupt_ids.contains("bad"));
     }
 }

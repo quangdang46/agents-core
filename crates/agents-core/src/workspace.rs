@@ -406,7 +406,31 @@ impl WorkspaceRegistry {
         }
     }
 
+    fn registry_lock_path(&self) -> PathBuf {
+        self.home.join("projects").join("registry.lock")
+    }
+
+    /// Primary load with recovery, serialized cross-process
+    /// under the registry flock (bounded wait, same budget as
+    /// write sections): a prepared marker may belong to a label
+    /// transaction another process is still committing under
+    /// that flock, and rolling it back from here would corrupt
+    /// the commit in flight. Recovery and the file load happen
+    /// inside the lock so no writer can interleave either.
+    /// Reentrant when this instance already holds the flock.
     pub fn load(&mut self) -> Result<()> {
+        self.load_with_lock_wait(std::time::Duration::from_secs(10))
+    }
+
+    fn load_with_lock_wait(&mut self, wait: std::time::Duration) -> Result<()> {
+        if self.write_depth > 0 {
+            return self.load_recovering();
+        }
+        let _lock = agents_fs::file_lock::FileLock::acquire(&self.registry_lock_path(), wait)?;
+        self.load_recovering()
+    }
+
+    fn load_recovering(&mut self) -> Result<()> {
         self.frozen = false;
         self.frozen_external = false;
         match self.read_label_transaction()? {
@@ -415,10 +439,13 @@ impl WorkspaceRegistry {
                     .and_then(|()| {
                         write_json_atomic(&self.workspaces_path(), &txn.before.workspaces)
                     })
-                    .and_then(|()| {
-                        std::fs::remove_file(self.label_transaction_path())
-                            .map_err(AgentsError::from)
-                    });
+                    .and_then(
+                        |()| match std::fs::remove_file(self.label_transaction_path()) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(AgentsError::from(e)),
+                        },
+                    );
                 if let Err(e) = rolled_back {
                     eprintln!(
                         "warning: workspace label transaction rollback failed ({e}); \
@@ -493,9 +520,8 @@ impl WorkspaceRegistry {
         if self.frozen {
             return Err(AgentsError::WorkspaceLabelStorageUncertain);
         }
-        let lock_path = self.home.join("projects").join("registry.lock");
         self.held_lock = Some(agents_fs::file_lock::FileLock::acquire(
-            &lock_path,
+            &self.registry_lock_path(),
             std::time::Duration::from_secs(10),
         )?);
         self.write_depth = 1;
@@ -1864,6 +1890,53 @@ mod tests {
             recovered.get_workspace(&wid).unwrap().labels.as_deref(),
             Some(&["Old".to_string()][..])
         );
+        assert!(!recovered.label_transaction_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_recovery_waits_for_registry_flock_and_is_bounded() {
+        // A prepared marker under a held registry flock belongs
+        // to a label transaction still in flight in another
+        // process: primary load must not roll it back from
+        // underneath the committer. It waits (bounded), then
+        // recovers once the flock is released.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _wid) = registry_with_workspace(&dir);
+        reg.create_label("Old", "sky").unwrap();
+        let txn = LabelTransaction {
+            phase: "prepared".to_string(),
+            before: LabelImages {
+                labels: reg.labels.clone(),
+                workspaces: reg.workspaces.clone(),
+            },
+            after: LabelImages {
+                labels: Vec::new(),
+                workspaces: Vec::new(),
+            },
+        };
+        write_json_atomic(&reg.label_transaction_path(), &txn).unwrap();
+        let lock_path = reg.registry_lock_path();
+        drop(reg);
+
+        let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("test holds the registry flock");
+        let mut blocked = WorkspaceRegistry::new(dir.path());
+        let err = blocked
+            .load_with_lock_wait(std::time::Duration::from_millis(50))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            blocked.label_transaction_path().exists(),
+            "no rollback while another process holds the flock"
+        );
+        drop(held);
+
+        let mut recovered = WorkspaceRegistry::new(dir.path());
+        recovered.load().unwrap();
+        assert!(!recovered.is_frozen());
+        assert_eq!(recovered.list_labels()[0].name, "Old");
         assert!(!recovered.label_transaction_path().exists());
     }
 

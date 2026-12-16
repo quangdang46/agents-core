@@ -114,6 +114,16 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `internal`           | `boolean?`                               | Whether this is a system-internal agent                                                                                                                                                                                                                                                                                                                                             |
 | `archivedAt`         | `string?` (ISO 8601)                     | Soft-delete timestamp                                                                                                                                                                                                                                                                                                                                                               |
 
+A record file that exists but does not parse is corrupt, not missing:
+loads skip it with a warning, primary merge-refresh never tombstones
+the in-memory agent for it, and saves refuse with a corrupt-record
+error instead of `agent_not_found`, leaving the bytes for manual
+recovery. A file deleted by another process is missing: merge
+tombstones it and saves report not-found without resurrecting it.
+Delete removes the registry record before the queue and timeline, so a
+refused delete leaves the agent intact and a crash mid-delete leaves
+orphaned rows, never a record whose history was deleted under it.
+
 ### Nested: SerializableConfig
 
 | Field              | Type                       | Description                  |
@@ -683,7 +693,11 @@ workspace assignments through one serialized compound commit while a recolour is
 rename onto a name the host already has is refused rather than merged. A prepared
 `workspace-labels.transaction.json` contains both before and after images. The daemon writes the
 catalog and workspace files, then atomically changes the transaction to committed; that phase
-change is the durable commit point. Recovery rolls prepared transactions back before either
+change is the durable commit point. Primary recovery runs under the workspace registry flock
+(`projects/registry.lock`, bounded wait, the same lock write sections
+take), so a prepared marker belonging to a label transaction another
+process is still committing is never rolled back from underneath it.
+Recovery rolls prepared transactions back before either
 directory is served. A committed marker proves both data files were already written, so recovery
 only loads the current catalog and retries marker cleanup; it never reapplies stale workspace
 after-images over later registry mutations. A request rejected before the commit point therefore

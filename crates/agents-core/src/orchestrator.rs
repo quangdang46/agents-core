@@ -38,6 +38,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
@@ -637,6 +638,34 @@ enum IdleEligibility {
     Gone,
 }
 
+/// Core start/stop lifecycle. Transitions happen only under
+/// `Inner::lifecycle_lock`, so concurrent `start`/`stop` calls
+/// serialize in arrival order instead of racing a boolean:
+/// a second start sees `Started` and no-ops (no duplicate
+/// ticker/resume), a start issued during stop waits and then
+/// starts (ends `Started`), and a stop issued during start
+/// waits and then stops (ends `Stopped`). `stop` flips to
+/// `Stopping` before any teardown, so `is_started` /
+/// `require_started` refuse new work while sessions close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreLifecycle {
+    Stopped,
+    Starting,
+    Started,
+    Stopping,
+}
+
+struct LifecycleState {
+    phase: CoreLifecycle,
+    /// Bumped on every start attempt. Background work spawned
+    /// by a start (schedule/idle tickers, resume turns, restored
+    /// queue drains) captures its generation and exits instead
+    /// of running when a stop+restart has moved past it — a
+    /// plain `is_started` check would let the previous epoch's
+    /// ticker survive into the new one as a duplicate.
+    generation: u64,
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -726,7 +755,11 @@ struct Inner {
     schedule_running: Mutex<HashSet<String>>,
     providers: RwLock<ProviderRegistry>,
     bus: EventBus,
-    started: AtomicBool,
+    lifecycle: std::sync::Mutex<LifecycleState>,
+    /// Held across a whole start or stop (see [`CoreLifecycle`]).
+    /// Start/stop are not reentrant: neither may be called from
+    /// a session-close/provider-shutdown callback.
+    lifecycle_lock: Mutex<()>,
     /// The mode this core was started in; retained after `stop`
     /// so a read-only core can never be upgraded in-process.
     start_mode: std::sync::Mutex<Option<StartMode>>,
@@ -794,7 +827,11 @@ impl AgentsCore {
                 schedule_running: Mutex::new(HashSet::new()),
                 providers: RwLock::new(ProviderRegistry::new()),
                 bus: EventBus::new(),
-                started: AtomicBool::new(false),
+                lifecycle: std::sync::Mutex::new(LifecycleState {
+                    phase: CoreLifecycle::Stopped,
+                    generation: 0,
+                }),
+                lifecycle_lock: Mutex::new(()),
                 start_mode: std::sync::Mutex::new(None),
             }),
         }
@@ -809,7 +846,22 @@ impl AgentsCore {
     }
 
     pub fn is_started(&self) -> bool {
-        self.inner.started.load(Ordering::SeqCst)
+        self.lifecycle_phase() == CoreLifecycle::Started
+    }
+
+    fn lifecycle_phase(&self) -> CoreLifecycle {
+        self.inner.lifecycle.lock().expect("lifecycle lock").phase
+    }
+
+    fn set_lifecycle_phase(&self, phase: CoreLifecycle) {
+        self.inner.lifecycle.lock().expect("lifecycle lock").phase = phase;
+    }
+
+    /// Whether `generation` is still the live start epoch:
+    /// started, and no stop+restart has superseded it.
+    fn is_current_generation(&self, generation: u64) -> bool {
+        let state = self.inner.lifecycle.lock().expect("lifecycle lock");
+        state.phase == CoreLifecycle::Started && state.generation == generation
     }
 
     /// The mode this core was started in, or `None` before the
@@ -1087,8 +1139,13 @@ impl AgentsCore {
     /// Start the core in `mode` (see [`StartMode`]). Starting
     /// again in the same mode is a no-op; a different mode is
     /// [`AgentsError::AlreadyStarted`] — a read-only core is
-    /// never upgraded in-process.
+    /// never upgraded in-process. Concurrent start/stop calls
+    /// serialize on the lifecycle lock (see [`CoreLifecycle`]):
+    /// a start during stop waits for the stop, then starts; a
+    /// second concurrent start no-ops instead of duplicating
+    /// tickers and resume turns.
     pub async fn start_with_mode(&self, mode: StartMode) -> Result<()> {
+        let _lifecycle = self.inner.lifecycle_lock.lock().await;
         if let Some(current) = self.start_mode() {
             if current != mode {
                 return Err(AgentsError::AlreadyStarted);
@@ -1097,6 +1154,28 @@ impl AgentsCore {
                 return Ok(());
             }
         }
+        let generation = {
+            let mut state = self.inner.lifecycle.lock().expect("lifecycle lock");
+            state.phase = CoreLifecycle::Starting;
+            state.generation += 1;
+            state.generation
+        };
+        match self.start_locked(mode, generation).await {
+            Ok(()) => {
+                self.set_lifecycle_phase(CoreLifecycle::Started);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_lifecycle_phase(CoreLifecycle::Stopped);
+                Err(e)
+            }
+        }
+    }
+
+    /// Start body, run under the lifecycle lock in `Starting`.
+    /// Flips to `Started` before spawning resume/queue/ticker
+    /// work so that work's `require_started` checks pass.
+    async fn start_locked(&self, mode: StartMode, generation: u64) -> Result<()> {
         let home = self.home().clone();
         if !mode.is_read_only() {
             crate::config::ensure_core_home(&home)?;
@@ -1260,7 +1339,7 @@ impl AgentsCore {
             }
         }
         *self.inner.start_mode.lock().expect("start mode lock") = Some(mode);
-        self.inner.started.store(true, Ordering::SeqCst);
+        self.set_lifecycle_phase(CoreLifecycle::Started);
         if !mode.is_primary() {
             // No resume, no restored-queue dispatch, no schedule
             // ticker, no idle collection: the primary daemon owns
@@ -1306,6 +1385,12 @@ impl AgentsCore {
                 let core = self.clone();
                 let prompt = prompt.clone();
                 tokio::spawn(async move {
+                    // A stop+restart supersedes this epoch: its
+                    // own start decides resume again, this spawn
+                    // must not also run the turn.
+                    if !core.is_current_generation(generation) {
+                        return;
+                    }
                     let _ = core.run_agent(&id, &prompt).await;
                 });
             }
@@ -1318,7 +1403,7 @@ impl AgentsCore {
             tokio::spawn(async move {
                 let lock = core.agent_op_lock(&agent_id).await;
                 let _guard = lock.lock().await;
-                if !core.is_started() {
+                if !core.is_current_generation(generation) {
                     return;
                 }
                 if let Err(e) = core.drain_queue_locked(&agent_id).await {
@@ -1336,7 +1421,7 @@ impl AgentsCore {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                    if !core.is_started() {
+                    if !core.is_current_generation(generation) {
                         break;
                     }
                     core.tick_schedules(Utc::now()).await;
@@ -1352,7 +1437,7 @@ impl AgentsCore {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    if !core.is_started() {
+                    if !core.is_current_generation(generation) {
                         break;
                     }
                     core.collect_idle_runtimes(Utc::now()).await;
@@ -1479,11 +1564,24 @@ impl AgentsCore {
         }
     }
 
-    /// Stop the core: close all live sessions, keep durable state.
+    /// Stop the core: close all live sessions, keep durable
+    /// state. Serializes with concurrent start/stop on the
+    /// lifecycle lock and flips to `Stopping` first, so new
+    /// work is refused (`require_started`) while teardown runs
+    /// and a start issued meanwhile waits, then starts.
     pub async fn stop(&self) -> Result<()> {
-        if !self.is_started() {
+        let _lifecycle = self.inner.lifecycle_lock.lock().await;
+        if self.lifecycle_phase() != CoreLifecycle::Started {
             return Ok(());
         }
+        self.set_lifecycle_phase(CoreLifecycle::Stopping);
+        let result = self.stop_locked().await;
+        self.set_lifecycle_phase(CoreLifecycle::Stopped);
+        result
+    }
+
+    /// Stop body, run under the lifecycle lock in `Stopping`.
+    async fn stop_locked(&self) -> Result<()> {
         // Observation teardown is an awaited barrier: no workspace
         // event can publish after stop resolves.
         let observations: Vec<_> = {
@@ -1516,7 +1614,6 @@ impl AgentsCore {
         for client in clients {
             let _ = client.shutdown().await;
         }
-        self.inner.started.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -5636,12 +5733,21 @@ impl AgentsCore {
     }
 
     /// Delete an agent entirely (record + timeline + queue).
+    ///
+    /// Order: the registry record goes first, under the op
+    /// lock. If removal refuses (another process changed the
+    /// record, IO error), nothing else has been destroyed and
+    /// the agent is intact. Only then are session, queue, and
+    /// timeline torn down; a failure or crash there leaves
+    /// orphaned timeline/queue rows for a gone agent, never a
+    /// hollow record whose history was deleted under it.
     pub async fn delete_agent(&self, id: &str) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("delete_agent")?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
+        let record = self.inner.registry.write().await.remove(id)?;
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }
@@ -5658,7 +5764,6 @@ impl AgentsCore {
             }
         }
         let _ = self.inner.timelines.clear(id);
-        let record = self.inner.registry.write().await.remove(id)?;
         self.inner.bus.publish(CoreEvent::AgentRemoved {
             agent_id: id.to_string(),
         });
@@ -8855,6 +8960,10 @@ mod start_mode_tests {
         /// First created session reports `is_dead` (provider
         /// death); replacements are alive.
         dead_first: bool,
+        /// Shutdown gate for lifecycle tests: `shutdown` sets
+        /// `shutdown_started` and waits until `shutdown_release`.
+        shutdown_started: Arc<AtomicBool>,
+        shutdown_release: Arc<AtomicBool>,
     }
 
     struct CountingSession {
@@ -8972,6 +9081,13 @@ mod start_mode_tests {
         async fn is_available(&self) -> bool {
             true
         }
+        async fn shutdown(&self) -> Result<()> {
+            self.shutdown_started.store(true, Ordering::SeqCst);
+            while !self.shutdown_release.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Ok(())
+        }
     }
 
     struct Seeded {
@@ -9057,6 +9173,8 @@ mod start_mode_tests {
             turns: turns.clone(),
             flags: Default::default(),
             dead_first: false,
+            shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         (core, sessions, turns)
@@ -9159,6 +9277,8 @@ mod start_mode_tests {
             turns: turns.clone(),
             flags: Default::default(),
             dead_first: true,
+            shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -9496,6 +9616,187 @@ mod start_mode_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(turns.load(Ordering::SeqCst) >= 1, "primary queue dispatch");
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_run_recovery_once() {
+        // Eight racing starts: exactly one runs recovery
+        // (resume turn + restored-queue turn), the rest no-op.
+        // Before lifecycle serialization each racer spawned its
+        // own resume/tickers.
+        let home = tempfile::tempdir().unwrap();
+        let _seeded = seed_home(home.path());
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"resumeOnStartup":true}}"#,
+        )
+        .unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let core = core.clone();
+            handles.push(tokio::spawn(async move { core.start().await }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        assert!(core.is_started());
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Started);
+        assert_eq!(
+            core.inner.lifecycle.lock().unwrap().generation,
+            1,
+            "one start epoch"
+        );
+        for _ in 0..100 {
+            if turns.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            turns.load(Ordering::SeqCst),
+            2,
+            "one resume turn + one restored-queue turn, no duplicates"
+        );
+        // Concurrent stops likewise serialize to one teardown.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let core = core.clone();
+            handles.push(tokio::spawn(async move { core.stop().await }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+        assert!(!core.is_started());
+    }
+
+    #[tokio::test]
+    async fn start_during_stop_waits_and_ends_started() {
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let shutdown_release = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started: shutdown_started.clone(),
+            shutdown_release: shutdown_release.clone(),
+        }))
+        .await;
+        core.start().await.unwrap();
+
+        let stopping = {
+            let core = core.clone();
+            tokio::spawn(async move { core.stop().await })
+        };
+        for _ in 0..200 {
+            if shutdown_started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(shutdown_started.load(Ordering::SeqCst), "stop in teardown");
+        // Stopping is visible first: not started, new work refused.
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopping);
+        assert!(!core.is_started());
+        assert!(matches!(
+            core.require_started(),
+            Err(AgentsError::NotStarted)
+        ));
+
+        let starting = {
+            let core = core.clone();
+            tokio::spawn(async move { core.start().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!starting.is_finished(), "start waits for the stop");
+        shutdown_release.store(true, Ordering::SeqCst);
+        stopping.await.unwrap().unwrap();
+        starting.await.unwrap().unwrap();
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Started);
+        assert!(core.is_started(), "start during stop ends started");
+        core.stop().await.unwrap();
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+    }
+
+    #[tokio::test]
+    async fn delete_refusal_leaves_record_timeline_and_queue_intact() {
+        // Registry removal is first: when it refuses (record
+        // changed on disk in another process), the agent must
+        // not be hollowed out — timeline and queue survive, and
+        // a retry after the refresh deletes everything.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        {
+            let mut queues = core.inner.queues.lock().await;
+            queues
+                .entry(record.id.clone())
+                .or_insert_with(MessageQueue::new)
+                .admit(QueuedMessage {
+                    message_id: "queued-keep".into(),
+                    text: "keep me".into(),
+                    sender: MessageSenderKind::Human,
+                    behavior: ActiveTurnBehavior::Queue,
+                    seq: 0,
+                    provider_switch: None,
+                    dispatching: false,
+                    has_receipt: false,
+                })
+                .unwrap();
+        }
+        core.persist_queue(&record.id).await.unwrap();
+        let timeline_before = core.fetch_timeline(&record.id, 0, 100).await.len();
+        assert!(timeline_before > 0);
+
+        // Another process rewrites the record: delete must refuse.
+        let record_path = {
+            let registry = core.inner.registry.read().await;
+            registry.path_for(registry.get(&record.id).unwrap())
+        };
+        let mut disk: AgentRecord =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        disk.title = Some("changed elsewhere".into());
+        std::fs::write(&record_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
+
+        let err = core.delete_agent(&record.id).await.unwrap_err();
+        assert!(err.to_string().contains("changed on disk"), "{err}");
+        assert!(
+            core.snapshot(&record.id).is_some(),
+            "record survives refused delete"
+        );
+        assert_eq!(
+            core.fetch_timeline(&record.id, 0, 100).await.len(),
+            timeline_before,
+            "timeline survives refused delete"
+        );
+        assert_eq!(
+            core.queued_messages(&record.id).await.len(),
+            1,
+            "queue survives refused delete"
+        );
+
+        // The refusal refreshed memory to the disk record, so
+        // the retry succeeds and removes record+timeline+queue.
+        core.delete_agent(&record.id).await.unwrap();
+        assert!(core.snapshot(&record.id).is_none());
+        assert!(core.fetch_timeline(&record.id, 0, 100).await.is_empty());
+        assert!(core.queued_messages(&record.id).await.is_empty());
+        assert!(!record_path.exists());
         core.stop().await.unwrap();
     }
 }

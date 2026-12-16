@@ -27,6 +27,18 @@ pub enum AgentsError {
     #[error("agent already exists: {0}")]
     AgentAlreadyExists(String),
 
+    /// The agent's record file exists but cannot be parsed (or
+    /// exceeds the state-file cap). Distinct from
+    /// [`AgentsError::AgentNotFound`]: the record is present and
+    /// possibly recoverable by hand, so saves refuse instead of
+    /// treating it as deleted and overwriting or tombstoning it.
+    #[error("agent record corrupt: {id} at {path}: {reason}")]
+    AgentRecordCorrupt {
+        id: String,
+        path: String,
+        reason: String,
+    },
+
     #[error("workspace not found: {0}")]
     WorkspaceNotFound(String),
 
