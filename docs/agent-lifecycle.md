@@ -401,6 +401,10 @@ Archive is a **soft delete**: the agent record stays on disk with `archivedAt` s
 Archive sets `archivedAt`, invokes the provider's native archive hook, and cascades to managed
 children. The timeline and the provider children stay, so an archived chat reads them without its
 provider; deleting the agent removes them.
+An archived agent accepts no new work: prompt admission, a direct run, a provider switch, and
+creating a schedule that targets it all refuse with the typed `agent_archived` error (a schedule
+whose target is archived after creation fails its runs with that error instead of running).
+Unarchive/restore first, then prompt.
 
 `agent.create.request` can opt an agent into `autoArchive`. In that mode the daemon archives the agent after the first terminal turn event (`turn_completed`, `turn_failed`, or `turn_canceled`). When the agent owns an isolated workspace, auto-archive archives that workspace too; the managed worktree is removed when its final workspace reference is gone.
 

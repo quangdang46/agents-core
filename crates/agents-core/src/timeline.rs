@@ -112,6 +112,27 @@ pub enum TimelineKind {
     },
 }
 
+/// Row `type` values this build understands. A stored row with
+/// any other type is from a newer/foreign writer: typed readers
+/// skip it with a warning (the raw row stays on disk / on the
+/// wire) instead of failing the whole fetch, while a malformed
+/// row of a known type is corruption and still errors.
+pub fn is_known_timeline_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "user_message"
+            | "assistant_message"
+            | "reasoning"
+            | "tool_call"
+            | "tool_result"
+            | "permission_request"
+            | "system"
+            | "error"
+            | "turn_metrics"
+            | "provider_switch"
+    )
+}
+
 /// Bound one item's content before storage or live delivery:
 /// 256 KiB per item, 64 KiB for tool calls, via the
 /// contract-tested kernel limiter (docs/timeline-sync.md).
@@ -290,12 +311,24 @@ impl TimelineProjection {
         if let Some(seq) = stored_seq {
             self.next_seq = self.next_seq.max(seq);
         }
-        // Tool-call update: fold into the existing row with this call_id.
+        // Tool-call update: fold into the existing row with this
+        // call_id — but only within the current provider segment.
+        // A `provider_switch` marker ends tool-call identity (the
+        // SQLite backend clears `identity_live` for tool calls at
+        // the marker): the new provider may reuse a call_id, and
+        // folding across the marker would rewrite the previous
+        // provider's row instead of opening a new one.
         if let Some(call_id) = item.tool_call_id().map(str::to_string) {
-            if let Some(pos) = self
+            let segment_start = self
                 .rows
                 .iter()
+                .rposition(|r| matches!(r.kind, TimelineKind::ProviderSwitch { .. }))
+                .map(|pos| pos + 1)
+                .unwrap_or(0);
+            if let Some(pos) = self.rows[segment_start..]
+                .iter()
                 .rposition(|r| r.tool_call_id() == Some(call_id.as_str()))
+                .map(|pos| pos + segment_start)
             {
                 let merged = merge_tool_call_items(&self.rows[pos], &item);
                 self.rows[pos] = merged;
@@ -417,7 +450,12 @@ impl TimelineStore {
                     let mut tail = vec![0u8; (len - tail_start) as usize];
                     existing.seek(SeekFrom::Start(tail_start))?;
                     existing.read_exact(&mut tail)?;
-                    if serde_json::from_slice::<TimelineItem>(&tail).is_ok() {
+                    // A complete JSON line is a complete record
+                    // even when its row type is unknown to this
+                    // build — truncating it would destroy a
+                    // newer writer's row. Only a partial
+                    // (unparseable) tail is torn.
+                    if serde_json::from_slice::<Value>(&tail).is_ok() {
                         existing.seek(SeekFrom::End(0))?;
                         existing.write_all(b"\n")?;
                     } else {
@@ -474,11 +512,31 @@ impl TimelineStore {
             }
             let item = match serde_json::from_str::<TimelineItem>(&line) {
                 Ok(item) => item,
-                // Torn final append: keep every complete row instead
-                // of failing the whole history. A corrupt line with
-                // more lines after it is still an error.
-                Err(_) if pending.is_none() && torn_tail_possible => continue,
-                Err(error) => return Err(std::io::Error::other(error)),
+                Err(error) => {
+                    // Unknown row type (newer/foreign writer):
+                    // skip that row with a warning and keep the
+                    // rest of the history; the row stays on disk
+                    // for a build that understands it.
+                    let unknown_type = serde_json::from_str::<Value>(&line)
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+                        .filter(|t| !is_known_timeline_item_type(t));
+                    if let Some(item_type) = unknown_type {
+                        eprintln!(
+                            "warning: skipping timeline row with unknown type \
+                             '{item_type}' for agent {agent_id}"
+                        );
+                        continue;
+                    }
+                    // Torn final append: keep every complete row
+                    // instead of failing the whole history. A
+                    // corrupt line with more lines after it is
+                    // still an error.
+                    if pending.is_none() && torn_tail_possible {
+                        continue;
+                    }
+                    return Err(std::io::Error::other(error));
+                }
             };
             match by_seq.get(&item.seq) {
                 Some(&pos) => out[pos] = item,
@@ -489,6 +547,33 @@ impl TimelineStore {
             }
         }
         Ok(out)
+    }
+
+    /// Highest `seq` present in the file, counting rows whose
+    /// type this build does not understand (typed `load` skips
+    /// those, but their seqs are taken: seeding a projection
+    /// from typed rows alone could re-assign an unknown row's
+    /// seq and collide with it). Unparseable lines contribute
+    /// nothing; a missing file reads as 0.
+    pub fn max_seq(&self, agent_id: &str) -> std::io::Result<u64> {
+        let path = self.path_for(agent_id);
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut max_seq = 0u64;
+        while let Some(line) =
+            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?
+        {
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if let Some(seq) = value.get("seq").and_then(Value::as_u64) {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+        }
+        Ok(max_seq)
     }
 
     pub fn clear(&self, agent_id: &str) -> std::io::Result<()> {
@@ -790,6 +875,103 @@ mod tests {
                     && to_provider == "mock-b"
                     && context.as_ref().unwrap()["charCount"] == 42
         ));
+    }
+
+    #[test]
+    fn tool_call_not_folded_across_provider_switch() {
+        // The new provider may reuse a call_id: its update must
+        // open a new row after the marker, not rewrite the
+        // previous provider's tool-call row (SQLite clears
+        // identity_live for tool calls at the marker).
+        let tool = |status: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: "c1".into(),
+                    name: "shell".into(),
+                    input: None,
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let mut p = TimelineProjection::new();
+        p.append(tool("running"));
+        p.append(provider_switch());
+        p.append(tool("completed"));
+        assert_eq!(p.rows().len(), 3, "rows: {:?}", p.rows());
+        match &p.rows()[0].kind {
+            TimelineKind::ToolCall { status, .. } => {
+                assert_eq!(
+                    status.as_deref(),
+                    Some("running"),
+                    "pre-switch row untouched"
+                )
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+        // A further update in the new segment folds into the
+        // new row, not the pre-switch one.
+        p.append(tool("failed"));
+        assert_eq!(p.rows().len(), 3);
+        match &p.rows()[2].kind {
+            TimelineKind::ToolCall { status, .. } => {
+                assert_eq!(status.as_deref(), Some("failed"))
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jsonl_unknown_row_type_skipped_corrupt_known_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        let mut first = assistant("m1", "before", "t1");
+        first.seq = 1;
+        let mut last = assistant("m2", "after", "t1");
+        last.seq = 6;
+        std::fs::create_dir_all(store.path_for("a1").parent().unwrap()).unwrap();
+        std::fs::write(
+            store.path_for("a1"),
+            format!(
+                "{}\n{{\"seq\":5,\"timestamp\":\"2026-12-16T00:00:00Z\",\"type\":\"future_kind\",\"payload\":1}}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&last).unwrap()
+            ),
+        )
+        .unwrap();
+        // Unknown row skipped, known history survives; its seq
+        // still counts for seeding so appends cannot collide.
+        let loaded = store.load("a1").unwrap();
+        assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 6]);
+        assert_eq!(store.max_seq("a1").unwrap(), 6);
+
+        // A malformed row of a known type is corruption, not a
+        // forward-compat skip: load still errors.
+        std::fs::write(
+            store.path_for("a2"),
+            format!(
+                "{}\n{{\"seq\":2,\"timestamp\":\"2026-12-16T00:00:00Z\",\"type\":\"assistant_message\"}}\n",
+                serde_json::to_string(&first).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(store.load("a2").is_err(), "corrupt known row must error");
+
+        // An unknown-type final line without a newline is a
+        // complete record: append repairs the newline and keeps
+        // the row instead of truncating it as torn.
+        std::fs::write(
+            store.path_for("a3"),
+            "{\"seq\":5,\"timestamp\":\"2026-12-16T00:00:00Z\",\"type\":\"future_kind\"}",
+        )
+        .unwrap();
+        let mut next = assistant("m3", "next", "t1");
+        next.seq = 7;
+        store.append("a3", &next).unwrap();
+        let raw = std::fs::read_to_string(store.path_for("a3")).unwrap();
+        assert!(raw.contains("future_kind"), "unknown row kept: {raw}");
+        assert_eq!(store.load("a3").unwrap().len(), 1);
     }
 
     #[test]

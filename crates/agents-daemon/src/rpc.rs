@@ -666,6 +666,7 @@ fn schedule_error_code(error: &agents_core::AgentsError) -> &'static str {
     match error {
         AgentsError::ScheduleNotFound(_) => "schedule_not_found",
         AgentsError::AgentNotFound(_) => "agent_not_found",
+        AgentsError::AgentArchived(_) => "agent_archived",
         AgentsError::InvalidConfig(_) => "invalid_request",
         _ => "schedule_error",
     }
@@ -3348,6 +3349,12 @@ async fn dispatch_admitted_inner(
                         }),
                     ),
                 ),
+                Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
+                    err(out, request_id, "agent_archived", &e.to_string())
+                }
+                Err(e @ agents_core::AgentsError::AgentNotFound(_)) => {
+                    err(out, request_id, "agent_not_found", &e.to_string())
+                }
                 Err(e) => err(out, request_id, "agent_run_failed", &e.to_string()),
             }
         }
@@ -3524,6 +3531,9 @@ async fn dispatch_admitted_inner(
                     "agent_not_found",
                     &format!("no agent '{id}'"),
                 ),
+                Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
+                    err(out, request_id, "agent_archived", &e.to_string())
+                }
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
                     err(out, request_id, "message_id_conflict", &e.to_string())
                 }
@@ -3674,6 +3684,9 @@ async fn dispatch_admitted_inner(
                     "agent_not_found",
                     &format!("no agent '{id}'"),
                 ),
+                Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
+                    err(out, request_id, "agent_archived", &e.to_string())
+                }
                 Err(agents_core::AgentsError::ProviderUnavailable(message)) => {
                     err(out, request_id, "provider_unavailable", &message)
                 }
