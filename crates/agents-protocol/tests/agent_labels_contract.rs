@@ -188,7 +188,15 @@ fn parent_address_labels_round_trip() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, [PARENT_AGENT_ID_LABEL, "paseo.parent-agent-id", PARENT_SERVER_ID_LABEL, "paseo.parent-server-id"]);
+    assert_eq!(
+        keys,
+        [
+            PARENT_AGENT_ID_LABEL,
+            "paseo.parent-agent-id",
+            PARENT_SERVER_ID_LABEL,
+            "paseo.parent-server-id"
+        ]
+    );
 
     assert_eq!(
         get_parent_address_from_labels(Some(&labels), "same-host"),

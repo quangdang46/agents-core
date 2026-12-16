@@ -437,6 +437,42 @@ pub async fn spawn_piped(
     Ok((child, stdin, stdout))
 }
 
+/// Write config JSON (may carry MCP secrets) to a private 0600
+/// temp file so it never appears in child argv (`ps`/`/proc`).
+/// Caller owns deletion.
+pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    for attempt in 0..16 {
+        let path = std::env::temp_dir().join(format!(
+            "agents-mcp-config-{}-{}-{attempt}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                f.write_all(json.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "mcp config temp file",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,40 +861,4 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains('\u{e9}'), "{err}");
     }
-}
-
-/// Write config JSON (may carry MCP secrets) to a private 0600
-/// temp file so it never appears in child argv (`ps`/`/proc`).
-/// Caller owns deletion.
-pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
-    use std::io::Write;
-    for attempt in 0..16 {
-        let path = std::env::temp_dir().join(format!(
-            "agents-mcp-config-{}-{}-{attempt}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut f) => {
-                f.write_all(json.as_bytes())?;
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "mcp config temp file",
-    ))
 }

@@ -64,9 +64,7 @@ fn enqueue_assigns_monotonic_seq_and_lists_in_order() {
     assert_eq!(seq_of(&r4), 3);
 }
 
-fn r1_record(
-    result: &EnqueueStoreResult,
-) -> agents_protocol::queue_store::PersistedQueuedMessage {
+fn r1_record(result: &EnqueueStoreResult) -> agents_protocol::queue_store::PersistedQueuedMessage {
     match result {
         EnqueueStoreResult::Inserted(record) => record.clone(),
         other => panic!("expected inserted, got {other:?}"),

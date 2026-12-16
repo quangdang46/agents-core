@@ -173,7 +173,18 @@ impl From<&HostRegistration> for HostView {
             source_key: r.source_key.clone(),
             label: r.label.clone(),
             target_kind: r.target.kind.clone(),
-            target_url: r.target.url.clone(),
+            // Legacy stored URLs may carry a query (possibly a
+            // token); never echo it in read views.
+            target_url: if r.target.kind == "direct" {
+                r.target
+                    .url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                r.target.url.clone()
+            },
             has_credential: r.target.credential.is_some(),
             enabled: r.enabled,
             server_id: r.server_id.clone(),
@@ -284,10 +295,11 @@ impl HostRegistry {
                     .unwrap_or_default();
                 if authority.contains('@')
                     || target.url.contains('#')
+                    || target.url.contains('?')
                     || target.url.chars().any(|c| c.is_control() || c == ' ')
                 {
                     return Err(crate::AgentsError::Other(
-                        "direct host target url must not contain userinfo, fragment, or whitespace"
+                        "direct host target url must not contain userinfo, query, fragment, or whitespace (credentials belong in the credential field)"
                             .to_string(),
                     ));
                 }
@@ -410,6 +422,28 @@ impl HostRegistry {
         server_id: &str,
         replace: bool,
     ) -> crate::Result<HostView> {
+        self.pin_server_id_inner(registration_id, server_id, replace, None)
+    }
+
+    /// Pin only if the registration still points at
+    /// `expected_target`: a registration retargeted mid-connect
+    /// must not receive the old destination's identity pin.
+    pub fn pin_server_id_if_target(
+        &self,
+        registration_id: &str,
+        server_id: &str,
+        expected_target: &HostTarget,
+    ) -> crate::Result<HostView> {
+        self.pin_server_id_inner(registration_id, server_id, false, Some(expected_target))
+    }
+
+    fn pin_server_id_inner(
+        &self,
+        registration_id: &str,
+        server_id: &str,
+        replace: bool,
+        expected_target: Option<&HostTarget>,
+    ) -> crate::Result<HostView> {
         check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
         self.update_file(|file| {
             let existing = file
@@ -421,6 +455,14 @@ impl HostRegistry {
                         "no host registration '{registration_id}'"
                     ))
                 })?;
+            if let Some(expected) = expected_target {
+                if !existing.enabled || &existing.target != expected {
+                    return Err(crate::AgentsError::Other(format!(
+                        "host registration '{registration_id}' changed during connect; \
+                         refusing to pin identity onto the new target"
+                    )));
+                }
+            }
             match &existing.server_id {
                 Some(pinned) if pinned != server_id && !replace => {
                     return Err(crate::AgentsError::Other(format!(

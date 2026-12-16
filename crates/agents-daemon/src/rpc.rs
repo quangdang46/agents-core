@@ -4643,20 +4643,10 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
-            // projectId selects an existing project on this daemon;
-            // omission opens (find-or-create) the project rooted at
-            // cwd, which is what a routed caller on another host can
-            // meaningfully ask for.
-            let project_id = match req_str(body, "projectId") {
-                Some(id) => id,
-                None => match ctx.core.create_project(&cwd).await {
-                    Ok(project) => project.project_id,
-                    Err(e) => {
-                        err(out, request_id, "workspace_create_failed", &e.to_string());
-                        return;
-                    }
-                },
-            };
+            // Validate everything before any side effect:
+            // create_project below persists a project record, so
+            // an invalid kind / unauthorized worktree-manager
+            // request must not leave one behind.
             let kind = match req_str(body, "kind").as_deref() {
                 Some("worktree") => agents_core::WorkspaceKind::Worktree,
                 Some("directory") => agents_core::WorkspaceKind::Directory,
@@ -4672,6 +4662,46 @@ async fn dispatch_admitted_inner(
                     );
                     return;
                 }
+            };
+            if let Some(plugin_id) = req_str(body, "worktreeManagerPluginId") {
+                if kind != agents_core::WorkspaceKind::Worktree {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "worktreeManagerPluginId requires kind 'worktree'",
+                    );
+                    return;
+                }
+                if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+                    return;
+                }
+                if let Some(request) = body.get("worktreeRequest") {
+                    if !request.is_null() && !request.is_object() {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "worktreeRequest must be an object",
+                        );
+                        return;
+                    }
+                }
+                let _ = plugin_id;
+            }
+            // projectId selects an existing project on this daemon;
+            // omission opens (find-or-create) the project rooted at
+            // cwd, which is what a routed caller on another host can
+            // meaningfully ask for.
+            let project_id = match req_str(body, "projectId") {
+                Some(id) => id,
+                None => match ctx.core.create_project(&cwd).await {
+                    Ok(project) => project.project_id,
+                    Err(e) => {
+                        err(out, request_id, "workspace_create_failed", &e.to_string());
+                        return;
+                    }
+                },
             };
             // Opt-in plugin worktree manager: naming
             // `worktreeManagerPluginId` routes creation through

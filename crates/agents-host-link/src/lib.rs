@@ -180,10 +180,15 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.attention.acknowledge"
         | "agent.mode.set"
         | "agent.model.set"
-        | "workspace.create"
-        | "workspace.archive"
-        | "workspace.unarchive"
-        | "workspace.recovery.restore" => Some("workspace.write"),
+        | "workspace.create" => Some("workspace.write"),
+        // Destination gates archive/unarchive/recovery on
+        // workspace.manage; forwarding on workspace.write let a
+        // write-only caller attempt (and a write+manage link
+        // principal silently supply) an operation the caller
+        // itself could not perform locally.
+        "workspace.archive" | "workspace.unarchive" | "workspace.recovery.restore" => {
+            Some("workspace.manage")
+        }
         "schedule.list" | "schedule.create" | "schedule.update" | "schedule.pause"
         | "schedule.resume" | "schedule.delete" => Some("automation.manage"),
         "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
@@ -280,7 +285,17 @@ struct Link {
     /// SSH transport process for `ssh` targets; killed when the
     /// link dies so no orphan tunnel outlives its registration.
     transport_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// Virtual channels admitted on this link, LRU order.
+    /// Destination caps channels per link; without local
+    /// tracking/close, distinct producers exhaust the cap and
+    /// every later producer fails forever.
+    channels: Mutex<std::collections::VecDeque<String>>,
+    /// Close signal the writer selects on, so closing never
+    /// queues behind a full outbound queue.
+    close_tx: tokio::sync::watch::Sender<bool>,
 }
+
+const MAX_LINK_CHANNELS: usize = 48;
 
 async fn kill_transport(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
     if let Some(mut child) = child.lock().await.take() {
@@ -568,7 +583,11 @@ impl HostLinkManager {
         // Pin or verify identity. A changed identity is fatal until
         // the user explicitly replaces it.
         self.registry
-            .pin_server_id(&registration.registration_id, &server_id, false)
+            .pin_server_id_if_target(
+                &registration.registration_id,
+                &server_id,
+                &registration.target,
+            )
             .map_err(|e| ConnectError::Fatal(e.to_string()))?;
         let permissions: Vec<String> = info["permissions"]
             .as_array()
@@ -586,6 +605,7 @@ impl HostLinkManager {
                 self.transport_budget_limit,
             ),
         ));
+        let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
         let link = Arc::new(Link {
             target: registration.target.clone(),
             tx,
@@ -596,10 +616,30 @@ impl HostLinkManager {
             multiplexing,
             alive: Mutex::new(true),
             transport_child,
+            channels: Mutex::new(std::collections::VecDeque::new()),
+            close_tx,
         });
         let writer_link = link.clone();
         tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = close_rx.changed() => {
+                        if *close_rx.borrow() {
+                            let _ = tokio::time::timeout(
+                                WRITE_TIMEOUT,
+                                write.send(Message::Close(None)),
+                            )
+                            .await;
+                            break;
+                        }
+                        continue;
+                    }
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
                 let result = tokio::time::timeout(WRITE_TIMEOUT, write.send(frame.message)).await;
                 // Release after the write attempt, success or not:
                 // the bytes are no longer buffered by this link.
@@ -721,7 +761,9 @@ impl HostLinkManager {
 
     async fn close_link(link: &Arc<Link>, reason: &str) {
         *link.alive.lock().await = false;
-        let _ = link.tx.try_send(QueuedFrame::control(Message::Close(None)));
+        // Signal, not a queued frame: a full outbound queue
+        // must not starve the close.
+        let _ = link.close_tx.send(true);
         kill_transport(&link.transport_child).await;
         for (_, tx) in link.pending.lock().await.drain() {
             let _ = tx.send(Err(reason.to_string()));
@@ -912,6 +954,52 @@ impl HostLinkManager {
         // effective grant set on this physical link; the channel
         // envelope carries the attenuated grants so the destination
         // scopes the session to caller ∩ link, never wider.
+        // Track admitted channels LRU and close the oldest
+        // before the destination cap (64/link) exhausts: a
+        // long-lived link serving many producers must not fail
+        // every new producer forever.
+        if link.multiplexing {
+            let channel_id = format!(
+                "routed:{}:{}",
+                percent_encode_component(caller_producer),
+                effective.join(",")
+            );
+            let evict = {
+                let mut channels = link.channels.lock().await;
+                if let Some(pos) = channels.iter().position(|c| c == &channel_id) {
+                    channels.remove(pos);
+                    channels.push_back(channel_id);
+                    None
+                } else {
+                    channels.push_back(channel_id);
+                    if channels.len() > MAX_LINK_CHANNELS {
+                        channels.pop_front()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(oldest) = evict {
+                let close_frame = json!({
+                    "type": "session",
+                    "channelId": oldest,
+                    "close": true,
+                });
+                if link
+                    .tx
+                    .try_send(QueuedFrame::control(Message::Text(
+                        close_frame.to_string().into(),
+                    )))
+                    .is_err()
+                {
+                    link.pending.lock().await.remove(&request_id);
+                    return Err(format!(
+                        "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
+                        agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                    ));
+                }
+            }
+        }
         let frame = if link.multiplexing {
             json!({
                 "type": "session",
@@ -990,6 +1078,7 @@ impl HostLinkManager {
         let links: Vec<Arc<Link>> = self.links.lock().await.drain().map(|(_, l)| l).collect();
         for link in links {
             *link.alive.lock().await = false;
+            let _ = link.close_tx.send(true);
             kill_transport(&link.transport_child).await;
         }
     }
@@ -1614,7 +1703,7 @@ pump(sock, sys.stdout.buffer)
         assert_eq!(probe["multiplexing"], false);
         for (rpc, grants) in [
             ("agent.list", vec!["workspace.read"]),
-            ("workspace.archive", vec!["workspace.write"]),
+            ("workspace.create", vec!["workspace.write"]),
         ] {
             let caller: HashSet<String> = grants.iter().map(|s| s.to_string()).collect();
             let err = links

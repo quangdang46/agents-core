@@ -263,6 +263,13 @@ pub fn build_ssh_tunnel_args(target: &Value) -> Result<Vec<String>, String> {
         "ClearAllForwardings=yes".to_string(),
         "-o".to_string(),
         "ExitOnForwardFailure=yes".to_string(),
+        // The hello credential rides this tunnel: host-key
+        // verification must not be weakened by user ssh config
+        // (command-line options win over config files).
+        "-o".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+        "-o".to_string(),
+        "UpdateHostKeys=no".to_string(),
     ];
     if let Some(v) = target.get("sshPort") {
         if !v.is_null() {

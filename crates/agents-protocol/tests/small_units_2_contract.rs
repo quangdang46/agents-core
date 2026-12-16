@@ -94,9 +94,7 @@ fn hub_origin_normalization() {
     assert!(normalize_hub_origin("ftp://hub.example.com").is_err());
 }
 
-use agents_protocol::agent_hook_state::{
-    codex_hook_activity_state, opencode_hook_activity_state,
-};
+use agents_protocol::agent_hook_state::{codex_hook_activity_state, opencode_hook_activity_state};
 use agents_protocol::cli_project_row::to_project_row;
 
 #[test]
@@ -1259,9 +1257,7 @@ fn unattended_permission_policy_walk() {
     assert!(UNATTENDED_HUB_PERMISSION_DENY_MESSAGE.contains("rm -rf"));
 }
 
-use agents_protocol::claude_hook_activity::{
-    claude_hook_resolve_activity, claude_is_idle_prompt,
-};
+use agents_protocol::claude_hook_activity::{claude_hook_resolve_activity, claude_is_idle_prompt};
 
 #[test]
 fn claude_hook_activity_resolution() {
@@ -1770,7 +1766,11 @@ fn runtime_mcp_config_contract() {
         "http://old/./mcp/agents",
     ] {
         let config = json!({"mcpServers": {"paseo": {"type": "sse", "url": url}}});
-        assert_eq!(strip_internal_agents_mcp_server(&config), json!({}), "{url}");
+        assert_eq!(
+            strip_internal_agents_mcp_server(&config),
+            json!({}),
+            "{url}"
+        );
     }
     // ...and `/mcp/../elsewhere` resolves away from the internal path.
     let resolved_external =
@@ -2817,9 +2817,7 @@ fn cli_table_contract() {
 
 #[test]
 fn collection_reducer_contract() {
-    use agents_protocol::collection_reducer::{
-        apply_delta_with_field, apply_snapshot_with_field,
-    };
+    use agents_protocol::collection_reducer::{apply_delta_with_field, apply_snapshot_with_field};
     let snap = apply_snapshot_with_field(
         &[
             json!({"seq":1,"value":{"id":"a","v":1}}),
@@ -2965,6 +2963,10 @@ fn ssh_transport_contract() {
             "ClearAllForwardings=yes",
             "-o",
             "ExitOnForwardFailure=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",
             "-p",
             "2222",
             "-W",
@@ -3131,8 +3133,8 @@ fn agent_option_controls_contract() {
 #[test]
 fn agents_tool_presentation_index_contract() {
     use agents_protocol::activity_curator::{
-        build_agents_tool_display, get_agents_tool_action_label, get_agents_tool_target_agent_id,
-        agents_tool_names,
+        agents_tool_names, build_agents_tool_display, get_agents_tool_action_label,
+        get_agents_tool_target_agent_id,
     };
 
     let detail = serde_json::json!({"type":"unknown","input":{"agentId":"agt_1","prompt":"Fix it"},"output":null});
@@ -3353,9 +3355,10 @@ fn notification_preferences_contract() {
         &json!({"enabled":false,"events":{},"plugins":{"enabled":true,"muted":[]}}),
         &json!({"kind":"agent","reason":"permission"})
     ));
-    assert!(
-        should_deliver_notification(&prefs, &json!({"kind":"plugin","pluginId":"x"}))
-    ); // enabled+not muted
+    assert!(should_deliver_notification(
+        &prefs,
+        &json!({"kind":"plugin","pluginId":"x"})
+    )); // enabled+not muted
 }
 
 // --- agent attention notification (pure parts) ---
@@ -3612,9 +3615,7 @@ fn provider_history_plan_contract() {
 
 #[test]
 fn cli_output_contract() {
-    use agents_protocol::cli_output::{
-        format_human_error, render_quiet_list, render_quiet_single,
-    };
+    use agents_protocol::cli_output::{format_human_error, render_quiet_list, render_quiet_single};
     assert_eq!(
         render_quiet_single(
             &serde_json::json!({"id":"abc"}),

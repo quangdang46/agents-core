@@ -252,11 +252,8 @@ fn non_retryable_failures_do_not_retry() {
         write_json_file_atomic(&file, &json!({"state": "pending"})).expect("seed");
 
         let runtime = FakeRuntime::always_fail(platform, code);
-        let result = agents_protocol::atomic_file::write_file_atomic_with(
-            &file,
-            b"replacement",
-            &runtime,
-        );
+        let result =
+            agents_protocol::atomic_file::write_file_atomic_with(&file, b"replacement", &runtime);
         assert!(result.is_err());
         assert_eq!(runtime.attempts.borrow().len(), 1, "exactly one attempt");
         assert!(runtime.waits.borrow().is_empty(), "no waits");
