@@ -151,6 +151,12 @@ impl ReceiptStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        // No autocheckpoint on writer connections: the
+        // checkpoint stall lands on whichever turn crosses the
+        // page threshold. The core's passive-checkpoint worker
+        // (own connection, spawn_blocking) folds the WAL
+        // instead; last-connection close still checkpoints.
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", "0");
         // Check -> DDL -> stamp in one IMMEDIATE transaction (see
         // timeline setup): crash-safe and first-open race-safe.
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;

@@ -93,6 +93,16 @@ pub enum AgentsError {
     #[error("provider unavailable: {0}")]
     ProviderUnavailable(String),
 
+    /// The persisted session handle definitively no longer
+    /// resumes (gone/empty/wrong-provider handle, or the
+    /// provider does not support loading it). This is the ONLY
+    /// resume failure `ensure_session` may fall back from to a
+    /// fresh session: auth/config/transport errors propagate,
+    /// so a broken credential or config is never masked by
+    /// silently starting over with no history.
+    #[error("stale session handle ({provider}): {message}")]
+    StaleSessionHandle { provider: String, message: String },
+
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
@@ -204,6 +214,17 @@ impl AgentsError {
             message: message.into(),
             source: None,
         }
+    }
+
+    pub fn stale_session_handle(provider: impl Into<String>, message: impl Into<String>) -> Self {
+        AgentsError::StaleSessionHandle {
+            provider: provider.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn is_stale_session_handle(&self) -> bool {
+        matches!(self, AgentsError::StaleSessionHandle { .. })
     }
 
     pub fn storage(message: impl Into<String>) -> Self {

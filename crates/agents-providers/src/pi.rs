@@ -557,6 +557,23 @@ impl PiClient {
     }
 }
 
+/// Single capability constructor: client and session advertise
+/// the same flags.
+fn pi_caps() -> &'static AgentCapabilityFlags {
+    static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| AgentCapabilityFlags {
+        supports_session_persistence: true,
+        supports_reasoning_stream: true,
+        // Pi reads MCP servers from mcp.json (agent dir /
+        // trusted project); there is no per-session injection
+        // surface, so paseo MCP is not offered to Pi sessions.
+        supports_mcp_servers: false,
+        supports_rewind_conversation: Some(true),
+        supports_fork_current: Some(true),
+        ..Default::default()
+    })
+}
+
 #[async_trait]
 impl AgentClient for PiClient {
     fn provider(&self) -> &str {
@@ -564,18 +581,7 @@ impl AgentClient for PiClient {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
-            supports_reasoning_stream: true,
-            // Pi reads MCP servers from mcp.json (agent dir /
-            // trusted project); there is no per-session injection
-            // surface, so paseo MCP is not offered to Pi sessions.
-            supports_mcp_servers: false,
-            supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(true),
-            ..Default::default()
-        })
+        pi_caps()
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
@@ -588,10 +594,10 @@ impl AgentClient for PiClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         if handle.provider != self.id && handle.provider != "pi" {
-            return Err(AgentsError::ProviderUnavailable(format!(
-                "Pi cannot resume a '{}' session handle",
-                handle.provider
-            )));
+            return Err(AgentsError::stale_session_handle(
+                &self.id,
+                format!("Pi cannot resume a '{}' session handle", handle.provider),
+            ));
         }
         let session = handle
             .native_handle
@@ -599,8 +605,9 @@ impl AgentClient for PiClient {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(handle.session_id.as_str());
         if session.trim().is_empty() {
-            return Err(AgentsError::ProviderUnavailable(
-                "Pi resume handle is empty; start a fresh Pi session".to_string(),
+            return Err(AgentsError::stale_session_handle(
+                &self.id,
+                "Pi resume handle is empty; start a fresh Pi session",
             ));
         }
         self.spawn_session(overrides, Some(handle.clone())).await
@@ -969,15 +976,7 @@ impl AgentSession for PiSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
-            supports_reasoning_stream: true,
-            supports_mcp_servers: false,
-            supports_rewind_conversation: Some(true),
-            supports_fork_current: Some(true),
-            ..Default::default()
-        })
+        pi_caps()
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
@@ -994,19 +993,7 @@ impl AgentSession for PiSession {
         // concurrent run must not reset `cancelled` under the
         // turn already executing. The guard clears `active` on
         // every exit path.
-        if self.active.swap(true, Ordering::SeqCst) {
-            return Err(AgentsError::provider(
-                "pi",
-                "Pi session already has a running turn",
-            ));
-        }
-        struct ActiveGuard<'a>(&'a AtomicBool);
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _active = ActiveGuard(&self.active);
+        let _turn_claim = crate::common::claim_turn(&self.active, "pi", "Pi")?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("pi", turn_no);

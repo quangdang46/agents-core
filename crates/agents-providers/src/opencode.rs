@@ -1108,6 +1108,24 @@ impl OpenCodeClient {
     }
 }
 
+/// Single capability constructor: client and session advertise
+/// the same flags.
+fn opencode_caps() -> &'static AgentCapabilityFlags {
+    static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| AgentCapabilityFlags {
+        supports_session_persistence: true,
+        // Mode is read per prompt (serve agent) and per
+        // permission ask (full-access auto-reply), so a
+        // live set_mode applies from the next ask/turn.
+        supports_dynamic_modes: true,
+        supports_reasoning_stream: true,
+        supports_mcp_servers: false,
+        supports_rewind_conversation: Some(false),
+        supports_fork_current: Some(false),
+        ..Default::default()
+    })
+}
+
 #[async_trait]
 impl AgentClient for OpenCodeClient {
     fn provider(&self) -> &str {
@@ -1115,16 +1133,7 @@ impl AgentClient for OpenCodeClient {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_session_persistence: true,
-            supports_dynamic_modes: true,
-            supports_reasoning_stream: true,
-            supports_mcp_servers: false,
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        })
+        opencode_caps()
     }
 
     fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
@@ -1181,13 +1190,18 @@ impl AgentClient for OpenCodeClient {
             )
             .await?;
         if !(200..300).contains(&status) {
-            return Err(AgentsError::provider(
-                &self.id,
-                format!(
-                    "session {} no longer exists (HTTP {status})",
-                    handle.session_id
-                ),
-            ));
+            // Only 404 is a stale handle (fresh fallback);
+            // 401/403/5xx are auth/config/server failures and
+            // must propagate, not mask as a fresh session.
+            let message = format!(
+                "session {} no longer exists (HTTP {status})",
+                handle.session_id
+            );
+            return Err(if status == 404 {
+                AgentsError::stale_session_handle(&self.id, message)
+            } else {
+                AgentsError::provider(&self.id, message)
+            });
         }
         Ok(self.session(overrides, handle.session_id.clone(), http))
     }
@@ -1824,18 +1838,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| AgentCapabilityFlags {
-            supports_mcp_servers: false,
-            // Mode is read per prompt (serve agent) and per
-            // permission ask (full-access auto-reply), so a
-            // live set_mode applies from the next ask/turn.
-            supports_dynamic_modes: true,
-            supports_reasoning_stream: true,
-            supports_rewind_conversation: Some(false),
-            supports_fork_current: Some(false),
-            ..Default::default()
-        })
+        opencode_caps()
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
@@ -1845,6 +1848,12 @@ impl AgentSession for OpenCodeSession {
                 "session is closed",
             ));
         }
+        // Claim the turn slot before resetting shared flags or
+        // clearing per-turn tracking: a concurrent run errors
+        // without disturbing the turn in flight. The guard
+        // releases on every exit (manual clears below stay as
+        // belt-and-braces for the reader task lifetime).
+        let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "OpenCode")?;
         self.cancelled.store(false, Ordering::SeqCst);
         // Respawn a dead serve before the turn instead of
         // failing on the stale endpoint (and every later turn).
@@ -1858,7 +1867,6 @@ impl AgentSession for OpenCodeSession {
         self.assistant_messages.lock().unwrap().clear();
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id(&self.provider_id, turn_no);
-        self.active.store(true, Ordering::SeqCst);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),

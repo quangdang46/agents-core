@@ -41,6 +41,10 @@ State files use `agents-core.db`/`agents-core.pid`/`agents-plugin.json`; legacy 
 Environment variables use `AGENTS_CORE_*` names; legacy `PASEO_*` spellings remain a compat alias (new name wins).
 
 All core stores live under the core home (`$AGENTS_CORE_HOME`, defaults to `~/.agents-core`).
+On Unix the home is mode `0700`; an existing home with group/other access
+is tightened to `0700` on writable start. Skill sync writes each file
+via a temp file in the destination directory plus rename (manifest
+included), so a crash mid-sync never leaves a torn skill file.
 
 ## Store Surface Rules
 
@@ -215,10 +219,12 @@ schema module: its own table-name prefix and an append-only list of migrations.
   file.
 - **Durability.** The database uses WAL with `synchronous = NORMAL`. A power loss can drop the
   last commits but does not corrupt the file.
-- **Checkpoints.** A checkpoint syncs the file to disk and takes up to 100 ms. SQLite's
-  auto-checkpoint runs it on the committing thread, which stalled the event loop during streaming.
-  The daemon turns it off and checkpoints from a worker thread with its own connection. If the
-  worker exits, the daemon turns auto-checkpoint back on.
+- **Checkpoints.** Writer connections run `wal_autocheckpoint=0` so no
+  turn pays the checkpoint stall on its committing thread. A writable
+  core checkpoints passively every 30 s from a `spawn_blocking` worker
+  with its own connection, plus once at clean stop; read-only cores
+  never checkpoint. Last-connection close still checkpoints, so
+  short-lived CLI opens do not grow the WAL without bound.
 - **Transactions.** Store writes are synchronous, so a transaction never spans an
   `await` point and transactions never interleave.
 

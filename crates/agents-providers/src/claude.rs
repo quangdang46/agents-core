@@ -1113,10 +1113,13 @@ impl AgentClient for ClaudeClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         if handle.provider != self.id && handle.provider != "claude" {
-            return Err(AgentsError::ProviderUnavailable(format!(
-                "Claude cannot resume a '{}' session handle",
-                handle.provider
-            )));
+            return Err(AgentsError::stale_session_handle(
+                &self.id,
+                format!(
+                    "Claude cannot resume a '{}' session handle",
+                    handle.provider
+                ),
+            ));
         }
         let id = handle
             .native_handle
@@ -1124,8 +1127,9 @@ impl AgentClient for ClaudeClient {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| handle.session_id.clone());
         if id.trim().is_empty() {
-            return Err(AgentsError::ProviderUnavailable(
-                "Claude resume handle is empty; start a fresh session".to_string(),
+            return Err(AgentsError::stale_session_handle(
+                &self.id,
+                "Claude resume handle is empty; start a fresh session",
             ));
         }
         self.make_session(overrides, Some(id))
@@ -1337,7 +1341,7 @@ impl AgentSession for ClaudeSession {
         self.running.load(Ordering::SeqCst)
     }
     async fn can_stop_runtime(&self) -> Result<bool> {
-        Ok(!self.has_pending_wakeup())
+        Ok(!self.is_turn_active() && !self.has_pending_wakeup())
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
@@ -1347,6 +1351,12 @@ impl AgentSession for ClaudeSession {
                 "session is closed",
             ));
         }
+        // Claim the turn slot before spawning/resetting shared
+        // flags: a concurrent run must not clear `cancelled`
+        // or the steer count under the turn in flight. The
+        // guard releases `running` on every exit; the manual
+        // clear after the outcome stays for steer visibility.
+        let _turn_claim = crate::common::claim_turn(&self.running, &self.provider_id, "Claude")?;
         self.ensure_process().await?;
         self.cancelled.store(false, Ordering::SeqCst);
         // A steer count left over from a previous turn (e.g.
@@ -1365,7 +1375,6 @@ impl AgentSession for ClaudeSession {
                 "Claude session already has a running turn",
             )
         })?;
-        self.running.store(true, Ordering::SeqCst);
         let outcome = async {
             let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone())
                 .with_task_state(self.task_state.lock().unwrap().clone());
@@ -1694,7 +1703,13 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        if !self.running.load(Ordering::SeqCst) || self.cancelled.load(Ordering::SeqCst) {
+        // `running` is claimed before the child spawns; steer
+        // only once the turn loop owns the lines receiver, or
+        // the steer write races process startup.
+        if !self.running.load(Ordering::SeqCst)
+            || self.cancelled.load(Ordering::SeqCst)
+            || self.lines.lock().unwrap().is_some()
+        {
             return Ok(false);
         }
         // Claude queues a user message sent mid-turn as the next

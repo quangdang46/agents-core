@@ -232,6 +232,52 @@ fn files_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Streamed copy via a temp file in the destination
+/// directory + rename: a crash/kill mid-copy (or a reader
+/// mid-sync) never sees a torn skill file — the old contents
+/// stay until the new ones are complete. Permissions come
+/// from the source, as `fs::copy` did.
+fn copy_atomic(src: &Path, dst: &Path) -> crate::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut source = std::fs::File::open(src).map_err(|e| io_err("read skill source", e))?;
+    let permissions = source
+        .metadata()
+        .map_err(|e| io_err("stat skill source", e))?
+        .permissions();
+    let (temp_path, mut temp) = loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let candidate = parent.join(format!(".agents-skill-tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err("write skill file", e)),
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        std::io::copy(&mut source, &mut temp)?;
+        temp.set_permissions(permissions)?;
+        temp.sync_all()?;
+        drop(temp);
+        #[cfg(not(unix))]
+        if dst.exists() {
+            // Windows rename does not replace an existing file.
+            std::fs::remove_file(dst)?;
+        }
+        std::fs::rename(&temp_path, dst)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io_err("write skill file", e));
+    }
+    Ok(())
+}
+
 fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
     // Streamed compare + copy: skill assets can be large and must
     // not be slurped whole into memory.
@@ -239,10 +285,7 @@ fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
     if files_equal(src, dst) {
         return Ok(false);
     }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
-    }
-    std::fs::copy(src, dst).map_err(|e| io_err("write skill file", e))?;
+    copy_atomic(src, dst)?;
     Ok(true)
 }
 
@@ -305,7 +348,10 @@ fn write_manifest_if_changed(
         return Ok(false);
     }
     std::fs::create_dir_all(dst_dir).map_err(|e| io_err("create skill dir", e))?;
-    std::fs::write(&path, next).map_err(|e| io_err("write manifest", e))?;
+    // Atomic temp+rename: a torn manifest would make the next
+    // sync treat every managed file as user-owned.
+    agents_fs::atomic_file::write_file_atomic(&path, next.as_bytes())
+        .map_err(|e| io_err("write manifest", e))?;
     Ok(true)
 }
 

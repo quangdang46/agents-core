@@ -1688,6 +1688,23 @@ async fn verify_password_limited(ctx: &RpcContext, candidate: String) -> Result<
     Ok(ok)
 }
 
+/// Credential authentication off the async workers, bounded
+/// by the credential semaphore: `authenticate_credential`
+/// reloads the auth store from disk (file IO + flock-adjacent
+/// reads), which must not pin a runtime thread per hello.
+/// `None` = throttled (all slots busy); caller closes 1013.
+async fn authenticate_credential_blocking(
+    ctx: &RpcContext,
+    token: String,
+) -> Option<Result<crate::auth::Authenticated, crate::auth::AuthError>> {
+    let _permit = ctx.auth.credential_slots.clone().try_acquire_owned().ok()?;
+    let auth = ctx.auth.clone();
+    match tokio::task::spawn_blocking(move || auth.authenticate_credential(&token)).await {
+        Ok(result) => Some(result),
+        Err(_) => Some(Err(crate::auth::AuthError::InvalidCredential)),
+    }
+}
+
 async fn handle_hello(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -1937,9 +1954,18 @@ async fn handle_hello(
                 .await;
                 return;
             };
-            match ctx.auth.authenticate_credential(token) {
-                Ok(who) => admit_and_greet(ctx, session, out, who, session_permissions).await,
-                Err(_) => reject_hello(ctx, session, out, &hello, "invalid_credential").await,
+            match authenticate_credential_blocking(ctx, token.to_string()).await {
+                Some(Ok(who)) => admit_and_greet(ctx, session, out, who, session_permissions).await,
+                Some(Err(_)) => reject_hello(ctx, session, out, &hello, "invalid_credential").await,
+                None => {
+                    close_session(
+                        session,
+                        out,
+                        close_code::THROTTLED,
+                        "too many auth attempts",
+                    )
+                    .await
+                }
             }
         }
         "bearer" => {
@@ -1961,7 +1987,8 @@ async fn handle_hello(
                     session_permissions,
                 )
                 .await;
-            } else if let Ok(who) = ctx.auth.authenticate_credential(&token) {
+            } else if let Some(Ok(who)) = authenticate_credential_blocking(ctx, token.clone()).await
+            {
                 admit_and_greet(ctx, session, out, who, session_permissions).await;
             } else {
                 match verify_password_limited(ctx, token).await {
@@ -2037,7 +2064,17 @@ async fn handle_pairing_redeem(
             return;
         }
     };
-    match ctx.auth.redeem_invitation(&code) {
+    // Redeem reloads/mutates the auth store under its flock:
+    // blocking IO, off the async workers, still bounded by
+    // the pairing limiter permit held above.
+    let redeem_auth = ctx.auth.clone();
+    let redeem_code = code.clone();
+    let redeemed = tokio::task::spawn_blocking(move || redeem_auth.redeem_invitation(&redeem_code))
+        .await
+        .unwrap_or(Err(crate::auth::AuthError::Io(std::io::Error::other(
+            "redeem task failed",
+        ))));
+    match redeemed {
         Ok(redeemed) => {
             ctx.auth.pairing_limiter.record_success();
             // The token is returned exactly once; only its hash is stored.

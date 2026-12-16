@@ -12,7 +12,7 @@ use agents_core::{
     AgentMode, AgentModelDefinition, AgentStreamEvent, PersistenceHandle, RuntimeInfo,
     TimelineItem, TimelineKind,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) fn timeline_event(
     provider: &str,
@@ -321,5 +321,100 @@ pub(crate) fn validate_provider_options(
         "claude" => validate_claude_options(provider, options),
         "opencode" => validate_opencode_options(provider, options),
         _ => Ok(()),
+    }
+}
+
+/// Claim on a session's single turn slot. Claiming happens
+/// BEFORE any shared per-turn state (`cancelled`, active ids,
+/// part tracking) is reset, so a concurrent `run()` that loses
+/// the claim errors without disturbing the turn in flight.
+/// Dropping the guard releases the slot on every exit path.
+pub(crate) struct TurnClaim<'a>(&'a AtomicBool);
+
+impl Drop for TurnClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn claim_turn<'a>(
+    active: &'a AtomicBool,
+    provider: &str,
+    label: &str,
+) -> Result<TurnClaim<'a>> {
+    if active.swap(true, Ordering::SeqCst) {
+        return Err(AgentsError::provider(
+            provider.to_string(),
+            format!("{label} session already has a running turn"),
+        ));
+    }
+    Ok(TurnClaim(active))
+}
+
+/// Classify a raw JSON-RPC error from a resume/load call:
+/// only a definitive "that session/thread is gone" (or the
+/// load method itself unsupported) is a stale handle the
+/// orchestrator may fall back from. Auth, config, and
+/// transport errors stay plain provider errors and propagate.
+pub(crate) fn resume_rpc_error(provider: &str, error: &Value) -> AgentsError {
+    let message = crate::jsonrpc::json_rpc_error_message(error);
+    let code = error.get("code").and_then(Value::as_i64);
+    let lower = message.to_ascii_lowercase();
+    let gone = code == Some(-32601) // method not found: no load/resume support
+        || [
+            "not found",
+            "no such session",
+            "no such thread",
+            "unknown session",
+            "unknown thread",
+            "session does not exist",
+            "thread does not exist",
+            "does not exist",
+            "no rollout found",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if gone {
+        AgentsError::stale_session_handle(provider.to_string(), message)
+    } else {
+        AgentsError::provider(provider.to_string(), message)
+    }
+}
+
+/// Same classification for a resume failure already flattened
+/// to an [`AgentsError`] (MSP command path): only the message
+/// survives, so only a definitive gone-session message is stale.
+pub(crate) fn resume_error(provider: &str, error: AgentsError) -> AgentsError {
+    match error {
+        AgentsError::Provider { message, .. } => {
+            resume_rpc_error(provider, &Value::String(message))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod turn_claim_tests {
+    use super::*;
+
+    #[test]
+    fn second_claim_refused_until_guard_drops() {
+        let active = AtomicBool::new(false);
+        let claim = claim_turn(&active, "p", "P").unwrap();
+        assert!(claim_turn(&active, "p", "P").is_err());
+        drop(claim);
+        assert!(claim_turn(&active, "p", "P").is_ok());
+    }
+
+    #[test]
+    fn resume_rpc_error_only_gone_is_stale() {
+        let gone = serde_json::json!({"code": -32602, "message": "thread not found: x"});
+        assert!(resume_rpc_error("codex", &gone).is_stale_session_handle());
+        let unsupported = serde_json::json!({"code": -32601, "message": "method not found"});
+        assert!(resume_rpc_error("acp", &unsupported).is_stale_session_handle());
+        let auth = serde_json::json!({"code": -32000, "message": "unauthorized: bad api key"});
+        assert!(!resume_rpc_error("codex", &auth).is_stale_session_handle());
+        let transport = Value::String("codex process ended".into());
+        assert!(!resume_rpc_error("codex", &transport).is_stale_session_handle());
     }
 }

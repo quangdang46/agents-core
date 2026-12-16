@@ -104,6 +104,21 @@ impl SqliteStore {
         })
     }
 
+    /// Passive WAL checkpoint on a fresh connection: folds
+    /// as many WAL frames as readers allow without blocking
+    /// writers. Run from `spawn_blocking` by the core's
+    /// checkpoint worker (writer connections have
+    /// `wal_autocheckpoint=0`). Returns SQLite's
+    /// `(busy, log_frames, checkpointed_frames)`.
+    pub fn checkpoint_passive(path: &Path) -> Result<(i64, i64, i64), StoreError> {
+        let conn = rusqlite::Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(row)
+    }
+
     /// The database path, or `None` for an in-memory store.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -588,5 +603,24 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _store = SqliteStore::open(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn wal_autocheckpoint_off_and_passive_checkpoint_folds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        let store = SqliteStore::open(&path).unwrap();
+        for conn in [
+            store.timeline_backend().connection(),
+            store.queue_store().connection(),
+            store.receipts().connection(),
+        ] {
+            let value: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, 0, "writer autocheckpoint must be off");
+        }
+        let (busy, _log, _done) = SqliteStore::checkpoint_passive(&path).unwrap();
+        assert_eq!(busy, 0);
     }
 }
