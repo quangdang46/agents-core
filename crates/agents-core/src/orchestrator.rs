@@ -115,6 +115,11 @@ impl ProviderRegistry {
     }
 
     pub fn register(&mut self, client: Arc<dyn AgentClient>) {
+        // A registered client supersedes any earlier config
+        // diagnostic for the same id (a fixed entry absorbed
+        // over a broken one must not keep listing its error).
+        self.diagnostics
+            .retain(|existing| existing.provider != client.provider());
         self.clients.insert(client.provider().to_string(), client);
     }
 
@@ -140,8 +145,23 @@ impl ProviderRegistry {
 
     /// Record a config entry that was not registered as written.
     /// One diagnostic per provider id: a later diagnostic for the
-    /// same id replaces the earlier one.
-    pub fn add_diagnostic(&mut self, diagnostic: ProviderDiagnostic) {
+    /// same id replaces the earlier one. A diagnostic unregisters
+    /// any existing client for the id first: a broken entry for a
+    /// built-in (typo key, unknown `extends`, empty `command`)
+    /// must not leave the built-in's default client runnable
+    /// behind an `error` listing (docs/custom-providers.md: the
+    /// entry lists as unavailable). Display metadata the
+    /// diagnostic does not carry over is preserved into it, so
+    /// the listing keeps the built-in's label/order.
+    pub fn add_diagnostic(&mut self, mut diagnostic: ProviderDiagnostic) {
+        if let Some(metadata) = self.metadata.get(&diagnostic.provider) {
+            diagnostic.label = diagnostic.label.or_else(|| metadata.label.clone());
+            diagnostic.description = diagnostic
+                .description
+                .or_else(|| metadata.description.clone());
+            diagnostic.order = diagnostic.order.or(metadata.order);
+        }
+        self.unregister(&diagnostic.provider);
         self.diagnostics
             .retain(|existing| existing.provider != diagnostic.provider);
         self.diagnostics.push(diagnostic);
@@ -215,8 +235,10 @@ impl ProviderRegistry {
     /// metadata/diagnostics cannot be lost by a per-client
     /// registration loop.
     pub fn absorb(&mut self, other: ProviderRegistry) {
-        for (id, client) in other.clients {
-            self.clients.insert(id, client);
+        for (_id, client) in other.clients {
+            // Via `register` so a client absorbed over an
+            // earlier diagnostic clears that diagnostic.
+            self.register(client);
         }
         for (id, metadata) in other.metadata {
             self.metadata.insert(id, metadata);
@@ -225,6 +247,10 @@ impl ProviderRegistry {
             self.add_diagnostic(diagnostic);
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One provider's catalog entry (`provider.list.request`):
@@ -241,6 +267,14 @@ pub struct ProviderCatalogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<f64>,
     pub available: bool,
+    /// Whether this provider can run a turn at all: `false`
+    /// for catalog-only bases (muse, incl. customs extending
+    /// it) and for diagnostic entries (broken config, no
+    /// client), even when `available` is true because the
+    /// binary is present. Additive; absent in old payloads
+    /// means runnable.
+    #[serde(default = "default_true")]
+    pub runnable: bool,
     #[serde(default)]
     pub models: Vec<crate::provider::AgentModelDefinition>,
     #[serde(default)]
@@ -2366,10 +2400,12 @@ impl AgentsCore {
     /// fetch fails degrades to an entry with empty models/modes
     /// and `error` set — it never fails the whole list. Config
     /// entries that failed to register (invalid id, unknown
-    /// `extends`, …) list as unavailable entries carrying the
-    /// diagnostic as `error`; a diagnostic on a provider that
-    /// did register (e.g. an empty `command` override on a
-    /// built-in, which keeps the built-in) rides on its entry.
+    /// `extends`, …) list as unavailable, non-runnable entries
+    /// carrying the diagnostic as `error` — including a broken
+    /// entry for a built-in id, whose default client is
+    /// unregistered rather than left runnable behind the error.
+    /// Catalog-only bases (muse) list `runnable: false` even
+    /// when their binary makes them `available`.
     /// Entries sort by configured `order`, then provider id. An
     /// unknown/disabled single id with no diagnostic is
     /// `ProviderUnavailable`.
@@ -2446,6 +2482,8 @@ impl AgentsCore {
                 diagnostic,
             } = listing;
             let diagnostic_error = diagnostic.map(|d| d.error);
+            let runnable =
+                diagnostic_error.is_none() && client.as_ref().is_some_and(|c| c.runnable());
             let entry = match client {
                 None => ProviderCatalogEntry {
                     provider: id,
@@ -2453,6 +2491,7 @@ impl AgentsCore {
                     description: metadata.description,
                     order: metadata.order,
                     available: false,
+                    runnable,
                     models: Vec::new(),
                     modes: Vec::new(),
                     default_mode_id: None,
@@ -2471,6 +2510,7 @@ impl AgentsCore {
                             description: metadata.description,
                             order: metadata.order,
                             available,
+                            runnable,
                             models: catalog.models,
                             modes: catalog.modes,
                             default_mode_id: catalog.default_mode_id,
@@ -2483,6 +2523,7 @@ impl AgentsCore {
                             description: metadata.description,
                             order: metadata.order,
                             available,
+                            runnable,
                             models: Vec::new(),
                             modes: Vec::new(),
                             default_mode_id: None,
@@ -2503,6 +2544,7 @@ impl AgentsCore {
                                 description: metadata.description,
                                 order: metadata.order,
                                 available: false,
+                                runnable,
                                 models: Vec::new(),
                                 modes: Vec::new(),
                                 default_mode_id: None,

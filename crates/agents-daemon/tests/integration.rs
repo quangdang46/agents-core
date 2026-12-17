@@ -2185,6 +2185,7 @@ async fn provider_list_catalog_rpc() {
     assert_eq!(providers.len(), 1);
     assert_eq!(providers[0]["provider"], "mock");
     assert_eq!(providers[0]["available"], true);
+    assert_eq!(providers[0]["runnable"], true);
     assert_eq!(providers[0]["models"][0]["id"], "mock-1");
     assert!(providers[0]["modes"]
         .as_array()

@@ -1699,6 +1699,80 @@ fn provider_doctor_broken_custom_mock_not_ok() {
     assert!(muse_line.contains("catalog-only"), "ls: {stdout}");
 }
 
+/// A broken entry for a built-in id unregisters the built-in:
+/// `ls --json` / `catalog --json` list it `available: false`,
+/// `runnable: false` with its error (never available + error),
+/// and doctor reports `broken-config`. Catalog-only muse and a
+/// custom extending it list `runnable: false` in both JSON
+/// shapes whatever the binary's presence makes `available`.
+#[test]
+fn provider_broken_builtin_and_muse_runnable_json() {
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({ "agents": { "providers": {
+            "claude": { "enable": false },
+            "musey": { "extends": "muse", "label": "Musey" },
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+    let out = agents(home.path(), &["--json", "provider", "ls"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = |id: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from ls: {rows}"))
+            .clone()
+    };
+    let claude = row("claude");
+    assert_eq!(claude["available"], false, "{claude}");
+    assert_eq!(claude["runnable"], false, "{claude}");
+    assert!(
+        claude["error"].as_str().unwrap().contains("'enable'"),
+        "{claude}"
+    );
+    assert_eq!(claude["label"], "Claude Code", "{claude}");
+    for id in ["muse", "musey"] {
+        let entry = row(id);
+        assert_eq!(entry["runnable"], false, "{id}: {entry}");
+        assert_eq!(entry["error"], serde_json::Value::Null, "{id}: {entry}");
+    }
+    assert_eq!(row("mock")["runnable"], true);
+    for id in ["claude", "muse", "musey"] {
+        let out = agents(home.path(), &["--json", "provider", "catalog", id]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let entry: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(entry["provider"], id, "{entry}");
+        assert_eq!(entry["runnable"], false, "{id}: {entry}");
+        if id == "claude" {
+            assert_eq!(entry["available"], false, "{entry}");
+            assert!(entry["error"].as_str().unwrap().contains("'enable'"));
+        } else {
+            assert_eq!(entry["models"], serde_json::json!([]), "{id}: {entry}");
+        }
+    }
+    // Doctor: broken built-in is broken-config, exit 1.
+    let out = agents(home.path(), &["--json", "provider", "doctor", "claude"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc[0]["status"], "broken-config", "{doc}");
+    assert!(doc[0]["error"].as_str().unwrap().contains("'enable'"));
+}
+
 fn spawn_daemon(home: &std::path::Path) -> (std::process::Child, String) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
