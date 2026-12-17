@@ -4275,20 +4275,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 ("missing".to_string(), None)
                             }
                             Some(path) => {
-                                let mut probe_cmd = tokio::process::Command::new(&path);
-                                probe_cmd.arg("--version");
-                                // Version probe inherits no daemon
-                                // or provider secrets.
-                                for (key, _) in std::env::vars_os() {
-                                    let key = key.to_string_lossy();
-                                    if agents_core::is_secret_env_key(&key) {
-                                        probe_cmd.env_remove(key.as_ref());
-                                    }
-                                }
-                                let probe = tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    probe_cmd.output(),
-                                )
+                                // Bounded probe: capped output,
+                                // group-kill on timeout, secret
+                                // strip + sanitized PATH, neutral
+                                // cwd — a spewing/hanging binary
+                                // must not pin memory or outlive
+                                // the probe as an orphan.
+                                let probe = tokio::task::spawn_blocking(move || {
+                                    let mut cmd = agents_core::subprocess::BoundedCommand::new(
+                                        &path.to_string_lossy(),
+                                        &["--version".to_string()],
+                                    );
+                                    cmd.timeout = std::time::Duration::from_secs(5);
+                                    cmd.stdout_cap = 64 * 1024;
+                                    cmd.stderr_cap = 64 * 1024;
+                                    cmd.cwd = Some(std::env::temp_dir());
+                                    agents_core::subprocess::run_bounded(cmd)
+                                })
                                 .await;
                                 match probe {
                                     Ok(Ok(out)) if out.status.success() => (
@@ -4306,13 +4309,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                         any_bad = true;
                                         (format!("broken (exit {})", out.status), None)
                                     }
+                                    Ok(Err(agents_core::subprocess::BoundedError::Timeout(_))) => {
+                                        any_bad = true;
+                                        ("broken (version probe timeout)".to_string(), None)
+                                    }
                                     Ok(Err(e)) => {
                                         any_bad = true;
                                         (format!("broken ({e})"), None)
                                     }
-                                    Err(_) => {
+                                    Err(e) => {
                                         any_bad = true;
-                                        ("broken (version probe timeout)".to_string(), None)
+                                        (format!("broken (version probe task: {e})"), None)
                                     }
                                 }
                             }
