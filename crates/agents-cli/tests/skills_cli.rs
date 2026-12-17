@@ -9,6 +9,16 @@ fn run(
     source: &std::path::Path,
     args: &[&str],
 ) -> (bool, serde_json::Value) {
+    let (code, value) = run_code(home, user, source, args);
+    (code == Some(0), value)
+}
+
+fn run_code(
+    home: &std::path::Path,
+    user: &std::path::Path,
+    source: &std::path::Path,
+    args: &[&str],
+) -> (Option<i32>, serde_json::Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_agents"))
         .arg("--home")
         .arg(home)
@@ -18,8 +28,14 @@ fn run(
         .env("AGENTS_SKILLS_SOURCE", source)
         .output()
         .unwrap();
+    // One JSON document, nothing on stderr, every path.
+    assert!(
+        output.stderr.is_empty(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value = serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
-    (output.status.success(), value)
+    (output.status.code(), value)
 }
 
 #[test]
@@ -44,17 +60,18 @@ fn skills_cli_status_select_confirm_and_uninstall() {
     assert_eq!(saved["installed"], serde_json::json!(["alpha", "beta"]));
     assert!(user.join(".agents/skills/beta/SKILL.md").exists());
 
-    // Narrowing removes beta: without --confirm nothing changes.
-    let (ok, plan) = run(
+    // Narrowing removes beta: without --confirm nothing changes
+    // and the exit is exactly 1 (docs/cli.md matrix: the printed
+    // snapshot is the one document, no second error document).
+    let (code, plan) = run_code(
         &home,
         &user,
         &source,
         &["skills", "select", "--custom", "alpha"],
     );
-    assert!(!ok);
+    assert_eq!(code, Some(1), "{plan}");
     assert_eq!(plan["requiresConfirmation"], true);
     assert!(user.join(".agents/skills/beta/SKILL.md").exists());
-
     let (ok, saved) = run(
         &home,
         &user,
@@ -64,6 +81,20 @@ fn skills_cli_status_select_confirm_and_uninstall() {
     assert!(ok, "{saved}");
     assert_eq!(saved["installed"], serde_json::json!(["alpha"]));
     assert!(!user.join(".agents/skills/beta").exists());
+
+    // `reconcile` without --confirm against the stored custom
+    // selection, with beta put back on disk, is the same
+    // exit-1 plan (nothing removed); --confirm converges.
+    let beta_dir = user.join(".agents/skills/beta");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(beta_dir.join("SKILL.md"), "# beta\n").unwrap();
+    let (code, plan) = run_code(&home, &user, &source, &["skills", "reconcile"]);
+    assert_eq!(code, Some(1), "{plan}");
+    assert_eq!(plan["requiresConfirmation"], true, "{plan}");
+    assert!(beta_dir.join("SKILL.md").exists());
+    let (code, saved) = run_code(&home, &user, &source, &["skills", "reconcile", "--confirm"]);
+    assert_eq!(code, Some(0), "{saved}");
+    assert!(!beta_dir.exists());
 
     let (ok, _) = run(&home, &user, &source, &["skills", "uninstall"]);
     assert!(ok);

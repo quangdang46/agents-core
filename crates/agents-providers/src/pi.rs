@@ -161,6 +161,10 @@ impl Drop for PendingRequestGuard {
 }
 
 pub struct PiTransport {
+    /// Registered provider id (`pi`, or a custom id like
+    /// `pi-ultra` extending it): error prefixes name this id,
+    /// like the other drivers, never the base `pi`.
+    provider_id: String,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
     next_pending_token: AtomicU64,
@@ -177,6 +181,7 @@ pub struct PiTransport {
 impl PiTransport {
     /// Spawn the Pi process and start the reader task.
     pub async fn spawn(
+        provider_id: &str,
         binary: &std::path::Path,
         args: &[String],
         cwd: &str,
@@ -186,9 +191,19 @@ impl PiTransport {
         crate::transport_channel::ByteBoundedReceiver<PiEvent>,
     )> {
         let (child, stdin, stdout) =
-            crate::process::spawn_piped(binary, args, cwd, env, "Pi process").await?;
+            crate::process::spawn_piped(binary, args, cwd, env, "Pi process")
+                .await
+                .map_err(|e| match e {
+                    // spawn_piped prefixes the binary path; the
+                    // registered id is the error identity.
+                    AgentsError::Provider { message, .. } => {
+                        AgentsError::provider(provider_id, message)
+                    }
+                    other => other,
+                })?;
         let (events_tx, events_rx) = crate::transport_channel::transport_incoming_channel();
         let transport = Arc::new(PiTransport {
+            provider_id: provider_id.to_string(),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
             next_pending_token: AtomicU64::new(1),
@@ -313,19 +328,20 @@ impl PiTransport {
         let _pending_guard = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.load(Ordering::SeqCst) {
-                return Err(AgentsError::provider("pi", "Pi process ended"));
+                return Err(AgentsError::provider(&self.provider_id, "Pi process ended"));
             }
             if pending.contains_key(&id) {
                 return Err(AgentsError::provider(
-                    "pi",
+                    &self.provider_id,
                     format!("duplicate pending Pi RPC request id {id}"),
                 ));
             }
             if pending.len() >= crate::MAX_PENDING_REQUESTS {
                 return Err(AgentsError::provider(
-                    "pi",
+                    &self.provider_id,
                     format!(
-                        "pi has {} requests already in flight",
+                        "{} has {} requests already in flight",
+                        self.provider_id,
                         crate::MAX_PENDING_REQUESTS
                     ),
                 ));
@@ -344,13 +360,16 @@ impl PiTransport {
         self.send_frame(&frame).await?;
         let wait = async {
             rx.await
-                .map_err(|_| AgentsError::provider("pi", "Pi RPC request canceled"))?
-                .map_err(|e| AgentsError::provider("pi", e))
+                .map_err(|_| AgentsError::provider(&self.provider_id, "Pi RPC request canceled"))?
+                .map_err(|e| AgentsError::provider(&self.provider_id, e))
         };
         match wait_timeout {
             Some(limit) => match timeout(limit, wait).await {
                 Ok(result) => result,
-                Err(_) => Err(AgentsError::provider("pi", "Pi RPC request timed out")),
+                Err(_) => Err(AgentsError::provider(
+                    &self.provider_id,
+                    "Pi RPC request timed out",
+                )),
             },
             None => wait.await,
         }
@@ -425,9 +444,9 @@ impl PiTransport {
         let mut line = serde_json::to_string(frame).map_err(AgentsError::Serde)?;
         line.push('\n');
         let mut guard = self.stdin.lock().await;
-        let stdin = guard
-            .as_mut()
-            .ok_or_else(|| AgentsError::provider("pi", "Pi process stdin is closed"))?;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            AgentsError::provider(&self.provider_id, "Pi process stdin is closed")
+        })?;
         // No-progress deadline: a Pi that stops reading stdin
         // must not park the sender (and shutdown behind the
         // stdin lock) forever; the response-wait timeout alone
@@ -449,7 +468,7 @@ impl PiTransport {
                         crate::process::kill_child_group(child);
                     }
                 }
-                Err(AgentsError::provider("pi", e.to_string()))
+                Err(AgentsError::provider(&self.provider_id, e.to_string()))
             }
         }
     }
@@ -550,8 +569,14 @@ impl PiClient {
 
     /// Build a client around an explicit command (tests use a mock script).
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
+        Self::with_id_and_command("pi", binary, args)
+    }
+
+    /// [`Self::with_command`] under a custom registered id
+    /// (the `extends: "pi"` shape): errors name this id.
+    pub fn with_id_and_command(id: &str, binary: PathBuf, args: Vec<String>) -> Self {
         PiClient {
-            id: "pi".to_string(),
+            id: id.to_string(),
             binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
             args,
@@ -600,7 +625,7 @@ impl PiClient {
             false,
         ));
         let (transport, mut events) =
-            PiTransport::spawn(&binary, &args, &config.cwd, &self.env).await?;
+            PiTransport::spawn(&self.id, &binary, &args, &config.cwd, &self.env).await?;
         // Drain setup-phase events so a flooding child cannot
         // fill the bounded channel and strand the response.
         let state = crate::jsonrpc::drain_while(
@@ -746,7 +771,10 @@ pub struct PiSession {
 /// Resolve a `set_model` argument to Pi's `(provider, modelId)`
 /// pair. `None` (clear override) forwards nothing; a bare id or
 /// an empty side is a typed error.
-fn pi_set_model_target(model_id: Option<&str>) -> Result<Option<(&str, &str)>> {
+fn pi_set_model_target<'a>(
+    provider_id: &str,
+    model_id: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>> {
     match model_id {
         None => Ok(None),
         Some(id) => match id.split_once('/') {
@@ -754,7 +782,7 @@ fn pi_set_model_target(model_id: Option<&str>) -> Result<Option<(&str, &str)>> {
                 Ok(Some((provider, model)))
             }
             _ => Err(AgentsError::provider(
-                "pi",
+                provider_id,
                 format!(
                     "model '{id}' must be 'provider/model' for Pi set_model; bare model ids are not forwarded"
                 ),
@@ -1054,11 +1082,14 @@ impl AgentSession for PiSession {
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("pi", "session is closed"));
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
         }
         if self.dead.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
-                "pi",
+                &self.provider_id,
                 "session is dead (fork switch-back failed); resume the parent session",
             ));
         }
@@ -1066,7 +1097,7 @@ impl AgentSession for PiSession {
         // concurrent run must not reset `cancelled` under the
         // turn already executing. The guard clears `active` on
         // every exit path.
-        let _turn_claim = crate::common::claim_turn(&self.active, "pi", "Pi")?;
+        let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "Pi")?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("pi", turn_no);
@@ -1074,10 +1105,9 @@ impl AgentSession for PiSession {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming =
-            self.events.lock().unwrap().take().ok_or_else(|| {
-                AgentsError::provider("pi", "Pi session already has a running turn")
-            })?;
+        let mut incoming = self.events.lock().unwrap().take().ok_or_else(|| {
+            AgentsError::provider(&self.provider_id, "Pi session already has a running turn")
+        })?;
         // Pi acks the prompt on acceptance (data.disposition);
         // agent_settled marks the real end of the turn, after
         // retries/compaction/steering drain. A "handled"
@@ -1118,7 +1148,7 @@ impl AgentSession for PiSession {
                         }
                         None => {
                             break Err(AgentsError::provider(
-                                "pi",
+                                &self.provider_id,
                                 "Pi process ended mid-turn",
                             ));
                         }
@@ -1239,7 +1269,7 @@ impl AgentSession for PiSession {
                     .await;
                 }
                 match turn_error {
-                    Some(message) => Err(AgentsError::provider("pi", message)),
+                    Some(message) => Err(AgentsError::provider(&self.provider_id, message)),
                     None => Ok(()),
                 }
             }
@@ -1380,7 +1410,7 @@ impl AgentSession for PiSession {
             return Ok(());
         }
         Err(AgentsError::provider(
-            "pi",
+            &self.provider_id,
             format!("mode '{mode_id}' is not supported by Pi (only 'default')"),
         ))
     }
@@ -1390,7 +1420,7 @@ impl AgentSession for PiSession {
         // model id cannot be resolved unambiguously, so refuse it
         // typed instead of reporting success while Pi keeps the
         // old model. The local model only moves after Pi acks.
-        if let Some((provider, model)) = pi_set_model_target(model_id)? {
+        if let Some((provider, model)) = pi_set_model_target(&self.provider_id, model_id)? {
             self.request_draining(
                 json!({ "type": "set_model", "provider": provider, "modelId": model }),
                 Some(self.rpc_timeout),
@@ -1431,19 +1461,22 @@ impl AgentSession for PiSession {
 
     async fn fork_current(&self) -> Result<PersistenceHandle> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("pi", "session is closed"));
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
         }
         if self.active.load(Ordering::SeqCst) {
             // Clone mid-turn would switch this process to the
             // clone under the running turn. Refuse, no wire.
             return Err(AgentsError::provider(
-                "pi",
+                &self.provider_id,
                 "cannot fork while a turn is running",
             ));
         }
         if self.dead.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
-                "pi",
+                &self.provider_id,
                 "session is dead (fork switch-back failed); resume the parent session",
             ));
         }
@@ -1468,7 +1501,7 @@ impl AgentSession for PiSession {
         let mark_dead = |message: String| {
             self.dead.store(true, Ordering::SeqCst);
             self.transport.kill_child();
-            AgentsError::provider("pi", message)
+            AgentsError::provider(&self.provider_id, message)
         };
         let state = match self
             .request_draining(json!({ "type": "get_state" }), Some(self.rpc_timeout))
@@ -1524,7 +1557,10 @@ impl AgentSession for PiSession {
         target: &RewindTarget,
     ) -> Result<Option<PersistenceHandle>> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentsError::provider("pi", "session is closed"));
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
         }
         // Pi RPC (docs/rpc-commands.md in the Pi package):
         // `get_fork_messages` -> data.messages [{entryId, text}]
@@ -1630,14 +1666,73 @@ mod tests {
 
     #[test]
     fn bare_model_id_is_typed_error_not_silent_success() {
-        assert!(pi_set_model_target(Some("bare-model")).is_err());
-        assert!(pi_set_model_target(Some("/model")).is_err());
-        assert!(pi_set_model_target(Some("provider/")).is_err());
+        let err = pi_set_model_target("pi-ultra", Some("bare-model")).unwrap_err();
+        assert!(
+            err.to_string().starts_with("provider error (pi-ultra):"),
+            "{err}"
+        );
+        assert!(pi_set_model_target("pi", Some("/model")).is_err());
+        assert!(pi_set_model_target("pi", Some("provider/")).is_err());
         assert_eq!(
-            pi_set_model_target(Some("openai/gpt-x")).unwrap(),
+            pi_set_model_target("pi", Some("openai/gpt-x")).unwrap(),
             Some(("openai", "gpt-x"))
         );
-        assert_eq!(pi_set_model_target(None).unwrap(), None);
+        assert_eq!(pi_set_model_target("pi", None).unwrap(), None);
+    }
+
+    /// A custom provider extending `pi` (`pi-ultra`) names
+    /// itself in the error prefix, like the other drivers —
+    /// never the base `provider error (pi)`.
+    #[tokio::test]
+    async fn custom_pi_id_names_itself_in_turn_error() {
+        let dir = std::env::temp_dir().join(format!("agents-pi-ultra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "mock-pi.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionId\":\"sess-1\",\"sessionFile\":\"/tmp/pi-ultra.jsonl\"}}"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"endpoint exploded"}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"
+      ;;
+  esac
+done
+"#,
+        );
+        let client = PiClient::with_id_and_command("pi-ultra", script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "pi-ultra".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(session.provider(), "pi-ultra");
+        // Session-level refusals name the custom id too.
+        let err = session.set_mode("plan").await.unwrap_err();
+        assert!(
+            err.to_string().starts_with("provider error (pi-ultra):"),
+            "{err}"
+        );
+        let err = session.set_model(Some("bare")).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with("provider error (pi-ultra):"),
+            "{err}"
+        );
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("hi", &tx).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "provider error (pi-ultra): endpoint exploded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1694,7 +1789,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-pi.sh", HANG_SCRIPT);
-        let (transport, _events) = PiTransport::spawn(&script, &[], "/tmp", &HashMap::new())
+        let (transport, _events) = PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
             .await
             .unwrap();
         // Drop cleanup: an aborted hang request leaves no entry.

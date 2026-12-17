@@ -116,3 +116,26 @@ fn existing_caller_agent_serves() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Config-load failure exits by the typed taxonomy
+/// (`cli_exit_code`, docs/cli.md), not a blanket 2: corrupt
+/// JSON is a serialization error, exit 1 — the same exit the
+/// CLI gives it. (An `InvalidConfig` load error stays 2.)
+#[test]
+fn corrupt_config_load_is_exit_1_not_blanket_2() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.json"), "{not json").unwrap();
+    let out = run_mcp(home.path(), &[], "");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("config load failed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+}

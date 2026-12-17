@@ -876,6 +876,61 @@ fn child_receives_env(name: &str, extra_env: &HashMap<String, String>) -> bool {
             || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&name))
 }
 
+/// One missing-`{env:NAME}` warning. The fix differs by why
+/// the child will not receive the variable, and the wording
+/// must not tell an operator who already declared it to
+/// declare it:
+/// - declared in `envPassThrough` but no usable value arrived
+///   (unset/empty in the daemon environment, or refused as a
+///   daemon secret): set a value, declaration is already done;
+/// - never declared and present in the daemon environment:
+///   stripped as a secret until declared;
+/// - never declared and unset: declare it *and* set it;
+/// - an explicit empty provider `env` entry wins over
+///   pass-through and substitutes empty.
+fn missing_env_template_warning(
+    source: &str,
+    name: &str,
+    declared: bool,
+    daemon_present: bool,
+    explicit_empty: bool,
+) -> String {
+    let head = format!(
+        "opencode serve: config {source} references {{env:{name}}}, but the serve \
+         child will not receive {name}"
+    );
+    let tail = "the substitution will be empty and the provider will likely answer \
+                Unauthorized.";
+    if explicit_empty {
+        format!(
+            "{head} (the provider env sets it to an empty value, which wins over \
+             envPassThrough); {tail} Give it a non-empty value in the provider env, \
+             or remove that entry so a declared pass-through can deliver it."
+        )
+    } else if declared {
+        format!(
+            "{head} (it is declared in the provider's envPassThrough, but no usable \
+             value arrived: unset or empty in the daemon environment, or refused as \
+             a daemon secret); {tail} Set {name} in the daemon environment or in the \
+             provider env — declaring it again will not help."
+        )
+    } else if daemon_present {
+        format!(
+            "{head} (it is set in the daemon environment but not declared in the \
+             provider's envPassThrough, so it is stripped as a secret); {tail} \
+             Declare it in the provider's envPassThrough or set it in the provider \
+             env to pass it deliberately."
+        )
+    } else {
+        format!(
+            "{head} (it is not declared in the provider's envPassThrough and is \
+             unset in the daemon environment); {tail} Declare it in the provider's \
+             envPassThrough and set it in the daemon environment, or set it in the \
+             provider env."
+        )
+    }
+}
+
 /// Warn (never auto-pass: a repo-controlled project config must
 /// not be able to pull arbitrary daemon secrets into the child
 /// by naming them in a template) about `{env:NAME}` templates
@@ -883,11 +938,11 @@ fn child_receives_env(name: &str, extra_env: &HashMap<String, String>) -> bool {
 /// `OPENCODE_CONFIG_CONTENT`, the global config under the
 /// child's HOME, and project `opencode.json` files walking up
 /// from the workspace — whose variable the child will not
-/// receive. The operator fix is declaring the name in the
-/// provider's `envPassThrough` (or setting it in provider
-/// `env`); the warning names the variable and the file so the
-/// upstream `Unauthorized` is diagnosable.
-fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) {
+/// receive. `declared` is the provider's `envPassThrough`
+/// names, so the warning can tell declared-but-unset apart
+/// from never-declared; it names the variable and the file so
+/// the upstream `Unauthorized` is diagnosable.
+fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>, declared: &[String]) {
     let mut sources: Vec<(String, String)> = Vec::new();
     if let Some(content) = extra_env.get("OPENCODE_CONFIG_CONTENT") {
         sources.push(("OPENCODE_CONFIG_CONTENT".to_string(), content.clone()));
@@ -929,7 +984,14 @@ fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) {
             }
             warned.push(name.clone());
             eprintln!(
-                "opencode serve: config {source} references {{env:{name}}}, but the serve                  child will not receive {name} (unset, or stripped as a secret); the                  substitution will be empty and the provider will likely answer                  Unauthorized. Declare it in the provider's envPassThrough or set it                  in the provider env to pass it deliberately."
+                "{}",
+                missing_env_template_warning(
+                    source,
+                    &name,
+                    declared.iter().any(|d| d == &name),
+                    std::env::var_os(&name).is_some_and(|v| !v.is_empty()),
+                    extra_env.get(&name).is_some_and(|v| v.is_empty()),
+                )
             );
         }
     }
@@ -948,7 +1010,20 @@ pub async fn spawn_server_with_env(
     extra_env: &HashMap<String, String>,
     extra_args: &[String],
 ) -> Result<(OpenCodeHttp, tokio::process::Child)> {
-    warn_missing_env_templates(cwd, extra_env);
+    spawn_server_with_env_and_declared(binary, cwd, extra_env, extra_args, &[]).await
+}
+
+/// [`spawn_server_with_env`] plus the provider's declared
+/// `envPassThrough` names, for the missing-`{env:NAME}`
+/// warning wording (declared-but-unset vs never-declared).
+pub async fn spawn_server_with_env_and_declared(
+    binary: &std::path::Path,
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+    extra_args: &[String],
+    declared_env_pass_through: &[String],
+) -> Result<(OpenCodeHttp, tokio::process::Child)> {
+    warn_missing_env_templates(cwd, extra_env, declared_env_pass_through);
     let port = free_port().await?;
     let port_arg = port.to_string();
     let password = generate_server_password();
@@ -1220,6 +1295,7 @@ pub struct OpenCodeServer {
     binary_name: String,
     extra_args: Vec<String>,
     env: HashMap<String, String>,
+    env_pass_through: Vec<String>,
     server: tokio::sync::Mutex<Option<(OpenCodeHttp, tokio::process::Child)>>,
     /// Set by shutdown: ensure_http must not queue a spawn
     /// behind (or resurrect after) shutdown, and shutdown must
@@ -1259,7 +1335,14 @@ impl OpenCodeServer {
                 ))
             })?
         };
-        let spawned = spawn_server_with_env(&binary, cwd, &self.env, &self.extra_args).await;
+        let spawned = spawn_server_with_env_and_declared(
+            &binary,
+            cwd,
+            &self.env,
+            &self.extra_args,
+            &self.env_pass_through,
+        )
+        .await;
         let (mut http, child) = match spawned {
             Ok(pair) => pair,
             Err(_) => {
@@ -1269,7 +1352,14 @@ impl OpenCodeServer {
                 match fresh {
                     Some(fresh) if fresh != binary => {
                         *self.binary.lock().unwrap() = Some(fresh.clone());
-                        spawn_server_with_env(&fresh, cwd, &self.env, &self.extra_args).await?
+                        spawn_server_with_env_and_declared(
+                            &fresh,
+                            cwd,
+                            &self.env,
+                            &self.extra_args,
+                            &self.env_pass_through,
+                        )
+                        .await?
                     }
                     _ => spawned?,
                 }
@@ -1363,6 +1453,7 @@ impl OpenCodeClient {
                 binary_name: spec.binary.to_string(),
                 extra_args: spec.extra_args.clone(),
                 env: spec.env.clone(),
+                env_pass_through: spec.env_pass_through.clone(),
                 server: tokio::sync::Mutex::new(None),
                 shutdown: std::sync::atomic::AtomicBool::new(false),
             })),
@@ -3439,6 +3530,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             modes: Vec::new(),
             models: Vec::new(),
             env: HashMap::new(),
+            env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
         });
         let config = AgentSessionConfig {
@@ -3649,6 +3741,36 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             "LOOP29_DEFINITELY_UNSET_XYZ",
             &HashMap::new()
         ));
+        // Warning wording: declared-but-unset must not tell the
+        // operator to declare it again; undeclared distinguishes
+        // stripped-but-set from unset; empty provider env wins.
+        let declared = missing_env_template_warning("opencode.json", "MY_KEY", true, false, false);
+        assert!(
+            declared.contains("declared in the provider's envPassThrough"),
+            "{declared}"
+        );
+        assert!(
+            declared.contains("declaring it again will not help"),
+            "{declared}"
+        );
+        assert!(!declared.contains("Declare it in"), "{declared}");
+        let stripped = missing_env_template_warning("opencode.json", "MY_KEY", false, true, false);
+        assert!(stripped.contains("not declared"), "{stripped}");
+        assert!(stripped.contains("stripped as a secret"), "{stripped}");
+        assert!(stripped.contains("Declare it in"), "{stripped}");
+        let unset = missing_env_template_warning("opencode.json", "MY_KEY", false, false, false);
+        assert!(unset.contains("not declared"), "{unset}");
+        assert!(unset.contains("unset in the daemon environment"), "{unset}");
+        assert!(
+            unset.contains("and set it in the daemon environment"),
+            "{unset}"
+        );
+        let empty = missing_env_template_warning("opencode.json", "MY_KEY", true, true, true);
+        assert!(empty.contains("empty value"), "{empty}");
+        for warning in [&declared, &stripped, &unset, &empty] {
+            assert!(warning.contains("{env:MY_KEY}"), "{warning}");
+            assert!(warning.contains("Unauthorized"), "{warning}");
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,17 @@ fn err(message: impl Into<String>) -> agents_core::AgentsError {
     agents_core::AgentsError::Other(message.into())
 }
 
+/// A daemon wait that exceeded its deadline is the typed
+/// `Timeout` (CLI `--json` code `timeout`, exit 124 — the same
+/// taxonomy as `wait --timeout-secs`, docs/cli.md), never the
+/// generic `Other` bucket (exit 1 / code `error`).
+fn timeout_err(operation: impl Into<String>, waited_ms: u64) -> agents_core::AgentsError {
+    agents_core::AgentsError::Timeout {
+        operation: operation.into(),
+        waited_ms,
+    }
+}
+
 /// Strip the transport `requestId` the daemon echoes inside
 /// every RPC payload (`rpc_response`): it is correlation
 /// plumbing for this one-shot client, never part of a CLI
@@ -135,7 +146,7 @@ pub async fn call_daemon_gated_with_updates(
         tokio_tungstenite::connect_async_with_config(url, Some(daemon_ws_config()), false),
     )
     .await
-    .map_err(|_| err(format!("timed out connecting to daemon at {url}")))?
+    .map_err(|_| timeout_err(format!("connecting to daemon at {url}"), 10_000))?
     .map_err(|e| err(format!("cannot connect to daemon at {url}: {e}")))?;
     ws.send(Message::Text(
         json!({
@@ -159,7 +170,7 @@ pub async fn call_daemon_gated_with_updates(
         if hello_frames > 100 {
             return Err(err("daemon sent too many frames before server_info"));
         }
-        let frame = next_frame(&mut ws, deadline).await?;
+        let frame = next_frame(&mut ws, deadline, "daemon hello (server_info)", 10_000).await?;
         if frame["type"] == "hello.rejected" {
             return Err(err(format!(
                 "daemon rejected the local credential (stale credential file?): {}",
@@ -184,7 +195,20 @@ pub async fn call_daemon_gated_with_updates(
     let mut updates = Vec::new();
     let mut update_bytes = 0usize;
     loop {
-        let frame = next_frame(&mut ws, deadline).await?;
+        // The request is already sent: a response timeout does
+        // not mean the daemon abandoned it. Say so — the outcome
+        // is unknown and a blind retry of a mutation could apply
+        // it twice.
+        let frame = next_frame(
+            &mut ws,
+            deadline,
+            &format!(
+                "daemon {rpc} response (the daemon may still complete it; \
+                 outcome unknown — check state before retrying)"
+            ),
+            response_timeout_secs.saturating_mul(1000),
+        )
+        .await?;
         let inner = if frame["type"] == "session" {
             frame["message"].clone()
         } else {
@@ -228,11 +252,13 @@ async fn next_frame(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     deadline: tokio::time::Instant,
+    operation: &str,
+    waited_ms: u64,
 ) -> Result<Value, agents_core::AgentsError> {
     loop {
         let message = tokio::time::timeout_at(deadline, ws.next())
             .await
-            .map_err(|_| err("timed out waiting for daemon frame"))?
+            .map_err(|_| timeout_err(operation.to_string(), waited_ms))?
             .ok_or_else(|| err("daemon closed the connection"))?
             .map_err(|e| err(format!("daemon connection error: {e}")))?;
         match message {

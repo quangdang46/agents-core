@@ -16,8 +16,11 @@ model-supplied arguments. Startup validates that identity:
 `agents.providers` config key) and `--caller-agent` must be
 non-blank and name an existing agent in the home; either refusal
 exits `2` before serving, never a silent fall-back to the global
-tool policy or an unscoped caller. The injected server starts secondary
-against the home (see [architecture.md](architecture.md)); it never
+tool policy or an unscoped caller. A config-load failure at
+startup exits by the typed taxonomy (docs/cli.md): invalid
+config `2`, corrupt-JSON/IO load failure `1`. The injected
+server starts secondary against the home (see
+[architecture.md](architecture.md)); it never
 owns the home the way the daemon does.
 
 ## Client setup

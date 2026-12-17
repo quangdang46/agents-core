@@ -311,7 +311,13 @@ The matrix in detail:
   is `{agentId, status, error, code}` (error/code null when idle).
   `wait` past `--timeout-secs` is `124`. `--timeout-secs` defaults
   to 60, accepts 0 (check once), and caps at 31622400 (366 days);
-  larger values are a usage error (`2`), never an overflow.
+  larger values are a usage error (`2`), never an overflow. A
+  daemon-routed call that exceeds its response deadline (connect,
+  hello, or response wait) is the same taxonomy: exit `124`,
+  `--json` `code: "timeout"`, never generic `1`/`error`. A
+  response timeout means the request was already sent and the
+  daemon may still complete it — the outcome is unknown, so
+  check state before retrying a mutation.
 - Not found is `3` with the entity code (`agent_not_found`,
   `workspace_not_found`, `project_not_found`,
   `schedule_not_found`, `host_not_found`, `plugin_not_found`,
@@ -348,13 +354,24 @@ The matrix in detail:
   `worktrees.root` in config.json resolves against the core
   home; blank/tilde roots are invalid config.
 - `provider doctor <id>` for one bad provider prints its one
-  report document and exits `1`; `provider doctor` with no id is
+  report document and exits `1`; `provider catalog <id>` whose
+  entry carries an `error` (broken config, failed/timed-out
+  catalog refresh) does the same — one report document, exit
+  `1`, no second error document — while a catalog-only entry
+  (muse) or an incomplete entry with no error exits `0`.
+  `provider doctor` with no id is
   a survey of all providers and exits `0`, each row carrying its
   own status. A declared `envPassThrough` variable that will
   not reach the provider child (unset/empty, invalid name, or a
   refused daemon secret, with no explicit `env` entry winning)
   is reported in the row's `missingEnv` and makes the status
   `missing-env`, never `ok`; auth itself is not checked.
+- `skills select` / `skills reconcile` whose plan removes
+  skills, run without `--confirm`, print the snapshot plan
+  (`requiresConfirmation: true` under `--json`, the one output
+  document, nothing on stderr) and exit `1`; nothing changes.
+  Re-running with `--confirm` applies the removals and exits
+  `0`. A plan with no removals exits `0` without `--confirm`.
 - `stop` on a known idle agent is idempotent success
   (`interrupted: false`); an unknown agent is `3` — including
   when a stale detached-worker pid file names it (the file is
