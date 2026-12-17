@@ -2338,3 +2338,37 @@ fn workspace_status_cli_json_human_and_not_found() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// A missing envPassThrough variable must not warn on every
+/// CLI invocation: registry construction is silent, doctor is
+/// the surface that reports it.
+#[test]
+fn missing_env_pass_through_silent_on_unrelated_commands() {
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "agents": { "providers": { "envprov": {
+                "extends": "claude",
+                "models": ["xxx"],
+                "envPassThrough": ["AGENTS_DOCTOR_MISSING_XYZ"],
+            } } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for args in [
+        vec!["--json", "provider", "ls"],
+        vec!["--json", "workspace", "ls"],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents"));
+        cmd.arg("--home").arg(home.path()).args(&args);
+        cmd.env_remove("AGENTS_DOCTOR_MISSING_XYZ");
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("envPassThrough"),
+            "{args:?} warned on stderr: {stderr}"
+        );
+    }
+}

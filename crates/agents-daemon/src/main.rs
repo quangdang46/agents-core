@@ -183,6 +183,21 @@ async fn main() {
             diagnostic.provider, diagnostic.error
         );
     }
+    // envPassThrough names that will not reach the provider
+    // child: warn once here at daemon startup (registry
+    // construction itself is silent — it also runs on every
+    // CLI invocation, where this was pure noise).
+    let mut provider_ids: Vec<&String> = overrides.keys().collect();
+    provider_ids.sort();
+    for provider_id in provider_ids {
+        let missing = agents_providers::missing_env_pass_through(&overrides[provider_id]);
+        if !missing.is_empty() {
+            eprintln!(
+                "agents-daemon: warning: agents.providers.{provider_id}: envPassThrough variable(s) will not reach the provider child: {}",
+                missing.join(", ")
+            );
+        }
+    }
     core.register_provider_registry(registry).await;
     // The daemon is the home's primary owner: recovery, queue
     // dispatch, schedule ticker, observers, idle collection.
