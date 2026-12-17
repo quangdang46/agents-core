@@ -1759,3 +1759,35 @@ async fn unknown_settings_keys_fail_closed() {
     assert_eq!(settings["settings"]["anything"], 1);
     h.manager.shutdown_all().await;
 }
+
+/// README config snippets must not drift from the manifests:
+/// the snippet's permissions equal the manifest's requested
+/// permissions, and its settings seed actually starts the
+/// plugin (a renamed settings key or a permission the
+/// manifest dropped fails here, not for a reader copying it).
+#[tokio::test]
+async fn readme_config_snippets_match_manifest_and_start() {
+    for example in EXAMPLES {
+        let dir = examples_dir().join(example);
+        let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+        let snippet = readme
+            .split("```json")
+            .skip(1)
+            .filter_map(|block| block.split("```").next())
+            .filter_map(|block| serde_json::from_str::<Value>(block.trim()).ok())
+            .find(|value| value.get("plugins").is_some())
+            .unwrap_or_else(|| panic!("{example} README has no config snippet"));
+        let entry = &snippet["plugins"][example];
+        assert_eq!(entry["enabled"], true, "{example} snippet enabled");
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("agents-plugin.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            entry["permissions"], manifest["permissions"],
+            "{example} snippet permissions drifted from manifest"
+        );
+        let settings = entry.get("settings").cloned();
+        let h = start(example, settings).await;
+        h.manager.shutdown_all().await;
+    }
+}

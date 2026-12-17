@@ -212,7 +212,13 @@ once, as requested.
 
 Errors under `--json` are one JSON document on stdout:
 `{"error": "<message>", "code": "<machine code>"}` — never a report
-document followed by a second error document. Clap usage errors
+document followed by a second error document. Two deliberate
+report-document exceptions: `host remove` of an unknown host
+prints its report (`{"removed": false, ...}`) and exits `3`,
+and `daemon revoke` of an unknown/already-revoked
+principal/credential prints `{"revoked": false, "kind": ...,
+"id": ...}` and exits `3` — the report is the one output
+document, with no second error document. Clap usage errors
 follow the same rule when `--json` appears before any `--`
 terminator: one JSON document with `code: "usage"`, exit `2`,
 nothing on stderr (a `--json` after `--` is positional data,
