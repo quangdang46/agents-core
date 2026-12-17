@@ -1178,11 +1178,12 @@ impl HostLinkManager {
         // Pin or verify identity. A changed identity is fatal until
         // the user explicitly replaces it.
         self.registry
-            .pin_server_id_if_target(
-                &registration.registration_id,
-                &server_id,
-                &registration.target,
+            .pin_server_id_if_target_async(
+                registration.registration_id.clone(),
+                server_id.clone(),
+                registration.target.clone(),
             )
+            .await
             .map_err(|e| ConnectError::Fatal(e.to_string()))?;
         let permissions = bounded_destination_permissions(&info);
         let multiplexing = info["features"]["hostMultiplexing"] == true;
@@ -1461,7 +1462,11 @@ impl HostLinkManager {
         if !link.is_alive() {
             return None;
         }
-        match self.registry.get_internal(registration_id) {
+        match self
+            .registry
+            .get_internal_async(registration_id.to_string())
+            .await
+        {
             Ok(Some(registration))
                 if registration.enabled && registration.target == link.target =>
             {
@@ -1483,13 +1488,25 @@ impl HostLinkManager {
         // arbitrary ids cannot grow it without bound.
         let registration = self
             .registry
-            .get_internal(registration_id)
+            .get_internal_async(registration_id.to_string())
+            .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no host registration '{registration_id}'"))?;
         if !registration.enabled {
             self.invalidate(registration_id).await;
             return Err(format!("host '{}' is disabled", registration.source_key));
         }
+        // Gate-prune snapshot, read off-executor before the gate
+        // map lock (no file IO under it). A registration added
+        // after this snapshot is not pruned against; the
+        // strong-count check in the prune still protects any
+        // gate a caller has cloned.
+        let existing_ids: HashSet<String> = self
+            .registry
+            .list_async()
+            .await
+            .map(|hosts| hosts.into_iter().map(|h| h.registration_id).collect())
+            .unwrap_or_default();
         let gate = {
             let mut gates = self.connect_gates.lock().await;
             if !gates.contains_key(registration_id)
@@ -1497,12 +1514,7 @@ impl HostLinkManager {
             {
                 // Prune gates for registrations that no longer
                 // exist (and are not mid-connect) before refusing.
-                let existing: HashSet<String> = self
-                    .registry
-                    .list()
-                    .map(|hosts| hosts.into_iter().map(|h| h.registration_id).collect())
-                    .unwrap_or_default();
-                gates.retain(|id, gate| existing.contains(id) || Arc::strong_count(gate) > 1);
+                gates.retain(|id, gate| existing_ids.contains(id) || Arc::strong_count(gate) > 1);
                 if gates.len() >= agents_core::MAX_HOST_REGISTRATIONS {
                     return Err("too many host connect gates".to_string());
                 }
@@ -1523,7 +1535,8 @@ impl HostLinkManager {
         // removed/disabled/retargeted while this caller waited.
         let registration = self
             .registry
-            .get_internal(registration_id)
+            .get_internal_async(registration_id.to_string())
+            .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no host registration '{registration_id}'"))?;
         if !registration.enabled {
@@ -1538,7 +1551,11 @@ impl HostLinkManager {
                     // Removed/disabled/retargeted mid-connect: do
                     // not cache a link for a registration that no
                     // longer matches it.
-                    match self.registry.get_internal(registration_id) {
+                    match self
+                        .registry
+                        .get_internal_async(registration_id.to_string())
+                        .await
+                    {
                         Ok(Some(current))
                             if current.enabled
                                 && current.target == link.target
@@ -1855,6 +1872,27 @@ impl HostLinkManager {
             return Err("serverId selects this daemon; omit it for local calls".to_string());
         }
         let hosts = self.registry.list().map_err(|e| e.to_string())?;
+        Self::registration_id_for_server_id(hosts, server_id)
+    }
+
+    /// [`Self::resolve_registration_id`] with the registry read
+    /// on the blocking pool, for async callers.
+    pub async fn resolve_registration_id_async(&self, server_id: &str) -> Result<String, String> {
+        if server_id == self.self_server_id {
+            return Err("serverId selects this daemon; omit it for local calls".to_string());
+        }
+        let hosts = self
+            .registry
+            .list_async()
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::registration_id_for_server_id(hosts, server_id)
+    }
+
+    fn registration_id_for_server_id(
+        hosts: Vec<agents_core::HostView>,
+        server_id: &str,
+    ) -> Result<String, String> {
         hosts
             .into_iter()
             .find(|h| h.server_id.as_deref() == Some(server_id))
@@ -1878,7 +1916,7 @@ impl HostLinkManager {
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
     ) -> Result<Value, String> {
-        let registration_id = self.resolve_registration_id(server_id)?;
+        let registration_id = self.resolve_registration_id_async(server_id).await?;
         self.call(
             &registration_id,
             rpc,

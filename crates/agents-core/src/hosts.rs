@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const HOSTS_FILENAME: &str = "hosts.json";
 pub const SERVER_ID_FILENAME: &str = "server-id";
@@ -632,6 +632,105 @@ impl HostRegistry {
             Ok((HostView::from(&*existing), true))
         })
     }
+
+    // -- async wrappers ------------------------------------------------------
+    //
+    // The sync operations above take the instance mutex and, for
+    // mutations, wait up to 10s on the cross-process flock and
+    // fsync on write. Running them inline on an async worker
+    // pins that worker for the whole wait, so async callers use
+    // these wrappers: the registry is cloned as an `Arc` (owned
+    // data only) and the sync operation runs on the blocking
+    // pool. Serialization is unchanged — the same instance
+    // mutex + flock order the operations; only the waiting
+    // thread differs. The sync API stays for CLI/MCP callers
+    // with no runtime worker to protect.
+
+    async fn run_blocking<T, F>(self: &Arc<Self>, op: F) -> crate::Result<T>
+    where
+        F: FnOnce(&Self) -> crate::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || op(&registry))
+            .await
+            .map_err(|e| crate::AgentsError::Other(format!("host registry blocking task: {e}")))?
+    }
+
+    /// [`Self::list`] on the blocking pool.
+    pub async fn list_async(self: &Arc<Self>) -> crate::Result<Vec<HostView>> {
+        self.run_blocking(|registry| registry.list()).await
+    }
+
+    /// [`Self::add`] on the blocking pool.
+    pub async fn add_async(
+        self: &Arc<Self>,
+        producer: String,
+        source_key: String,
+        label: Option<String>,
+        target: HostTarget,
+        update: bool,
+    ) -> crate::Result<HostView> {
+        self.run_blocking(move |registry| {
+            registry.add(&producer, &source_key, label, target, update)
+        })
+        .await
+    }
+
+    /// [`Self::get_internal`] on the blocking pool.
+    pub async fn get_internal_async(
+        self: &Arc<Self>,
+        registration_id: String,
+    ) -> crate::Result<Option<HostRegistration>> {
+        self.run_blocking(move |registry| registry.get_internal(&registration_id))
+            .await
+    }
+
+    /// [`Self::update`] on the blocking pool.
+    pub async fn update_async(
+        self: &Arc<Self>,
+        registration_id: String,
+        label: Option<Option<String>>,
+        enabled: Option<bool>,
+        replace_identity: bool,
+    ) -> crate::Result<HostView> {
+        self.run_blocking(move |registry| {
+            registry.update(&registration_id, label, enabled, replace_identity)
+        })
+        .await
+    }
+
+    /// [`Self::remove`] on the blocking pool.
+    pub async fn remove_async(self: &Arc<Self>, registration_id: String) -> crate::Result<bool> {
+        self.run_blocking(move |registry| registry.remove(&registration_id))
+            .await
+    }
+
+    /// [`Self::pin_server_id`] on the blocking pool.
+    pub async fn pin_server_id_async(
+        self: &Arc<Self>,
+        registration_id: String,
+        server_id: String,
+        replace: bool,
+    ) -> crate::Result<HostView> {
+        self.run_blocking(move |registry| {
+            registry.pin_server_id(&registration_id, &server_id, replace)
+        })
+        .await
+    }
+
+    /// [`Self::pin_server_id_if_target`] on the blocking pool.
+    pub async fn pin_server_id_if_target_async(
+        self: &Arc<Self>,
+        registration_id: String,
+        server_id: String,
+        expected_target: HostTarget,
+    ) -> crate::Result<HostView> {
+        self.run_blocking(move |registry| {
+            registry.pin_server_id_if_target(&registration_id, &server_id, &expected_target)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -1007,6 +1106,47 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             r#"{"version":2,"registrations":[]}"#
         );
+    }
+
+    /// Regression: an async host add waiting on a contended
+    /// flock must not pin the async worker. On a current-thread
+    /// runtime a timer can only fire while the add waits if the
+    /// wait happens on the blocking pool.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_add_waits_on_flock_without_pinning_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let add = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .add_async(
+                        "producer".to_string(),
+                        "key".to_string(),
+                        None,
+                        target("ws://127.0.0.1:6767"),
+                        false,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::time::sleep(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("timer must progress while the add waits on the flock");
+        assert!(!add.is_finished(), "add must still wait on the flock");
+        drop(held);
+        let view = add.await.unwrap().unwrap();
+        assert_eq!(view.source_key, "key");
+        assert_eq!(registry.list_async().await.unwrap().len(), 1);
     }
 
     #[test]

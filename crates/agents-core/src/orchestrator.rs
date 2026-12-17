@@ -1365,7 +1365,7 @@ struct Inner {
     /// taken here, at core construction (daemon launch), which
     /// is when listen/provider-registry resolution reads the
     /// same file (docs/data-model.md §2).
-    config_store: DaemonConfigStore,
+    config_store: Arc<DaemonConfigStore>,
     registry: RwLock<AgentRegistry>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
@@ -1667,7 +1667,7 @@ impl AgentsCore {
         let home = config.home.clone();
         AgentsCore {
             inner: Arc::new(Inner {
-                config_store: DaemonConfigStore::new(&home),
+                config_store: Arc::new(DaemonConfigStore::new(&home)),
                 config,
                 registry: RwLock::new(AgentRegistry::new(home.clone())),
                 timelines: TimelineStore::new(home.clone()),
@@ -2045,7 +2045,8 @@ impl AgentsCore {
         // config file falls back to env/default rather than
         // failing the whole catalog list.
         let catalog_timeout = resolve_catalog_refresh_timeout(
-            self.load_daemon_config()
+            self.load_daemon_config_async()
+                .await
                 .ok()
                 .and_then(|config| config.agents.catalog_refresh_timeout_ms),
             agents_config::env_alias::var("PROVIDER_REFRESH_TIMEOUT_MS")
@@ -2292,7 +2293,7 @@ impl AgentsCore {
             crate::config::ensure_core_home(&home)?;
             // Daemon-global git process limits from persisted config
             // (env overrides win inside the limiter resolution).
-            let git = match self.load_daemon_config() {
+            let git = match self.load_daemon_config_async().await {
                 Ok(config) => config.daemon.git,
                 Err(e) => {
                     eprintln!(
@@ -2528,7 +2529,7 @@ impl AgentsCore {
         // (`agents.resumePrompt` overrides the text, default
         // `Resume working.`). Archived/background agents are not
         // resumed.
-        let config = match self.load_daemon_config() {
+        let config = match self.load_daemon_config_async().await {
             Ok(config) => config,
             Err(e) => {
                 eprintln!(
@@ -2930,10 +2931,11 @@ impl AgentsCore {
     fn provider_option_defaults(
         &self,
         provider: &str,
+        daemon: Option<&DaemonConfig>,
     ) -> Option<HashMap<String, serde_json::Value>> {
         const CORE_OPTION_KEYS: [&str; 3] =
             ["supportsMcpServers", "rpcTimeoutMs", "clientCapabilities"];
-        let daemon = self.load_daemon_config().ok()?;
+        let daemon = daemon?;
         let mut current = provider.to_string();
         let mut seen: HashSet<String> = HashSet::new();
         loop {
@@ -2967,9 +2969,10 @@ impl AgentsCore {
         &self,
         provider: &str,
         agent_options: Option<&HashMap<String, serde_json::Value>>,
+        daemon: Option<&DaemonConfig>,
     ) -> Option<HashMap<String, serde_json::Value>> {
         crate::provider::merge_provider_options(
-            self.provider_option_defaults(provider).as_ref(),
+            self.provider_option_defaults(provider, daemon).as_ref(),
             agent_options,
         )
     }
@@ -3013,8 +3016,13 @@ impl AgentsCore {
                 return Err(AgentsError::WorkspaceNotFound(workspace_id.to_string()));
             }
         }
-        let merged =
-            self.merged_provider_options(&config.provider, config.provider_options.as_ref());
+        // Config re-read off the async worker (blocking pool).
+        let daemon = self.load_daemon_config_async().await.ok();
+        let merged = self.merged_provider_options(
+            &config.provider,
+            config.provider_options.as_ref(),
+            daemon.as_ref(),
+        );
         client.validate_provider_options(merged.as_ref())?;
         // cwd must exist as a directory at create time: a typo'd
         // path previously created the agent happily and only
@@ -3495,6 +3503,7 @@ impl AgentsCore {
         &self,
         record: &AgentRecord,
         cfg: &SerializableConfig,
+        daemon: &std::result::Result<DaemonConfig, String>,
     ) -> Option<HashMap<String, McpServerConfig>> {
         let mut servers: HashMap<String, McpServerConfig> = cfg
             .mcp_servers
@@ -3514,7 +3523,7 @@ impl AgentsCore {
             && !servers.contains_key("agents-core")
             && !servers.contains_key("paseo")
         {
-            let daemon = match self.load_daemon_config() {
+            let daemon = match daemon {
                 Ok(config) => config,
                 Err(e) => {
                     eprintln!("agents-core: config load failed, MCP injection disabled: {e}");
@@ -3572,17 +3581,44 @@ impl AgentsCore {
         }
     }
 
+    /// Sync variant for tests; async paths use
+    /// [`Self::session_config_for_async`].
+    #[cfg(test)]
     fn session_config_for(&self, record: &AgentRecord) -> AgentSessionConfig {
+        let daemon = self.load_daemon_config().map_err(|e| e.to_string());
+        self.session_config_with_daemon(record, &daemon)
+    }
+
+    /// [`Self::session_config_for`] with the config re-read on
+    /// the blocking pool: session creation/resume and provider
+    /// switches run on async workers, and a contended
+    /// `config.json` flock must not pin one. One read feeds MCP
+    /// injection, `appendSystemPrompt`, and provider-option
+    /// defaults, so the three can no longer observe different
+    /// config versions within one session build.
+    async fn session_config_for_async(&self, record: &AgentRecord) -> AgentSessionConfig {
+        let daemon = self
+            .load_daemon_config_async()
+            .await
+            .map_err(|e| e.to_string());
+        self.session_config_with_daemon(record, &daemon)
+    }
+
+    fn session_config_with_daemon(
+        &self,
+        record: &AgentRecord,
+        daemon: &std::result::Result<DaemonConfig, String>,
+    ) -> AgentSessionConfig {
         let cfg = record.config.clone().unwrap_or_default();
-        let mcp_servers = self.session_mcp_servers(record, &cfg);
+        let mcp_servers = self.session_mcp_servers(record, &cfg, daemon);
         // `daemon.appendSystemPrompt` (config.json) and the
         // embedder's `CoreConfig.append_system_prompt` append to
         // the agent's own system prompt at session creation, so a
         // config change reaches the next session (docs/data-model.md).
-        let daemon_append = self
-            .load_daemon_config()
+        let daemon_append = daemon
+            .as_ref()
             .ok()
-            .and_then(|c| c.daemon.append_system_prompt);
+            .and_then(|c| c.daemon.append_system_prompt.clone());
         let system_prompt = compose_system_prompt(
             cfg.system_prompt.as_deref(),
             [
@@ -3601,8 +3637,11 @@ impl AgentsCore {
             // Provider defaults deep-merged under the agent's
             // persisted options at each launch/resume
             // (docs/custom-providers.md).
-            provider_options: self
-                .merged_provider_options(&record.provider, cfg.feature_values.as_ref()),
+            provider_options: self.merged_provider_options(
+                &record.provider,
+                cfg.feature_values.as_ref(),
+                daemon.as_ref().ok(),
+            ),
             mcp_servers,
             internal: record.internal,
             parent_agent_id: record.parent_agent_id().map(str::to_string),
@@ -3702,7 +3741,7 @@ impl AgentsCore {
             .await
             .get(&record.provider)
             .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?;
-        let config = self.session_config_for(&record);
+        let config = self.session_config_for_async(&record).await;
         let handle = dead_handle.or_else(|| record.persistence.clone());
         let session = if let Some(handle) = &handle {
             match client.resume_session(handle, &config).await {
@@ -5003,7 +5042,7 @@ impl AgentsCore {
         prospective.touch();
         // Session config overrides from the prospective record, so
         // MCP injection/policy resolve for the target provider.
-        let session_config = self.session_config_for(&prospective);
+        let session_config = self.session_config_for_async(&prospective).await;
         // No new provider session after stop, and none
         // registered if stop lands during creation.
         self.require_generation(generation)
@@ -7373,8 +7412,9 @@ impl AgentsCore {
     /// toggling it off mid-sweep stops further collection
     /// (docs/agent-lifecycle.md); a malformed config keeps the
     /// default (enabled), matching the launch behaviour.
-    fn idle_cleanup_enabled(&self) -> bool {
-        self.load_daemon_config()
+    async fn idle_cleanup_enabled(&self) -> bool {
+        self.load_daemon_config_async()
+            .await
             .map(|c| c.agents.idle_runtime_cleanup.unwrap_or(true))
             .unwrap_or(true)
     }
@@ -7564,7 +7604,7 @@ impl AgentsCore {
             // Toggle re-read per agent: disabling mid-sweep
             // stops the sweep and keeps existing idle
             // timestamps/clocks (no fresh hour is started).
-            if !self.idle_cleanup_enabled() {
+            if !self.idle_cleanup_enabled().await {
                 break;
             }
             let Some(session) = self.inner.sessions.lock().await.get(&id).cloned() else {
@@ -7594,7 +7634,7 @@ impl AgentsCore {
                 self.defer_idle_collection(&id, now).await;
                 continue;
             };
-            if !self.idle_cleanup_enabled() {
+            if !self.idle_cleanup_enabled().await {
                 break;
             }
             // The session may have been swapped since the probe.
@@ -8964,8 +9004,8 @@ impl AgentsCore {
         Ok(())
     }
 
-    fn native_worktrees_root(&self) -> Result<PathBuf> {
-        let config = self.load_daemon_config()?;
+    async fn native_worktrees_root(&self) -> Result<PathBuf> {
+        let config = self.load_daemon_config_async().await?;
         resolve_worktrees_root(
             self.home(),
             config.extra.get("worktrees").and_then(|w| w.get("root")),
@@ -9120,7 +9160,7 @@ impl AgentsCore {
         parent_workspace_id: Option<String>,
         reuse_existing: bool,
     ) -> Result<Workspace> {
-        let root = self.native_worktrees_root()?;
+        let root = self.native_worktrees_root().await?;
         let (cwd_owned, slug_owned, ref_owned, action_owned) = (
             cwd.to_string(),
             slug.to_string(),
@@ -10430,12 +10470,15 @@ impl AgentsCore {
     // -- daemon config -------------------------------------------------------
 
     pub fn load_daemon_config(&self) -> Result<DaemonConfig> {
-        let path = self.home().join("config.json");
-        match crate::read_to_string_capped(&path, crate::MAX_STATE_FILE_BYTES) {
-            Ok(text) => Ok(serde_json::from_str(&text)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
-            Err(e) => Err(e.into()),
-        }
+        self.inner.config_store.load_typed()
+    }
+
+    /// [`Self::load_daemon_config`] on the blocking pool, for
+    /// async callers: a contended `config.json` flock / slow
+    /// fsync elsewhere must not pin an async worker. The sync
+    /// API stays for CLI/MCP/startup callers.
+    pub async fn load_daemon_config_async(&self) -> Result<DaemonConfig> {
+        self.inner.config_store.load_typed_async().await
     }
 
     /// Whole-file typed save. Prefer
@@ -10448,12 +10491,23 @@ impl AgentsCore {
         self.inner.config_store.save_typed(config)
     }
 
+    /// [`Self::save_daemon_config`] on the blocking pool.
+    pub async fn save_daemon_config_async(&self, config: DaemonConfig) -> Result<()> {
+        self.require_writable("save_daemon_config")?;
+        self.inner.config_store.save_typed_async(config).await
+    }
+
     /// Redacted config read view (`daemon.config.get`):
     /// secrets replaced, effective
     /// `relay.requireProtectedSecurity` mirrored, plus the
     /// startup-only paths pending a restart.
     pub fn daemon_config_view(&self) -> Result<ConfigView> {
         self.inner.config_store.get()
+    }
+
+    /// [`Self::daemon_config_view`] on the blocking pool.
+    pub async fn daemon_config_view_async(&self) -> Result<ConfigView> {
+        self.inner.config_store.get_async().await
     }
 
     /// Apply one sparse config patch (`daemon.config.update`)
@@ -10466,12 +10520,34 @@ impl AgentsCore {
         self.inner.config_store.apply_patch(patch)
     }
 
+    /// [`Self::update_daemon_config`] on the blocking pool.
+    /// Callers serializing updates (the daemon's
+    /// `config_update_lock`) keep holding their lock across
+    /// this await, so update ordering is unchanged; only the
+    /// flock wait + fsync move off the async worker.
+    pub async fn update_daemon_config_async(
+        &self,
+        patch: serde_json::Value,
+    ) -> Result<ConfigPatchResult> {
+        self.require_writable("update_daemon_config")?;
+        self.inner.config_store.apply_patch_async(patch).await
+    }
+
     /// After a live provider-registry reload applied the
     /// stored `agents.providers`, advance the config store's
     /// launch snapshot so `daemon.config.get` stops reporting
     /// those paths restart-required.
     pub fn mark_provider_config_live_applied(&self) -> Result<()> {
         self.inner.config_store.mark_providers_live_applied()
+    }
+
+    /// [`Self::mark_provider_config_live_applied`] on the
+    /// blocking pool.
+    pub async fn mark_provider_config_live_applied_async(&self) -> Result<()> {
+        self.inner
+            .config_store
+            .mark_providers_live_applied_async()
+            .await
     }
 }
 

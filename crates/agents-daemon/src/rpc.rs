@@ -4012,7 +4012,7 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
-            match ctx.core.daemon_config_view() {
+            match ctx.core.daemon_config_view_async().await {
                 Ok(view) => send(
                     out,
                     rpc_response(
@@ -4051,8 +4051,13 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            // Held across every await below (patch, provider
+            // reload, live-applied mark): config updates stay
+            // serialized exactly as before; the flock wait +
+            // fsync just run on the blocking pool instead of
+            // pinning this async worker.
             let _config_guard = ctx.config_update_lock.lock().await;
-            match ctx.core.update_daemon_config(patch) {
+            match ctx.core.update_daemon_config_async(patch.clone()).await {
                 Ok(mut result) => {
                     // Provider registry live reload: a patch
                     // touching agents.providers rebuilds the
@@ -4068,11 +4073,11 @@ async fn dispatch_admitted_inner(
                         None => false,
                     };
                     if touches_providers {
-                        if let Ok(config) = ctx.core.load_daemon_config() {
+                        if let Ok(config) = ctx.core.load_daemon_config_async().await {
                             let registry =
                                 agents_providers::registry_with_overrides(&config.agents.providers);
                             ctx.core.replace_provider_registry(registry).await;
-                            let _ = ctx.core.mark_provider_config_live_applied();
+                            let _ = ctx.core.mark_provider_config_live_applied_async().await;
                             let (provider_paths, rest): (Vec<String>, Vec<String>) = result
                                 .restart_required
                                 .drain(..)
@@ -7070,7 +7075,7 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
-            match ctx.hosts.list() {
+            match ctx.hosts.list_async().await {
                 Ok(hosts) => send(
                     out,
                     rpc_response(
@@ -7137,7 +7142,11 @@ async fn dispatch_admitted_inner(
                 auth_kind,
                 extra: Default::default(),
             };
-            match ctx.hosts.add(&producer, &source_key, label, target, update) {
+            match ctx
+                .hosts
+                .add_async(producer, source_key, label, target, update)
+                .await
+            {
                 Ok(host) => {
                     // An update may have retargeted the
                     // registration: never ride the old link.
@@ -7206,7 +7215,8 @@ async fn dispatch_admitted_inner(
             };
             match ctx
                 .hosts
-                .update(&registration_id, label, enabled, replace_identity)
+                .update_async(registration_id.clone(), label, enabled, replace_identity)
+                .await
             {
                 Ok(host) => {
                     // Update/disable invalidates the cached link;
@@ -7245,7 +7255,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.hosts.remove(&registration_id) {
+            match ctx.hosts.remove_async(registration_id.clone()).await {
                 Ok(removed) => {
                     ctx.host_links.invalidate(&registration_id).await;
                     send(
@@ -8405,7 +8415,7 @@ async fn dispatch_admitted_inner(
             // missing / pluginsEnabled=false / typo'd entries,
             // resolve the source off-executor (git clone/fetch),
             // then replace the registration preserving logs.
-            let config = match ctx.core.load_daemon_config() {
+            let config = match ctx.core.load_daemon_config_async().await {
                 Ok(config) => config,
                 Err(e) => {
                     err(
