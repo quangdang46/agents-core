@@ -272,15 +272,41 @@ socket (admission failures above excepted):
 offending message carried none. Codes a client should expect
 include `unknown_rpc` (unrecognized `type`), `invalid_json`,
 `invalid_request` (malformed parameters), `unauthorized`
-(message before hello), `permission_denied`, and
-`attachments_unsupported`; domain failures use their own codes
+(message before hello), `permission_denied`,
+`attachments_unsupported`, `resource_limit` (concurrency/queue
+caps, incl. forge and long-RPC slots), `channel_limit`
+(virtual channels per link), and `invalid_channel`. Admission
+and auth failures use `invalid_hello`, `invalid_credential`,
+`incorrect_password`, `throttled` (verify backoff),
+`invalid_password`, `invalid_permission`, `invalid_label`,
+`invalid_external_subject`, `invitation_expired`,
+`invitation_used`, `too_many_invitations`,
+`too_many_principals`, `managed_by_env`, and
+`auth_store_error`. Domain failures use their own codes
 (`agent_not_found`, `workspace_not_found`, `schedule_not_found`,
-`host_not_found`, `plugin_not_found` — typed not-found codes are
-never flattened into a per-operation failure code —
-`provider_unavailable`, `forge_error`, `host_error`,
-`plugin_error`, `schedule_error`, `skills_error`, and
-per-operation `*_failed` codes for unmapped failures). Typed
-core failures use `AgentsError::wire_code` (single source,
-shared with CLI/MCP); only generic io/storage/other failures
-keep the per-operation fallback. Branch on `code`, not on
-the human-readable `message`.
+`host_not_found`, `plugin_not_found`, `project_not_found`,
+`workspace_label_not_found`, `message_not_found`,
+`permission_request_not_found`, `queue_message_not_found` —
+typed not-found codes are never flattened into a per-operation
+failure code — `provider_unavailable`, `provider_error`,
+`forge_error`, `host_error`, `plugin_error`, `schedule_error`,
+`skills_error`, `invalid_transition`, `invalid_config`
+(CLI alias spelling; the wire code is `invalid_request`),
+`message_id_conflict`, `agent_request_outcome_unknown`,
+`rewind_unsupported`, `fork_unsupported`, `rate_limited`,
+`turn_failed`, and per-operation `*_failed` codes for unmapped
+failures). The remaining typed wire codes are
+`core_not_started`, `core_already_started`, `read_only`,
+`agent_archived`, `agent_already_exists`,
+`agent_record_corrupt`, `workspace_label_already_exists`,
+`workspace_label_invalid`, `workspace_label_storage_uncertain`,
+`stale_session_handle`, `queue_full`, `duplicate_message`,
+`queue_message_dispatching`, `timeout`, `canceled`,
+`rewind_not_applied`, `rewind_ambiguous`, `io_error`,
+`serialization_error`, `storage_error`, and `error`. Typed
+core failures use `AgentsError::wire_code`
+(single source, shared with CLI/MCP); only generic
+io/storage/other failures keep the per-operation fallback.
+Branch on `code`, not on the human-readable `message`. The
+drift test asserts every error-code literal in the daemon
+dispatch/auth code and every `wire_code` value is named here.

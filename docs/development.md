@@ -35,7 +35,10 @@ agent state:
 The CLI contract — command paths, daemon routing classes, the
 `--json` shape, and the exit-code matrix (`0` success, `1` generic
 failure, `2` usage/invalid config, `3` not found, `124` timeout,
-`130` canceled turn) — lives in [cli.md](cli.md); the MCP tool
+`130` canceled turn, `141` stdout pipe closed by the consumer —
+128+SIGPIPE; child-spawning commands ignore SIGPIPE for their
+children and surface EPIPE as an error instead) — lives in
+[cli.md](cli.md); the MCP tool
 table lives in [mcp.md](mcp.md). Plugin `usage|provider|worktree`
 (like `ls|call|settings`) route through the daemon when it holds
 the home — usage reports collect the `usage.list_reports` update
