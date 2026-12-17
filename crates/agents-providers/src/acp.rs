@@ -160,10 +160,37 @@ impl AcpConfigOption {
     }
 }
 
+/// Catalog/permission parse bounds: one 100 MiB frame must not
+/// clone millions of model/mode/permission entries into caches
+/// held for the client's life.
+const MAX_CONFIG_OPTIONS: usize = 64;
+const MAX_CONFIG_VALUES: usize = 512;
+const MAX_CONFIG_DEPTH: usize = 8;
+const MAX_CONFIG_STRING_BYTES: usize = 1024;
+const MAX_PERMISSION_OPTIONS: usize = 64;
+
+fn bounded_config_string(value: &str) -> Option<String> {
+    (value.len() <= MAX_CONFIG_STRING_BYTES).then(|| value.to_string())
+}
+
 fn flatten_select_values(options: &[Value], out: &mut Vec<(String, String, Option<String>)>) {
+    flatten_select_values_at(options, out, 0);
+}
+
+fn flatten_select_values_at(
+    options: &[Value],
+    out: &mut Vec<(String, String, Option<String>)>,
+    depth: usize,
+) {
+    if depth > MAX_CONFIG_DEPTH {
+        return;
+    }
     for entry in options {
+        if out.len() >= MAX_CONFIG_VALUES {
+            return;
+        }
         if let Some(group) = entry.get("options").and_then(|v| v.as_array()) {
-            flatten_select_values(group, out);
+            flatten_select_values_at(group, out, depth + 1);
             continue;
         }
         let Some(value) = entry
@@ -173,17 +200,20 @@ fn flatten_select_values(options: &[Value], out: &mut Vec<(String, String, Optio
         else {
             continue;
         };
+        let Some(value) = bounded_config_string(value) else {
+            continue;
+        };
         let label = entry
             .get("name")
             .or_else(|| entry.get("label"))
             .and_then(|v| v.as_str())
-            .unwrap_or(value)
-            .to_string();
+            .and_then(bounded_config_string)
+            .unwrap_or_else(|| value.clone());
         let description = entry
             .get("description")
             .and_then(|v| v.as_str())
-            .map(str::to_string);
-        out.push((value.to_string(), label, description));
+            .and_then(bounded_config_string);
+        out.push((value, label, description));
     }
 }
 
@@ -195,12 +225,14 @@ pub fn parse_config_options(result: &Value) -> Vec<AcpConfigOption> {
     };
     options
         .iter()
+        .take(MAX_CONFIG_OPTIONS)
         .filter_map(|option| {
-            let id = option
-                .get("id")
-                .or_else(|| option.get("configId"))
-                .and_then(|v| v.as_str())?
-                .to_string();
+            let id = bounded_config_string(
+                option
+                    .get("id")
+                    .or_else(|| option.get("configId"))
+                    .and_then(|v| v.as_str())?,
+            )?;
             let mut values = Vec::new();
             if let Some(entries) = option.get("options").and_then(|v| v.as_array()) {
                 flatten_select_values(entries, &mut values);
@@ -210,11 +242,11 @@ pub fn parse_config_options(result: &Value) -> Vec<AcpConfigOption> {
                 category: option
                     .get("category")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                    .and_then(bounded_config_string),
                 current: option
                     .get("currentValue")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                    .and_then(bounded_config_string),
                 values,
             })
         })
@@ -337,19 +369,16 @@ fn parse_permission_options(params: &Value) -> Vec<PermissionOption> {
         .map(|options| {
             options
                 .iter()
+                .take(MAX_PERMISSION_OPTIONS)
                 .filter_map(|option| {
                     Some(PermissionOption {
-                        option_id: option.get("optionId")?.as_str()?.to_string(),
-                        kind: option
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        name: option
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                        option_id: bounded_config_string(option.get("optionId")?.as_str()?)?,
+                        kind: crate::common::bound_permission_field(
+                            option.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
+                        name: crate::common::bound_permission_field(
+                            option.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
                     })
                 })
                 .collect()
@@ -1043,12 +1072,13 @@ impl AcpSession {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    let name = params
-                        .get("toolCall")
-                        .and_then(|t| t.get("title"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
+                    let name = crate::common::bound_permission_field(
+                        params
+                            .get("toolCall")
+                            .and_then(|t| t.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool"),
+                    );
                     let request = AgentPermissionRequest {
                         id: request_id.clone(),
                         provider: self.provider.clone(),
@@ -1570,6 +1600,31 @@ impl AgentSession for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_and_permission_parse_caps() {
+        let values: Vec<Value> = (0..5000)
+            .map(|i| serde_json::json!({"value": format!("m{i}"), "name": "x".repeat(5000)}))
+            .collect();
+        let mut nested = serde_json::json!({"value": "deep"});
+        for _ in 0..50 {
+            nested = serde_json::json!({"options": [nested]});
+        }
+        let result = serde_json::json!({"configOptions": [
+            {"id": "model", "category": "model", "options": values},
+            {"id": "mode", "options": [nested]},
+        ]});
+        let options = parse_config_options(&result);
+        assert_eq!(options[0].values.len(), MAX_CONFIG_VALUES);
+        assert!(options[0].values[0].1.len() <= MAX_CONFIG_STRING_BYTES);
+        assert!(options[1].values.is_empty(), "over-deep group dropped");
+        let params = serde_json::json!({"options": (0..5000).map(|i| serde_json::json!({
+            "optionId": format!("o{i}"), "kind": "allow_once", "name": "n".repeat(5000)
+        })).collect::<Vec<_>>()});
+        let parsed = parse_permission_options(&params);
+        assert_eq!(parsed.len(), MAX_PERMISSION_OPTIONS);
+        assert!(parsed[0].name.len() <= 4096 + 64);
+    }
 
     #[tokio::test]
     async fn can_stop_vetoes_running_turn_and_pending_permission() {

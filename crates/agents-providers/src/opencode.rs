@@ -1571,6 +1571,15 @@ type ChildSessions = HashMap<String, (Option<String>, Option<String>, bool)>;
 const MAX_CHILD_SESSIONS: usize = 512;
 const MAX_CHILD_ID_BYTES: usize = 256;
 const MAX_CHILD_TITLE_BYTES: usize = 512;
+/// Per-turn part/message tracking bounds: a buggy or hostile
+/// serve minting distinct part ids with large cumulative text
+/// otherwise pins unbounded RAM until the turn ends. Past the
+/// caps new parts/messages are not admitted (their events drop,
+/// admitted parts keep emitting exact suffixes).
+const MAX_TRACKED_PARTS: usize = 1024;
+const MAX_TRACKED_PART_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRACKED_MESSAGES: usize = 4096;
+const MAX_TRACKED_ID_BYTES: usize = 256;
 
 /// No meaningful SSE progress (anything but heartbeat/connected)
 /// and no /message response within this window after the prompt
@@ -1632,7 +1641,17 @@ fn cumulative_suffix(
     part_id: &str,
     text: &str,
 ) -> Option<String> {
+    if part_id.len() > MAX_TRACKED_ID_BYTES {
+        return None;
+    }
     let previous = seen.get(part_id).cloned().unwrap_or_default();
+    let retained: usize = seen.values().map(|v| v.len()).sum();
+    let projected = retained - previous.len() + text.len();
+    if projected > MAX_TRACKED_PART_BYTES
+        || (!seen.contains_key(part_id) && seen.len() >= MAX_TRACKED_PARTS)
+    {
+        return None;
+    }
     if text == previous {
         return None;
     }
@@ -1943,18 +1962,19 @@ impl OpenCodeSession {
                     .or_else(|| event.properties.get("requestID").and_then(|v| v.as_str()))
                     .unwrap_or("")
                     .to_string();
-                if request_id.is_empty() {
+                if request_id.is_empty() || request_id.len() > MAX_TRACKED_ID_BYTES {
                     self.deny_unidentifiable_permission(child_id).await;
                 } else {
                     let request = AgentPermissionRequest {
                         id: request_id,
                         provider: self.provider_id.clone(),
-                        name: event
-                            .properties
-                            .get("permission")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string(),
+                        name: crate::common::bound_permission_field(
+                            event
+                                .properties
+                                .get("permission")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool"),
+                        ),
                         kind: "tool".into(),
                         title: None,
                         description: None,
@@ -2193,10 +2213,12 @@ impl OpenCodeSession {
                 if let Some(info) = event.properties.get("info") {
                     if info.get("role").and_then(|v| v.as_str()) == Some("assistant") {
                         if let Some(id) = info.get("id").and_then(|v| v.as_str()) {
-                            self.assistant_messages
-                                .lock()
-                                .unwrap()
-                                .insert(id.to_string());
+                            if id.len() <= MAX_TRACKED_ID_BYTES {
+                                let mut messages = self.assistant_messages.lock().unwrap();
+                                if messages.len() < MAX_TRACKED_MESSAGES || messages.contains(id) {
+                                    messages.insert(id.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -2229,13 +2251,14 @@ impl OpenCodeSession {
                     .or_else(|| event.properties.get("requestID").and_then(|v| v.as_str()))
                     .unwrap_or("")
                     .to_string();
-                if !request_id.is_empty() {
-                    let name = event
-                        .properties
-                        .get("permission")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
+                if !request_id.is_empty() && request_id.len() <= MAX_TRACKED_ID_BYTES {
+                    let name = crate::common::bound_permission_field(
+                        event
+                            .properties
+                            .get("permission")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool"),
+                    );
                     let request = AgentPermissionRequest {
                         id: request_id,
                         provider: self.provider_id.clone(),
@@ -2521,7 +2544,15 @@ impl AgentSession for OpenCodeSession {
         // be answered into a later turn.
         let stale: Vec<AgentPermissionRequest> =
             self.pending_permissions.lock().unwrap().drain(..).collect();
+        // One aggregate deadline for the batch: 64 stale
+        // requests against a wedged serve must not delay turn
+        // settlement by 64 x the per-request timeout.
+        let reject_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for request in stale {
+            let remaining = reject_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let path = format!(
                 "/permission/{}/reply",
                 agents_js::js_text::encode_uri_component(&request.id)
@@ -2532,7 +2563,7 @@ impl AgentSession for OpenCodeSession {
                     "POST",
                     &path,
                     Some(json!({ "reply": "reject" })),
-                    Some(Duration::from_secs(5)),
+                    Some(remaining),
                 )
                 .await;
         }
@@ -3195,6 +3226,29 @@ mod tests {
         assert_eq!(
             cumulative_suffix(&mut seen, "p1", "héllo again").as_deref(),
             Some("llo again")
+        );
+    }
+
+    #[test]
+    fn cumulative_suffix_caps_tracked_parts_and_bytes() {
+        let mut seen = HashMap::new();
+        for i in 0..MAX_TRACKED_PARTS {
+            assert!(cumulative_suffix(&mut seen, &format!("p{i}"), "x").is_some());
+        }
+        assert_eq!(cumulative_suffix(&mut seen, "one-too-many", "x"), None);
+        assert_eq!(seen.len(), MAX_TRACKED_PARTS);
+        // Admitted parts still emit exact suffixes at the cap.
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p0", "xy").as_deref(),
+            Some("y")
+        );
+        let mut big = HashMap::new();
+        let huge = "x".repeat(MAX_TRACKED_PART_BYTES + 1);
+        assert_eq!(cumulative_suffix(&mut big, "p", &huge), None);
+        assert!(big.is_empty());
+        assert_eq!(
+            cumulative_suffix(&mut big, &"i".repeat(MAX_TRACKED_ID_BYTES + 1), "x"),
+            None
         );
     }
 
