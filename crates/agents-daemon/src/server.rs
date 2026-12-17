@@ -427,7 +427,7 @@ where
 }
 
 /// Daemon configuration (CLI flags / env).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub host: String,
     pub port: u16,
@@ -452,6 +452,22 @@ pub struct DaemonConfig {
     /// Browser-origin allowlist override. Merged with
     /// `daemon.cors.allowedOrigins` and `PASEO_CORS_ORIGINS`.
     pub allowed_origins: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("server_id", &self.server_id)
+            .field("auth_required", &self.auth_required)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("skills_source", &self.skills_source)
+            .field("skills_user_home", &self.skills_user_home)
+            .field("hostnames", &self.hostnames)
+            .field("allowed_origins", &self.allowed_origins)
+            .finish()
+    }
 }
 
 impl Default for DaemonConfig {

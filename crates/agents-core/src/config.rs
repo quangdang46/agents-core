@@ -454,7 +454,7 @@ mod home_tests {
 /// (`agents.providers`). Mirrors `ProviderOverrideSchema` in the TS daemon.
 /// Custom provider ids must declare `extends` (a built-in id or `"acp"`)
 /// and a `label`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderOverride {
     /// Built-in provider this custom provider extends, or `"acp"`.
@@ -542,6 +542,22 @@ pub struct ProviderOverride {
     /// Unknown fields preserved through load/save.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ProviderOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // env values routinely hold API keys; options/extra can
+        // too. Show key names only.
+        let mut env_keys: Vec<&String> = self.env.keys().collect();
+        env_keys.sort();
+        f.debug_struct("ProviderOverride")
+            .field("extends", &self.extends)
+            .field("label", &self.label)
+            .field("enabled", &self.enabled)
+            .field("env_keys", &env_keys)
+            .field("env_pass_through", &self.env_pass_through)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configured model: bare id or object form.

@@ -374,7 +374,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Minimal HTTP client for a localhost OpenCode server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenCodeHttp {
     /// Owning provider id (custom providers extending opencode
     /// keep their own name in errors, not bare `opencode`).
@@ -385,6 +385,18 @@ pub struct OpenCodeHttp {
     pub password: Option<String>,
     /// Project directory for the `x-opencode-directory` header.
     pub directory: Option<String>,
+}
+
+impl std::fmt::Debug for OpenCodeHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenCodeHttp")
+            .field("provider", &self.provider)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("directory", &self.directory)
+            .finish()
+    }
 }
 
 impl OpenCodeHttp {
