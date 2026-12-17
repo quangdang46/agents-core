@@ -377,7 +377,15 @@ impl SqliteTimelineBackend {
     }
 
     fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
+        // IMMEDIATE, not DEFERRED: every caller mutates, and a
+        // deferred read-then-write upgrade can fail with
+        // SQLITE_BUSY_SNAPSHOT under a concurrent writer even
+        // with a busy timeout — the write would be lost after
+        // the caller already read its decision state.
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
     }
 
     pub fn create(&self, scope: &TimelineScope, seed: TimelineSeed) -> Result<TimelineHead> {

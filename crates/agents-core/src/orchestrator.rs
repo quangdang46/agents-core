@@ -2886,7 +2886,21 @@ impl AgentsCore {
                 .lock()
                 .await
                 .insert(id.to_string(), batch.clone());
-            self.persist_queue_logged(id).await;
+            // Fail closed: the durable removal of the batch must
+            // land before the provider sees it. A logged-only
+            // failure here left the rows durable, so a restart
+            // resubmitted a batch that already ran (duplicate).
+            if let Err(e) = self.persist_queue(id).await {
+                self.inner.dispatching.lock().await.remove(id);
+                let mut queues = self.inner.queues.lock().await;
+                if let Some(q) = queues.get_mut(id) {
+                    q.return_batch(batch);
+                    q.hold();
+                }
+                drop(queues);
+                self.publish_queue_changed(id);
+                return Err(e);
+            }
             self.publish_queue_changed(id);
             let mut cleanup = DispatchCleanupGuard::batch(self, id, &batch);
             let dispatched = self.dispatch_batch_locked(id, &batch, generation).await;
@@ -2950,14 +2964,29 @@ impl AgentsCore {
             .map(|m| (m.message_id.clone(), m.behavior))
             .collect();
         for (key, behavior) in &receipted {
-            self.transition_prompt_receipt(
-                id,
-                key,
-                ReceiptFrom::Admitted,
-                ReceiptTo::Dispatching,
-                Some((SendMessageStatus::Dispatched, *behavior)),
-            )
-            .await;
+            // Fail closed: without the durable `dispatching`
+            // transition a crash mid-turn would leave an
+            // `admitted` receipt a retry could resubmit.
+            match self
+                .transition_prompt_receipt(
+                    id,
+                    key,
+                    ReceiptFrom::Admitted,
+                    ReceiptTo::Dispatching,
+                    Some((SendMessageStatus::Dispatched, *behavior)),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(DispatchFailure::return_batch(AgentsError::storage(
+                        format!(
+                            "prompt receipt {key} for agent {id} was not in admitted state; batch held"
+                        ),
+                    )));
+                }
+                Err(e) => return Err(DispatchFailure::return_batch(e)),
+            }
         }
         // A lone receipted message owns the canonical user row id;
         // a joined batch keeps the generated row id (one row, many
@@ -2973,14 +3002,15 @@ impl AgentsCore {
         match &result {
             Ok(_) => {
                 for (key, behavior) in &receipted {
-                    self.transition_prompt_receipt(
-                        id,
-                        key,
-                        ReceiptFrom::Dispatching,
-                        ReceiptTo::Completed,
-                        Some((SendMessageStatus::Dispatched, *behavior)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            key,
+                            ReceiptFrom::Dispatching,
+                            ReceiptTo::Completed,
+                            Some((SendMessageStatus::Dispatched, *behavior)),
+                        )
+                        .await;
                 }
             }
             Err(_) => {
@@ -2989,14 +3019,15 @@ impl AgentsCore {
                 // this process, so receipts revert to `admitted`
                 // rather than stranding as outcome-unknown.
                 for (key, behavior) in &receipted {
-                    self.transition_prompt_receipt(
-                        id,
-                        key,
-                        ReceiptFrom::Dispatching,
-                        ReceiptTo::Admitted,
-                        Some((SendMessageStatus::Queued, *behavior)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            key,
+                            ReceiptFrom::Dispatching,
+                            ReceiptTo::Admitted,
+                            Some((SendMessageStatus::Queued, *behavior)),
+                        )
+                        .await;
                 }
             }
         }
@@ -3501,14 +3532,29 @@ impl AgentsCore {
         self.publish_queue_changed(id);
         let mut cleanup = DispatchCleanupGuard::steer(self, id, message_id, row.has_receipt);
         if row.has_receipt {
-            self.transition_prompt_receipt(
-                id,
-                message_id,
-                ReceiptFrom::Admitted,
-                ReceiptTo::Dispatching,
-                Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
-            )
-            .await;
+            let transitioned = self
+                .transition_prompt_receipt(
+                    id,
+                    message_id,
+                    ReceiptFrom::Admitted,
+                    ReceiptTo::Dispatching,
+                    Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
+                )
+                .await;
+            if !matches!(transitioned, Ok(true)) {
+                cleanup.disarm();
+                if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                    q.set_dispatching(message_id, false);
+                    q.set_behavior(message_id, previous_behavior);
+                }
+                self.publish_queue_changed(id);
+                return Err(match transitioned {
+                    Ok(_) => AgentsError::storage(format!(
+                        "prompt receipt {message_id} for agent {id} was not in admitted state; steer held"
+                    )),
+                    Err(e) => e,
+                });
+            }
         }
         let steered = match self.inner.sessions.lock().await.get(id).cloned() {
             Some(session) => {
@@ -3532,14 +3578,15 @@ impl AgentsCore {
                 }
                 self.persist_queue_logged(id).await;
                 if row.has_receipt {
-                    self.transition_prompt_receipt(
-                        id,
-                        message_id,
-                        ReceiptFrom::Dispatching,
-                        ReceiptTo::Completed,
-                        Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            message_id,
+                            ReceiptFrom::Dispatching,
+                            ReceiptTo::Completed,
+                            Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Steer)),
+                        )
+                        .await;
                 }
                 self.publish_queue_changed(id);
                 Ok(QueuePromoteReceipt {
@@ -3556,14 +3603,15 @@ impl AgentsCore {
                 }
                 self.persist_queue_logged(id).await;
                 if row.has_receipt {
-                    self.transition_prompt_receipt(
-                        id,
-                        message_id,
-                        ReceiptFrom::Dispatching,
-                        ReceiptTo::Admitted,
-                        Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            message_id,
+                            ReceiptFrom::Dispatching,
+                            ReceiptTo::Admitted,
+                            Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
+                        )
+                        .await;
                 }
                 self.publish_queue_changed(id);
                 Ok(QueuePromoteReceipt {
@@ -3580,14 +3628,15 @@ impl AgentsCore {
                 }
                 self.persist_queue_logged(id).await;
                 if row.has_receipt {
-                    self.transition_prompt_receipt(
-                        id,
-                        message_id,
-                        ReceiptFrom::Dispatching,
-                        ReceiptTo::Admitted,
-                        Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            message_id,
+                            ReceiptFrom::Dispatching,
+                            ReceiptTo::Admitted,
+                            Some((SendMessageStatus::Queued, ActiveTurnBehavior::Steer)),
+                        )
+                        .await;
                 }
                 self.publish_queue_changed(id);
                 Err(e)
@@ -4697,14 +4746,18 @@ impl AgentsCore {
     /// `crate::store::migrate_home_to_sqlite`.
     ///
     /// A failed SQLite write is not retried into JSONL: splitting one
-    /// timeline across both stores would corrupt the sequence. The live
-    /// mirror still advances, so the run result stays correct; the
-    /// durable row is lost, matching the previous `let _ =` posture for
-    /// JSONL write failures.
+    /// timeline across both stores would corrupt the sequence. The
+    /// mirror does NOT advance past the durable timeline (that was
+    /// silent loss with a diverging sequence); the failure is
+    /// logged here and returned by the inner append for callers
+    /// that can surface it.
     async fn append_timeline_item(&self, agent_id: &str, item: TimelineItem) {
-        let _ = self
+        if let Err(e) = self
             .append_timeline_item_inner(agent_id, item, false, false)
-            .await;
+            .await
+        {
+            eprintln!("warning: timeline append for agent {agent_id} failed: {e}");
+        }
     }
 
     /// Best-effort removal of an unpublished agent's timeline
@@ -4776,13 +4829,14 @@ impl AgentsCore {
                         projection.append_stored(item, stored.seq);
                         Ok(())
                     }
-                    // A failed strict commit must not advance the
-                    // mirror past the durable timeline.
-                    Err(e) if strict => Err(e),
-                    Err(_) => {
-                        // SQLite write failed (see doc above): mirror only.
-                        projection.append(item);
-                        Ok(())
+                    // A failed commit must not advance the mirror
+                    // past the durable timeline — strict or not.
+                    // The row is lost loudly (error surfaced/logged
+                    // by the caller), never silently mirror-only
+                    // with a sequence the durable store never saw.
+                    Err(e) => {
+                        let _ = strict;
+                        Err(e)
                     }
                 };
             }
@@ -5384,11 +5438,12 @@ impl AgentsCore {
         }
     }
 
-    /// Best-effort receipt state transition. The claim is the
-    /// durable point of no return; a failed later transition only
-    /// leaves a more conservative state behind (`admitted` blocks
-    /// resubmission, `dispatching` reports outcome-unknown after a
-    /// restart), so dispatch never fails on it — but it is logged.
+    /// Receipt state transition, returning whether a row moved.
+    /// Pre-dispatch callers (`admitted` -> `dispatching`) treat
+    /// `Err`/`false` as fail-closed and do not hand the prompt to
+    /// the provider; post-dispatch callers ignore the result (a
+    /// failed settle only leaves a more conservative state:
+    /// `dispatching` reports outcome-unknown after a restart).
     async fn transition_prompt_receipt(
         &self,
         agent_id: &str,
@@ -5396,7 +5451,7 @@ impl AgentsCore {
         from: ReceiptFrom,
         to: ReceiptTo,
         result: Option<(SendMessageStatus, ActiveTurnBehavior)>,
-    ) {
+    ) -> Result<bool> {
         #[cfg(feature = "sqlite")]
         {
             use agents_store::ReceiptState;
@@ -5429,7 +5484,7 @@ impl AgentsCore {
                 }
             };
             match outcome {
-                Ok(_) => {
+                Ok(moved) => {
                     if to_state == ReceiptState::Completed {
                         self.inner.receipt_claims.lock().await.remove(&(
                             PROMPT_RECEIPT_NAMESPACE.to_string(),
@@ -5437,17 +5492,20 @@ impl AgentsCore {
                             message_id.to_string(),
                         ));
                     }
+                    Ok(moved)
                 }
                 Err(e) => {
                     eprintln!(
                         "warning: prompt receipt {message_id} for agent {agent_id} transition failed: {e}"
                     );
+                    Err(e)
                 }
             }
         }
         #[cfg(not(feature = "sqlite"))]
         {
             let _ = (agent_id, message_id, from, to, result);
+            Ok(false)
         }
     }
 
@@ -5706,14 +5764,15 @@ impl AgentsCore {
                 });
             }
             if message_id.is_some() {
-                self.transition_prompt_receipt(
-                    id,
-                    &effective_id,
-                    ReceiptFrom::Admitted,
-                    ReceiptTo::Admitted,
-                    Some((SendMessageStatus::Dispatched, behavior)),
-                )
-                .await;
+                let _ = self
+                    .transition_prompt_receipt(
+                        id,
+                        &effective_id,
+                        ReceiptFrom::Admitted,
+                        ReceiptTo::Admitted,
+                        Some((SendMessageStatus::Dispatched, behavior)),
+                    )
+                    .await;
             }
             let dispatch = self.spawn_queue_drain(id);
             return Ok(MessageAdmission {
@@ -5748,14 +5807,15 @@ impl AgentsCore {
                         .await;
                     if result.is_ok() {
                         if let Some(key) = &receipt_key {
-                            core.transition_prompt_receipt(
-                                &agent_id,
-                                key,
-                                ReceiptFrom::Dispatching,
-                                ReceiptTo::Completed,
-                                Some((SendMessageStatus::Dispatched, behavior)),
-                            )
-                            .await;
+                            let _ = core
+                                .transition_prompt_receipt(
+                                    &agent_id,
+                                    key,
+                                    ReceiptFrom::Dispatching,
+                                    ReceiptTo::Completed,
+                                    Some((SendMessageStatus::Dispatched, behavior)),
+                                )
+                                .await;
                         }
                     }
                     // On failure the receipt stays `dispatching`:
@@ -5825,14 +5885,15 @@ impl AgentsCore {
                 let mut cleanup =
                     DispatchCleanupGuard::steer(self, id, &effective_id, message_id.is_some());
                 if message_id.is_some() {
-                    self.transition_prompt_receipt(
-                        id,
-                        &effective_id,
-                        ReceiptFrom::Admitted,
-                        ReceiptTo::Dispatching,
-                        Some((SendMessageStatus::Dispatched, behavior)),
-                    )
-                    .await;
+                    let _ = self
+                        .transition_prompt_receipt(
+                            id,
+                            &effective_id,
+                            ReceiptFrom::Admitted,
+                            ReceiptTo::Dispatching,
+                            Some((SendMessageStatus::Dispatched, behavior)),
+                        )
+                        .await;
                 }
                 let steered = match self.inner.sessions.lock().await.get(id).cloned() {
                     Some(session) => {
@@ -5862,14 +5923,15 @@ impl AgentsCore {
                         self.persist_queue_logged(id).await;
                         self.publish_queue_changed(id);
                         if message_id.is_some() {
-                            self.transition_prompt_receipt(
-                                id,
-                                &effective_id,
-                                ReceiptFrom::Dispatching,
-                                ReceiptTo::Completed,
-                                Some((SendMessageStatus::Dispatched, behavior)),
-                            )
-                            .await;
+                            let _ = self
+                                .transition_prompt_receipt(
+                                    id,
+                                    &effective_id,
+                                    ReceiptFrom::Dispatching,
+                                    ReceiptTo::Completed,
+                                    Some((SendMessageStatus::Dispatched, behavior)),
+                                )
+                                .await;
                         }
                         Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Dispatched),
@@ -5885,14 +5947,15 @@ impl AgentsCore {
                         self.persist_queue_logged(id).await;
                         self.publish_queue_changed(id);
                         if message_id.is_some() {
-                            self.transition_prompt_receipt(
-                                id,
-                                &effective_id,
-                                ReceiptFrom::Dispatching,
-                                ReceiptTo::Admitted,
-                                Some((SendMessageStatus::Queued, behavior)),
-                            )
-                            .await;
+                            let _ = self
+                                .transition_prompt_receipt(
+                                    id,
+                                    &effective_id,
+                                    ReceiptFrom::Dispatching,
+                                    ReceiptTo::Admitted,
+                                    Some((SendMessageStatus::Queued, behavior)),
+                                )
+                                .await;
                         }
                         // Race: the turn may have settled while
                         // the steer was attempted, so no drain
@@ -5923,14 +5986,15 @@ impl AgentsCore {
                         self.persist_queue_logged(id).await;
                         self.publish_queue_changed(id);
                         if message_id.is_some() {
-                            self.transition_prompt_receipt(
-                                id,
-                                &effective_id,
-                                ReceiptFrom::Dispatching,
-                                ReceiptTo::Admitted,
-                                Some((SendMessageStatus::Queued, behavior)),
-                            )
-                            .await;
+                            let _ = self
+                                .transition_prompt_receipt(
+                                    id,
+                                    &effective_id,
+                                    ReceiptFrom::Dispatching,
+                                    ReceiptTo::Admitted,
+                                    Some((SendMessageStatus::Queued, behavior)),
+                                )
+                                .await;
                         }
                         let dispatch = tokio::spawn(async move { Err(e) });
                         Ok(MessageAdmission {
@@ -9514,6 +9578,55 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn drain_fails_closed_when_queue_persist_fails() {
+        // A persist failure before dispatch must not dispatch:
+        // the batch returns to a held queue instead of running
+        // while its durable rows survive for a duplicate resubmit
+        // after restart.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let mut queues = core.inner.queues.lock().await;
+            queues
+                .entry(record.id.clone())
+                .or_insert_with(MessageQueue::new)
+                .admit(QueuedMessage {
+                    message_id: "held-1".into(),
+                    text: "do not run yet".into(),
+                    sender: MessageSenderKind::Human,
+                    behavior: ActiveTurnBehavior::Queue,
+                    seq: 0,
+                    provider_switch: None,
+                    dispatching: false,
+                    has_receipt: false,
+                })
+                .unwrap();
+        }
+        *core.inner.queue_store_error.lock().await = Some("simulated store failure".to_string());
+        let generation = core.current_generation().unwrap();
+        let err = core
+            .drain_queue_locked(&record.id, generation)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated store failure"), "{err}");
+        let queued = core.queued_messages(&record.id).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].message_id, "held-1");
+        assert!(core.fetch_timeline(&record.id, 0, 100).await.is_empty());
+        core.stop().await.unwrap();
     }
 
     /// Started core with one idle agent backdated past the 1h
