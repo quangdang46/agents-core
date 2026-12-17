@@ -73,9 +73,10 @@ Expected result: `{"sent": true, "status": "sent"}` (or
 `deduplicated` / `rate_limited` — the host deduplicates a
 repeated key for 60s and caps 30 sends/minute/plugin).
 
-Via the local CLI the same call returns
-`{"sent": false, "error": "host services unavailable"}`: the
-CLI plugin manager has no daemon host. Expected, not a bug.
+Via the CLI with the daemon holding the home the call routes
+through the daemon and works; only a no-daemon local CLI
+manager returns `{"sent": false, "error": "host services
+unavailable"}`. Expected, not a bug.
 
 ## Limits
 

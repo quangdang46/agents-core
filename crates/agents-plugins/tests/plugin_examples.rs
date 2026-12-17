@@ -162,6 +162,40 @@ fn every_example_manifest_matches_its_directory() {
     }
 }
 
+#[test]
+fn readme_names_every_known_setting() {
+    // Settings tables must not drift from KNOWN_SETTINGS in
+    // plugin.py (webhook-notify shipped without its
+    // allowInsecureHttp row).
+    let dir = examples_dir();
+    for example in EXAMPLES {
+        let plugin_dir = dir.join(example);
+        let Ok(source) = std::fs::read_to_string(plugin_dir.join("plugin.py")) else {
+            continue; // shell example: no KNOWN_SETTINGS
+        };
+        let Some(start) = source.find("KNOWN_SETTINGS = frozenset({") else {
+            continue;
+        };
+        let rest = &source[start..];
+        let end = rest.find("})").unwrap();
+        let readme = std::fs::read_to_string(plugin_dir.join("README.md")).unwrap();
+        for token in rest[..end].split('"') {
+            if !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && token != "KNOWN_SETTINGS"
+                && token != "frozenset"
+            {
+                assert!(
+                    readme.contains(&format!("`{token}`")),
+                    "{example} README must name setting `{token}`"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn echo_python_tool_and_hook() {
     let h = start("echo-python", None).await;

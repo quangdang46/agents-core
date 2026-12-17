@@ -69,6 +69,7 @@ on the next hook, no restart).
 | `includeAgent` | bool | `false` | Enrich via `host.agent.list`. Needs the `workspace.read` grant. |
 | `timeoutSeconds` | number | `5` | Per-POST timeout, clamped to 0.5–10s. |
 | `headers` | object | `{}` | Extra request headers (string values). |
+| `allowInsecureHttp` | bool | `false` | Allow a plain-http `webhookUrl` (local receivers only; the payload and headers travel in cleartext). |
 
 Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
 
