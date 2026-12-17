@@ -3883,6 +3883,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             print_json_always(&result);
                             Ok(())
                         }
+                        Err(agents_plugins::PluginError::Rpc {
+                            code: -32602,
+                            message,
+                            ..
+                        }) => Err(agents_core::AgentsError::InvalidConfig(message)),
                         Err(agents_plugins::PluginError::NotFound(id)) => {
                             Err(agents_core::AgentsError::PluginNotFound(id))
                         }
