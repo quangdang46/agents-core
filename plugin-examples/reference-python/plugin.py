@@ -113,6 +113,8 @@ class Plugin:
             except ValueError:
                 self.log(f"ignoring non-JSON stdin line: {line[:120]}")
                 continue
+            if not isinstance(msg, dict):
+                continue
             if "method" in msg:
                 if msg["method"] == "shutdown":
                     self._shutdown.set()

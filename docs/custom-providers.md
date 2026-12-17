@@ -159,10 +159,12 @@ Use `extends` to create a new provider entry that inherits from a built-in provi
 }
 ```
 
-Required fields for custom providers:
+Fields for custom providers:
 
-- `extends` — which built-in provider to inherit from (or `"acp"`)
-- `label` — display name in the UI
+- `extends` — which built-in provider to inherit from (or `"acp"`);
+  required for a new custom id, optional when overriding a built-in id
+  (it then defaults to that id)
+- `label` — display name (optional; falls back to the id)
 
 See [Codex with a custom OpenAI-compatible endpoint](#codex-with-a-custom-openai-compatible-endpoint) below for the dedicated Codex example.
 

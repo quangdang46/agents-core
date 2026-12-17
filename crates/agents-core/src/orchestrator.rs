@@ -7108,6 +7108,27 @@ impl AgentsCore {
     ) -> Result<Option<String>> {
         self.require_started()?;
         self.require_writable("respond_to_permission")?;
+        // No driver consumes updatedInput/interrupt yet:
+        // reject meaningful values instead of acking a no-op.
+        match &response {
+            crate::provider::AgentPermissionResponse::Allow {
+                updated_input: Some(input),
+                ..
+            } if !input.is_empty() => {
+                return Err(AgentsError::InvalidConfig(
+                    "updatedInput is not supported by any provider driver yet".into(),
+                ));
+            }
+            crate::provider::AgentPermissionResponse::Deny {
+                interrupt: Some(true),
+                ..
+            } => {
+                return Err(AgentsError::InvalidConfig(
+                    "interrupt is not supported by any provider driver yet".into(),
+                ));
+            }
+            _ => {}
+        }
         // A persisted agent with no live session (daemon
         // restarted, runtime collected) is not `agent_not_found`:
         // the agent exists, the permission request died with the

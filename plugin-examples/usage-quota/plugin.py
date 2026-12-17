@@ -103,6 +103,8 @@ class Plugin:
                 msg = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                continue
             if "method" in msg:
                 if msg["method"] == "shutdown":
                     self._shutdown.set()
