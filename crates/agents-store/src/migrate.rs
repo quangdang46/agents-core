@@ -205,12 +205,22 @@ pub fn migrate_jsonl_timeline_dir(
     paths.sort();
     let mut reports = Vec::new();
     for path in paths {
-        let agent_id = path
+        // The stem is the agent id: a non-UTF-8 (or empty) stem
+        // must not import rows under an empty id, where they
+        // would merge with every other such file and surface as
+        // a phantom agent. Skip loudly, file left in place.
+        let Some(agent_id) = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        reports.push(migrate_jsonl_file(&path, store, &agent_id)?);
+            .filter(|id| !id.is_empty())
+        else {
+            eprintln!(
+                "warning: skipping timeline file {}: file name is not a valid agent id",
+                path.display()
+            );
+            continue;
+        };
+        reports.push(migrate_jsonl_file(&path, store, agent_id)?);
     }
     Ok(reports)
 }
@@ -223,6 +233,26 @@ mod tests {
         let path = dir.join(format!("{agent_id}.jsonl"));
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_skips_non_utf8_stem_instead_of_empty_id() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let line = r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","turnId":"t1","type":"user_message","message_id":"m1","text":"hi"}"#;
+        write_jsonl(&timeline_dir, "agent-1", &[line]);
+        // Non-UTF-8 stem: previously imported under agent id "".
+        let bad = std::ffi::OsString::from_vec(vec![0xff, b'.', b'j', b's', b'o', b'n', b'l']);
+        std::fs::write(timeline_dir.join(bad), format!("{line}\n")).unwrap();
+        let store = SqliteStore::open(&home.join("paseo.db")).unwrap();
+        let reports = migrate_jsonl_timeline_dir(home, &store).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].agent_id, "agent-1");
+        assert!(store.head("").unwrap().is_none());
     }
 
     #[test]

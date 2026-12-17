@@ -71,13 +71,23 @@ async fn main() -> std::io::Result<()> {
     // spellings are scrubbed too (from_env is skipped when a
     // custom var is given). Unset var fails before side effects.
     let password = match &cli.password_env {
-        Some(var) => match std::env::var(var).inspect(|_| std::env::remove_var(var)) {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => {
-                eprintln!("agents-daemon: --password-env {var}: variable is unset or empty");
-                std::process::exit(2);
+        Some(var) => {
+            let value = std::env::var(var);
+            // Scrub in every outcome: a non-UTF-8 or empty value
+            // must not leak into provider/plugin children either.
+            std::env::remove_var(var);
+            match value {
+                Ok(value) if !value.is_empty() => Some(value),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    eprintln!("agents-daemon: --password-env {var}: variable is not valid UTF-8");
+                    std::process::exit(2);
+                }
+                _ => {
+                    eprintln!("agents-daemon: --password-env {var}: variable is unset or empty");
+                    std::process::exit(2);
+                }
             }
-        },
+        }
         None => None,
     };
     if cli.password_env.is_some() {

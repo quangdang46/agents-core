@@ -783,18 +783,29 @@ impl AuthManager {
 
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
     /// then legacy `PASEO_PASSWORD`, then
-    /// `AGENTS_DAEMON_PASSWORD`. All spellings scrubbed after read.
-    pub fn from_env(home: PathBuf) -> Self {
-        let password = agents_config::env_alias::var("PASSWORD")
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                std::env::var("AGENTS_DAEMON_PASSWORD")
-                    .ok()
-                    .filter(|p| !p.is_empty())
-            });
+    /// `AGENTS_DAEMON_PASSWORD`. All spellings scrubbed after
+    /// read, including on error. A present-but-non-UTF-8
+    /// password variable is an error, never "no password":
+    /// reading it as unset silently dropped password login and
+    /// the password half of the non-loopback bind policy.
+    pub fn from_env(home: PathBuf) -> Result<Self, String> {
+        let resolved = (|| {
+            let password =
+                agents_config::env_alias::var_strict("PASSWORD")?.filter(|p| !p.is_empty());
+            match password {
+                Some(password) => Ok(Some(password)),
+                None => match std::env::var("AGENTS_DAEMON_PASSWORD") {
+                    Ok(value) => Ok(Some(value).filter(|p| !p.is_empty())),
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        Err("AGENTS_DAEMON_PASSWORD is set but is not valid UTF-8".to_string())
+                    }
+                    Err(std::env::VarError::NotPresent) => Ok(None),
+                },
+            }
+        })();
         agents_config::env_alias::remove("PASSWORD");
         std::env::remove_var("AGENTS_DAEMON_PASSWORD");
-        Self::new(home, password)
+        Ok(Self::new(home, resolved?))
     }
 
     pub fn home(&self) -> &Path {

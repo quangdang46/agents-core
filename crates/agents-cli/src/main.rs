@@ -1429,6 +1429,65 @@ fn normalize_routed_plugin_payload(
     }
 }
 
+/// Terminal-safe rendering of a stored/remote string for human
+/// output. Titles, labels, prompts, cwds, plugin/host/provider
+/// fields, and error text are attacker- or provider-controlled:
+/// a raw ESC (CSI/OSC), CR, BS, or C1 control in one lets it
+/// clear the screen, forge rows, or set a hyperlink/clipboard
+/// when the operator runs `ls`/`inspect`/… — terminal injection
+/// via a field the operator never typed. Every human (non-JSON)
+/// interpolation goes through `display_field` (single-line:
+/// newline/tab are escaped too, so a field cannot forge extra
+/// rows) or `display_text` (body text: newline/tab keep their
+/// layout, everything else control is escaped). Escapes are
+/// visible (`\x1b`, `\n`, `\u{85}`), never silently dropped, so
+/// the operator can see the field was hostile. `--json` output
+/// is untouched: serde already escapes C0 controls there and
+/// the document must stay parseable.
+fn sanitize_display(input: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\n' if multiline => out.push('\n'),
+            '\t' if multiline => out.push('\t'),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{1b}' => out.push_str("\\x1b"),
+            // C0/C1 controls (incl. DEL, BEL, BS, VT, FF) and
+            // bidi overrides/isolates, which reorder displayed
+            // text without any control byte.
+            c if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One single-line human field (id, title, label, cwd, …).
+fn display_field<T: std::fmt::Display + ?Sized>(value: &T) -> String {
+    sanitize_display(&value.to_string(), false)
+}
+
+/// Multi-line human body text (final text, timeline, errors).
+fn display_text<T: std::fmt::Display + ?Sized>(value: &T) -> String {
+    sanitize_display(&value.to_string(), true)
+}
+
+/// A comma-joined human list; each item is a field.
+fn display_list<T: std::fmt::Display>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(display_field)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Every `--json` document goes through secret redaction:
 /// stored state printed by ls/inspect/settings commands
 /// (agent config, schedule MCP env, plugin settings, host
@@ -1546,11 +1605,11 @@ async fn main() {
             // stderr by default).
             match error.kind() {
                 clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                    print!("{error}");
+                    print!("{}", display_text(&error));
                     return;
                 }
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
-                    let _ = error.print();
+                    print!("{}", display_text(&error.render()));
                     return;
                 }
                 _ => {}
@@ -1568,7 +1627,9 @@ async fn main() {
                 );
                 std::process::exit(2);
             }
-            let _ = error.print();
+            // Clap echoes the offending argv token; sanitize
+            // before it reaches the terminal.
+            eprint!("{}", display_text(&error.render()));
             std::process::exit(error.exit_code());
         }
     };
@@ -1600,7 +1661,7 @@ async fn main() {
                     serde_json::json!({ "error": message, "code": "invalid_config" })
                 );
             } else {
-                eprintln!("agents: error: {message}");
+                eprintln!("agents: error: {}", display_text(&message));
             }
             std::process::exit(2);
         }
@@ -1613,7 +1674,7 @@ async fn main() {
                 serde_json::json!({ "error": e.to_string(), "code": code })
             );
         } else {
-            eprintln!("agents: error: {e}");
+            eprintln!("agents: error: {}", display_text(&e));
         }
         std::process::exit(exit);
     }
@@ -1686,9 +1747,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             serde_json::json!({"agentId": agent_id, "detached": true})
                         );
                     } else {
-                        println!("agent {agent_id} running in background (daemon)");
-                        println!("agents logs {agent_id}   # follow the timeline");
-                        println!("agents stop {agent_id}   # stop it");
+                        println!(
+                            "agent {} running in background (daemon)",
+                            display_field(&agent_id)
+                        );
+                        println!(
+                            "agents logs {}   # follow the timeline",
+                            display_field(&agent_id)
+                        );
+                        println!("agents stop {}   # stop it", display_field(&agent_id));
                     }
                     return Ok(());
                 }
@@ -1710,13 +1777,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 } else {
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
-                        println!("{t}");
+                        println!("{}", display_text(t));
                     }
                     if payload["canceled"].as_bool() == Some(true) {
                         println!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
-                        eprintln!("agents: error: {e}");
+                        eprintln!("agents: error: {}", display_text(&e));
                     }
                 }
                 if payload["canceled"].as_bool() == Some(true) {
@@ -1804,9 +1871,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         serde_json::json!({ "agentId": agent_id, "pid": pid, "detached": true })
                     );
                 } else {
-                    println!("agent {agent_id} running in background (pid {pid})");
-                    println!("agents logs {agent_id}   # follow the timeline");
-                    println!("agents stop {agent_id}   # stop it");
+                    println!(
+                        "agent {} running in background (pid {pid})",
+                        display_field(&agent_id)
+                    );
+                    println!(
+                        "agents logs {}   # follow the timeline",
+                        display_field(&agent_id)
+                    );
+                    println!("agents stop {}   # stop it", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -1829,7 +1902,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 {
                                     if let TimelineKind::AssistantMessage { text, .. } = &item.kind
                                     {
-                                        print!("{text}");
+                                        print!("{}", display_text(&text));
                                         let _ = std::io::stdout().flush();
                                     }
                                 }
@@ -1854,7 +1927,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             println!("(turn canceled)");
                         }
                         if let Some(e) = &r.error {
-                            eprintln!("agents: error: {e}");
+                            eprintln!("agents: error: {}", display_text(&e));
                         }
                     } else {
                         print_json(
@@ -1904,7 +1977,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             }),
                         );
                     } else {
-                        eprintln!("agents: error: {e}");
+                        eprintln!("agents: error: {}", display_text(&e));
                     }
                     std::process::exit(1);
                 }
@@ -1937,9 +2010,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } else {
                     println!(
                         "{}  {}  {}",
-                        agent["id"].as_str().unwrap_or_default(),
-                        agent["provider"].as_str().unwrap_or_default(),
-                        agent["cwd"].as_str().unwrap_or_default()
+                        display_field(agent["id"].as_str().unwrap_or_default()),
+                        display_field(agent["provider"].as_str().unwrap_or_default()),
+                        display_field(agent["cwd"].as_str().unwrap_or_default())
                     );
                 }
                 return Ok(());
@@ -1961,7 +2034,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &record);
             } else {
-                println!("{}  {}  {}", record.id, record.provider, record.cwd);
+                println!(
+                    "{}  {}  {}",
+                    display_field(&record.id),
+                    display_field(&record.provider),
+                    display_field(&record.cwd)
+                );
             }
             Ok(())
         }
@@ -1979,10 +2057,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let archived = if r.is_archived() { " [archived]" } else { "" };
                     println!(
                         "{:<36}  {:<10}  {:<12}  {}{}",
-                        r.id,
-                        r.provider,
-                        r.last_status,
-                        r.title.clone().unwrap_or_else(|| r.cwd.clone()),
+                        display_field(&r.id),
+                        display_field(&r.provider),
+                        display_field(&r.last_status),
+                        display_field(&r.title.clone().unwrap_or_else(|| r.cwd.clone())),
                         archived
                     );
                 }
@@ -2000,7 +2078,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &rows);
             } else if rows.is_empty() {
-                println!("No timeline rows for {agent_id}.");
+                println!("No timeline rows for {}.", display_field(&agent_id));
             } else {
                 for row in rows {
                     let text = match &row.kind {
@@ -2025,7 +2103,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             ..
                         } => format!("(switched provider: {from_provider} -> {to_provider})"),
                     };
-                    println!("[{} seq={}] {}", row.timestamp.to_rfc3339(), row.seq, text);
+                    println!(
+                        "[{} seq={}] {}",
+                        row.timestamp.to_rfc3339(),
+                        row.seq,
+                        display_text(&text)
+                    );
                 }
             }
             Ok(())
@@ -2047,9 +2130,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         serde_json::json!({"agentId": agent_id, "interrupted": interrupted})
                     );
                 } else if interrupted {
-                    println!("interrupted agent {agent_id}");
+                    println!("interrupted agent {}", display_field(&agent_id));
                 } else {
-                    println!("agent {agent_id} is not running");
+                    println!("agent {} is not running", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2069,7 +2152,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             serde_json::json!({"agentId": agent_id, "interrupted": false, "stalePidFile": true})
                         );
                     } else {
-                        println!("stale worker pid file for agent {agent_id}; not signalling");
+                        println!(
+                            "stale worker pid file for agent {}; not signalling",
+                            display_field(&agent_id)
+                        );
                     }
                     let _ = std::fs::remove_file(&pid_file);
                     return Ok(());
@@ -2086,7 +2172,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         serde_json::json!({"agentId": agent_id, "interrupted": signaled, "pid": pid})
                     );
                 } else if signaled {
-                    println!("stopped worker {pid} for agent {agent_id}");
+                    println!(
+                        "stopped worker {pid} for agent {}",
+                        display_field(&agent_id)
+                    );
                 } else {
                     println!("could not signal worker {pid} (it may already be gone)");
                 }
@@ -2105,9 +2194,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     serde_json::json!({"agentId": agent_id, "interrupted": stopped})
                 );
             } else if stopped {
-                println!("interrupted agent {agent_id}");
+                println!("interrupted agent {}", display_field(&agent_id));
             } else {
-                println!("agent {agent_id} is not running");
+                println!("agent {} is not running", display_field(&agent_id));
             }
             Ok(())
         }
@@ -2124,7 +2213,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload["agent"]);
                 } else {
-                    println!("archived {agent_id}");
+                    println!("archived {}", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2133,7 +2222,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &record);
             } else {
-                println!("archived {}", record.id);
+                println!("archived {}", display_field(&record.id));
             }
             Ok(())
         }
@@ -2167,19 +2256,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     print_json(true, &payload);
                 } else if payload["queued"].as_bool() == Some(true) {
                     println!(
-                        "provider switch to {provider} queued for agent {agent_id} ({})",
-                        payload["messageId"].as_str().unwrap_or_default()
+                        "provider switch to {} queued for agent {} ({})",
+                        display_field(&provider),
+                        display_field(&agent_id),
+                        display_field(payload["messageId"].as_str().unwrap_or_default())
                     );
                 } else {
-                    println!("agent {agent_id} switched to {provider}");
+                    println!(
+                        "agent {} switched to {}",
+                        display_field(&agent_id),
+                        display_field(&provider)
+                    );
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
-                        println!("{t}");
+                        println!("{}", display_text(t));
                     }
                     if payload["canceled"].as_bool() == Some(true) {
                         println!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
-                        eprintln!("agents: error: {e}");
+                        eprintln!("agents: error: {}", display_text(&e));
                     }
                 }
                 if let Some(exit) = payload_settled_exit(&payload) {
@@ -2224,20 +2319,26 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 );
             } else if receipt.queued {
                 println!(
-                    "provider switch to {provider} queued for agent {agent_id} ({})",
-                    receipt.message_id
+                    "provider switch to {} queued for agent {} ({})",
+                    display_field(&provider),
+                    display_field(&agent_id),
+                    display_field(&receipt.message_id)
                 );
             } else {
-                println!("agent {agent_id} switched to {provider}");
+                println!(
+                    "agent {} switched to {}",
+                    display_field(&agent_id),
+                    display_field(&provider)
+                );
                 if let Some(result) = &receipt.result {
                     if !result.final_text.is_empty() {
-                        println!("{}", result.final_text);
+                        println!("{}", display_text(&result.final_text));
                     }
                     if result.canceled {
                         println!("(turn canceled)");
                     }
                     if let Some(e) = &result.error {
-                        eprintln!("agents: error: {e}");
+                        eprintln!("agents: error: {}", display_text(&e));
                     }
                 }
             }
@@ -2303,21 +2404,22 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         let held = payload["held"].as_bool().unwrap_or(false);
                         let messages = payload["messages"].as_array().cloned().unwrap_or_default();
                         println!(
-                            "agent {agent_id} queue: {} message(s){}",
+                            "agent {} queue: {} message(s){}",
+                            display_field(&agent_id),
                             messages.len(),
                             if held { " (held)" } else { "" }
                         );
                         for message in &messages {
                             let switch = message["providerSwitch"]["targetProvider"]
                                 .as_str()
-                                .map(|target| format!(" switch->{target}"))
+                                .map(|target| format!(" switch->{}", display_field(target)))
                                 .unwrap_or_default();
                             println!(
                                 "  #{} {} [{}/{}]{} {}",
                                 message["seq"].as_u64().unwrap_or(0),
-                                message["messageId"].as_str().unwrap_or_default(),
-                                message["sender"].as_str().unwrap_or_default(),
-                                message["behavior"].as_str().unwrap_or_default(),
+                                display_field(message["messageId"].as_str().unwrap_or_default()),
+                                display_field(message["sender"].as_str().unwrap_or_default()),
+                                display_field(message["behavior"].as_str().unwrap_or_default()),
                                 if message["dispatching"].as_bool() == Some(true) {
                                     " dispatching"
                                 } else {
@@ -2327,36 +2429,35 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             );
                             println!(
                                 "      {}",
-                                message["text"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .replace('\n', " ")
+                                display_field(message["text"].as_str().unwrap_or_default())
                             );
                         }
                     }
                     QueueCommands::Withdraw { message_id, .. } => {
-                        println!("withdrew queued message {message_id}");
+                        println!("withdrew queued message {}", display_field(&message_id));
                     }
                     QueueCommands::Promote { message_id, .. } => {
                         if payload["queued"].as_bool() == Some(true) {
                             println!(
-                                "queued message {message_id} still queued ({} could not dispatch now)",
-                                payload["behavior"].as_str().unwrap_or_default()
+                                "queued message {} still queued ({} could not dispatch now)",
+                                display_field(&message_id),
+                                display_field(payload["behavior"].as_str().unwrap_or_default())
                             );
                         } else {
                             println!(
-                                "promoted queued message {message_id} ({})",
-                                payload["behavior"].as_str().unwrap_or_default()
+                                "promoted queued message {} ({})",
+                                display_field(&message_id),
+                                display_field(payload["behavior"].as_str().unwrap_or_default())
                             );
                             if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty())
                             {
-                                println!("{t}");
+                                println!("{}", display_text(t));
                             }
                             if payload["canceled"].as_bool() == Some(true) {
                                 println!("(turn canceled)");
                             }
                             if let Some(e) = payload["error"].as_str() {
-                                eprintln!("agents: error: {e}");
+                                eprintln!("agents: error: {}", display_text(&e));
                             }
                         }
                     }
@@ -2389,7 +2490,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     print_json(true, &payload);
                 } else {
                     println!(
-                        "rewound agent {agent_id}: {} timeline rows retired",
+                        "rewound agent {}: {} timeline rows retired",
+                        display_field(&agent_id),
                         payload["retired"].as_u64().unwrap_or(0)
                     );
                 }
@@ -2403,7 +2505,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &serde_json::json!({ "agentId": agent_id, "retired": retired }),
                 );
             } else {
-                println!("rewound agent {agent_id}: {retired} timeline rows retired");
+                println!(
+                    "rewound agent {}: {retired} timeline rows retired",
+                    display_field(&agent_id)
+                );
             }
             Ok(())
         }
@@ -2426,8 +2531,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 } else {
                     println!(
-                        "forked agent {agent_id} -> {}",
-                        payload["agentId"].as_str().unwrap_or_default()
+                        "forked agent {} -> {}",
+                        display_field(&agent_id),
+                        display_field(payload["agentId"].as_str().unwrap_or_default())
                     );
                 }
                 return Ok(());
@@ -2444,7 +2550,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }),
                 );
             } else {
-                println!("forked agent {agent_id} -> {}", forked.id);
+                println!(
+                    "forked agent {} -> {}",
+                    display_field(&agent_id),
+                    display_field(&forked.id)
+                );
             }
             Ok(())
         }
@@ -2465,7 +2575,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &serde_json::json!({ "agentId": agent_id }));
                 } else {
-                    println!("deleted {agent_id}");
+                    println!("deleted {}", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2474,7 +2584,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &serde_json::json!({ "agentId": record.id }));
             } else {
-                println!("deleted {}", record.id);
+                println!("deleted {}", display_field(&record.id));
             }
             Ok(())
         }
@@ -2486,19 +2596,28 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         print_json(true, &snap.record);
                     } else {
                         let r = &snap.record;
-                        println!("id:         {}", r.id);
-                        println!("provider:   {}", r.provider);
-                        println!("cwd:        {}", r.cwd);
-                        println!("status:     {}", r.last_status);
-                        println!("title:      {}", r.title.clone().unwrap_or_default());
-                        println!("created:    {}", r.created_at);
-                        println!("updated:    {}", r.updated_at);
-                        println!("workspace:  {}", r.workspace_id.clone().unwrap_or_default());
-                        println!("parent:     {}", r.parent_agent_id().unwrap_or("-"));
+                        println!("id:         {}", display_field(&r.id));
+                        println!("provider:   {}", display_field(&r.provider));
+                        println!("cwd:        {}", display_field(&r.cwd));
+                        println!("status:     {}", display_field(&r.last_status));
+                        println!(
+                            "title:      {}",
+                            display_field(&r.title.clone().unwrap_or_default())
+                        );
+                        println!("created:    {}", display_field(&r.created_at));
+                        println!("updated:    {}", display_field(&r.updated_at));
+                        println!(
+                            "workspace:  {}",
+                            display_field(&r.workspace_id.clone().unwrap_or_default())
+                        );
+                        println!(
+                            "parent:     {}",
+                            display_field(r.parent_agent_id().unwrap_or("-"))
+                        );
                         println!("children:   {}", snap.children);
                         println!("pending permissions: {}", snap.pending_permissions);
                         if let Some(e) = &r.last_error {
-                            println!("last error: {e}");
+                            println!("last error: {}", display_text(e));
                         }
                     }
                     Ok(())
@@ -2570,9 +2689,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 })
                             );
                         } else {
-                            println!("agent {agent_id} settled: {s}");
+                            println!(
+                                "agent {} settled: {}",
+                                display_field(&agent_id),
+                                display_field(&s)
+                            );
                             if let Some(e) = &error {
-                                eprintln!("agents: error: {e}");
+                                eprintln!("agents: error: {}", display_text(&e));
                             }
                         }
                         // Settled in error/closed is a failed wait,
@@ -2610,7 +2733,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         for host in &hosts {
                             println!(
                                 "{}  {}  {}  {}",
-                                host.registration_id, host.source_key, host.target_url, host.status
+                                display_field(&host.registration_id),
+                                display_field(&host.source_key),
+                                display_field(&host.target_url),
+                                display_field(&host.status)
                             );
                         }
                     }
@@ -2625,12 +2751,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     update,
                 } => {
                     let credential = match &credential_env {
-                        Some(var) => Some(
-                            std::env::var(var)
-                                .inspect(|_| std::env::remove_var(var))
-                                .map_err(|_| {
+                        Some(var) => Some({
+                            let value = std::env::var(var);
+                            std::env::remove_var(var);
+                            value
+                                .map_err(|e| {
                                     agents_core::AgentsError::InvalidConfig(format!(
-                                        "--credential-env {var}: variable is unset"
+                                        "--credential-env {var}: {}",
+                                        match e {
+                                            std::env::VarError::NotUnicode(_) =>
+                                                "variable is not valid UTF-8",
+                                            std::env::VarError::NotPresent => "variable is unset",
+                                        }
                                     ))
                                 })
                                 .and_then(|value| {
@@ -2641,8 +2773,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                     } else {
                                         Ok(value)
                                     }
-                                })?,
-                        ),
+                                })?
+                        }),
                         None => None,
                     };
                     let host = registry.add(
@@ -2662,7 +2794,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "{}  {}  {}",
-                            host.registration_id, host.source_key, host.status
+                            display_field(&host.registration_id),
+                            display_field(&host.source_key),
+                            display_field(&host.status)
                         );
                     }
                     Ok(())
@@ -2718,9 +2852,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "{}  {}  {}",
-                            host["registrationId"].as_str().unwrap_or_default(),
-                            host["sourceKey"].as_str().unwrap_or_default(),
-                            host["status"].as_str().unwrap_or_default()
+                            display_field(host["registrationId"].as_str().unwrap_or_default()),
+                            display_field(host["sourceKey"].as_str().unwrap_or_default()),
+                            display_field(host["status"].as_str().unwrap_or_default())
                         );
                     }
                     Ok(())
@@ -2769,9 +2903,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "{}  {}  {}  multiplexing={}",
-                            payload["registrationId"].as_str().unwrap_or_default(),
-                            payload["serverId"].as_str().unwrap_or_default(),
-                            payload["status"].as_str().unwrap_or_default(),
+                            display_field(payload["registrationId"].as_str().unwrap_or_default()),
+                            display_field(payload["serverId"].as_str().unwrap_or_default()),
+                            display_field(payload["status"].as_str().unwrap_or_default()),
                             payload["multiplexing"].as_bool().unwrap_or(false)
                         );
                     }
@@ -2808,11 +2942,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "ok: {} ({})",
-                            report["id"].as_str().unwrap_or_default(),
-                            report["manifest"].as_str().unwrap_or_default()
+                            display_field(report["id"].as_str().unwrap_or_default()),
+                            display_field(report["manifest"].as_str().unwrap_or_default())
                         );
                         for warning in report["warnings"].as_array().into_iter().flatten() {
-                            println!("warning: {}", warning.as_str().unwrap_or_default());
+                            println!(
+                                "warning: {}",
+                                display_field(warning.as_str().unwrap_or_default())
+                            );
                         }
                         println!(
                             "enable in $AGENTS_CORE_HOME/config.json:\n{}",
@@ -2832,10 +2969,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "created plugin '{}' in {}",
-                            report["id"].as_str().unwrap_or_default(),
-                            directory.display()
+                            display_field(report["id"].as_str().unwrap_or_default()),
+                            display_field(&directory.display())
                         );
-                        println!("next: agents plugin validate {}", directory.display());
+                        println!(
+                            "next: agents plugin validate {}",
+                            display_field(&directory.display())
+                        );
                     }
                     return Ok(());
                 }
@@ -3072,7 +3212,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } else if rpc == "plugin.logs" {
                     if let Some(lines) = payload["lines"].as_array() {
                         for line in lines {
-                            println!("{}", line.as_str().unwrap_or_default());
+                            println!("{}", display_field(line.as_str().unwrap_or_default()));
                         }
                     }
                 } else if rpc == "plugin.list" {
@@ -3093,14 +3233,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .unwrap_or_default();
                             let last_error = plugin["lastError"]
                                 .as_str()
-                                .map(|e| format!("  lastError={e}"))
+                                .map(|e| format!("  lastError={}", display_field(e)))
                                 .unwrap_or_default();
                             println!(
                                 "{}  {}  tools=[{}]  hooks=[{}]{}",
-                                plugin["id"].as_str().unwrap_or_default(),
-                                plugin["status"].as_str().unwrap_or_default(),
-                                tools.join(", "),
-                                hooks.join(", "),
+                                display_field(plugin["id"].as_str().unwrap_or_default()),
+                                display_field(plugin["status"].as_str().unwrap_or_default()),
+                                display_list(&tools),
+                                display_list(&hooks),
                                 last_error
                             );
                         }
@@ -3122,8 +3262,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         } else {
                             "restarted"
                         },
-                        payload["plugin"]["id"].as_str().unwrap_or_default(),
-                        payload["plugin"]["status"].as_str().unwrap_or("unknown")
+                        display_field(payload["plugin"]["id"].as_str().unwrap_or_default()),
+                        display_field(payload["plugin"]["status"].as_str().unwrap_or("unknown"))
                     );
                 } else {
                     print_json_always(&payload);
@@ -3147,12 +3287,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let detail = typos
                         .iter()
                         .map(|(written, suggested)| {
-                            format!("'{written}' (did you mean '{suggested}'?)")
+                            format!(
+                                "'{}' (did you mean '{}'?)",
+                                display_field(written),
+                                display_field(suggested)
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let error = format!("plugin config has unknown near-miss key(s): {detail}");
-                    eprintln!("plugin '{id}' refused: {error}");
+                    eprintln!(
+                        "plugin '{}' refused: {}",
+                        display_field(id),
+                        display_text(&error)
+                    );
                     manager
                         .record_failed(
                             id,
@@ -3182,7 +3330,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 let directory = match resolved {
                     Ok(directory) => directory,
                     Err(e) => {
-                        eprintln!("plugin '{id}' failed to resolve source: {e}");
+                        eprintln!(
+                            "plugin '{}' failed to resolve source: {}",
+                            display_field(id),
+                            display_text(&e)
+                        );
                         manager
                             .record_failed(
                                 id,
@@ -3202,7 +3354,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     )
                     .await
                 {
-                    eprintln!("plugin '{id}' failed to start: {e}");
+                    eprintln!(
+                        "plugin '{}' failed to start: {}",
+                        display_field(id),
+                        display_text(&e)
+                    );
                     // Manifest errors were never registered;
                     // spawn/initialize/settings failures already
                     // kept their entry (never downgraded).
@@ -3223,14 +3379,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             let last_error = plugin
                                 .last_error
                                 .as_deref()
-                                .map(|e| format!("  lastError={e}"))
+                                .map(|e| format!("  lastError={}", display_field(e)))
                                 .unwrap_or_default();
                             println!(
                                 "{}  {:?}  tools=[{}]  hooks=[{}]{}",
-                                plugin.id,
+                                display_field(&plugin.id),
                                 plugin.status,
-                                tools.join(", "),
-                                plugin.hooks.join(", "),
+                                display_list(&tools),
+                                display_list(&plugin.hooks),
                                 last_error
                             );
                         }
@@ -3421,9 +3577,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }),
                 );
             } else {
-                println!("home:      {}", home.display());
+                println!("home:      {}", display_field(&home.display()));
                 println!("agents:    {} ({} running)", agents.len(), running);
-                println!("providers: {}", providers.join(", "));
+                println!("providers: {}", display_list(&providers));
             }
             Ok(())
         }
@@ -3541,7 +3697,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 },
             };
-            let auth = AuthManager::from_env(home);
+            let auth =
+                AuthManager::from_env(home).map_err(agents_core::AgentsError::InvalidConfig)?;
             let created = auth
                 .create_invitation_typed(
                     &owner_permissions(),
@@ -3566,8 +3723,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     })
                 );
             } else {
-                println!("pairing code (single-use, shown once): {}", created.code);
-                println!("permissions: {}", created.permissions.join(", "));
+                println!(
+                    "pairing code (single-use, shown once): {}",
+                    display_field(&created.code)
+                );
+                println!("permissions: {}", display_list(&created.permissions));
                 println!("expires at unix time {}", created.expires_at);
                 println!(
                     "redeem with daemon.auth.pairing.redeem.request, then hello \
@@ -3577,7 +3737,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Daemon(DaemonCommands::Principals) => {
-            let auth = agents_daemon::AuthManager::from_env(home);
+            let auth = agents_daemon::AuthManager::from_env(home)
+                .map_err(agents_core::AgentsError::InvalidConfig)?;
             let principals = auth
                 .list_principals()
                 .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
@@ -3595,16 +3756,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let subject = p
                         .external_subject
                         .as_deref()
-                        .map(|subject| format!(" subject:{subject}"))
+                        .map(|subject| format!(" subject:{}", display_field(subject)))
                         .unwrap_or_default();
                     println!(
                         "{}  [{}]{}  {}{}  permissions: {}",
-                        p.id,
-                        p.kind.as_str(),
+                        display_field(&p.id),
+                        display_field(p.kind.as_str()),
                         subject,
-                        p.label.clone().unwrap_or_default(),
+                        display_field(&p.label.clone().unwrap_or_default()),
                         revoked,
-                        p.permissions.join(", ")
+                        display_list(&p.permissions)
                     );
                     for c in &p.credentials {
                         let revoked = if c.revoked_at.is_some() {
@@ -3612,7 +3773,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         } else {
                             ""
                         };
-                        println!("  credential {}{}", c.id, revoked);
+                        println!("  credential {}{}", display_field(&c.id), revoked);
                     }
                 }
             }
@@ -3622,7 +3783,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             principal_id,
             credential_id,
         }) => {
-            let auth = agents_daemon::AuthManager::from_env(home);
+            let auth = agents_daemon::AuthManager::from_env(home)
+                .map_err(agents_core::AgentsError::InvalidConfig)?;
             let (kind, id, revoked) = match (&principal_id, &credential_id) {
                 (Some(id), None) => (
                     "principal",
@@ -3648,9 +3810,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     serde_json::json!({ "revoked": revoked, "kind": kind, "id": id })
                 );
             } else if revoked {
-                println!("revoked {kind} {id}");
+                println!("revoked {} {}", display_field(&kind), display_field(&id));
             } else {
-                println!("{kind} {id} not found or already revoked");
+                println!(
+                    "{} {} not found or already revoked",
+                    display_field(&kind),
+                    display_field(&id)
+                );
             }
             if !revoked {
                 // Not found is exit 3, like host remove; the
@@ -3691,13 +3857,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             } else {
                 for row in rows {
                     let status = if let Some(error) = row["error"].as_str() {
-                        format!("error: {error}")
+                        format!("error: {}", display_field(error))
                     } else if row["available"].as_bool().unwrap_or(false) {
                         "available".to_string()
                     } else {
                         "unavailable (binary not installed)".to_string()
                     };
-                    println!("{:<12}  {}", row["provider"].as_str().unwrap_or(""), status);
+                    println!(
+                        "{:<12}  {}",
+                        display_field(row["provider"].as_str().unwrap_or("")),
+                        status
+                    );
                 }
             }
             Ok(())
@@ -3714,7 +3884,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             } else {
                 println!(
                     "{}  {}",
-                    entry.provider,
+                    display_field(&entry.provider),
                     if entry.available {
                         "available"
                     } else {
@@ -3722,10 +3892,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 );
                 if let Some(label) = &entry.label {
-                    println!("label  {label}");
+                    println!("label  {}", display_field(&label));
                 }
                 if let Some(description) = &entry.description {
-                    println!("description  {description}");
+                    println!("description  {}", display_field(&description));
                 }
                 if entry.incomplete == Some(true) {
                     println!(
@@ -3733,22 +3903,26 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 }
                 if let Some(error) = &entry.error {
-                    println!("catalog error: {error}");
+                    println!("catalog error: {}", display_text(&error));
                 }
                 for model in &entry.models {
                     println!(
                         "model  {}{}  {}",
-                        model.id,
+                        display_field(&model.id),
                         if model.is_default == Some(true) {
                             " (default)"
                         } else {
                             ""
                         },
-                        model.label
+                        display_field(&model.label)
                     );
                 }
                 for mode in &entry.modes {
-                    println!("mode   {}  {}", mode.id, mode.label);
+                    println!(
+                        "mode   {}  {}",
+                        display_field(&mode.id),
+                        display_field(&mode.label)
+                    );
                 }
             }
             Ok(())
@@ -3916,16 +4090,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         .unwrap_or_default();
                     println!(
                         "{:<14}  {}{}{}",
-                        row["provider"].as_str().unwrap_or(""),
-                        row["status"].as_str().unwrap_or(""),
+                        display_field(row["provider"].as_str().unwrap_or("")),
+                        display_field(row["status"].as_str().unwrap_or("")),
                         row["version"]
                             .as_str()
-                            .map(|v| format!("  {v}"))
+                            .map(|v| format!("  {}", display_field(v)))
                             .unwrap_or_default(),
                         if missing.is_empty() {
                             String::new()
                         } else {
-                            format!("  missingEnv={}", missing.join(","))
+                            format!(
+                                "  missingEnv={}",
+                                missing
+                                    .iter()
+                                    .map(display_field)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
                         }
                     );
                 }
@@ -3956,7 +4137,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload["workspace"]);
                 } else {
-                    println!("{workspace_id}  archived");
+                    println!("{}  archived", display_field(&workspace_id));
                 }
                 return Ok(());
             }
@@ -3965,7 +4146,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  archived", ws.workspace_id);
+                println!("{}  archived", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -3983,8 +4164,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     print_json(true, &payload["workspace"]);
                 } else {
                     println!(
-                        "{workspace_id}  restored  {}",
-                        payload["workspace"]["cwd"].as_str().unwrap_or_default()
+                        "{}  restored  {}",
+                        display_field(&workspace_id),
+                        display_field(payload["workspace"]["cwd"].as_str().unwrap_or_default())
                     );
                 }
                 return Ok(());
@@ -3994,7 +4176,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  restored  {}", ws.workspace_id, ws.cwd);
+                println!(
+                    "{}  restored  {}",
+                    display_field(&ws.workspace_id),
+                    display_field(&ws.cwd)
+                );
             }
             Ok(())
         }
@@ -4013,7 +4199,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 println!("No workspaces.");
             } else {
                 for ws in workspaces {
-                    println!("{:<24}  {}  {}", ws.workspace_id, ws.cwd, ws.name());
+                    println!(
+                        "{:<24}  {}  {}",
+                        display_field(&ws.workspace_id),
+                        display_field(&ws.cwd),
+                        display_field(ws.name())
+                    );
                 }
             }
             Ok(())
@@ -4066,11 +4257,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } else {
                     println!(
                         "{}  {}",
-                        ws["id"]
-                            .as_str()
-                            .or_else(|| ws["workspaceId"].as_str())
-                            .unwrap_or_default(),
-                        ws["cwd"].as_str().unwrap_or_default()
+                        display_field(
+                            ws["id"]
+                                .as_str()
+                                .or_else(|| ws["workspaceId"].as_str())
+                                .unwrap_or_default()
+                        ),
+                        display_field(ws["cwd"].as_str().unwrap_or_default())
                     );
                 }
                 return Ok(());
@@ -4122,7 +4315,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  {}", ws.workspace_id, ws.cwd);
+                println!(
+                    "{}  {}",
+                    display_field(&ws.workspace_id),
+                    display_field(&ws.cwd)
+                );
             }
             Ok(())
         }
@@ -4132,7 +4329,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  pinned", ws.workspace_id);
+                println!("{}  pinned", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -4142,7 +4339,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  unpinned", ws.workspace_id);
+                println!("{}  unpinned", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -4157,7 +4354,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         println!("No labels.");
                     } else {
                         for label in labels {
-                            println!("{:<24}  {}", label.name, label.color);
+                            println!(
+                                "{:<24}  {}",
+                                display_field(&label.name),
+                                display_field(&label.color)
+                            );
                         }
                     }
                 }
@@ -4167,7 +4368,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!("{}  {}", label.name, label.color);
+                        println!(
+                            "{}  {}",
+                            display_field(&label.name),
+                            display_field(&label.color)
+                        );
                     }
                 }
                 LabelCommands::Update {
@@ -4182,7 +4387,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!("{}  {}", label.name, label.color);
+                        println!(
+                            "{}  {}",
+                            display_field(&label.name),
+                            display_field(&label.color)
+                        );
                     }
                 }
                 LabelCommands::Delete { name } => {
@@ -4191,7 +4400,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!("{}  deleted", label.name);
+                        println!("{}  deleted", display_field(&label.name));
                     }
                 }
                 LabelCommands::Set {
@@ -4205,8 +4414,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         println!(
                             "{}  {}",
-                            ws.workspace_id,
-                            ws.labels.as_deref().unwrap_or(&[]).join(", ")
+                            display_field(&ws.workspace_id),
+                            display_list(ws.labels.as_deref().unwrap_or(&[]))
                         );
                     }
                 }
@@ -4274,7 +4483,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  active  {}", s.id, s.prompt);
+                println!(
+                    "{}  active  {}",
+                    display_field(&s.id),
+                    display_field(&s.prompt)
+                );
             }
             Ok(())
         }
@@ -4319,7 +4532,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  updated  {}", s.id, s.prompt);
+                println!(
+                    "{}  updated  {}",
+                    display_field(&s.id),
+                    display_field(&s.prompt)
+                );
             }
             Ok(())
         }
@@ -4329,7 +4546,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  paused", s.id);
+                println!("{}  paused", display_field(&s.id));
             }
             Ok(())
         }
@@ -4339,7 +4556,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  active", s.id);
+                println!("{}  active", display_field(&s.id));
             }
             Ok(())
         }
@@ -4352,7 +4569,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &serde_json::json!({ "scheduleId": id, "deleted": true }),
                 );
             } else {
-                println!("{id}  deleted");
+                println!("{}  deleted", display_field(&id));
             }
             Ok(())
         }
@@ -4367,25 +4584,27 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
         },
         Commands::Skills(command) => {
-            let source = std::env::var("AGENTS_SKILLS_SOURCE")
+            // Path env vars via `var_os`: a non-UTF-8 path is
+            // still a path, not an unset variable.
+            let source = std::env::var_os("AGENTS_SKILLS_SOURCE")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| home.join("skills-source"));
-            let user_home = std::env::var("HOME")
+                .unwrap_or_else(|| home.join("skills-source"));
+            let user_home = std::env::var_os("HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| home.clone());
+                .unwrap_or_else(|| home.clone());
             let controller = agents_core::SkillsController::new(home.clone(), &user_home, &source);
             let print_snapshot = |snap: &agents_core::SkillsSnapshot| {
                 if json_mode {
                     print_json(true, snap);
                 } else {
-                    println!("state:     {}", snap.state);
-                    println!("available: {}", snap.available.join(", "));
-                    println!("installed: {}", snap.installed.join(", "));
+                    println!("state:     {}", display_field(&snap.state));
+                    println!("available: {}", display_list(&snap.available));
+                    println!("installed: {}", display_list(&snap.installed));
                     for op in &snap.operations {
                         println!(
                             "plan:      {} {}",
-                            op["type"].as_str().unwrap_or(""),
-                            op["name"].as_str().unwrap_or("")
+                            display_field(op["type"].as_str().unwrap_or("")),
+                            display_field(op["name"].as_str().unwrap_or(""))
                         );
                     }
                     if snap.requires_confirmation {
@@ -4470,9 +4689,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 for s in schedules {
                     println!(
                         "{:<10}  {:<10}  {}",
-                        s.id,
+                        display_field(&s.id),
                         format!("{:?}", s.status).to_lowercase(),
-                        s.prompt
+                        display_field(&s.prompt)
                     );
                 }
             }
@@ -4967,6 +5186,27 @@ mod cli_taxonomy_tests {
                 "queued": false, "canceled": false, "error": "boom", "code": "turn_failed"
             })),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn human_display_escapes_terminal_injection() {
+        // ESC/OSC, CR row-forging, BEL/BS, C1, DEL, bidi: all
+        // visible escapes, none reach the terminal raw.
+        let hostile = "x\u{1b}[2J\u{1b}]8;;http://evil\u{7}link\rforged\u{8}\u{85}\u{7f}\u{202e}y";
+        let field = display_field(hostile);
+        assert!(!field.chars().any(|c| c.is_control()), "{field:?}");
+        assert!(field.contains("\\x1b[2J"), "{field}");
+        assert!(field.contains("\\rforged"), "{field}");
+        // Single-line fields cannot forge rows; body text keeps
+        // its newline/tab layout but still escapes ESC/CR.
+        assert_eq!(display_field("a\nb\tc"), "a\\nb\\tc");
+        assert_eq!(display_text("a\nb\tc\u{1b}[31m\r"), "a\nb\tc\\x1b[31m\\r");
+        // Ordinary text (incl. unicode) is untouched.
+        assert_eq!(display_field("título — ok"), "título — ok");
+        assert_eq!(
+            display_list(&["a\u{1b}b".to_string(), "c".to_string()]),
+            "a\\x1bb, c"
         );
     }
 

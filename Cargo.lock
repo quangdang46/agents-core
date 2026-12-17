@@ -421,6 +421,7 @@ name = "agents-workspace"
 version = "0.1.0"
 dependencies = [
  "agents-forge",
+ "agents-fs",
  "agents-js",
  "serde",
  "serde_json",

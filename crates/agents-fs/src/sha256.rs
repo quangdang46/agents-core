@@ -1,8 +1,9 @@
 //! FIPS 180-4 SHA-256 (single-shot, no streaming state).
 //!
-//! `deriveProjectServiceSlug` (`workspace-git-metadata.ts`) hashes the
-//! project id with `node:crypto`; the standard library has no hash, and
-//! pulling a crate for eight hex digits was not justified.
+//! Shared by `deriveProjectServiceSlug` (`workspace-git-metadata.ts`,
+//! via the `agents-workspace` re-export) and the project-dir name cap
+//! in [`crate::project_dir_name`]; the standard library has no hash,
+//! and pulling a crate for a few hex digits was not justified.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

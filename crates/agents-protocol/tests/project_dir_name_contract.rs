@@ -5,7 +5,10 @@
 //! `packages/server/src/server/agent/agent-storage.ts`) under
 //! `node` with `path.win32`, covering drive paths, UNC, Unix roots,
 //! relative paths, and trailing-separator edge cases. Keep in sync with
-//! the TS vectors below.
+//! the TS vectors below, except the deliberate safety divergences:
+//! dot-only/trailing-dot names and over-cap names are hash-suffixed
+//! instead of returning `.`/`..` or an over-255-byte component
+//! (unit-tested in `agents-fs::project_dir_name`).
 
 use agents_protocol::project_dir_name::project_dir_name_from_cwd;
 
@@ -63,5 +66,10 @@ fn unix_and_rooted_paths() {
 
 #[test]
 fn relative_paths() {
-    check(&[("relative/path", "relative-path"), (".", ".")]);
+    check(&[("relative/path", "relative-path")]);
+    // Safety divergence from TS: "." must not be the directory
+    // name (records would land in the agents root itself).
+    let dot = project_dir_name_from_cwd(".");
+    assert!(dot.starts_with("root-"), "{dot}");
+    assert_ne!(dot, project_dir_name_from_cwd(".."));
 }

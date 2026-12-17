@@ -487,7 +487,10 @@ impl Daemon {
         let home = core.home().clone();
         let auth = Arc::new(match &config.password {
             Some(password) => AuthManager::new(home.clone(), Some(password.clone())),
-            None => AuthManager::from_env(home.clone()),
+            // Non-UTF-8 password env fails construction (and so
+            // daemon start) instead of serving with no password.
+            None => AuthManager::from_env(home.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
         });
         // Empty server_id means persistent identity from the core home.
         let server_id = if config.server_id.is_empty() {
@@ -1749,16 +1752,12 @@ fn skills_controller(core: &AgentsCore, config: &DaemonConfig) -> agents_core::S
     let source = config
         .skills_source
         .clone()
-        .or_else(|| {
-            std::env::var("AGENTS_SKILLS_SOURCE")
-                .map(std::path::PathBuf::from)
-                .ok()
-        })
+        .or_else(|| std::env::var_os("AGENTS_SKILLS_SOURCE").map(std::path::PathBuf::from))
         .unwrap_or_else(|| core.home().join("skills-source"));
     let user_home = config
         .skills_user_home
         .clone()
-        .or_else(|| std::env::var("HOME").map(std::path::PathBuf::from).ok())
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
         .unwrap_or_else(|| core.home().clone());
     agents_core::SkillsController::new(core.home().clone(), &user_home, &source)
 }

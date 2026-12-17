@@ -5989,6 +5989,53 @@ fn corrupt_identity_or_config_refuses_daemon_start() {
     }
 }
 
+/// A present-but-non-UTF-8 password variable refuses daemon
+/// start instead of reading as "no password configured"
+/// (fail-open for password login and the non-loopback bind
+/// policy). Real binary, both the standard spelling and a
+/// custom `--password-env` name.
+#[cfg(unix)]
+#[test]
+fn non_utf8_password_env_refuses_daemon_start() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::{Command, Stdio};
+    let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+    for (args, var, needle) in [
+        (vec![], "AGENTS_CORE_PASSWORD", "AGENTS_CORE_PASSWORD"),
+        (
+            vec!["--password-env", "CUSTOM_PW_XYZ"],
+            "CUSTOM_PW_XYZ",
+            "CUSTOM_PW_XYZ",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        let output = Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .args(&args)
+            .env(var, &bad)
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run agents-daemon");
+        assert!(
+            !output.status.success(),
+            "daemon started with non-UTF-8 {var}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(needle)
+                && String::from_utf8_lossy(&output.stderr).contains("UTF-8"),
+            "{var}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!home.path().join("local-credential").exists());
+    }
+}
+
 /// Env home parity with CLI/MCP: blank `AGENTS_CORE_HOME`
 /// with no legacy home and tilde spellings are exit 2 naming
 /// the variable (no literal `~` home); blank primary with a
