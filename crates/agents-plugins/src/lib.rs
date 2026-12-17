@@ -71,6 +71,35 @@ const MAX_LOG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Redact then truncate one retained log line (see
 /// `PluginProcess::log`).
+/// Bound one plugin-supplied error message before it is
+/// retained (`last_error`) or returned to a caller: a stdio
+/// line may be 100 MiB, and `plugin.list`/`usage` are
+/// daemon.read surfaces. Redact first (a secret split by
+/// the cap cannot leak its prefix), strip controls, cap.
+fn bounded_plugin_error(message: &str) -> String {
+    const MAX_PLUGIN_ERROR_BYTES: usize = 2048;
+    let redacted = agents_core::redact::redact_free_text(message);
+    let mut out: String = redacted
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if out.len() > MAX_PLUGIN_ERROR_BYTES {
+        let mut cut = MAX_PLUGIN_ERROR_BYTES;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("... [truncated]");
+    }
+    out
+}
+
 fn sanitize_log_line(line: &str) -> String {
     truncate_log_line(agents_core::redact::redact_free_text(line))
 }
@@ -1244,7 +1273,7 @@ impl PluginProcess {
         {
             let mut inner = self.inner.lock().await;
             inner.status = PluginStatus::Failed;
-            inner.last_error = Some(error.to_string());
+            inner.last_error = Some(bounded_plugin_error(error));
         }
         self.log(format!("failed to start: {error}"));
     }
@@ -2354,7 +2383,8 @@ impl PluginManager {
                     plugin: plugin_id.to_string(),
                     code: -32000,
                     message: format!(
-                        "usage source '{source_id}' returned a non-object report: {other}"
+                        "usage source '{source_id}' returned a non-object report ({} bytes)",
+                        agents_core::serialized_len_capped(&other, 1024 * 1024)
                     ),
                 })
             }
@@ -2483,7 +2513,8 @@ impl PluginManager {
                     plugin: plugin_id.to_string(),
                     code: -32000,
                     message: format!(
-                        "tunnel provider '{provider_id}' returned a non-object result: {other}"
+                        "tunnel provider '{provider_id}' returned a non-object result ({} bytes)",
+                        agents_core::serialized_len_capped(&other, 1024 * 1024)
                     ),
                 })
             }
@@ -2765,7 +2796,8 @@ impl PluginManager {
                     plugin: plugin_id.to_string(),
                     code: -32000,
                     message: format!(
-                        "provider '{provider_id}' returned a non-object result: {other}"
+                        "provider '{provider_id}' returned a non-object result ({} bytes)",
+                        agents_core::serialized_len_capped(&other, 1024 * 1024)
                     ),
                 })
             }
@@ -3006,7 +3038,10 @@ impl PluginManager {
                 return Err(PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32000,
-                    message: format!("worktree manager returned a non-object result: {other}"),
+                    message: format!(
+                        "worktree manager returned a non-object result ({} bytes)",
+                        agents_core::serialized_len_capped(&other, 1024 * 1024)
+                    ),
                 })
             }
         };
@@ -4733,7 +4768,13 @@ async fn handle_plugin_line(
                 match result {
                     Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                     Err(e) => {
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
+                        let (code, message) = match &e {
+                            PluginError::Rpc { code, message, .. } => {
+                                (*code, bounded_plugin_error(message))
+                            }
+                            _ => (-32000, bounded_plugin_error(&e.to_string())),
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
                     }
                 }
             }
@@ -4744,7 +4785,13 @@ async fn handle_plugin_line(
                 Some(host) => match host.handle(&process.id, method, params).await {
                     Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                     Err(e) => {
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
+                        let (code, message) = match &e {
+                            PluginError::Rpc { code, message, .. } => {
+                                (*code, bounded_plugin_error(message))
+                            }
+                            _ => (-32000, bounded_plugin_error(&e.to_string())),
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
                     }
                 },
             },
@@ -4770,11 +4817,12 @@ async fn handle_plugin_line(
         if let Some(pending) = pending {
             if let Some(error) = value.get("error") {
                 let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
-                let message = error
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("plugin error")
-                    .to_string();
+                let message = bounded_plugin_error(
+                    error
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("plugin error"),
+                );
                 let _ = pending.tx.send(Err((code, message)));
             } else {
                 let _ = pending
