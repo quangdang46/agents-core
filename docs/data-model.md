@@ -305,8 +305,10 @@ Live fields are the ones a consumer re-reads per session or per operation:
 `daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`,
 `agents.skills`, `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
 `agents.providers.<id>.options`, `agents.providers.<id>.agentsTools`, and `worktrees.root`.
-Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`, the
-provider registry fields (`command`, `env`, `enabled`, `models`, …),
+Provider registry fields (`command`, `env`, `enabled`, `models`, …) are live when
+patched through `daemon.config.update` (the registry rebuilds); editing
+`config.json` directly takes effect on restart or the next such patch.
+Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`,
 `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`/`plugins`, and any unknown field —
 are written immediately but reported in `restartRequired` until a patch
 reverts them to their launch value (spelling an explicit default does not count as a change).
