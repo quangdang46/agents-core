@@ -38,9 +38,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, RwLock};
 
 /// Locate the `agents-mcp` binary for per-session injection:
@@ -882,6 +881,71 @@ impl Drop for ScheduleRunningGuard {
     }
 }
 
+/// Shutdown signal for one start epoch's periodic background
+/// workers (WAL checkpoint, schedule ticker, idle collector).
+/// The workers hold only a `Weak<Inner>` plus this token, never
+/// a strong `AgentsCore` clone: a strong clone in an endless
+/// loop would keep `Inner` alive forever after the embedder
+/// dropped its last handle without `stop()`, and the schedule
+/// ticker would keep firing. `stop()`, a failed start, and
+/// `Inner`'s drop (last clone gone) signal the token, which
+/// interrupts the workers' sleeps so they exit promptly instead
+/// of lingering for a whole interval. A restart mints a fresh
+/// token, so signalling one epoch never kills the next.
+struct WorkerShutdown {
+    stopped: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl WorkerShutdown {
+    fn new() -> Arc<Self> {
+        Arc::new(WorkerShutdown {
+            stopped: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn signal(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.is_stopped() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before rechecking the flag: a signal
+            // landing between the first check and registration
+            // is caught by the second check, one landing after
+            // wakes the registered waiter.
+            if notified.as_mut().enable() {
+                return;
+            }
+            if self.is_stopped() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Sleep for `duration`; `false` when shutdown interrupted
+    /// the sleep (or had already been signalled), so the worker
+    /// loop exits instead of doing another round of work.
+    async fn sleep(&self, duration: std::time::Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => !self.is_stopped(),
+            _ = self.wait() => false,
+        }
+    }
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -986,6 +1050,27 @@ struct Inner {
     /// The mode this core was started in; retained after `stop`
     /// so a read-only core can never be upgraded in-process.
     start_mode: std::sync::Mutex<Option<StartMode>>,
+    /// The live start epoch's background-worker shutdown token
+    /// (see [`WorkerShutdown`]); taken and signalled by `stop`,
+    /// a failed start, and `Inner`'s drop.
+    worker_shutdown: std::sync::Mutex<Option<Arc<WorkerShutdown>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The last `AgentsCore` clone is gone (the periodic
+        // workers hold only `Weak<Inner>`, so they cannot be
+        // what kept this alive): wake them out of their sleeps
+        // so they exit now instead of at their next interval.
+        // Sessions/providers/observations drop with the fields
+        // after this; graceful session/provider shutdown is
+        // still `AgentsCore::stop`'s job, not drop's.
+        if let Ok(mut token) = self.worker_shutdown.lock() {
+            if let Some(token) = token.take() {
+                token.signal();
+            }
+        }
+    }
 }
 
 /// Dual label write: `agents.<name>` primary + `paseo.<name>`
@@ -1012,6 +1097,14 @@ fn label_remove_both(labels: &mut std::collections::HashMap<String, String>, nam
 }
 
 /// Headless agent orchestration core.
+///
+/// Clones share one core. Prefer [`AgentsCore::stop`] for
+/// teardown (it closes sessions and shuts providers down), but
+/// dropping the last clone without stopping does not leak the
+/// periodic background workers (WAL checkpoint, schedule
+/// ticker, idle collector): they hold only weak references, so
+/// the core is freed and the workers exit instead of keeping
+/// it alive and firing schedules.
 #[derive(Clone)]
 pub struct AgentsCore {
     inner: Arc<Inner>,
@@ -1057,6 +1150,7 @@ impl AgentsCore {
                 }),
                 lifecycle_lock: Mutex::new(()),
                 start_mode: std::sync::Mutex::new(None),
+                worker_shutdown: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -1086,6 +1180,51 @@ impl AgentsCore {
     fn is_current_generation(&self, generation: u64) -> bool {
         let state = self.inner.lifecycle.lock().expect("lifecycle lock");
         state.phase == CoreLifecycle::Started && state.generation == generation
+    }
+
+    /// Weak handle for spawned background work: it must not
+    /// keep the core alive past the embedder's last clone.
+    /// Work already running holds the upgraded clone only for
+    /// its own duration; work not yet started finds the core
+    /// gone and does not run.
+    fn downgrade(&self) -> Weak<Inner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    fn from_weak(weak: &Weak<Inner>) -> Option<AgentsCore> {
+        weak.upgrade().map(|inner| AgentsCore { inner })
+    }
+
+    /// Mint this start epoch's worker shutdown token, signalling
+    /// any previous epoch's token left unsignalled (defensive:
+    /// stop/failed-start already signal theirs).
+    fn begin_worker_epoch(&self) -> Arc<WorkerShutdown> {
+        let token = WorkerShutdown::new();
+        let previous = self
+            .inner
+            .worker_shutdown
+            .lock()
+            .expect("worker shutdown lock")
+            .replace(token.clone());
+        if let Some(previous) = previous {
+            previous.signal();
+        }
+        token
+    }
+
+    /// Signal and clear the live epoch's worker token: the
+    /// periodic workers wake and exit instead of sleeping out
+    /// their interval. Idempotent.
+    fn signal_workers(&self) {
+        let token = self
+            .inner
+            .worker_shutdown
+            .lock()
+            .expect("worker shutdown lock")
+            .take();
+        if let Some(token) = token {
+            token.signal();
+        }
     }
 
     /// The mode this core was started in, or `None` before the
@@ -1483,6 +1622,10 @@ impl AgentsCore {
                 Ok(())
             }
             Err(e) => {
+                // Workers spawned before the failure (the WAL
+                // checkpoint worker starts early) exit now, not
+                // at their next interval.
+                self.signal_workers();
                 self.set_lifecycle_phase(CoreLifecycle::Stopped);
                 Err(e)
             }
@@ -1493,6 +1636,9 @@ impl AgentsCore {
     /// Flips to `Started` before spawning resume/queue/ticker
     /// work so that work's `require_started` checks pass.
     async fn start_locked(&self, mode: StartMode, generation: u64) -> Result<()> {
+        // This epoch's background-worker shutdown token; every
+        // periodic worker spawned below captures a clone.
+        let worker_shutdown = self.begin_worker_epoch();
         let home = self.home().clone();
         if !mode.is_read_only() {
             crate::config::ensure_core_home(&home)?;
@@ -1573,15 +1719,29 @@ impl AgentsCore {
                 // folds the WAL every 30s on its own connection
                 // via spawn_blocking. Read-only cores never
                 // checkpoint (it writes). Generation-guarded
-                // like the other tickers.
+                // like the other tickers, and weak like them:
+                // dropping the last core clone without `stop()`
+                // frees the core and exits this worker instead
+                // of leaking it (see `WorkerShutdown`).
                 if let Some(path) = checkpoint_path {
-                    let core = self.clone();
+                    let weak = self.downgrade();
+                    let shutdown = worker_shutdown.clone();
                     tokio::spawn(async move {
                         loop {
-                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            if !shutdown.sleep(std::time::Duration::from_secs(30)).await {
+                                break;
+                            }
+                            let Some(core) = AgentsCore::from_weak(&weak) else {
+                                break;
+                            };
                             if !core.is_current_generation(generation) {
                                 break;
                             }
+                            // Release the core before the
+                            // checkpoint: it needs only the path,
+                            // and holding it would keep the core
+                            // alive past the embedder's drop.
+                            drop(core);
                             let path = path.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 agents_store::SqliteStore::checkpoint_passive(&path)
@@ -1728,9 +1888,15 @@ impl AgentsCore {
                     .collect()
             };
             for id in stale {
-                let core = self.clone();
+                // Weak: a resume spawn that has not started yet
+                // must not keep a dropped core alive (or run
+                // after the embedder dropped it).
+                let weak = self.downgrade();
                 let prompt = prompt.clone();
                 tokio::spawn(async move {
+                    let Some(core) = AgentsCore::from_weak(&weak) else {
+                        return;
+                    };
                     // A stop+restart supersedes this epoch: its
                     // own start decides resume again, this spawn
                     // must not also run the turn.
@@ -1745,10 +1911,16 @@ impl AgentsCore {
         // (held queues stay held until reopened). The operation
         // lock serializes against restart-resume turns above.
         for agent_id in restored_queues {
-            let core = self.clone();
+            // Weak, with the op lock taken up front: waiting on
+            // the lock must not keep a dropped core alive; the
+            // restored queue stays persisted for the next start.
+            let weak = self.downgrade();
+            let lock = self.agent_op_lock(&agent_id).await;
             tokio::spawn(async move {
-                let lock = core.agent_op_lock(&agent_id).await;
                 let _guard = lock.lock().await;
+                let Some(core) = AgentsCore::from_weak(&weak) else {
+                    return;
+                };
                 if !core.is_current_generation(generation) {
                     return;
                 }
@@ -1761,12 +1933,22 @@ impl AgentsCore {
         // fired it (dogfood 2026-12-13: an MCP-created cron schedule
         // never ran). Tick periodically; each tick reloads schedule
         // files so schedules created by another process (MCP/CLI)
-        // against the same home are picked up.
+        // against the same home are picked up. Weak + shutdown
+        // token (see `WorkerShutdown`): dropping the last core
+        // clone without `stop()` exits the ticker instead of
+        // leaking it firing schedules forever. The upgraded
+        // clone lives only for one tick.
         {
-            let core = self.clone();
+            let weak = self.downgrade();
+            let shutdown = worker_shutdown.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if !shutdown.sleep(std::time::Duration::from_secs(15)).await {
+                        break;
+                    }
+                    let Some(core) = AgentsCore::from_weak(&weak) else {
+                        break;
+                    };
                     if !core.is_current_generation(generation) {
                         break;
                     }
@@ -1777,12 +1959,19 @@ impl AgentsCore {
         // Idle-runtime collection (docs/agent-lifecycle.md): sweep
         // once a minute; the toggle is re-read from config each
         // sweep so `agents.idleRuntimeCleanup: false` applies on
-        // reload without restart.
+        // reload without restart. Weak + shutdown token like
+        // the schedule ticker: no leak past the last clone.
         {
-            let core = self.clone();
+            let weak = self.downgrade();
+            let shutdown = worker_shutdown;
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    if !shutdown.sleep(std::time::Duration::from_secs(60)).await {
+                        break;
+                    }
+                    let Some(core) = AgentsCore::from_weak(&weak) else {
+                        break;
+                    };
                     if !core.is_current_generation(generation) {
                         break;
                     }
@@ -1929,6 +2118,11 @@ impl AgentsCore {
             state.phase = CoreLifecycle::Stopping;
             state.generation = state.generation.wrapping_add(1);
         }
+        // Wake the periodic workers out of their sleeps so
+        // they exit now; a tick/sweep already running finishes
+        // under its generation rechecks, as before. A restart
+        // mints a fresh token, so this cannot kill its workers.
+        self.signal_workers();
         let result = self.stop_locked().await;
         self.set_lifecycle_phase(CoreLifecycle::Stopped);
         result
@@ -8940,9 +9134,16 @@ impl AgentsCore {
                 (stored, run_id, running_guard)
             };
             let (schedule, run_id, running_guard) = claimed;
-            let core = self.clone();
+            // Weak: a claimed run that has not started yet must
+            // not keep a dropped core alive or fire after the
+            // embedder dropped it. Like stop-before-fire, the
+            // run stays Running for next start's repair.
+            let weak = self.downgrade();
             tokio::spawn(async move {
                 let _running_guard = running_guard;
+                let Some(core) = AgentsCore::from_weak(&weak) else {
+                    return;
+                };
                 if !core.schedule_generation_current(generation) {
                     // Stop before fire: leave the run Running;
                     // next start's repair settles it interrupted
@@ -11925,6 +12126,109 @@ mod start_mode_tests {
         let after = core.get_schedule(&schedule.id).await.unwrap();
         assert_eq!(after.runs.len(), 1, "no claim after stop");
         assert_eq!(turns.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_without_stop_frees_core_and_schedule_never_fires() {
+        // Embedder drop: the periodic workers (WAL checkpoint,
+        // 15s schedule ticker, idle collector) must not keep
+        // the core alive or fire schedules after the last clone
+        // is dropped without `stop()`. Paused time lets the
+        // test cross several ticker intervals without waiting.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let schedule = core
+            .create_schedule(
+                "scheduled hi".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::Agent {
+                    agent_id: record.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        // Backdate the persisted schedule so it is long due:
+        // a leaked ticker would fire it on its next tick (the
+        // ticker reloads schedule files each tick).
+        let schedule_path = home
+            .path()
+            .join("schedules")
+            .join(format!("{}.json", schedule.id));
+        let mut stored: Schedule =
+            serde_json::from_str(&std::fs::read_to_string(&schedule_path).unwrap()).unwrap();
+        stored.created_at = Utc::now() - chrono::Duration::hours(1);
+        stored.updated_at = stored.created_at;
+        stored.next_run_at = Some(stored.created_at);
+        write_json_atomic(&schedule_path, &stored).unwrap();
+        let schedule_bytes = std::fs::read(&schedule_path).unwrap();
+
+        // Let the workers register their sleeps before the
+        // drop, so the drop interrupts a live ticker.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let weak = core.downgrade();
+        drop(core);
+        // Bounded: the weak ref dies without waiting out any
+        // worker interval (before the fix the workers' strong
+        // clones kept it alive indefinitely).
+        for _ in 0..100 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(weak.upgrade().is_none(), "dropped core must be freed");
+
+        // Cross the schedule (15s), WAL (30s), and idle (60s)
+        // intervals: no worker may fire the due schedule.
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "schedule never fired");
+        assert_eq!(
+            std::fs::read(&schedule_path).unwrap(),
+            schedule_bytes,
+            "due schedule untouched after drop"
+        );
+
+        // A fresh core on the same home still starts, its
+        // ticker fires the due schedule (fresh worker epoch),
+        // and stop stays idempotent across a restart.
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        // Register the ticker's sleep before advancing past it.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        // Real-time poll: the run path crosses spawn_blocking
+        // (timeline append), which paused-clock yields cannot
+        // wait out.
+        for _ in 0..200 {
+            if turns.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            tokio::task::yield_now().await;
+        }
+        assert!(turns.load(Ordering::SeqCst) >= 1, "restarted ticker fires");
+        core.stop().await.unwrap();
+        core.stop().await.unwrap();
+        core.start().await.unwrap();
+        assert!(core.is_started());
+        core.stop().await.unwrap();
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

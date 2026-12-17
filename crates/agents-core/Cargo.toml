@@ -46,8 +46,9 @@ uuid.workspace = true
 tempfile = "3"
 agents-providers = { path = "../agents-providers" }
 # examples/embedded.rs uses #[tokio::main]; the workspace tokio
-# entry already carries macros + rt-multi-thread.
-tokio.workspace = true
+# entry already carries macros + rt-multi-thread. test-util is
+# dev-only: paused-time tests crossing worker intervals.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
