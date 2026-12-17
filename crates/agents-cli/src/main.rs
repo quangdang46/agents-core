@@ -4532,8 +4532,33 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if !missing_env.is_empty() {
                     any_bad = true;
                 }
-                let (mut status, version) = if pid == "mock" {
+                // Terminal extends base: custom mock/muse and
+                // disabled/unregistered ids must not probe a
+                // binary and report ok/unknown-binary.
+                let base = {
+                    let mut current = pid.clone();
+                    for _ in 0..16 {
+                        match overrides.get(&current).and_then(|o| o.extends.clone()) {
+                            Some(next) if next != current => current = next,
+                            _ => break,
+                        }
+                    }
+                    current
+                };
+                let disabled = overrides.get(pid).and_then(|o| o.enabled) == Some(false);
+                let (mut status, version) = if disabled {
+                    any_bad = true;
+                    ("disabled".to_string(), None)
+                } else if registry.get(pid).is_none() && diagnostic.is_none() {
+                    any_bad = true;
+                    ("not-registered".to_string(), None)
+                } else if base == "mock" {
                     ("ok".to_string(), None)
+                } else if base == "muse" {
+                    // Catalog/availability only: run always
+                    // fails ProviderUnavailable (README).
+                    any_bad = true;
+                    ("catalog-only".to_string(), None)
                 } else if diagnostic.is_some() {
                     any_bad = true;
                     ("broken-config".to_string(), None)
