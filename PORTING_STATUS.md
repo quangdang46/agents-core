@@ -6,7 +6,31 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 35 (2026-12-17, stacked on main `42e6858`, 6 units
+- Loop 36 (2026-12-17, stacked on main `7912ada`, 5 units
+  + docs): forge trusted-exec `e413408` (gh cloud token
+  scoped to github.com, self-hosted/GHES secret-stripped,
+  untrusted exec fail-closed, plugin git plaintext
+  http/git rejected off loopback, redaction expanded);
+  auth/channel/limiter `b8424f4` (wide channels closed on
+  attenuate, sleep backoff before permit, blank prompts
+  rejected); bounds `a6f8c41` (git queue deadline/cap,
+  skill tree caps, plugin callback rate limit, MCP byte
+  budget); surface honesty `f42a6d9` (MCP startup identity,
+  forge checksError, routed code preservation, stop shape,
+  logs limit bound); cli/examples parity `4bc110c`
+  (create/run parity flags parsed before routing,
+  ls/workspace ls --background, example settings
+  fail-closed, tool inputSchema object check, MCP
+  readOnlyHint/destructiveHint annotations). Tests 1336
+  passed / 0 failed / 2 ignored measured workspace stack
+  head; fmt --check clean on all crates except
+  agents-protocol (policy exclusion); clippy workspace
+  --all-targets clean. Real 4-provider dogfood NOT proven
+  this loop: provider key absent in this run, so no
+  Claude/Codex/OpenCode/Pi file-edit gate was run;
+  mock/smoke checks pass. Do not claim loop 36 real-key
+  proven until that gate is rerun with a key.
+- Loop 35 (2026-12-17, merged to main `7912ada` PR #486-492, 6 units
   + docs): OpenCode HTTP error bodies surfaced (500 excerpt
   incl. upstream 410) + Claude denial-then-recovery no longer
   fails turn; outbound min-frame charge (empty Pong flood)
@@ -783,6 +807,14 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
+- Loop 36 audit backlog (non-owner, not yet shipped):
+  registry refresh throttle, timeline mirror cap, global
+  outbound budget, workspace.list parallel derivation,
+  finish observers grouping, workspace status CLI, plus
+  further new-angle audit finds. Owner/design list below
+  is unchanged in loop 36. Loop 36 real 4-provider
+  dogfood is NOT proven (provider key absent; mock/smoke
+  pass only).
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
