@@ -6,6 +6,29 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 42 (2026-12-17, stacked on main `2cd446f`, 9 units
+  + docs): finish-subscription polls include
+  background/archived, consumed watch re-registers on
+  acceptance, pending readings capped; admission generation
+  threaded into queue drain/steer, uuid queue ids;
+  plugin host callbacks off the reader task, shutdown skips
+  poisoned stdin; host-link charges every unsolicited frame
+  kind, call rechecks pending after budget reserve,
+  disconnect epoch blocks in-flight connect insert; daemon
+  shutdown evicts sessions (detached long RPCs abort);
+  parent-cycle guards (archive/rewind), schedule runs
+  bounded to 4 concurrent; store scope counters/JSON fail
+  closed, JSONL migration line cap; provider doctor
+  catalog-only/disabled/not-registered/custom-mock;
+  permission updatedInput/interrupt fail closed, docs drift,
+  plugin-example non-object frame guards. Tests 1403 passed
+  / 0 failed / 2 ignored measured workspace stack head
+  (loop 41 baseline 1402). Real 4-provider dogfood NOT
+  claimed: provider key absent from coordinator env; parent
+  must run Claude/Codex/OpenCode/Pi file-edit gate (model
+  `xxx`, outside `.dogfood`) before shipping.
+
+
 - Loop 41 (2026-12-17, stacked on main `4559508`, 12 units
   + docs): queue corrupt rows fail closed; schedule outcome
   error bounded, loaded history normalized to newest 50,
