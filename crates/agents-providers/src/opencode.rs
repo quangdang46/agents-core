@@ -178,7 +178,11 @@ fn http_error_excerpt(value: &Value) -> Option<String> {
         // leak it into the error/timeline: redact before
         // truncating (a cut could split a token past the
         // redactor's shape checks).
-        let text = &agents_core::redact::redact_free_text(text);
+        // Bound work before redact/flatten: only ~500 chars
+        // survive, 64Ki chars of prefix is ample margin for
+        // redaction shape checks and leading whitespace.
+        let prefix: String = text.chars().take(64 * 1024).collect();
+        let text = &agents_core::redact::redact_free_text(&prefix);
         let flat: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -191,8 +195,17 @@ fn http_error_excerpt(value: &Value) -> Option<String> {
             format!("{head}...")
         }
     }
-    fn collect(value: &Value, out: &mut Vec<String>, depth: usize) {
-        if depth > 6 {
+    fn collect(
+        value: &Value,
+        out: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+        budget: &mut usize,
+        depth: usize,
+    ) {
+        // Budget-aware: stop once enough for the 500-char
+        // excerpt; a hostile 100MiB body must not clone/dedup
+        // every message quadratically.
+        if depth > 6 || *budget == 0 {
             return;
         }
         match value {
@@ -210,18 +223,21 @@ fn http_error_excerpt(value: &Value) -> Option<String> {
                 ] {
                     match map.get(key) {
                         Some(Value::String(text)) if !text.trim().is_empty() => {
-                            if !out.iter().any(|seen| seen == text) {
-                                out.push(text.clone());
+                            let bounded: String = text.chars().take(4096).collect();
+                            if seen.insert(bounded.clone()) {
+                                *budget = budget.saturating_sub(bounded.chars().count());
+                                out.push(bounded);
                             }
                         }
                         Some(Value::Number(number)) => {
                             let text = format!("{key} {number}");
-                            if !out.contains(&text) {
+                            if seen.insert(text.clone()) {
+                                *budget = budget.saturating_sub(text.len());
                                 out.push(text);
                             }
                         }
                         Some(nested @ (Value::Object(_) | Value::Array(_))) => {
-                            collect(nested, out, depth + 1);
+                            collect(nested, out, seen, budget, depth + 1);
                         }
                         _ => {}
                     }
@@ -229,13 +245,16 @@ fn http_error_excerpt(value: &Value) -> Option<String> {
                 // Containers the error detail nests under.
                 for key in ["data", "info", "cause"] {
                     if let Some(nested) = map.get(key) {
-                        collect(nested, out, depth + 1);
+                        collect(nested, out, seen, budget, depth + 1);
                     }
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    collect(item, out, depth + 1);
+                    if *budget == 0 {
+                        break;
+                    }
+                    collect(item, out, seen, budget, depth + 1);
                 }
             }
             _ => {}
@@ -249,9 +268,25 @@ fn http_error_excerpt(value: &Value) -> Option<String> {
         }
         other => {
             let mut parts = Vec::new();
-            collect(other, &mut parts, 0);
+            let mut seen = std::collections::HashSet::new();
+            let mut budget = 600usize;
+            collect(other, &mut parts, &mut seen, &mut budget, 0);
             let excerpt = if parts.is_empty() {
-                truncate(&other.to_string())
+                // Capped serialize instead of whole-Value to_string.
+                struct CapWriter(Vec<u8>);
+                impl std::io::Write for CapWriter {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        let room = 4096usize.saturating_sub(self.0.len());
+                        self.0.extend_from_slice(&buf[..buf.len().min(room)]);
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut writer = CapWriter(Vec::new());
+                let _ = serde_json::to_writer(&mut writer, other);
+                truncate(&String::from_utf8_lossy(&writer.0))
             } else {
                 truncate(&parts.join("; "))
             };
@@ -2806,6 +2841,16 @@ mod tests {
         let long = json!({ "detail_blob": "x".repeat(2000) });
         let excerpt = http_error_excerpt(&long).unwrap();
         assert!(excerpt.chars().count() <= 500, "{}", excerpt.len());
+        // Hostile breadth: 100k messages + one huge message
+        // still excerpt-bounded, first message kept.
+        let mut items: Vec<Value> = (0..100_000)
+            .map(|i| json!({ "message": format!("m{i}") }))
+            .collect();
+        items.insert(0, json!({ "message": "first-cause" }));
+        items.push(json!({ "message": "y".repeat(1_000_000) }));
+        let excerpt = http_error_excerpt(&Value::Array(items)).unwrap();
+        assert!(excerpt.chars().count() <= 500);
+        assert!(excerpt.contains("first-cause"), "{excerpt}");
         assert_eq!(http_error_excerpt(&json!({})), None);
         assert_eq!(http_error_excerpt(&Value::Null), None);
     }
