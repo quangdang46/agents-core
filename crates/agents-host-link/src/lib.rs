@@ -37,7 +37,7 @@ use agents_core::{HostRegistration, HostRegistry};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
@@ -364,12 +364,21 @@ struct Link {
     /// limit). Overflow refuses the call with `resource_limit`;
     /// it does not kill the link.
     budget: Arc<Mutex<agents_host::host_transport_budget::HostTransportBudget>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    /// `alive` and `pending` under one synchronous lock: a call
+    /// inserts its pending entry only while alive, and close
+    /// marks dead + drains in the same critical section, so no
+    /// entry can be inserted after the close drain and hang
+    /// (settle-answered RPCs have no per-call deadline to save
+    /// them). Synchronous also lets the pending RAII guard
+    /// remove its entry in `Drop` without `tokio::spawn`, which
+    /// panics when the guard is dropped outside a runtime (or
+    /// during runtime shutdown). Critical sections are short
+    /// and never await, so a std mutex cannot wedge the executor.
+    state: StdMutex<LinkState>,
     server_id: String,
     permissions: Vec<String>,
     /// Destination admits virtual-session channel envelopes.
     multiplexing: bool,
-    alive: Mutex<bool>,
     /// SSH transport process for `ssh` targets; killed when the
     /// link dies so no orphan tunnel outlives its registration.
     transport_child: Arc<Mutex<Option<tokio::process::Child>>>,
@@ -381,6 +390,90 @@ struct Link {
     /// Close signal the writer selects on, so closing never
     /// queues behind a full outbound queue.
     close_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct LinkState {
+    alive: bool,
+    pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+}
+
+/// Why a pending insert was refused.
+enum PendingInsertError {
+    /// Link already closed; the frame was never sent.
+    Closed,
+    /// `MAX_PENDING_CALLS` already in flight.
+    Busy,
+}
+
+impl Link {
+    /// Lock `state`, recovering from poison instead of panicking:
+    /// a panic while holding it must not turn every later close /
+    /// guard drop into a second panic.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.lock_state().alive
+    }
+
+    /// Insert a pending call iff the link is still alive, under
+    /// the same lock close uses to mark dead + drain. Either the
+    /// insert wins and close drains (fails) this entry, or close
+    /// wins and the insert is refused before any frame is sent.
+    fn insert_pending(
+        &self,
+        request_id: String,
+        tx: oneshot::Sender<Result<Value, String>>,
+    ) -> Result<(), PendingInsertError> {
+        let mut state = self.lock_state();
+        if !state.alive {
+            return Err(PendingInsertError::Closed);
+        }
+        if state.pending.len() >= MAX_PENDING_CALLS {
+            return Err(PendingInsertError::Busy);
+        }
+        state.pending.insert(request_id, tx);
+        Ok(())
+    }
+
+    fn remove_pending(&self, request_id: &str) {
+        // Drop the sender after releasing the lock: dropping it
+        // wakes the waiting call, which must not run (or contend)
+        // under `state`.
+        let removed = self.lock_state().pending.remove(request_id);
+        drop(removed);
+    }
+
+    fn take_pending(&self, request_id: &str) -> Option<oneshot::Sender<Result<Value, String>>> {
+        self.lock_state().pending.remove(request_id)
+    }
+
+    /// Mark dead and drain pending atomically; the caller sends
+    /// the outcome-unknown errors after releasing the lock.
+    fn close_state(&self) -> Vec<oneshot::Sender<Result<Value, String>>> {
+        let mut state = self.lock_state();
+        state.alive = false;
+        state.pending.drain().map(|(_, tx)| tx).collect()
+    }
+}
+
+/// RAII: a cancelled caller must not leak its pending entry
+/// (it would count against `MAX_PENDING_CALLS` forever).
+/// Removal is synchronous — no `tokio::spawn` in `Drop`, so
+/// dropping the guard outside a runtime or during runtime
+/// shutdown cannot panic.
+struct PendingGuard {
+    link: Arc<Link>,
+    request_id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.link.remove_pending(&self.request_id);
+    }
 }
 
 const MAX_LINK_CHANNELS: usize = 48;
@@ -714,11 +807,13 @@ impl HostLinkManager {
             target: registration.target.clone(),
             tx,
             budget,
-            pending: Mutex::new(HashMap::new()),
+            state: StdMutex::new(LinkState {
+                alive: true,
+                pending: HashMap::new(),
+            }),
             server_id,
             permissions,
             multiplexing,
-            alive: Mutex::new(true),
             transport_child,
             channels: Mutex::new(std::collections::VecDeque::new()),
             close_tx,
@@ -767,7 +862,7 @@ impl HostLinkManager {
             ticker.tick().await; // first tick is immediate; skip it
             loop {
                 ticker.tick().await;
-                if !*keepalive_link.alive.lock().await {
+                if !keepalive_link.is_alive() {
                     break;
                 }
                 if keepalive_link
@@ -816,7 +911,7 @@ impl HostLinkManager {
                         let Some(request_id) = value["requestId"].as_str() else {
                             continue;
                         };
-                        if let Some(tx) = reader_link.pending.lock().await.remove(request_id) {
+                        if let Some(tx) = reader_link.take_pending(request_id) {
                             if value["type"] == "rpc_error" {
                                 let _ = tx.send(Err(format!(
                                     "{}: {}",
@@ -881,17 +976,24 @@ impl HostLinkManager {
 
     /// The single close path for every death cause (writer,
     /// keepalive, reader, invalidate, disconnect_all):
-    /// idempotent — mark dead, signal writer, kill transport,
-    /// drain pending with outcome-unknown. A death that only
-    /// flipped `alive` left pending calls hanging until the
-    /// reader keepalive timeout.
+    /// idempotent — mark dead + drain pending atomically,
+    /// signal writer, kill transport, fail the drained calls
+    /// with outcome-unknown. A death that only flipped
+    /// `alive` left pending calls hanging until the reader
+    /// keepalive timeout.
     async fn close_link(link: &Arc<Link>, reason: &str) {
-        *link.alive.lock().await = false;
+        // Mark dead + drain first, atomically: a call racing
+        // this close either inserted before (and is drained
+        // here) or is refused by `insert_pending` afterwards.
+        // The old order (flip `alive`, drain later, under
+        // separate locks) let a call insert after the drain
+        // and hang on a dead link.
+        let pending = link.close_state();
         // Signal, not a queued frame: a full outbound queue
         // must not starve the close.
         let _ = link.close_tx.send(true);
         kill_transport(&link.transport_child).await;
-        for (_, tx) in link.pending.lock().await.drain() {
+        for tx in pending {
             let _ = tx.send(Err(reason.to_string()));
         }
     }
@@ -902,7 +1004,7 @@ impl HostLinkManager {
     /// another process) therefore never rides a stale link.
     async fn cached_link(&self, registration_id: &str) -> Option<Arc<Link>> {
         let link = self.links.lock().await.get(registration_id).cloned()?;
-        if !*link.alive.lock().await {
+        if !link.is_alive() {
             return None;
         }
         match self.registry.get_internal(registration_id) {
@@ -1066,28 +1168,19 @@ impl HostLinkManager {
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = link.pending.lock().await;
-            if pending.len() >= MAX_PENDING_CALLS {
+        // Atomic with close (see `Link::insert_pending`): the
+        // link may have died after `link_for` returned it, and
+        // inserting into a drained pending map would hang this
+        // call — forever for settle-answered RPCs.
+        match link.insert_pending(request_id.clone(), tx) {
+            Ok(()) => {}
+            Err(PendingInsertError::Closed) => {
+                return Err("host link lost before send (outcome unknown)".to_string());
+            }
+            Err(PendingInsertError::Busy) => {
                 return Err(format!(
                     "host link busy: {MAX_PENDING_CALLS} forwarded calls already in flight"
                 ));
-            }
-            pending.insert(request_id.clone(), tx);
-        }
-        // RAII: a cancelled caller must not leak its pending
-        // entry (counts against MAX_PENDING_CALLS forever).
-        struct PendingGuard {
-            link: Arc<Link>,
-            request_id: String,
-        }
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                let link = self.link.clone();
-                let request_id = self.request_id.clone();
-                tokio::spawn(async move {
-                    link.pending.lock().await.remove(&request_id);
-                });
             }
         }
         let _pending_guard = PendingGuard {
@@ -1137,7 +1230,7 @@ impl HostLinkManager {
                     )))
                     .is_err()
                 {
-                    link.pending.lock().await.remove(&request_id);
+                    link.remove_pending(&request_id);
                     return Err(format!(
                         "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
                         agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
@@ -1179,7 +1272,7 @@ impl HostLinkManager {
             match budget.reserve(frame_text.len() as i64) {
                 Ok(id) => id,
                 Err(message) => {
-                    link.pending.lock().await.remove(&request_id);
+                    link.remove_pending(&request_id);
                     return Err(format!(
                         "{}: {message}",
                         agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
@@ -1196,7 +1289,7 @@ impl HostLinkManager {
                 // Queue-count bound hit, same contract as the byte
                 // budget: refuse this call, keep the link.
                 link.budget.lock().await.release(reservation);
-                link.pending.lock().await.remove(&request_id);
+                link.remove_pending(&request_id);
                 return Err(format!(
                     "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
                     agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
@@ -1204,8 +1297,12 @@ impl HostLinkManager {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 link.budget.lock().await.release(reservation);
-                link.pending.lock().await.remove(&request_id);
-                *link.alive.lock().await = false;
+                link.remove_pending(&request_id);
+                // Writer is gone: run the single close path so
+                // every other pending call fails now too, instead
+                // of only flipping `alive` and leaving them to
+                // the reader keepalive timeout.
+                Self::close_link(&link, "host link lost (outcome unknown)").await;
                 return Err("host link lost before send (outcome unknown)".to_string());
             }
         }
@@ -1218,7 +1315,7 @@ impl HostLinkManager {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err("host link lost (outcome unknown)".to_string()),
                 Err(_) => {
-                    link.pending.lock().await.remove(&request_id);
+                    link.remove_pending(&request_id);
                     Err(format!("host RPC '{rpc}' timed out (outcome unknown)"))
                 }
             },
@@ -1320,6 +1417,113 @@ mod tests {
         );
         assert!(links.resolve_registration_id("unknown").is_err());
         assert!(links.resolve_registration_id("self-server").is_err());
+    }
+
+    /// Bare link for state/guard tests: no writer/reader tasks,
+    /// the outbound receiver is dropped.
+    fn test_link() -> Arc<Link> {
+        let (tx, _rx) = mpsc::channel(1);
+        Arc::new(Link {
+            target: HostTarget {
+                kind: "direct".into(),
+                url: "ws://127.0.0.1:9".into(),
+                credential: None,
+                auth_kind: None,
+            },
+            tx,
+            budget: Arc::new(Mutex::new(
+                agents_host::host_transport_budget::HostTransportBudget::new(
+                    agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
+                ),
+            )),
+            state: StdMutex::new(LinkState {
+                alive: true,
+                pending: HashMap::new(),
+            }),
+            server_id: "dest-server".to_string(),
+            permissions: vec!["workspace.read".to_string()],
+            multiplexing: false,
+            transport_child: Arc::new(Mutex::new(None)),
+            channels: Mutex::new(std::collections::VecDeque::new()),
+            close_tx: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    #[test]
+    fn pending_guard_drop_outside_runtime_removes_entry() {
+        // Plain #[test]: no tokio runtime on this thread. The
+        // old guard called tokio::spawn in Drop and panicked
+        // here (and during runtime shutdown).
+        let link = test_link();
+        let (tx, _rx) = oneshot::channel();
+        assert!(link.insert_pending("req-1".to_string(), tx).is_ok());
+        let guard = PendingGuard {
+            link: link.clone(),
+            request_id: "req-1".to_string(),
+        };
+        drop(guard);
+        assert!(link.lock_state().pending.is_empty());
+        assert!(link.is_alive());
+    }
+
+    #[tokio::test]
+    async fn pending_insert_after_close_is_refused_and_close_drains_inserted() {
+        // Regression: pending used to be inserted under a
+        // separate lock from `alive`, so a call racing close
+        // could insert after the close drain and hang on a dead
+        // link (forever for settle-answered RPCs).
+        let link = test_link();
+        let (tx, rx) = oneshot::channel();
+        assert!(link.insert_pending("req-1".to_string(), tx).is_ok());
+        HostLinkManager::close_link(&link, "host link lost (outcome unknown)").await;
+        // Inserted before close: drained and failed.
+        assert_eq!(
+            rx.await.unwrap().unwrap_err(),
+            "host link lost (outcome unknown)"
+        );
+        // Inserted after close: refused before any frame is sent.
+        let (tx, _rx) = oneshot::channel();
+        assert!(matches!(
+            link.insert_pending("req-2".to_string(), tx),
+            Err(PendingInsertError::Closed)
+        ));
+        assert!(!link.is_alive());
+        assert!(link.lock_state().pending.is_empty());
+        // Idempotent: a second close drains nothing, panics nowhere.
+        HostLinkManager::close_link(&link, "host link lost (outcome unknown)").await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_pending_inserts_racing_close_never_leak_or_hang() {
+        let link = test_link();
+        let mut inserters = Vec::new();
+        for i in 0..64 {
+            let link = link.clone();
+            inserters.push(tokio::spawn(async move {
+                let (tx, rx) = oneshot::channel();
+                let accepted = link.insert_pending(format!("req-{i}"), tx).is_ok();
+                (accepted, rx)
+            }));
+        }
+        let closing = {
+            let link = link.clone();
+            tokio::spawn(async move {
+                HostLinkManager::close_link(&link, "host link lost (outcome unknown)").await;
+            })
+        };
+        closing.await.unwrap();
+        for inserter in inserters {
+            let (_accepted, rx) = inserter.await.unwrap();
+            // Accepted entries were drained by close with the
+            // outcome-unknown error; refused inserts dropped
+            // their sender. Either way the waiter resolves —
+            // none is left pending on the dead link.
+            let resolved = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("pending waiter hung after close");
+            assert!(resolved.is_err() || resolved.unwrap().is_err());
+        }
+        assert!(link.lock_state().pending.is_empty());
     }
 
     #[tokio::test]
@@ -1433,6 +1637,9 @@ mod tests {
         /// Every RPC reply is delayed past the injected prompt
         /// deadline; settle-answered RPCs must still succeed.
         SlowReply,
+        /// RPCs are never answered: the call stays pending
+        /// until cancelled or the link closes.
+        HangReply,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -1484,7 +1691,7 @@ mod tests {
                                 "dottedRpc": true,
                                 "hostMultiplexing": mode == FakeMode::Multiplex,
                             },
-                            "permissions": if matches!(mode, FakeMode::PlainWideLink | FakeMode::SlowReply) {
+                            "permissions": if matches!(mode, FakeMode::PlainWideLink | FakeMode::SlowReply | FakeMode::HangReply) {
                                 json!(["workspace.read", "workspace.write"])
                             } else {
                                 json!(["workspace.read"])
@@ -1542,6 +1749,9 @@ mod tests {
                                             .await;
                                     } else if let Some(request_id) = value["requestId"].as_str() {
                                         let _ = events.send("rpc");
+                                        if mode == FakeMode::HangReply {
+                                            continue;
+                                        }
                                         if mode == FakeMode::SlowReply {
                                             tokio::time::sleep(Duration::from_millis(300)).await;
                                         }
@@ -1899,6 +2109,49 @@ pump(sock, sys.stdout.buffer)
             .await
             .unwrap();
         assert_eq!(result["agents"], json!([]));
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_forwarded_call_frees_pending_entry() {
+        // Aborting an in-flight forwarded call drops its
+        // PendingGuard; the entry must be gone once the abort
+        // settles, not leaked against MAX_PENDING_CALLS.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, _events) = fake_host(FakeMode::HangReply).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let links = Arc::new(links);
+        let caller: HashSet<String> = ["workspace.read", "workspace.write"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let call = {
+            let links = links.clone();
+            let registration_id = registration_id.clone();
+            tokio::spawn(async move {
+                links
+                    .call(&registration_id, "agent.run", json!({}), &caller, "local")
+                    .await
+            })
+        };
+        let mut link = None;
+        for _ in 0..100 {
+            if let Some(found) = links.links.lock().await.get(&registration_id).cloned() {
+                if !found.lock_state().pending.is_empty() {
+                    link = Some(found);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let link = link.expect("forwarded call never became pending");
+        assert_eq!(link.lock_state().pending.len(), 1);
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(
+            link.lock_state().pending.is_empty(),
+            "cancelled forwarded call leaked its pending entry"
+        );
         links.disconnect_all().await;
     }
 
