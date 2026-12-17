@@ -104,6 +104,40 @@ pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
 /// zero charged bytes each.
 pub const MIN_OUTBOUND_FRAME_BYTES: usize = 128;
 
+/// Daemon-wide queued outbound cap across every physical
+/// socket: 4x the per-socket budget. Per-socket caps alone
+/// scale with connection count (256 sockets x 64 MiB), so a
+/// flood of slow consumers could pin unbounded memory; this
+/// bounds the total while leaving one socket its full
+/// per-socket headroom whenever the daemon is otherwise idle.
+/// A frame that would pass it overflows only its own sender
+/// (that connection/channel closes), like a per-socket trip.
+pub const MAX_GLOBAL_OUTBOUND_QUEUED_BYTES: usize = 4 * MAX_OUTBOUND_QUEUED_BYTES;
+
+/// Shared daemon-wide outbound account (see
+/// [`MAX_GLOBAL_OUTBOUND_QUEUED_BYTES`]). Lock order is
+/// always per-socket budget lock, then this lock.
+#[derive(Debug)]
+pub struct GlobalOutbound {
+    queued: AtomicUsize,
+    budget: usize,
+    lock: std::sync::Mutex<()>,
+}
+
+impl GlobalOutbound {
+    pub fn new(budget: usize) -> Arc<Self> {
+        Arc::new(GlobalOutbound {
+            queued: AtomicUsize::new(0),
+            budget,
+            lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
+    }
+}
+
 /// Shared queued-byte budget for one physical socket. The
 /// physical session and every virtual channel admitted on it
 /// reserve against the same counter, so 64 channels cannot each
@@ -116,6 +150,9 @@ struct OutBudget {
     queued: Arc<AtomicUsize>,
     budget: usize,
     lock: std::sync::Mutex<()>,
+    /// Daemon-wide account this socket also reserves against
+    /// (`None` in unit tests / standalone channels).
+    global: Option<Arc<GlobalOutbound>>,
 }
 
 impl OutBudget {
@@ -124,6 +161,43 @@ impl OutBudget {
         let queued = self.queued.load(Ordering::SeqCst);
         self.queued
             .store(queued.saturating_sub(bytes), Ordering::SeqCst);
+        if let Some(global) = &self.global {
+            let _global_guard = global.lock.lock().unwrap();
+            let global_queued = global.queued.load(Ordering::SeqCst);
+            global
+                .queued
+                .store(global_queued.saturating_sub(bytes), Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `len` more bytes fit the global account on top
+    /// of `global_base` (current global queued minus any
+    /// reservation being replaced). Caller holds both locks.
+    fn global_fits(&self, global_base: usize, len: usize) -> bool {
+        match &self.global {
+            None => true,
+            Some(global) => global_base.saturating_add(len) <= global.budget,
+        }
+    }
+
+    fn global_queued(&self) -> usize {
+        self.global
+            .as_ref()
+            .map_or(0, |global| global.queued.load(Ordering::SeqCst))
+    }
+
+    /// Set both counters (caller holds both locks).
+    fn set_queued(&self, queued: usize, global_queued: usize) {
+        self.queued.store(queued, Ordering::SeqCst);
+        if let Some(global) = &self.global {
+            global.queued.store(global_queued, Ordering::SeqCst);
+        }
+    }
+
+    fn lock_global(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.global
+            .as_ref()
+            .map(|global| global.lock.lock().unwrap())
     }
 }
 
@@ -190,10 +264,17 @@ pub struct OutChannel {
 
 impl Out {
     pub fn channel(budget: usize) -> OutChannel {
+        Self::channel_with_global(budget, None)
+    }
+
+    /// A physical socket's outbound queue, also reserving
+    /// against the daemon-wide account.
+    pub fn channel_with_global(budget: usize, global: Option<Arc<GlobalOutbound>>) -> OutChannel {
         Self::channel_with_budget(Arc::new(OutBudget {
             queued: Arc::new(AtomicUsize::new(0)),
             budget,
             lock: std::sync::Mutex::new(()),
+            global,
         }))
     }
 
@@ -229,11 +310,16 @@ impl Out {
         // a sender that passed the overflow check has its frame
         // in the queue before any drain-release can run.
         let _guard = self.state.budget_state.lock.lock().unwrap();
+        let _global_guard = self.state.budget_state.lock_global();
         if self.state.overflowed.load(Ordering::SeqCst) && !is_close {
             return Err(());
         }
         let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-        if !is_close && queued.saturating_add(len) > self.state.budget_state.budget {
+        let global_queued = self.state.budget_state.global_queued();
+        if !is_close
+            && (queued.saturating_add(len) > self.state.budget_state.budget
+                || !self.state.budget_state.global_fits(global_queued, len))
+        {
             self.state.overflowed.store(true, Ordering::SeqCst);
             let _ = self.state.overflow_tx.send(true);
             return Err(());
@@ -243,14 +329,12 @@ impl Out {
         // subtracts the same `byte_len`.
         self.state
             .budget_state
-            .queued
-            .store(queued + len, Ordering::SeqCst);
+            .set_queued(queued + len, global_queued + len);
         if self.tx.send(outbound).is_err() {
-            let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-            self.state
-                .budget_state
-                .queued
-                .store(queued.saturating_sub(len), Ordering::SeqCst);
+            self.state.budget_state.set_queued(
+                queued.saturating_sub(len),
+                global_queued.saturating_sub(len),
+            );
             return Err(());
         }
         Ok(())
@@ -265,22 +349,22 @@ impl Out {
     fn send_if_fits(&self, outbound: Outbound) -> bool {
         let len = outbound.byte_len();
         let _guard = self.state.budget_state.lock.lock().unwrap();
+        let _global_guard = self.state.budget_state.lock_global();
         if self.state.overflowed.load(Ordering::SeqCst) {
             return false;
         }
         let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-        if queued.saturating_add(len) > self.state.budget_state.budget {
+        let global_queued = self.state.budget_state.global_queued();
+        if queued.saturating_add(len) > self.state.budget_state.budget
+            || !self.state.budget_state.global_fits(global_queued, len)
+        {
             return false;
         }
         self.state
             .budget_state
-            .queued
-            .store(queued + len, Ordering::SeqCst);
+            .set_queued(queued + len, global_queued + len);
         if self.tx.send(outbound).is_err() {
-            self.state
-                .budget_state
-                .queued
-                .store(queued, Ordering::SeqCst);
+            self.state.budget_state.set_queued(queued, global_queued);
             return false;
         }
         true
@@ -306,29 +390,36 @@ impl Out {
         ));
         let len = outbound.byte_len();
         let _guard = self.state.budget_state.lock.lock().unwrap();
+        let _global_guard = self.state.budget_state.lock_global();
         let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
         let base = queued.saturating_sub(replaced_bytes);
+        let global_base = self
+            .state
+            .budget_state
+            .global_queued()
+            .saturating_sub(replaced_bytes);
         if self.state.overflowed.load(Ordering::SeqCst) {
             // Physical queue already overflowed/closing: still
             // release the channel frame's reservation so the
             // shared counter never leaks it.
-            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            self.state.budget_state.set_queued(base, global_base);
             return Err(());
         }
-        if base.saturating_add(len) > self.state.budget_state.budget {
+        if base.saturating_add(len) > self.state.budget_state.budget
+            || !self.state.budget_state.global_fits(global_base, len)
+        {
             // The channel frame's reservation is released with
             // the refusal; its forwarder drains the rest.
-            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            self.state.budget_state.set_queued(base, global_base);
             on_overflow.overflowed.store(true, Ordering::SeqCst);
             let _ = on_overflow.overflow_tx.send(true);
             return Err(());
         }
         self.state
             .budget_state
-            .queued
-            .store(base + len, Ordering::SeqCst);
+            .set_queued(base + len, global_base + len);
         if self.tx.send(outbound).is_err() {
-            self.state.budget_state.queued.store(base, Ordering::SeqCst);
+            self.state.budget_state.set_queued(base, global_base);
             return Err(());
         }
         Ok(())
@@ -635,6 +726,9 @@ pub struct RpcContext {
     /// session/channel cloned from this context; the permit
     /// is held by the spawned task for its whole run.
     pub global_long_rpc_slots: Arc<tokio::sync::Semaphore>,
+    /// Daemon-wide queued outbound account shared by every
+    /// physical socket (see `MAX_GLOBAL_OUTBOUND_QUEUED_BYTES`).
+    pub global_outbound: Arc<GlobalOutbound>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -8063,6 +8157,35 @@ mod bounds_tests {
         assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES + close_len);
         out.release(close_len);
         assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[test]
+    fn global_outbound_budget_caps_across_sockets() {
+        // Two sockets each far under their per-socket budget
+        // still trip the daemon-wide account; only the
+        // tripping sender overflows, release frees global
+        // headroom, and Close still passes.
+        let global = GlobalOutbound::new(3 * MIN_OUTBOUND_FRAME_BYTES);
+        let a = Out::channel_with_global(1 << 20, Some(global.clone()));
+        let b = Out::channel_with_global(1 << 20, Some(global.clone()));
+        assert!(a.out.send(Outbound::Pong(Vec::new())).is_ok());
+        assert!(a.out.send(Outbound::Pong(Vec::new())).is_ok());
+        assert!(b.out.send(Outbound::Pong(Vec::new())).is_ok());
+        assert_eq!(global.queued_bytes(), 3 * MIN_OUTBOUND_FRAME_BYTES);
+        assert!(b.out.send(Outbound::Pong(Vec::new())).is_err());
+        assert!(b.out.state.overflowed.load(Ordering::SeqCst));
+        assert!(!a.out.state.overflowed.load(Ordering::SeqCst));
+        // Drain on A frees the global account.
+        a.out.release(MIN_OUTBOUND_FRAME_BYTES);
+        assert_eq!(global.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES);
+        assert!(a.out.send(Outbound::Pong(Vec::new())).is_ok());
+        assert_eq!(global.queued_bytes(), 3 * MIN_OUTBOUND_FRAME_BYTES);
+        // Close bypasses refusal even at the global cap.
+        assert!(a.out.send(Outbound::Close(1013, "slow".into())).is_ok());
+        assert_eq!(
+            MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
+            4 * MAX_OUTBOUND_QUEUED_BYTES
+        );
     }
 
     #[tokio::test]
