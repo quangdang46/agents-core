@@ -8,6 +8,7 @@ settings, updated through host.settings.set -- this tracks what
 the operator records, it does not read any provider's billing.
 """
 import json
+import math
 import sys
 import threading
 import traceback
@@ -136,9 +137,30 @@ class Plugin:
         return settings
 
 
-def number(value, default):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def setting_number(settings, key):
+    """Absent reads as 0; present must be a non-negative number.
+
+    A wrong-typed used/limit used to read as 0, silently
+    disabling the quota instead of surfacing the bad config.
+    """
+    if key not in settings:
+        return 0
+    value = settings[key]
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0:
+        raise PluginError(
+            -32602, f"settings.{key} must be a non-negative number")
+    return value
+
+
+def setting_string(settings, key, default):
+    if key not in settings:
         return default
+    value = settings[key]
+    if not isinstance(value, str) or not value.strip():
+        raise PluginError(
+            -32602, f"settings.{key} must be a non-empty string")
     return value
 
 
@@ -189,8 +211,6 @@ class UsageQuota(Plugin):
                 }],
                 "hooks": [],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method == "plugin.usage.check":
             if params.get("sourceId") != "quota":
                 raise PluginError(
@@ -204,17 +224,21 @@ class UsageQuota(Plugin):
 
     def report(self):
         settings = self.refresh_settings()
-        used = number(settings.get("used"), 0)
-        limit = number(settings.get("limit"), 0)
+        used = setting_number(settings, "used")
+        limit = setting_number(settings, "limit")
+        resets_at = settings.get("resetsAt")
+        if resets_at is not None and not isinstance(resets_at, str):
+            raise PluginError(
+                -32602, "settings.resetsAt must be a string or null")
         percent = round(100.0 * used / limit, 2) if limit > 0 else None
         return {
-            "label": settings.get("label") or "Manual quota",
+            "label": setting_string(settings, "label", "Manual quota"),
             "used": used,
             "limit": limit,
-            "unit": settings.get("unit") or "units",
+            "unit": setting_string(settings, "unit", "units"),
             "remaining": (limit - used) if limit > 0 else None,
             "usedPercent": percent,
-            "resetsAt": settings.get("resetsAt"),
+            "resetsAt": resets_at,
             "exhausted": bool(limit > 0 and used >= limit),
         }
 
@@ -224,22 +248,25 @@ class UsageQuota(Plugin):
         if name == "record-usage":
             amount = arguments.get("amount")
             if isinstance(amount, bool) \
-                    or not isinstance(amount, (int, float)):
+                    or not isinstance(amount, (int, float)) \
+                    or not math.isfinite(amount) or amount < 0:
                 raise PluginError(-32602,
-                                  "record-usage requires numeric "
-                                  "'amount'")
+                                  "record-usage requires a "
+                                  "non-negative numeric 'amount'")
             # Read-modify-write under a lock: concurrent
             # record-usage calls must not lose increments.
             with self._settings_lock:
                 settings = dict(self.refresh_settings())
-                settings["used"] = number(settings.get("used"), 0) + amount
+                settings["used"] = setting_number(settings, "used") + amount
                 self.save_settings(settings)
             return self.report()
         if name == "reset-usage":
             used = arguments.get("used", 0)
             if isinstance(used, bool) \
-                    or not isinstance(used, (int, float)):
-                raise PluginError(-32602, "'used' must be numeric")
+                    or not isinstance(used, (int, float)) \
+                    or not math.isfinite(used) or used < 0:
+                raise PluginError(
+                    -32602, "'used' must be a non-negative number")
             with self._settings_lock:
                 settings = dict(self.refresh_settings())
                 settings["used"] = used

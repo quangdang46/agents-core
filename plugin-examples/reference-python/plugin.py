@@ -267,8 +267,6 @@ class Plugin:
                 "hooks": ["agent.state", "agent.removed",
                           "agent.attention"],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method == "plugin.tool.call":
             return self.call_tool(params.get("name"),
                                   params.get("arguments") or {})
@@ -283,8 +281,12 @@ class Plugin:
         if name == "daemon-info":
             return self.host_call("host.daemon.info", {})
         if name == "list-agents":
+            include_archived = arguments.get("includeArchived", False)
+            if not isinstance(include_archived, bool):
+                raise PluginError(
+                    -32602, "'includeArchived' must be a boolean")
             result = self.host_call("host.agent.list", {
-                "includeArchived": bool(arguments.get("includeArchived")),
+                "includeArchived": include_archived,
             })
             agents = (result or {}).get("agents", [])
             return {"count": len(agents), "agents": agents}
@@ -343,6 +345,12 @@ class Plugin:
         }
         self.log(f"hook {json.dumps(summary)}")
         settings = self.refresh_settings()
+        # "false" (string) is truthy: wrong type fails closed
+        # instead of notifying.
+        if "notifyOnAttention" in settings and not isinstance(
+                settings["notifyOnAttention"], bool):
+            raise PluginError(
+                -32602, "settings.notifyOnAttention must be a boolean")
         if name == "agent.attention" and settings.get("notifyOnAttention"):
             try:
                 self.host_call("host.notification.send", {

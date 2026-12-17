@@ -281,9 +281,6 @@ while IFS= read -r line; do
     initialize)
       respond "$id" '{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"notify","description":"Send a plugin.notification frame.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title"]},"requiredPermissions":["daemon.manage"]}],"hooks":["agent.attention"]}'
       ;;
-    plugin.ping)
-      respond "$id" '{"pong":true}'
-      ;;
     plugin.hook.invoke)
       hook=$(extract_path "$line" params.name)
       agent_id=$(sanitize "$(extract_path "$line" params.payload.agentId)")

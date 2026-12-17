@@ -240,9 +240,11 @@ Host → plugin:
 | `plugin.provider.session.run` | `providerId`, `sessionId`, `request` | one settled session object |
 | `shutdown` (notification) | `{}` | exit; process group killed after 2s |
 
-`plugin.ping` is reserved and is not sent by the host today. A
-handler for it in an existing plugin is harmless dead code; it is
-not a health check, and no liveness signal should be built on it.
+`plugin.ping` is reserved and is not sent by the host today. The
+shipped examples and the `init` scaffold have no handler for it,
+so it answers `-32601` like any unknown method. A handler for it
+in an existing plugin is harmless dead code; it is not a health
+check, and no liveness signal should be built on it.
 
 `initialize` result:
 

@@ -265,35 +265,53 @@ class TunnelSsh(Plugin):
     # -- settings -------------------------------------------------
 
     def config(self):
+        # Present but wrong-typed fails closed: falsy values
+        # (mode "", listenPort "8080"/false, allowedTargetHosts
+        # null) used to fall back to the local/loopback defaults
+        # instead of surfacing the bad config.
         settings = self.refresh_settings()
-        mode = settings.get("mode") or "local"
+        mode = settings.get("mode", "local")
         if mode not in ("local", "ssh"):
             raise PluginError(
                 -32602,
                 f"settings.mode must be 'local' or 'ssh', got {mode!r}")
-        listen_host = settings.get("listenHost") or "127.0.0.1"
+        listen_host = settings.get("listenHost", "127.0.0.1")
         if not isinstance(listen_host, str) \
                 or not HOST_RE.match(listen_host):
             raise PluginError(-32602, "settings.listenHost is invalid")
-        listen_port = settings.get("listenPort") or 0
-        if listen_port != 0 and not valid_port(listen_port):
+        listen_port = settings.get("listenPort", 0)
+        if isinstance(listen_port, bool) \
+                or not isinstance(listen_port, int) \
+                or not 0 <= listen_port <= 65535:
             raise PluginError(
-                -32602, "settings.listenPort must be in 1..=65535")
-        allowed = settings.get("allowedTargetHosts")
-        if allowed is None:
+                -32602, "settings.listenPort must be in 0..=65535")
+        if "allowedTargetHosts" not in settings:
             allowed = sorted(LOOPBACK_HOSTS)
-        elif not isinstance(allowed, list) or not all(
-                isinstance(h, str) and HOST_RE.match(h) for h in allowed):
+        else:
+            allowed = settings["allowedTargetHosts"]
+            if not isinstance(allowed, list) or not all(
+                    isinstance(h, str) and HOST_RE.match(h)
+                    for h in allowed):
+                raise PluginError(
+                    -32602, "settings.allowedTargetHosts must be a "
+                    "list of hostnames")
+        ssh_host = settings.get("sshHost")
+        if ssh_host is not None and (not isinstance(ssh_host, str)
+                                     or not SSH_HOST_RE.match(ssh_host)):
             raise PluginError(
-                -32602,
-                "settings.allowedTargetHosts must be a list of hostnames")
+                -32602, "settings.sshHost must be a hostname, "
+                "user@host, or ssh config alias")
+        ssh_port = settings.get("sshPort")
+        if ssh_port is not None and not valid_port(ssh_port):
+            raise PluginError(
+                -32602, "settings.sshPort must be in 1..=65535")
         return {
             "mode": mode,
             "listenHost": listen_host,
             "listenPort": listen_port,
             "allowedTargetHosts": allowed,
-            "sshHost": settings.get("sshHost"),
-            "sshPort": settings.get("sshPort"),
+            "sshHost": ssh_host,
+            "sshPort": ssh_port,
         }
 
     # -- protocol -------------------------------------------------
@@ -318,8 +336,6 @@ class TunnelSsh(Plugin):
                     "requiredPermissions": ["daemon.manage"],
                 }],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method not in ("plugin.tunnel.status",
                           "plugin.tunnel.open",
                           "plugin.tunnel.close"):

@@ -165,8 +165,6 @@ class WebhookNotify(Plugin):
                 "hooks": ["agent.state", "agent.removed",
                           "agent.attention"],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method == "plugin.tool.call":
             if params.get("name") != "send-test":
                 raise PluginError(-32601,
@@ -183,9 +181,22 @@ class WebhookNotify(Plugin):
 
     def invoke_hook(self, name, payload):
         settings = self.refresh_settings()
-        events = settings.get("events")
-        if isinstance(events, list) and name not in events:
-            return {"ok": True, "skipped": True, "event": name}
+        # Wrong-typed settings fail closed: events as a string
+        # used to deliver everything, includeAgent "false" used
+        # to enrich. Validate before the skip check so a bad
+        # config surfaces even on a filtered event.
+        if "includeAgent" in settings and not isinstance(
+                settings["includeAgent"], bool):
+            raise PluginError(
+                -32602, "settings.includeAgent must be a boolean")
+        if "events" in settings:
+            events = settings["events"]
+            if not isinstance(events, list) or not all(
+                    isinstance(event, str) for event in events):
+                raise PluginError(
+                    -32602, "settings.events must be a list of strings")
+            if name not in events:
+                return {"ok": True, "skipped": True, "event": name}
         agent_id = payload.get("agentId")
         body = {
             "event": name,
@@ -225,6 +236,10 @@ class WebhookNotify(Plugin):
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise PluginError(-32602,
                               "settings.webhookUrl must be http(s)")
+        if "allowInsecureHttp" in settings and not isinstance(
+                settings["allowInsecureHttp"], bool):
+            raise PluginError(
+                -32602, "settings.allowInsecureHttp must be a boolean")
         if parsed.scheme == "http" \
                 and settings.get("allowInsecureHttp") is not True:
             raise PluginError(
@@ -233,7 +248,8 @@ class WebhookNotify(Plugin):
         timeout = settings.get("timeoutSeconds", 5)
         if not isinstance(timeout, (int, float)) \
                 or isinstance(timeout, bool):
-            timeout = 5
+            raise PluginError(
+                -32602, "settings.timeoutSeconds must be a number")
         # Hook requests time out host-side after 30s; stay well
         # under that so a hung endpoint fails this delivery only.
         timeout = max(0.5, min(float(timeout), 10.0))
