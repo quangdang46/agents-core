@@ -14,12 +14,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn leak(s: &str) -> &'static str {
-    // Custom provider ids/labels/binaries come from the operator's
-    // config file, bounded in count; specs are 'static by design.
-    Box::leak(s.to_string().into_boxed_str())
-}
-
 fn valid_custom_id(id: &str) -> bool {
     let mut chars = id.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
@@ -543,9 +537,11 @@ fn registry_with_discovered_claude_models(
             let metadata = metadata(over, id);
             registry.register_with_metadata(
                 Arc::new(AcpClient::new(AcpSpec {
-                    id: leak(id),
-                    label: leak(metadata.label.as_deref().unwrap_or(id)),
-                    binary: leak(command),
+                    id: std::borrow::Cow::Owned(id.to_string()),
+                    label: std::borrow::Cow::Owned(
+                        metadata.label.as_deref().unwrap_or(id).to_string(),
+                    ),
+                    binary: std::borrow::Cow::Owned(command.to_string()),
                     args: Vec::new(),
                     env: resolved_env(over),
                     extra_args,
@@ -562,13 +558,13 @@ fn registry_with_discovered_claude_models(
         // would downgrade copilot/antigravity to the one-shot
         // client, and the other ACP ids have no CLI spec at all.
         if let Some(mut spec) = builtin_acp_specs().into_iter().find(|s| s.id == extends) {
-            spec.id = leak(id);
+            spec.id = std::borrow::Cow::Owned(id.to_string());
             if let Some(label) = &over.label {
-                spec.label = leak(label);
+                spec.label = std::borrow::Cow::Owned(label.to_string());
             }
             if let Some(command) = over.command.as_ref() {
                 if let Some(binary) = command.binary() {
-                    spec.binary = leak(binary);
+                    spec.binary = std::borrow::Cow::Owned(binary.to_string());
                 }
                 let command_args = command.args();
                 if !command_args.is_empty() {
@@ -576,7 +572,10 @@ fn registry_with_discovered_claude_models(
                     // and replaces the built-in ACP args; a
                     // binary-only command keeps them (`copilot`
                     // still needs `--acp`).
-                    spec.args = command_args.iter().map(|arg| leak(arg)).collect();
+                    spec.args = command_args
+                        .iter()
+                        .map(|arg| std::borrow::Cow::Owned(arg.to_string()))
+                        .collect();
                 }
             }
             spec.extra_args = over.args.clone();
@@ -589,7 +588,7 @@ fn registry_with_discovered_claude_models(
                 };
                 spec.models = merged_models(id, base, over);
             }
-            let metadata = metadata(over, spec.label);
+            let metadata = metadata(over, &spec.label);
             registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
             continue;
         }
@@ -607,12 +606,12 @@ fn registry_with_discovered_claude_models(
             );
             continue;
         };
-        spec.id = leak(id);
+        spec.id = std::borrow::Cow::Owned(id.to_string());
         if let Some(label) = &over.label {
-            spec.label = leak(label);
+            spec.label = std::borrow::Cow::Owned(label.to_string());
         }
         if let Some(command) = over.command.as_ref().and_then(|c| c.binary()) {
-            spec.binary = leak(command);
+            spec.binary = std::borrow::Cow::Owned(command.to_string());
         }
         spec.extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
         spec.extra_args.extend(over.args.clone());
@@ -642,7 +641,7 @@ fn registry_with_discovered_claude_models(
             };
             spec.models = merged_models(id, base, over);
         }
-        let metadata = metadata(over, spec.label);
+        let metadata = metadata(over, &spec.label);
         register_cli(&mut registry, spec, metadata);
     }
     registry
@@ -805,7 +804,10 @@ mod tests {
                 extends: Some("codex".to_string()),
                 label: Some("Codex Ultra".to_string()),
                 command: None,
-                args: vec!["--profile".to_string(), "ultra".to_string()],
+                args: vec![
+                    std::borrow::Cow::Borrowed("--profile").to_string(),
+                    std::borrow::Cow::Borrowed("ultra").to_string(),
+                ],
                 env: HashMap::from([("CODEX_HOME".to_string(), "/tmp/x".to_string())]),
                 models: vec!["xxx".into()],
                 agents_tools: None,

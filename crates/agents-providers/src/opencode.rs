@@ -1132,7 +1132,7 @@ impl OpenCodeServer {
 impl OpenCodeClient {
     pub fn new(http: OpenCodeHttp) -> Self {
         OpenCodeClient {
-            id: "opencode".to_string(),
+            id: std::borrow::Cow::Borrowed("opencode").to_string(),
             fixed_http: Some(http),
             models: Vec::new(),
             modes: Vec::new(),
@@ -1156,7 +1156,7 @@ impl OpenCodeClient {
             modes: spec.modes.clone(),
             server: Some(std::sync::Arc::new(OpenCodeServer {
                 id: spec.id.to_string(),
-                binary: Mutex::new(crate::process::find_binary(spec.binary)),
+                binary: Mutex::new(crate::process::find_binary(&spec.binary)),
                 binary_name: spec.binary.to_string(),
                 extra_args: spec.extra_args.clone(),
                 env: spec.env.clone(),
@@ -2455,7 +2455,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(AgentPermissionRequest {
-                id: "perm-1".into(),
+                id: std::borrow::Cow::Borrowed("perm-1").into(),
                 provider: "opencode".into(),
                 name: "Bash".into(),
                 kind: "tool".into(),
@@ -3020,13 +3020,13 @@ class H(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 "#,
         );
-        let binary: &'static str =
-            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let binary: std::borrow::Cow<'static, str> =
+            std::borrow::Cow::Owned(script.to_string_lossy().into_owned());
         let client = OpenCodeClient::from_spec(ProviderSpec {
-            id: "opencode-ultra",
+            id: std::borrow::Cow::Borrowed("opencode-ultra"),
             base_id: "opencode",
             extra_args: Vec::new(),
-            label: "OpenCode Ultra",
+            label: std::borrow::Cow::Borrowed("OpenCode Ultra"),
             binary,
             one_shot_args: None,
             prompt_via_stdin: false,

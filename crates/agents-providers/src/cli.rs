@@ -42,16 +42,16 @@ use std::sync::{Arc, Mutex};
 /// Static launch spec for one CLI provider.
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
-    pub id: &'static str,
+    pub id: std::borrow::Cow<'static, str>,
     /// Underlying built-in this spec behaves as (custom providers
     /// extending claude/codex/opencode keep the base behaviour
     /// under their own id).
     pub base_id: &'static str,
     /// Extra argv from a custom-provider override.
     pub extra_args: Vec<String>,
-    pub label: &'static str,
+    pub label: std::borrow::Cow<'static, str>,
     /// Binary name on PATH.
-    pub binary: &'static str,
+    pub binary: std::borrow::Cow<'static, str>,
     /// One-shot argv (without the prompt).
     /// `None` means no one-shot mode is modelled yet.
     pub one_shot_args: Option<Vec<&'static str>>,
@@ -84,11 +84,11 @@ fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
 pub fn builtin_specs() -> Vec<ProviderSpec> {
     vec![
         ProviderSpec {
-            id: "claude",
+            id: std::borrow::Cow::Borrowed("claude"),
             base_id: "claude",
             extra_args: Vec::new(),
-            label: "Claude Code",
-            binary: "claude",
+            label: std::borrow::Cow::Borrowed("Claude Code"),
+            binary: std::borrow::Cow::Borrowed("claude"),
             one_shot_args: Some(vec!["--print"]),
             prompt_via_stdin: true,
             session_dir: Some("~/.claude/projects"),
@@ -103,11 +103,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "codex",
+            id: std::borrow::Cow::Borrowed("codex"),
             base_id: "codex",
             extra_args: Vec::new(),
-            label: "Codex",
-            binary: "codex",
+            label: std::borrow::Cow::Borrowed("Codex"),
+            binary: std::borrow::Cow::Borrowed("codex"),
             one_shot_args: Some(vec!["exec"]),
             prompt_via_stdin: true,
             session_dir: Some("~/.codex/sessions"),
@@ -121,11 +121,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "opencode",
+            id: std::borrow::Cow::Borrowed("opencode"),
             base_id: "opencode",
             extra_args: Vec::new(),
-            label: "OpenCode",
-            binary: "opencode",
+            label: std::borrow::Cow::Borrowed("OpenCode"),
+            binary: std::borrow::Cow::Borrowed("opencode"),
             one_shot_args: Some(vec!["run"]),
             prompt_via_stdin: false,
             session_dir: None,
@@ -139,11 +139,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "pi",
+            id: std::borrow::Cow::Borrowed("pi"),
             base_id: "pi",
             extra_args: Vec::new(),
-            label: "Pi",
-            binary: "pi",
+            label: std::borrow::Cow::Borrowed("Pi"),
+            binary: std::borrow::Cow::Borrowed("pi"),
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: Some("~/.pi/agent/sessions"),
@@ -153,11 +153,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "copilot",
+            id: std::borrow::Cow::Borrowed("copilot"),
             base_id: "copilot",
             extra_args: Vec::new(),
-            label: "GitHub Copilot",
-            binary: "copilot",
+            label: std::borrow::Cow::Borrowed("GitHub Copilot"),
+            binary: std::borrow::Cow::Borrowed("copilot"),
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
@@ -167,11 +167,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "antigravity",
+            id: std::borrow::Cow::Borrowed("antigravity"),
             base_id: "antigravity",
             extra_args: Vec::new(),
-            label: "Antigravity",
-            binary: "antigravity",
+            label: std::borrow::Cow::Borrowed("Antigravity"),
+            binary: std::borrow::Cow::Borrowed("antigravity"),
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
@@ -181,11 +181,11 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             rpc_timeout_ms: None,
         },
         ProviderSpec {
-            id: "muse",
+            id: std::borrow::Cow::Borrowed("muse"),
             base_id: "muse",
             extra_args: Vec::new(),
-            label: "Muse Code",
-            binary: "muse",
+            label: std::borrow::Cow::Borrowed("Muse Code"),
+            binary: std::borrow::Cow::Borrowed("muse"),
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
@@ -221,7 +221,7 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
 
 impl CliProviderClient {
     pub fn new(spec: ProviderSpec) -> Self {
-        let binary_path = find_binary(spec.binary);
+        let binary_path = find_binary(&spec.binary);
         let capabilities = cli_capabilities(&spec);
         CliProviderClient {
             spec,
@@ -242,7 +242,7 @@ impl CliProviderClient {
 #[async_trait]
 impl AgentClient for CliProviderClient {
     fn provider(&self) -> &str {
-        self.spec.id
+        &self.spec.id
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -255,7 +255,7 @@ impl AgentClient for CliProviderClient {
     ) -> Result<()> {
         // The one-shot fallback owns the same option contract as
         // the registered interactive driver for its base provider.
-        crate::common::validate_provider_options(self.spec.base_id, self.spec.id, options)
+        crate::common::validate_provider_options(self.spec.base_id, &self.spec.id, options)
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
@@ -432,7 +432,7 @@ pub fn one_shot_extra_args_with_options(
 /// `model_providers."agents-core:<id>"` mapping the AppServer driver
 /// puts in thread config. Empty when no endpoint is configured.
 pub fn codex_endpoint_args(spec: &ProviderSpec) -> Vec<String> {
-    let Some(config) = crate::codex::codex_endpoint_config(spec.id, spec.label, &spec.env) else {
+    let Some(config) = crate::codex::codex_endpoint_config(&spec.id, &spec.label, &spec.env) else {
         return Vec::new();
     };
     let key = format!("agents-core:{}", spec.id);
@@ -578,7 +578,7 @@ impl CliSession {
     async fn run_claude(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = crate::unique_turn_id(self.spec.id, turn_no);
+        let turn_id = crate::unique_turn_id(&self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.spec.id.to_string(),
             turn_id: Some(turn_id.clone()),
@@ -671,7 +671,7 @@ impl CliSession {
                         .then(|| "permission_blocked".to_string()),
                     turn_id: Some(turn_id),
                 });
-                return Err(AgentsError::provider(self.spec.id, error));
+                return Err(AgentsError::provider(&*self.spec.id, error));
             }
             (status, _) => status,
         };
@@ -701,7 +701,7 @@ impl CliSession {
                     code: None,
                     turn_id: Some(turn_id),
                 });
-                Err(AgentsError::provider(self.spec.id, error))
+                Err(AgentsError::provider(&*self.spec.id, error))
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
@@ -719,7 +719,7 @@ impl CliSession {
 #[async_trait]
 impl AgentSession for CliSession {
     fn provider(&self) -> &str {
-        self.spec.id
+        &self.spec.id
     }
 
     fn id(&self) -> Option<String> {
@@ -745,7 +745,7 @@ impl AgentSession for CliSession {
         // (incl. run_claude's): a concurrent run errors
         // instead of clearing `cancelled` under this turn or
         // spawning a second one-shot child on one session.
-        let _turn_claim = crate::common::claim_turn(&self.active, self.spec.id, "CLI")?;
+        let _turn_claim = crate::common::claim_turn(&self.active, &self.spec.id, "CLI")?;
         // Claude runs in stream-json mode (see claude.rs): streaming text,
         // tool calls, and a resumable provider session id.
         if self.spec.base_id == "claude" {
@@ -754,12 +754,12 @@ impl AgentSession for CliSession {
         let args = self.spec.one_shot_args.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' has no one-shot mode yet; install its interactive CLI or use another provider",
-                self.spec.id
+                &self.spec.id
             ))
         })?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let turn_id = crate::unique_turn_id(self.spec.id, turn_no);
+        let turn_id = crate::unique_turn_id(&self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
             provider: self.spec.id.to_string(),
             turn_id: Some(turn_id.clone()),
@@ -924,7 +924,7 @@ impl AgentSession for CliSession {
                     code: None,
                     turn_id: Some(turn_id),
                 });
-                Err(AgentsError::provider(self.spec.id, error))
+                Err(AgentsError::provider(&*self.spec.id, error))
             }
             Err(e) => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
@@ -939,7 +939,7 @@ impl AgentSession for CliSession {
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, self.spec.id))
+        Ok(crate::common::mint_turn(&self.turn_counter, &self.spec.id))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -1024,11 +1024,11 @@ mod tests {
     #[tokio::test]
     async fn missing_binary_is_unavailable() {
         let spec = ProviderSpec {
-            id: "nope",
+            id: std::borrow::Cow::Borrowed("nope"),
             base_id: "nope",
             extra_args: Vec::new(),
-            label: "Nope",
-            binary: "definitely-not-a-real-binary-xyz",
+            label: std::borrow::Cow::Borrowed("Nope"),
+            binary: std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz"),
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
@@ -1152,8 +1152,8 @@ mod tests {
             .find(|s| s.base_id == "codex")
             .unwrap();
         assert!(codex_endpoint_args(&spec).is_empty());
-        spec.id = "my-codex";
-        spec.label = "My Codex";
+        spec.id = std::borrow::Cow::Borrowed("my-codex");
+        spec.label = std::borrow::Cow::Borrowed("My Codex");
         spec.env = std::collections::HashMap::from([
             (
                 "OPENAI_BASE_URL".to_string(),
@@ -1190,7 +1190,10 @@ mod tests {
 
     #[test]
     fn builtin_specs_cover_all_named_providers() {
-        let ids: Vec<&str> = builtin_specs().iter().map(|s| s.id).collect();
+        let ids: Vec<String> = builtin_specs()
+            .into_iter()
+            .map(|s| s.id.into_owned())
+            .collect();
         for id in [
             "claude",
             "codex",
@@ -1200,7 +1203,7 @@ mod tests {
             "antigravity",
             "muse",
         ] {
-            assert!(ids.contains(&id), "missing spec for {id}");
+            assert!(ids.iter().any(|i| i == id), "missing spec for {id}");
         }
     }
 
@@ -1222,11 +1225,11 @@ mod tests {
         let script = crate::write_mock_script(&dir, "claude", &content);
 
         let spec = ProviderSpec {
-            id: "claude",
+            id: std::borrow::Cow::Borrowed("claude"),
             base_id: "claude",
             extra_args: Vec::new(),
-            label: "Claude Code",
-            binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            label: std::borrow::Cow::Borrowed("Claude Code"),
+            binary: std::borrow::Cow::Owned(script.to_string_lossy().into_owned()),
             one_shot_args: Some(vec!["--print"]),
             prompt_via_stdin: false,
             session_dir: None,

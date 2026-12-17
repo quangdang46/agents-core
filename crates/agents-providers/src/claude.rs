@@ -1025,7 +1025,7 @@ impl ClaudeClient {
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             steer_grace: DEFAULT_STEER_GRACE,
             id: spec.id.to_string(),
-            binary: crate::process::find_binary(spec.binary),
+            binary: crate::process::find_binary(&spec.binary),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
