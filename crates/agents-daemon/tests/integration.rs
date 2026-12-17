@@ -4758,6 +4758,80 @@ async fn creation_idempotency_keys_agent_and_workspace() {
 }
 
 #[tokio::test]
+async fn native_workspace_idempotency_key_retry_and_conflicts() {
+    let home = tempfile::tempdir().expect("temp home");
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "hi\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    let cwd = repo.to_string_lossy().to_string();
+    let (url, shutdown, serve, _core) = start_daemon_in_home(&home).await;
+    let mut client = Client::connect(&url).await;
+    let _info = hello_local(&mut client, &home).await;
+
+    let create = |request_id: &str, slug: &str, background: bool| {
+        json!({
+            "type": "workspace.create.request",
+            "requestId": request_id,
+            "cwd": cwd,
+            "kind": "worktree",
+            "worktreeSlug": slug,
+            "background": background,
+            "idempotencyKey": "native-1",
+        })
+    };
+    client.send(create("n1", "feat-a", false)).await;
+    let first = client.next_of_type("workspace.create.response").await;
+    let workspace_id = first["payload"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Retry: same key + payload returns the same workspace and
+    // does not cut a second worktree.
+    client.send(create("n2", "feat-a", false)).await;
+    let retry = client.next_of_type("workspace.create.response").await;
+    assert_eq!(
+        retry["payload"]["workspace"]["workspaceId"], workspace_id,
+        "{retry}"
+    );
+    let list = git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("branch refs/heads/feat-a").count(), 1);
+    // Same key, different slug or background: conflict.
+    client.send(create("n3", "feat-b", false)).await;
+    let conflict = client.next_of_type("rpc_error").await;
+    assert_eq!(
+        conflict["error"]["code"], "message_id_conflict",
+        "{conflict}"
+    );
+    client.send(create("n4", "feat-a", true)).await;
+    let conflict = client.next_of_type("rpc_error").await;
+    assert_eq!(
+        conflict["error"]["code"], "message_id_conflict",
+        "{conflict}"
+    );
+    assert!(!home.path().join("worktrees/feat-b").exists());
+
+    client.close().await;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn queued_prompt_survives_restart_and_dispatches() {
     let home = tempfile::tempdir().expect("temp home");
     // Slow first turn; Stop holds the queue so the second prompt

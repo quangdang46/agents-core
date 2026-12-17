@@ -486,6 +486,63 @@ pub fn creation_request_hash(fields: &[&str]) -> String {
         .collect()
 }
 
+/// Canonical JSON for idempotency hashing: object keys sorted
+/// recursively (serde_json is built with `preserve_order`, so a
+/// plain `to_string` of a `HashMap`/object would hash the same
+/// payload differently per iteration/insertion order and turn a
+/// legitimate retry into a conflict). Array order is payload and
+/// stays.
+pub(crate) fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<&String, &serde_json::Value> =
+                map.iter().collect();
+            let parts: Vec<String> = sorted
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical_json(value)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Canonical JSON of a string-keyed map (sorted keys, recursive).
+pub(crate) fn canonical_map_json(map: &HashMap<String, serde_json::Value>) -> String {
+    let sorted: std::collections::BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+    let parts: Vec<String> = sorted
+        .into_iter()
+        .map(|(key, value)| {
+            format!(
+                "{}:{}",
+                serde_json::to_string(key).unwrap_or_default(),
+                canonical_json(value)
+            )
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+/// Tri-state field encoding for creation hashes: absent,
+/// explicit false, and explicit true are different payloads.
+fn tri_state(value: Option<bool>) -> &'static str {
+    match value {
+        None => "",
+        Some(false) => "false",
+        Some(true) => "true",
+    }
+}
+
 /// What `agents()` returns — mirrors the TS `core.agents` facade.
 pub struct AgentsHandle {
     core: AgentsCore,
@@ -2182,6 +2239,45 @@ impl AgentsCore {
         let _ = (namespace, key);
     }
 
+    /// Whether a creation receipt already completed. A completed
+    /// receipt whose record is gone means the record was deleted
+    /// after creation; the key stays spent (outcome unknown),
+    /// while an `admitted` receipt is an interrupted creation a
+    /// retry finishes under the assigned id.
+    async fn creation_receipt_completed(&self, namespace: &str, key: &str) -> bool {
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::ReceiptState;
+            let guard = self.inner.sqlite_timeline.lock().await;
+            guard.as_ref().is_some_and(|sqlite| {
+                sqlite
+                    .get_receipt(namespace, CREATION_RECEIPT_SCOPE, key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.state == ReceiptState::Completed)
+            })
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = (namespace, key);
+            false
+        }
+    }
+
+    /// Workspace lookup for an idempotency retry, refreshing the
+    /// registry from disk first: the creating process may be
+    /// another core on the same home (CLI local vs daemon), and
+    /// this instance's cache predates its record. Without the
+    /// refresh a completed creation read as outcome-unknown (or
+    /// an admitted one pushed a duplicate row).
+    async fn lookup_workspace_refreshed(&self, workspace_id: &str) -> Option<Workspace> {
+        let mut registry = self.inner.workspaces.lock().await;
+        if registry.get_workspace(workspace_id).is_none() {
+            let _ = registry.refresh_external();
+        }
+        registry.get_workspace(workspace_id).cloned()
+    }
+
     /// Idempotent agent creation (`idempotencyKey`, docs/hub.md):
     /// the assigned agent id is journaled before creation, a
     /// retry after a lost acknowledgement or restart returns the
@@ -2201,37 +2297,76 @@ impl AgentsCore {
         // no receipt and the key stays retryable.
         self.validate_create_options(&config).await?;
         let _guard = self.inner.creation_lock.lock().await;
-        // Canonical (sorted-key) providerOptions so reusing the
-        // key with different options conflicts like any other
-        // argument change.
+        // Every create field feeds the hash: reusing the key
+        // with any argument changed (system prompt, thinking
+        // option, MCP servers, internal, notify-on-finish
+        // included) conflicts instead of silently returning the
+        // first agent. Maps hash canonically (sorted keys,
+        // recursively) so insertion order is not a difference.
+        // Option fields distinguish absent from empty via a
+        // presence marker field.
         let options_json = config
             .provider_options
             .as_ref()
-            .map(|options| {
-                let sorted: std::collections::BTreeMap<&String, &serde_json::Value> =
-                    options.iter().collect();
-                serde_json::to_string(&sorted).unwrap_or_default()
+            .map(canonical_map_json)
+            .unwrap_or_default();
+        let mcp_json = config
+            .mcp_servers
+            .as_ref()
+            .map(|servers| {
+                let sorted: std::collections::BTreeMap<&String, &McpServerConfig> =
+                    servers.iter().collect();
+                let parts: Vec<String> = sorted
+                    .into_iter()
+                    .map(|(name, server)| {
+                        let value = serde_json::to_value(server).unwrap_or_default();
+                        format!(
+                            "{}:{}",
+                            serde_json::to_string(name).unwrap_or_default(),
+                            canonical_json(&value)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", parts.join(","))
             })
             .unwrap_or_default();
+        fn opt(value: &Option<String>) -> &str {
+            value.as_deref().unwrap_or("")
+        }
+        let present = |value: &Option<String>| if value.is_some() { "1" } else { "" };
         let hash = creation_request_hash(&[
             &config.provider,
             &normalize_cwd(&config.cwd),
-            config.title.as_deref().unwrap_or(""),
-            config.mode_id.as_deref().unwrap_or(""),
-            config.model.as_deref().unwrap_or(""),
-            config.workspace_id.as_deref().unwrap_or(""),
-            config.parent_agent_id.as_deref().unwrap_or(""),
-            if config.background == Some(true) {
-                "background"
+            present(&config.system_prompt),
+            opt(&config.system_prompt),
+            present(&config.mode_id),
+            opt(&config.mode_id),
+            present(&config.model),
+            opt(&config.model),
+            present(&config.thinking_option_id),
+            opt(&config.thinking_option_id),
+            present(&config.title),
+            opt(&config.title),
+            if config.provider_options.is_some() {
+                "1"
             } else {
                 ""
             },
-            match config.auto_archive {
-                Some(true) => "auto-archive",
-                Some(false) => "no-auto-archive",
-                None => "",
-            },
             &options_json,
+            if config.mcp_servers.is_some() {
+                "1"
+            } else {
+                ""
+            },
+            &mcp_json,
+            tri_state(config.internal),
+            present(&config.parent_agent_id),
+            opt(&config.parent_agent_id),
+            present(&config.workspace_id),
+            opt(&config.workspace_id),
+            tri_state(config.background),
+            tri_state(config.auto_archive),
+            tri_state(config.notify_on_finish),
         ]);
         let (assigned_id, existing) = self
             .claim_creation(
@@ -7004,13 +7139,18 @@ impl AgentsCore {
             kind,
             None,
             std::collections::HashMap::new(),
+            None,
+            None,
             key,
         )
         .await
     }
 
     /// Detailed form of [`AgentsCore::create_workspace_idempotent`]
-    /// (known worktree root + provenance metadata).
+    /// (known worktree root + provenance metadata + creation-time
+    /// background/parent, so a retry never re-applies them as a
+    /// mutation and a changed value conflicts).
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_workspace_detailed_idempotent(
         &self,
         project_id: &str,
@@ -7018,18 +7158,31 @@ impl AgentsCore {
         kind: WorkspaceKind,
         worktree_root: Option<String>,
         metadata: std::collections::HashMap<String, serde_json::Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
         key: &str,
     ) -> Result<(Workspace, bool)> {
         self.require_writable("create_workspace")?;
         let _guard = self.inner.creation_lock.lock().await;
         let kind_name = format!("{kind:?}");
-        let metadata_json = serde_json::to_string(&metadata).unwrap_or_default();
+        // Canonical sorted metadata: HashMap iteration order
+        // must not turn the same payload into a conflict.
+        let metadata_json = canonical_map_json(&metadata);
         let hash = creation_request_hash(&[
+            "workspace-record",
             project_id,
             &cwd,
             &kind_name,
+            if worktree_root.is_some() { "1" } else { "" },
             worktree_root.as_deref().unwrap_or(""),
             &metadata_json,
+            tri_state(background),
+            if parent_workspace_id.is_some() {
+                "1"
+            } else {
+                ""
+            },
+            parent_workspace_id.as_deref().unwrap_or(""),
         ]);
         let (assigned_id, existing) = self
             .claim_creation(
@@ -7041,41 +7194,23 @@ impl AgentsCore {
             )
             .await?;
         if existing {
-            let found = self
-                .inner
-                .workspaces
-                .lock()
-                .await
-                .get_workspace(&assigned_id)
-                .cloned();
-            if let Some(workspace) = found {
+            if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
                 self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
                 return Ok((workspace, true));
             }
-            #[cfg(feature = "sqlite")]
+            if self
+                .creation_receipt_completed(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                .await
             {
-                use agents_store::ReceiptState;
-                let state = {
-                    let guard = self.inner.sqlite_timeline.lock().await;
-                    guard.as_ref().and_then(|sqlite| {
-                        sqlite
-                            .get_receipt(
-                                WORKSPACE_CREATE_RECEIPT_NAMESPACE,
-                                CREATION_RECEIPT_SCOPE,
-                                key,
-                            )
-                            .ok()
-                            .flatten()
-                            .map(|r| r.state)
-                    })
-                };
-                if state == Some(ReceiptState::Completed) {
-                    return Err(AgentsError::RequestOutcomeUnknown {
-                        message_id: key.to_string(),
-                    });
-                }
+                return Err(AgentsError::RequestOutcomeUnknown {
+                    message_id: key.to_string(),
+                });
             }
+            // Admitted, no record: interrupted creation (restart
+            // or another process still finishing). Fall through
+            // and finish under the assigned id; the registry
+            // dedupes on the id if the other process won.
         }
         let created = {
             let mut registry = self.inner.workspaces.lock().await;
@@ -7086,6 +7221,8 @@ impl AgentsCore {
                 kind,
                 worktree_root,
                 metadata,
+                background,
+                parent_workspace_id,
             )
         };
         match created {
@@ -7340,6 +7477,38 @@ impl AgentsCore {
         Ok(snapshot)
     }
 
+    fn validate_native_worktree(slug: &str, ref_name: Option<&str>, action: &str) -> Result<()> {
+        if !crate::workspace::is_valid_branch_slug(slug) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "invalid worktree slug '{slug}'"
+            )));
+        }
+        if !matches!(action, "branch-off" | "checkout") {
+            return Err(AgentsError::InvalidConfig(format!(
+                "unknown worktree action '{action}' (branch-off|checkout)"
+            )));
+        }
+        if action == "checkout" && ref_name.is_none_or(|r| r.trim().is_empty()) {
+            return Err(AgentsError::InvalidConfig(
+                "worktree checkout requires refName (existing branch)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn native_worktrees_root(&self) -> PathBuf {
+        self.load_daemon_config()
+            .ok()
+            .and_then(|c| {
+                c.extra
+                    .get("worktrees")
+                    .and_then(|w| w.get("root"))
+                    .and_then(|r| r.as_str())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| self.home().join("worktrees"))
+    }
+
     /// Native git worktree creation (no plugin manager):
     /// `action` is `branch-off` (new branch `slug` from
     /// `ref_name`, default HEAD) or `checkout` (existing branch
@@ -7357,32 +7526,126 @@ impl AgentsCore {
         action: &str,
     ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
-        if !crate::workspace::is_valid_branch_slug(slug) {
-            return Err(AgentsError::InvalidConfig(format!(
-                "invalid worktree slug '{slug}'"
-            )));
+        Self::validate_native_worktree(slug, ref_name, action)?;
+        self.create_native_worktree_inner(
+            crate::ids::new_workspace_id(),
+            project_id,
+            cwd,
+            slug,
+            ref_name,
+            action,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Idempotent native worktree creation: the receipt (with
+    /// the assigned workspace id) is journaled before
+    /// `git worktree add`, so a retry — same process, after
+    /// restart, or from another core on the same home (CLI
+    /// local vs daemon) — returns the same workspace without
+    /// cutting a second worktree, and the same key with a
+    /// different payload conflicts. An `admitted` receipt with
+    /// no record is a creation interrupted after the claim
+    /// (possibly after the git add): the retry finishes it,
+    /// reusing the branch's existing worktree when one is
+    /// already registered instead of adding another.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_native_worktree_workspace_idempotent(
+        &self,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+        background: Option<bool>,
+        key: &str,
+    ) -> Result<(Workspace, bool)> {
+        self.require_writable("create_workspace")?;
+        // Validate before claiming so a rejected creation
+        // leaves no receipt and the key stays retryable.
+        Self::validate_native_worktree(slug, ref_name, action)?;
+        let _guard = self.inner.creation_lock.lock().await;
+        let hash = creation_request_hash(&[
+            "workspace-native-worktree",
+            project_id,
+            cwd,
+            slug,
+            if ref_name.is_some() { "1" } else { "" },
+            ref_name.unwrap_or(""),
+            action,
+            tri_state(background),
+        ]);
+        let (assigned_id, existing) = self
+            .claim_creation(
+                WORKSPACE_CREATE_RECEIPT_NAMESPACE,
+                key,
+                &hash,
+                &crate::ids::new_workspace_id(),
+                "workspaceId",
+            )
+            .await?;
+        if existing {
+            if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
+                self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                return Ok((workspace, true));
+            }
+            if self
+                .creation_receipt_completed(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                .await
+            {
+                return Err(AgentsError::RequestOutcomeUnknown {
+                    message_id: key.to_string(),
+                });
+            }
         }
-        if !matches!(action, "branch-off" | "checkout") {
-            return Err(AgentsError::InvalidConfig(format!(
-                "unknown worktree action '{action}' (branch-off|checkout)"
-            )));
+        match self
+            .create_native_worktree_inner(
+                assigned_id,
+                project_id,
+                cwd,
+                slug,
+                ref_name,
+                action,
+                background,
+                existing,
+            )
+            .await
+        {
+            Ok(workspace) => {
+                self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                    .await;
+                Ok((workspace, existing))
+            }
+            Err(e) => {
+                if !existing {
+                    self.rollback_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+                        .await;
+                }
+                Err(e)
+            }
         }
-        if action == "checkout" && ref_name.is_none_or(|r| r.trim().is_empty()) {
-            return Err(AgentsError::InvalidConfig(
-                "worktree checkout requires refName (existing branch)".into(),
-            ));
-        }
-        let root = self
-            .load_daemon_config()
-            .ok()
-            .and_then(|c| {
-                c.extra
-                    .get("worktrees")
-                    .and_then(|w| w.get("root"))
-                    .and_then(|r| r.as_str())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.home().join("worktrees"));
+    }
+
+    /// Shared native creation under a caller-assigned id.
+    /// `reuse_existing` (admitted-receipt retry only) adopts the
+    /// branch's already-registered worktree instead of adding a
+    /// duplicate; a fresh creation never adopts.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_native_worktree_inner(
+        &self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+        background: Option<bool>,
+        reuse_existing: bool,
+    ) -> Result<Workspace> {
+        let root = self.native_worktrees_root();
         let (cwd_owned, slug_owned, ref_owned, action_owned) = (
             cwd.to_string(),
             slug.to_string(),
@@ -7396,6 +7659,7 @@ impl AgentsCore {
                 &slug_owned,
                 ref_owned.as_deref(),
                 &action_owned,
+                reuse_existing,
             )
         })
         .await
@@ -7405,13 +7669,15 @@ impl AgentsCore {
             .workspaces
             .lock()
             .await
-            .create_workspace_worktree(
+            .create_workspace_worktree_with_id(
+                workspace_id,
                 project_id,
                 path.clone(),
                 path.clone(),
                 branch.clone(),
                 base,
                 main_root.clone(),
+                background,
             );
         match created {
             Ok(workspace) => {
@@ -7421,17 +7687,22 @@ impl AgentsCore {
                 Ok(workspace)
             }
             Err(e) => {
-                // Roll back the checkout (and the new branch on
-                // branch-off) so a failed record save leaves no
-                // orphan worktree.
-                let (p, b, m, a) = (path, branch, main_root, action.to_string());
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = git_text(&m, &["worktree", "remove", "--force", &p]);
-                    if a == "branch-off" {
-                        let _ = git_text(&m, &["branch", "-D", &b]);
-                    }
-                })
-                .await;
+                if !reuse_existing {
+                    // Roll back the checkout (and the new branch
+                    // on branch-off) so a failed record save
+                    // leaves no orphan worktree. A reused
+                    // checkout predates this attempt; removing
+                    // it would destroy the interrupted
+                    // creation's work, so it stays for retry.
+                    let (p, b, m, a) = (path, branch, main_root, action.to_string());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = git_text(&m, &["worktree", "remove", "--force", &p]);
+                        if a == "branch-off" {
+                            let _ = git_text(&m, &["branch", "-D", &b]);
+                        }
+                    })
+                    .await;
+                }
                 Err(e)
             }
         }
@@ -7471,39 +7742,22 @@ impl AgentsCore {
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         if workspace.is_archived() {
+            // Retryable partial archive: an earlier attempt may
+            // have archived the record and then failed (or
+            // crashed) removing the owned worktree. Complete
+            // that removal instead of reporting success while
+            // the checkout is still on disk.
+            if let Some(root) = self.pending_worktree_removal(&workspace).await {
+                self.remove_owned_worktree(&workspace, &root).await?;
+            }
             return Ok(workspace);
         }
-        let remove_root = if workspace.is_agents_owned_worktree {
-            match &workspace.worktree_root {
-                Some(root) if std::path::Path::new(root).exists() => {
-                    let others = self.list_workspaces(false).await.iter().any(|w| {
-                        w.workspace_id != workspace_id
-                            && w.worktree_root.as_deref() == Some(root.as_str())
-                    });
-                    if others {
-                        None
-                    } else {
-                        let dirty = {
-                            let root = root.clone();
-                            tokio::task::spawn_blocking(move || {
-                                git_text(&root, &["status", "--porcelain"])
-                            })
-                            .await
-                            .map_err(|e| AgentsError::Other(format!("git status task: {e}")))??
-                        };
-                        if !dirty.is_empty() {
-                            return Err(AgentsError::Other(format!(
-                                "workspace worktree '{root}' has uncommitted changes; refusing archive"
-                            )));
-                        }
-                        Some(root.clone())
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // Dirty owned worktree refuses the whole archive before
+        // the agent cascade, so nothing half-applies.
+        let remove_root = self.pending_worktree_removal(&workspace).await;
+        if let Some(root) = &remove_root {
+            Self::check_worktree_clean(root).await?;
+        }
         // Cascade: archive active agents owned by this workspace.
         let agent_ids: Vec<String> = {
             let registry = self.inner.registry.read().await;
@@ -7557,24 +7811,100 @@ impl AgentsCore {
             return Err(AgentsError::WorkspaceArchiveCanceled);
         }
         if let Some(root) = remove_root {
-            let main_root = workspace
-                .main_repo_root
-                .clone()
-                .unwrap_or_else(|| root.clone());
-            tokio::task::spawn_blocking(move || {
-                git_text(&main_root, &["worktree", "remove", &root])
-                    .map(|_| ())
-                    .or_else(|_| {
-                        // Directory already gone / stale admin:
-                        // prune so recovery can re-add the branch.
-                        let _ = git_text(&main_root, &["worktree", "prune"]);
-                        Ok::<(), AgentsError>(())
-                    })
-            })
-            .await
-            .map_err(|e| AgentsError::Other(format!("worktree remove task: {e}")))??;
+            // A remove failure is surfaced, never swallowed as
+            // success: the workspace stays archived with its
+            // checkout still present, and retrying archive
+            // completes the removal (restore also still works).
+            self.remove_owned_worktree(&archived, &root).await?;
         }
         Ok(archived)
+    }
+
+    /// Owned-worktree root still awaiting removal for this
+    /// workspace: core-owned, present on disk, and no other
+    /// active workspace references it.
+    async fn pending_worktree_removal(&self, workspace: &Workspace) -> Option<String> {
+        if !workspace.is_agents_owned_worktree {
+            return None;
+        }
+        let root = workspace.worktree_root.as_ref()?;
+        if !std::path::Path::new(root).exists() {
+            return None;
+        }
+        let others = self.list_workspaces(false).await.iter().any(|w| {
+            w.workspace_id != workspace.workspace_id
+                && w.worktree_root.as_deref() == Some(root.as_str())
+        });
+        if others {
+            None
+        } else {
+            Some(root.clone())
+        }
+    }
+
+    async fn check_worktree_clean(root: &str) -> Result<()> {
+        let root_owned = root.to_string();
+        let dirty =
+            tokio::task::spawn_blocking(move || git_text(&root_owned, &["status", "--porcelain"]))
+                .await
+                .map_err(|e| AgentsError::Other(format!("git status task: {e}")))??;
+        if !dirty.is_empty() {
+            return Err(AgentsError::Other(format!(
+                "workspace worktree '{root}' has uncommitted changes; refusing archive"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove a core-owned worktree, surfacing git failures.
+    /// Only a checkout that vanished underneath us (directory
+    /// already gone / stale admin) counts as removed, after a
+    /// prune so recovery can re-add the branch.
+    async fn remove_owned_worktree(&self, workspace: &Workspace, root: &str) -> Result<()> {
+        Self::check_worktree_clean(root).await?;
+        let main_root = workspace
+            .main_repo_root
+            .clone()
+            .unwrap_or_else(|| root.to_string());
+        let root_owned = root.to_string();
+        let removed = tokio::task::spawn_blocking(move || {
+            git_text(&main_root, &["worktree", "remove", &root_owned]).map(|_| ())
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("worktree remove task: {e}")))?;
+        match removed {
+            Ok(()) => Ok(()),
+            Err(e) if !std::path::Path::new(root).exists() => {
+                let main_root = workspace
+                    .main_repo_root
+                    .clone()
+                    .unwrap_or_else(|| root.to_string());
+                let _ = tokio::task::spawn_blocking(move || {
+                    git_text(&main_root, &["worktree", "prune"])
+                })
+                .await;
+                let _ = e;
+                Ok(())
+            }
+            Err(e) => Err(AgentsError::Other(format!(
+                "workspace '{}' is archived but removing its worktree '{root}' failed: {e};                  retry archive to complete the removal, or restore the workspace",
+                workspace.workspace_id
+            ))),
+        }
+    }
+
+    /// Agents this workspace's archive stamped for recovery.
+    async fn stamped_agent_ids(&self, workspace_id: &str) -> Vec<String> {
+        let registry = self.inner.registry.read().await;
+        registry
+            .list(true, true)
+            .into_iter()
+            .filter(|r| {
+                label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
+                    == Some(workspace_id)
+            })
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     /// Read-only recovery state for one workspace
@@ -7626,7 +7956,10 @@ impl AgentsCore {
     /// then clear `archivedAt` and unarchive only the agents
     /// this workspace's archive stamped, running each
     /// provider's native unarchive hook. Idempotent on an
-    /// already-active workspace.
+    /// already-active workspace, and retryable after a partial
+    /// failure: an active workspace whose stamped agents are
+    /// still archived completes their unarchive instead of
+    /// reporting success.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         self.require_writable("restore_workspace")?;
         self.inner.workspaces.lock().await.ensure_not_frozen()?;
@@ -7644,9 +7977,16 @@ impl AgentsCore {
             .into_iter()
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
-        if !workspace.is_archived() {
+        let stamped = self.stamped_agent_ids(workspace_id).await;
+        if !workspace.is_archived() && stamped.is_empty() {
             return Ok(workspace);
         }
+        // Partial-failure retry: the workspace record may
+        // already be active while stamped agents are still
+        // archived (an earlier restore unarchived the record,
+        // then failed partway through the agents). Do not
+        // early-return success; complete the remaining
+        // unarchives below.
         if workspace.is_agents_owned_worktree {
             if let Some(root) = &workspace.worktree_root {
                 if !std::path::Path::new(root).exists() {
@@ -7674,53 +8014,17 @@ impl AgentsCore {
                 }
             }
         }
-        let restored = self
-            .inner
-            .workspaces
-            .lock()
-            .await
-            .unarchive_workspace(workspace_id)?;
-        let agent_ids: Vec<String> = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .list(true, true)
-                .into_iter()
-                .filter(|r| {
-                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                        == Some(workspace_id)
-                })
-                .map(|r| r.id.clone())
-                .collect()
+        let restored = if workspace.is_archived() {
+            self.inner
+                .workspaces
+                .lock()
+                .await
+                .unarchive_workspace(workspace_id)?
+        } else {
+            workspace
         };
-        for agent_id in &agent_ids {
-            let (provider, handle) = {
-                let registry = self.inner.registry.read().await;
-                match registry.get(agent_id) {
-                    Some(r) => (r.provider.clone(), r.persistence.clone()),
-                    None => continue,
-                }
-            };
-            if let (Some(client), Some(handle)) =
-                (self.inner.providers.read().await.get(&provider), handle)
-            {
-                // Native unarchive hook before resume; failure is
-                // logged, not fatal to the restore.
-                if let Err(e) = client.unarchive_native_session(&handle).await {
-                    eprintln!("workspace restore: unarchive hook for {agent_id} failed: {e}");
-                }
-            }
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(agent_id) {
-                record.archived_at = None;
-                label_remove_both(&mut record.labels, "archived-by-workspace");
-                record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
-            }
-            self.inner.bus.publish(CoreEvent::AgentState {
-                agent_id: agent_id.clone(),
-            });
-        }
+        self.unarchive_stamped_agents_with_hooks(workspace_id, true)
+            .await?;
         if self.is_started() {
             self.observe_workspace(&restored).await;
         }
@@ -7729,23 +8033,40 @@ impl AgentsCore {
 
     /// Unarchive only the agents this workspace's archive stamped
     /// (rollback for an aborted archive; restore uses the same
-    /// stamp set after recreating the worktree).
+    /// stamp set after recreating the worktree). A save failure
+    /// partway leaves the remaining agents stamped, so a retry
+    /// completes exactly those.
     async fn unarchive_stamped_agents(&self, workspace_id: &str) -> Result<()> {
-        let agent_ids: Vec<String> = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .list(true, true)
-                .into_iter()
-                .filter(|r| {
-                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                        == Some(workspace_id)
-                })
-                .map(|r| r.id.clone())
-                .collect()
-        };
-        for agent_id in &agent_ids {
+        self.unarchive_stamped_agents_with_hooks(workspace_id, false)
+            .await
+    }
+
+    async fn unarchive_stamped_agents_with_hooks(
+        &self,
+        workspace_id: &str,
+        run_hooks: bool,
+    ) -> Result<()> {
+        for agent_id in self.stamped_agent_ids(workspace_id).await {
+            if run_hooks {
+                let (provider, handle) = {
+                    let registry = self.inner.registry.read().await;
+                    match registry.get(&agent_id) {
+                        Some(r) => (r.provider.clone(), r.persistence.clone()),
+                        None => continue,
+                    }
+                };
+                if let (Some(client), Some(handle)) =
+                    (self.inner.providers.read().await.get(&provider), handle)
+                {
+                    // Native unarchive hook before resume;
+                    // failure is logged, not fatal to the restore.
+                    if let Err(e) = client.unarchive_native_session(&handle).await {
+                        eprintln!("workspace restore: unarchive hook for {agent_id} failed: {e}");
+                    }
+                }
+            }
             let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(agent_id) {
+            if let Some(record) = registry.get_mut(&agent_id) {
                 record.archived_at = None;
                 label_remove_both(&mut record.labels, "archived-by-workspace");
                 record.touch();
@@ -8593,6 +8914,7 @@ fn native_worktree_add(
     slug: &str,
     ref_name: Option<&str>,
     action: &str,
+    reuse_existing: bool,
 ) -> Result<(String, String, Option<String>, String)> {
     let toplevel = git_text(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
         AgentsError::InvalidConfig(format!("worktree cwd is not a git checkout: {e}"))
@@ -8611,6 +8933,63 @@ fn native_worktree_add(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| toplevel.clone());
     std::fs::create_dir_all(root)?;
+    if reuse_existing {
+        // Admitted-receipt retry: the interrupted attempt may
+        // already have cut the worktree (crash between
+        // `git worktree add` and the record save, or a second
+        // process still finishing). Adopt the branch's
+        // registered worktree under the worktrees root instead
+        // of adding a duplicate; a branch that exists with no
+        // worktree (add died midway) is checked out as-is.
+        let branch = if action == "branch-off" {
+            slug
+        } else {
+            ref_name.unwrap_or_default()
+        };
+        if let Ok(list) = git_text(&main_root, &["worktree", "list", "--porcelain"]) {
+            let mut current_path: Option<String> = None;
+            for line in list.lines() {
+                if let Some(path) = line.strip_prefix("worktree ") {
+                    current_path = Some(path.to_string());
+                } else if line == format!("branch refs/heads/{branch}") {
+                    if let Some(path) = current_path.take() {
+                        if std::path::Path::new(&path).starts_with(root)
+                            && std::path::Path::new(&path).exists()
+                        {
+                            let base = (action == "branch-off")
+                                .then(|| ref_name.unwrap_or("HEAD").to_string());
+                            return Ok((path, branch.to_string(), base, main_root));
+                        }
+                    }
+                }
+            }
+        }
+        if action == "branch-off"
+            && git_text(
+                &main_root,
+                &["rev-parse", "--verify", &format!("refs/heads/{slug}")],
+            )
+            .is_ok()
+        {
+            // Our branch, no worktree yet: check it out at the
+            // first free slug path below via the checkout arm.
+            let mut path = root.join(slug);
+            let mut suffix = 2;
+            while path.exists() {
+                path = root.join(format!("{slug}-{suffix}"));
+                suffix += 1;
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            git_text(&main_root, &["worktree", "add", &path_str, slug])
+                .map_err(|e| map_worktree_error(e, slug))?;
+            return Ok((
+                path_str,
+                slug.to_string(),
+                Some(ref_name.unwrap_or("HEAD").to_string()),
+                main_root,
+            ));
+        }
+    }
     let mut path = root.join(slug);
     let mut suffix = 2;
     while path.exists() {
@@ -8815,13 +9194,13 @@ mod idle_collection_tests {
             None
         }
     }
-    struct FakeClient {
+    pub(super) struct FakeClient {
         flags: crate::provider::AgentCapabilityFlags,
         behavior: Arc<FakeBehavior>,
     }
 
     impl FakeClient {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             FakeClient {
                 flags: Default::default(),
                 behavior: Arc::new(FakeBehavior::default()),
@@ -12548,5 +12927,421 @@ mod queue_track_tests {
         assert!(f.runs.lock().unwrap().iter().any(|p| p == "switch prompt"));
         running.await.unwrap().unwrap();
         f.core.stop().await.unwrap();
+    }
+    async fn started_fake_core(home: &std::path::Path) -> AgentsCore {
+        let core = AgentsCore::new(CoreConfig::new(home.to_path_buf()));
+        core.register_provider(Arc::new(super::idle_collection_tests::FakeClient::new()))
+            .await;
+        core.start().await.unwrap();
+        core
+    }
+
+    fn git_repo(dir: &std::path::Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        git_text(&cwd, &["init", "-b", "main"]).unwrap();
+        std::fs::write(dir.join("f.txt"), "hi\n").unwrap();
+        git_text(&cwd, &["add", "."]).unwrap();
+        git_text(
+            &cwd,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        cwd
+    }
+
+    #[tokio::test]
+    async fn agent_idempotent_hash_covers_all_create_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let core = started_fake_core(home.path()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let base = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: cwd.clone(),
+            provider_options: Some(HashMap::from([(
+                "nested".to_string(),
+                serde_json::json!({"b": 1, "a": 2}),
+            )])),
+            ..Default::default()
+        };
+        let (first, duplicate) = core
+            .create_agent_idempotent(base.clone(), "agent-key")
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        // Same payload, nested option keys in another order:
+        // canonical hashing makes this a duplicate, not a
+        // conflict.
+        let mut reordered = base.clone();
+        reordered.provider_options = Some(HashMap::from([(
+            "nested".to_string(),
+            serde_json::json!({"a": 2, "b": 1}),
+        )]));
+        let (retry, duplicate) = core
+            .create_agent_idempotent(reordered, "agent-key")
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(retry.id, first.id);
+        // Every other create field changed alone conflicts.
+        let variants: Vec<AgentSessionConfig> = vec![
+            AgentSessionConfig {
+                system_prompt: Some("be terse".into()),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                thinking_option_id: Some("high".into()),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                mcp_servers: Some(HashMap::from([(
+                    "tools".to_string(),
+                    McpServerConfig::Stdio {
+                        command: "tools-bin".into(),
+                        args: None,
+                        env: None,
+                        always_load: None,
+                    },
+                )])),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                internal: Some(true),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                internal: Some(false),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                notify_on_finish: Some(false),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                notify_on_finish: Some(true),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                background: Some(false),
+                ..base.clone()
+            },
+        ];
+        for variant in variants {
+            let err = core
+                .create_agent_idempotent(variant, "agent-key")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::MessageIdConflict { .. }),
+                "{err}"
+            );
+        }
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_idempotent_canonical_metadata_and_cross_core() {
+        let home = tempfile::tempdir().unwrap();
+        // Secondary core started before the workspace exists:
+        // its registry cache is stale when it retries.
+        let secondary = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        secondary
+            .register_provider(Arc::new(super::idle_collection_tests::FakeClient::new()))
+            .await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let core = started_fake_core(home.path()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let metadata = HashMap::from([
+            ("b".to_string(), serde_json::json!({"y": 1, "x": 2})),
+            ("a".to_string(), serde_json::json!(1)),
+        ]);
+        let (first, duplicate) = core
+            .create_workspace_detailed_idempotent(
+                &project.project_id,
+                cwd.clone(),
+                WorkspaceKind::Directory,
+                None,
+                metadata,
+                Some(true),
+                None,
+                "ws-key",
+            )
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        assert_eq!(first.background, Some(true));
+        // Cross-core retry, metadata inserted in another order:
+        // same workspace, no duplicate row.
+        let reordered = HashMap::from([
+            ("a".to_string(), serde_json::json!(1)),
+            ("b".to_string(), serde_json::json!({"x": 2, "y": 1})),
+        ]);
+        let (retry, duplicate) = secondary
+            .create_workspace_detailed_idempotent(
+                &project.project_id,
+                cwd.clone(),
+                WorkspaceKind::Directory,
+                None,
+                reordered.clone(),
+                Some(true),
+                None,
+                "ws-key",
+            )
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(retry.workspace_id, first.workspace_id);
+        assert_eq!(core.list_workspaces(true).await.len(), 1);
+        // Different background or metadata with the same key
+        // conflicts instead of mutating/returning the first.
+        for (metadata, background) in [
+            (reordered.clone(), Some(false)),
+            (HashMap::new(), Some(true)),
+        ] {
+            let err = secondary
+                .create_workspace_detailed_idempotent(
+                    &project.project_id,
+                    cwd.clone(),
+                    WorkspaceKind::Directory,
+                    None,
+                    metadata,
+                    background,
+                    None,
+                    "ws-key",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::MessageIdConflict { .. }),
+                "{err}"
+            );
+        }
+        secondary.stop().await.unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_worktree_idempotent_cross_core_and_admitted_reuse() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = git_repo(&home.path().join("repo"));
+        let secondary = AgentsCore::new(CoreConfig::new(home.path().join("core-home")));
+        secondary
+            .register_provider(Arc::new(super::idle_collection_tests::FakeClient::new()))
+            .await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let core = started_fake_core(&home.path().join("core-home")).await;
+        let project = core.create_project(&repo).await.unwrap();
+        let (first, duplicate) = core
+            .create_native_worktree_workspace_idempotent(
+                &project.project_id,
+                &repo,
+                "feat-a",
+                None,
+                "branch-off",
+                None,
+                "native-key",
+            )
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        // Retry from the other core: same workspace, still one
+        // worktree for the branch.
+        let (retry, duplicate) = secondary
+            .create_native_worktree_workspace_idempotent(
+                &project.project_id,
+                &repo,
+                "feat-a",
+                None,
+                "branch-off",
+                None,
+                "native-key",
+            )
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(retry.workspace_id, first.workspace_id);
+        let list = git_text(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(list.matches("branch refs/heads/feat-a").count(), 1);
+        // Same key, different slug: conflict, no second worktree.
+        let err = secondary
+            .create_native_worktree_workspace_idempotent(
+                &project.project_id,
+                &repo,
+                "feat-b",
+                None,
+                "branch-off",
+                None,
+                "native-key",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::MessageIdConflict { .. }),
+            "{err}"
+        );
+        assert!(!home.path().join("core-home/worktrees/feat-b").exists());
+
+        // Admitted receipt + worktree already cut (crash between
+        // git add and record save): retry adopts that checkout
+        // under the assigned id instead of adding a duplicate.
+        let hash = creation_request_hash(&[
+            "workspace-native-worktree",
+            &project.project_id,
+            &repo,
+            "feat-c",
+            "",
+            "",
+            "branch-off",
+            "",
+        ]);
+        let (assigned, existing) = core
+            .claim_creation(
+                WORKSPACE_CREATE_RECEIPT_NAMESPACE,
+                "native-crash",
+                &hash,
+                &crate::ids::new_workspace_id(),
+                "workspaceId",
+            )
+            .await
+            .unwrap();
+        assert!(!existing);
+        let adopted_path = home.path().join("core-home/worktrees/feat-c");
+        git_text(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-c",
+                adopted_path.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .unwrap();
+        let (recovered, duplicate) = core
+            .create_native_worktree_workspace_idempotent(
+                &project.project_id,
+                &repo,
+                "feat-c",
+                None,
+                "branch-off",
+                None,
+                "native-crash",
+            )
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(recovered.workspace_id, assigned);
+        assert_eq!(recovered.cwd, adopted_path.to_string_lossy());
+        let list = git_text(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(list.matches("branch refs/heads/feat-c").count(), 1);
+        secondary.stop().await.unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_completes_stamped_agents_after_partial_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let core = started_fake_core(home.path()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        let agent = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.archive_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        assert!(core.snapshot(&agent.id).unwrap().record.is_archived());
+        // Simulate a restore that unarchived the workspace
+        // record, then failed before the stamped agent.
+        core.inner
+            .workspaces
+            .lock()
+            .await
+            .unarchive_workspace(&workspace.workspace_id)
+            .unwrap();
+        // Retry must complete the remaining unarchive, not
+        // early-return Ok on the active workspace.
+        let restored = core
+            .restore_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        assert!(!restored.is_archived());
+        let record = core.snapshot(&agent.id).unwrap().record;
+        assert!(!record.is_archived());
+        assert!(label_get(&record.labels, "archived-by-workspace").is_none());
+        // Fully restored: another restore is a plain no-op.
+        core.restore_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_worktree_remove_failure_surfaces_and_retry_completes() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = git_repo(&home.path().join("repo"));
+        let core = started_fake_core(&home.path().join("core-home")).await;
+        let project = core.create_project(&repo).await.unwrap();
+        let workspace = core
+            .create_native_worktree_workspace(
+                &project.project_id,
+                &repo,
+                "feat-lock",
+                None,
+                "branch-off",
+            )
+            .await
+            .unwrap();
+        let root = workspace.worktree_root.clone().unwrap();
+        // A locked worktree makes `git worktree remove` fail
+        // while the checkout stays clean.
+        git_text(&repo, &["worktree", "lock", &root]).unwrap();
+        let err = core
+            .archive_workspace(&workspace.workspace_id)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("removing its worktree"), "{err}");
+        // State is honest: archived record, checkout still there.
+        let archived = core
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace.workspace_id)
+            .unwrap();
+        assert!(archived.is_archived());
+        assert!(std::path::Path::new(&root).exists());
+        // Retry after unlocking completes the removal.
+        git_text(&repo, &["worktree", "unlock", &root]).unwrap();
+        core.archive_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        assert!(!std::path::Path::new(&root).exists());
+        core.stop().await.unwrap();
     }
 }

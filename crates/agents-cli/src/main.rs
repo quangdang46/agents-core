@@ -722,6 +722,11 @@ enum WorkspaceCommands {
         ref_name: Option<String>,
         #[arg(long, default_value = "branch-off", value_parser = ["branch-off", "checkout"])]
         action: String,
+        /// Idempotency key (1..=256 bytes): retrying with the
+        /// same key and arguments returns the same workspace
+        /// (daemon or local), a different payload conflicts.
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
 }
 
@@ -3873,6 +3878,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             slug,
             ref_name,
             action,
+            idempotency_key,
         }) => {
             if kind != "worktree" && (slug.is_some() || ref_name.is_some()) {
                 return Err(agents_core::AgentsError::InvalidConfig(
@@ -3884,7 +3890,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 &daemon_url,
                 "workspace.create",
                 serde_json::json!({"cwd": path, "kind": kind, "worktreeSlug": slug,
-                    "refName": ref_name, "action": action}),
+                    "refName": ref_name, "action": action,
+                    "idempotencyKey": idempotency_key}),
                 600,
             )
             .await?
@@ -3911,8 +3918,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 _ => WorkspaceKind::Directory,
             };
             let project = core.create_project(&path).await?;
-            let ws = match (kind, slug) {
-                (WorkspaceKind::Worktree, Some(slug)) => {
+            // Local path honours the same receipt journal as
+            // the daemon, so a key first used through one
+            // returns the same workspace through the other.
+            let ws = match (kind, slug, &idempotency_key) {
+                (WorkspaceKind::Worktree, Some(slug), Some(key)) => {
+                    core.create_native_worktree_workspace_idempotent(
+                        &project.project_id,
+                        &path,
+                        &slug,
+                        ref_name.as_deref(),
+                        &action,
+                        None,
+                        key,
+                    )
+                    .await?
+                    .0
+                }
+                (WorkspaceKind::Worktree, Some(slug), None) => {
                     core.create_native_worktree_workspace(
                         &project.project_id,
                         &path,
@@ -3921,6 +3944,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         &action,
                     )
                     .await?
+                }
+                (_, _, Some(key)) => {
+                    core.create_workspace_idempotent(&project.project_id, path, kind, key)
+                        .await?
+                        .0
                 }
                 _ => {
                     core.create_workspace(&project.project_id, path, kind)

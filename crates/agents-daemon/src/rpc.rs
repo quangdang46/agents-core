@@ -5279,20 +5279,41 @@ async fn dispatch_admitted_inner(
                     } else {
                         action
                     };
-                    match ctx
-                        .core
-                        .create_native_worktree_workspace(
-                            &project_id,
-                            &cwd,
-                            &slug,
-                            req_str(body, "refName").as_deref(),
-                            &action,
-                        )
-                        .await
-                    {
+                    // With an idempotency key the native path
+                    // journals the receipt before `git worktree
+                    // add` (background included in the payload
+                    // hash); without one it is the plain create
+                    // plus the background set below.
+                    let native_created = match &idempotency_key {
+                        Some(key) => ctx
+                            .core
+                            .create_native_worktree_workspace_idempotent(
+                                &project_id,
+                                &cwd,
+                                &slug,
+                                req_str(body, "refName").as_deref(),
+                                &action,
+                                background,
+                                key,
+                            )
+                            .await
+                            .map(|(workspace, _duplicate)| workspace),
+                        None => {
+                            ctx.core
+                                .create_native_worktree_workspace(
+                                    &project_id,
+                                    &cwd,
+                                    &slug,
+                                    req_str(body, "refName").as_deref(),
+                                    &action,
+                                )
+                                .await
+                        }
+                    };
+                    match native_created {
                         Ok(workspace) => {
-                            let workspace = match background {
-                                Some(b) => match ctx
+                            let workspace = match (background, &idempotency_key) {
+                                (Some(b), None) => match ctx
                                     .core
                                     .set_workspace_background(&workspace.workspace_id, b)
                                     .await
@@ -5308,7 +5329,7 @@ async fn dispatch_admitted_inner(
                                         return;
                                     }
                                 },
-                                None => workspace,
+                                _ => workspace,
                             };
                             send(
                                 out,
@@ -5319,26 +5340,47 @@ async fn dispatch_admitted_inner(
                                 ),
                             )
                         }
+                        Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
+                            err(out, request_id, "message_id_conflict", &e.to_string())
+                        }
+                        Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
+                            out,
+                            request_id,
+                            "agent_request_outcome_unknown",
+                            &e.to_string(),
+                        ),
                         Err(e) => err(out, request_id, "workspace_create_failed", &e.to_string()),
                     }
                     return;
                 }
             }
             let created = match &idempotency_key {
+                // Background is part of the idempotent payload:
+                // a retry with a different value conflicts
+                // instead of mutating the first workspace.
                 Some(key) => ctx
                     .core
-                    .create_workspace_idempotent(&project_id, cwd, kind, key)
+                    .create_workspace_detailed_idempotent(
+                        &project_id,
+                        cwd,
+                        kind,
+                        None,
+                        std::collections::HashMap::new(),
+                        background,
+                        None,
+                        key,
+                    )
                     .await
                     .map(|(workspace, _duplicate)| workspace),
                 None => ctx.core.create_workspace(&project_id, cwd, kind).await,
             };
-            let created = match (created, background) {
-                (Ok(workspace), Some(b)) => {
+            let created = match (created, background, &idempotency_key) {
+                (Ok(workspace), Some(b), None) => {
                     ctx.core
                         .set_workspace_background(&workspace.workspace_id, b)
                         .await
                 }
-                (other, _) => other,
+                (other, _, _) => other,
             };
             match created {
                 Ok(workspace) => send(

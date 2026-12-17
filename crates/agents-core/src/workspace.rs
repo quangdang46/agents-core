@@ -1051,10 +1051,17 @@ impl WorkspaceRegistry {
             kind,
             worktree_root,
             metadata,
+            None,
+            None,
         )
     }
 
     /// Detailed creation with a caller-assigned workspace id.
+    /// Idempotent on the id: `begin_write` refreshed from disk,
+    /// so an id another process (or an earlier attempt of this
+    /// one) already created returns that record instead of
+    /// pushing a duplicate row with the same id. The caller
+    /// (idempotency receipt hash) owns payload equality.
     #[allow(clippy::too_many_arguments)]
     pub fn create_workspace_detailed_with_id(
         &mut self,
@@ -1064,6 +1071,8 @@ impl WorkspaceRegistry {
         kind: WorkspaceKind,
         worktree_root: Option<String>,
         metadata: HashMap<String, Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
         self.begin_write()?;
         let result = self.create_workspace_detailed_with_id_locked(
@@ -1073,11 +1082,14 @@ impl WorkspaceRegistry {
             kind,
             worktree_root,
             metadata,
+            background,
+            parent_workspace_id,
         );
         self.end_write();
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_workspace_detailed_with_id_locked(
         &mut self,
         workspace_id: String,
@@ -1086,14 +1098,21 @@ impl WorkspaceRegistry {
         kind: WorkspaceKind,
         worktree_root: Option<String>,
         metadata: HashMap<String, Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
+        if let Some(existing) = self.get_workspace(&workspace_id) {
+            return Ok(existing.clone());
+        }
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
         let mut ws = Workspace::with_id(workspace_id, project_id.to_string(), cwd, kind);
         ws.worktree_root = worktree_root;
         ws.metadata = metadata;
+        ws.background = background;
+        ws.parent_workspace_id = parent_workspace_id;
         self.workspaces.push(ws.clone());
         self.save()?;
         Ok(ws)
@@ -1112,38 +1131,80 @@ impl WorkspaceRegistry {
         base_branch: Option<String>,
         main_repo_root: String,
     ) -> Result<Workspace> {
-        self.begin_write()?;
-        let result = self.create_workspace_worktree_locked(
+        self.create_workspace_worktree_with_id(
+            new_workspace_id(),
             project_id,
             cwd,
             worktree_root,
             branch,
             base_branch,
             main_repo_root,
-        );
-        self.end_write();
-        result
+            None,
+        )
     }
 
-    fn create_workspace_worktree_locked(
+    /// [`Self::create_workspace_worktree`] with a caller-assigned
+    /// id (idempotency receipt) and creation-time background.
+    /// Idempotent on the id like
+    /// [`Self::create_workspace_detailed_with_id`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workspace_worktree_with_id(
         &mut self,
+        workspace_id: String,
         project_id: &str,
         cwd: String,
         worktree_root: String,
         branch: String,
         base_branch: Option<String>,
         main_repo_root: String,
+        background: Option<bool>,
+    ) -> Result<Workspace> {
+        self.begin_write()?;
+        let result = self.create_workspace_worktree_locked(
+            workspace_id,
+            project_id,
+            cwd,
+            worktree_root,
+            branch,
+            base_branch,
+            main_repo_root,
+            background,
+        );
+        self.end_write();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_workspace_worktree_locked(
+        &mut self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: String,
+        worktree_root: String,
+        branch: String,
+        base_branch: Option<String>,
+        main_repo_root: String,
+        background: Option<bool>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
+        if let Some(existing) = self.get_workspace(&workspace_id) {
+            return Ok(existing.clone());
+        }
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
-        let mut ws = Workspace::new(project_id.to_string(), cwd, WorkspaceKind::Worktree);
+        let mut ws = Workspace::with_id(
+            workspace_id,
+            project_id.to_string(),
+            cwd,
+            WorkspaceKind::Worktree,
+        );
         ws.worktree_root = Some(worktree_root);
         ws.branch = Some(branch);
         ws.base_branch = base_branch;
         ws.main_repo_root = Some(main_repo_root);
         ws.is_agents_owned_worktree = true;
+        ws.background = background;
         self.workspaces.push(ws.clone());
         self.save()?;
         Ok(ws)

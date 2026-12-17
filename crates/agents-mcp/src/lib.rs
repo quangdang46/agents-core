@@ -1741,10 +1741,33 @@ impl ToolExecutor for CoreToolExecutor {
                         return Err(ToolCallError(format!("unknown workspace kind '{other}'")))
                     }
                 };
-                let ws = match arg(&args, "idempotencyKey") {
+                // Agent-scoped creation records the caller's
+                // workspace as parentWorkspaceId (informational
+                // ancestry only). With an idempotency key,
+                // background + parent are part of the payload
+                // (set at creation, hashed); a retry with
+                // different values conflicts instead of mutating
+                // the first workspace.
+                let parent = self
+                    .caller_agent_id
+                    .as_deref()
+                    .and_then(|caller| self.core.snapshot(caller))
+                    .and_then(|snapshot| snapshot.record.workspace_id);
+                let background = args.get("background").and_then(|v| v.as_bool());
+                let key = arg(&args, "idempotencyKey");
+                let ws = match key {
                     Some(key) => self
                         .core
-                        .create_workspace_idempotent(project_id, cwd.to_string(), kind, key)
+                        .create_workspace_detailed_idempotent(
+                            project_id,
+                            cwd.to_string(),
+                            kind,
+                            None,
+                            std::collections::HashMap::new(),
+                            background,
+                            parent.clone(),
+                            key,
+                        )
                         .await
                         .map(|(ws, _duplicate)| ws),
                     None => {
@@ -1754,30 +1777,21 @@ impl ToolExecutor for CoreToolExecutor {
                     }
                 }
                 .map_err(|e| ToolCallError(e.to_string()))?;
-                // Agent-scoped creation records the caller's
-                // workspace as parentWorkspaceId (informational
-                // ancestry only).
-                let ws = match self
-                    .caller_agent_id
-                    .as_deref()
-                    .and_then(|caller| self.core.snapshot(caller))
-                    .and_then(|snapshot| snapshot.record.workspace_id)
-                    .filter(|parent| parent != &ws.workspace_id)
-                {
-                    Some(parent) => self
+                let ws = match parent.filter(|parent| parent != &ws.workspace_id) {
+                    Some(parent) if key.is_none() => self
                         .core
                         .set_workspace_parent(&ws.workspace_id, &parent)
                         .await
                         .map_err(|e| ToolCallError(e.to_string()))?,
-                    None => ws,
+                    _ => ws,
                 };
-                let ws = match args.get("background").and_then(|v| v.as_bool()) {
-                    Some(background) => self
+                let ws = match background {
+                    Some(background) if key.is_none() => self
                         .core
                         .set_workspace_background(&ws.workspace_id, background)
                         .await
                         .map_err(|e| ToolCallError(e.to_string()))?,
-                    None => ws,
+                    _ => ws,
                 };
                 Ok(
                     json!({ "workspaceId": ws.workspace_id, "background": ws.background, "parentWorkspaceId": ws.parent_workspace_id }),
