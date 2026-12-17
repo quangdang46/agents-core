@@ -20,7 +20,7 @@ use serde_json::Value;
 /// `append` assigns the next sequence, `fetch` pages authoritatively.
 pub trait TimelineStore {
     /// Create (or replace) the timeline scope for `agent_id`, seeding it
-    /// with `seed` rows/entries. Replacing is how JSONL migration works.
+    /// with `seed` rows/entries, replacing any existing scope.
     fn create_timeline(
         &self,
         agent_id: &str,

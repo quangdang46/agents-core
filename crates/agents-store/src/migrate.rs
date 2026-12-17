@@ -13,16 +13,28 @@
 //!   replaces the earlier one (the JSONL store appends folded updates as
 //!   new lines with the same `seq` — loading keeps the last per seq);
 //! * rows are imported in ascending `seq` order;
-//! * migration **replaces** the SQLite scope (`create` deletes an existing
-//!   scope first), so re-running it re-imports the JSONL file as-is;
-//! * the kernel projection re-folds assistant continuations and tool-call
-//!   updates while seeding, so folded JSONL rows stay folded.
+//! * migration **replaces** the SQLite scope, so re-running it
+//!   re-imports the JSONL file as-is;
+//! * assistant continuations, tool-call identity updates, steered
+//!   merges, and provider switches re-fold while importing, so folded
+//!   JSONL rows stay folded.
+//!
+//! The import streams: each line is parsed, validated, converted, and
+//! staged into a TEMP table on the timeline connection (see
+//! [`crate::StagedTimelineReplace`]), so RAM stays O(one row) however
+//! large the legacy timeline is. The whole file is validated into
+//! staging before the existing scope is touched — a malformed line
+//! anywhere, including the last one, leaves the pre-existing scope
+//! untouched and drops the staging table, so a retry after fixing the
+//! file starts clean. The replace itself is one transaction folding
+//! the staging cursor in ascending `seq` order.
 
 use crate::error::StoreError;
+#[cfg(test)]
 use crate::timeline::TimelineStore as _;
-use crate::{SqliteStore, TimelineSeed};
+use crate::timeline_backend::{StagedTimelineReplace, TimelineScope};
+use crate::SqliteStore;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
@@ -116,22 +128,20 @@ pub fn jsonl_item_to_kernel_row(item: Value) -> Option<Value> {
     Some(Value::Object(row))
 }
 
-/// Read a JSONL timeline file into kernel source rows: blank lines skipped,
-/// malformed lines rejected with their line number, later lines with the
-/// same `seq` winning, rows sorted by ascending `seq`. Returns the rows
-/// plus the number of non-blank lines read (before same-`seq` folding).
-pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
-    // Stream line by line into a seq-keyed map: timelines are
-    // legitimately large, so neither whole-file RAM nor O(n^2)
-    // same-seq scans. The map is the index and the sorted
-    // output in one — no separate hash index beside a row vec,
-    // and a later line with the same seq replaces the earlier
-    // row in place.
-    // Regular-file open: a FIFO at the timeline path errors
-    // fast instead of hanging startup migration forever.
-    let file = agents_fs::regular_file::open_regular_file(path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut by_seq: BTreeMap<i64, Value> = BTreeMap::new();
+/// Stream a JSONL timeline file into staging: blank lines skipped,
+/// malformed lines rejected with their line number, each converted
+/// kernel source row staged under its `seq` (a later line with the
+/// same `seq` replaces the earlier staged row). Returns the number
+/// of non-blank lines read (before same-`seq` folding). One line
+/// and one converted row are in RAM at a time; on any error the
+/// caller drops the staging handle, which drops the staging table
+/// and leaves the existing scope untouched.
+fn stream_jsonl_to_staging(
+    file: std::fs::File,
+    path: &Path,
+    staging: &mut StagedTimelineReplace<'_>,
+) -> Result<usize, StoreError> {
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut lines_read = 0;
     let mut index = 0usize;
     let mut line = String::new();
@@ -186,49 +196,37 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
                 path.display()
             )));
         }
-        by_seq.insert(seq, row);
+        let row_json = serde_json::to_string(&row)?;
+        staging.stage_source_row(seq, &row_json)?;
     }
-    Ok((by_seq.into_values().collect(), lines_read))
+    Ok(lines_read)
 }
 
 /// Migrate one JSONL file into the store, replacing the agent's SQLite
-/// timeline scope with the file's rows, sequence preserved.
+/// timeline scope with the file's rows, sequence preserved. The file
+/// is fully parsed and validated into TEMP staging first; only then
+/// does one transaction delete the old scope and fold the staged
+/// rows in ascending `seq` order, so a malformed file leaves any
+/// pre-existing scope untouched.
 pub fn migrate_jsonl_file(
     path: &Path,
     store: &SqliteStore,
     agent_id: &str,
 ) -> Result<MigrationReport, StoreError> {
-    let (rows, lines_read) = read_jsonl_rows(path)?;
-    let rows_imported = rows.len();
-    // `read_jsonl_rows` returns rows ascending by seq, so the
-    // max is the tail — no full scan to find it.
-    let max_seq = rows
-        .last()
-        .and_then(|r| r.get("seq").and_then(Value::as_i64))
-        .unwrap_or(0);
-    let next_seq = max_seq.checked_add(1).ok_or_else(|| {
-        StoreError::Message(format!(
-            "timeline seq {max_seq} in {} has no successor",
-            path.display()
-        ))
-    })?;
-    store.create_timeline(
-        agent_id,
-        TimelineSeed {
-            rows,
-            next_seq: Some(next_seq),
-            epoch: None,
-            timestamp: None,
-            ..Default::default()
-        },
-    )?;
+    // Regular-file open first: a FIFO at the timeline path errors
+    // fast instead of hanging startup migration forever, and a
+    // missing file never touches the database.
+    let file = agents_fs::regular_file::open_regular_file(path)?;
+    let mut staging = store.timeline_backend().begin_staged_replace()?;
+    let lines_read = stream_jsonl_to_staging(file, path, &mut staging)?;
+    let outcome = staging.commit_replace(&TimelineScope::root(agent_id))?;
     Ok(MigrationReport {
         agent_id: agent_id.to_string(),
         source_path: path.to_path_buf(),
         lines_read,
-        rows_imported,
-        max_seq,
-        next_seq,
+        rows_imported: outcome.rows_staged,
+        max_seq: outcome.max_seq,
+        next_seq: outcome.next_seq,
     })
 }
 
@@ -283,6 +281,18 @@ mod tests {
         let path = dir.join(format!("{agent_id}.jsonl"));
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         path
+    }
+
+    fn staging_table_count(store: &SqliteStore) -> i64 {
+        store
+            .timeline_backend()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
+                rusqlite::params![crate::timeline_backend::STAGING_TABLE],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     #[cfg(unix)]
@@ -396,7 +406,7 @@ mod tests {
 
     #[test]
     fn migration_out_of_order_duplicate_continuation_and_identity() {
-        // Equivalence pin for the by-value/BTreeMap read path:
+        // Equivalence pin for the staged streaming import:
         // out-of-order seqs import ascending, a later duplicate
         // seq wins, assistant chunks with one message id fold
         // into a single row spanning both seqs, a tool-call
@@ -465,7 +475,8 @@ mod tests {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let read = read_jsonl_rows(&timeline_dir.join("a.jsonl"));
+            let store = SqliteStore::open_in_memory().unwrap();
+            let read = migrate_jsonl_file(&timeline_dir.join("a.jsonl"), &store, "a");
             let db = SqliteStore::open(&home.join("paseo.db"));
             let _ = tx.send((read.is_err(), db.is_err()));
         });
@@ -478,18 +489,24 @@ mod tests {
     #[test]
     fn malformed_jsonl_lines_are_rejected_with_line_number() {
         let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
         let path = dir.path().join("x.jsonl");
         std::fs::write(
             &path,
             "{\"seq\":1,\"type\":\"system\",\"text\":\"ok\"}\nnot json\n",
         )
         .unwrap();
-        let err = read_jsonl_rows(&path).unwrap_err();
+        let err = migrate_jsonl_file(&path, &store, "x").unwrap_err();
         assert!(err.to_string().contains("line 2"), "{err}");
+        // Nothing was imported and staging was dropped.
+        assert!(store.head("x").unwrap().is_none());
+        assert_eq!(staging_table_count(&store), 0);
         let path = dir.path().join("y.jsonl");
         std::fs::write(&path, "{\"type\":\"system\",\"text\":\"no seq\"}\n").unwrap();
-        let err = read_jsonl_rows(&path).unwrap_err();
+        let err = migrate_jsonl_file(&path, &store, "y").unwrap_err();
         assert!(err.to_string().contains("no integer seq"), "{err}");
+        assert!(store.head("y").unwrap().is_none());
+        assert_eq!(staging_table_count(&store), 0);
     }
 
     #[test]
@@ -519,6 +536,7 @@ mod tests {
         let home = dir.path();
         let timeline_dir = home.join("timeline");
         std::fs::create_dir_all(&timeline_dir).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
         for (agent, seq) in [
             ("zero", "0"),
             ("negative", "-3"),
@@ -531,8 +549,351 @@ mod tests {
                     r#"{{"seq":{seq},"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"x"}}"#
                 )],
             );
-            let err = read_jsonl_rows(&path).unwrap_err();
+            let err = migrate_jsonl_file(&path, &store, agent).unwrap_err();
             assert!(err.to_string().contains("corrupt seq"), "{agent}: {err}");
+            assert!(store.head(agent).unwrap().is_none());
+            assert_eq!(staging_table_count(&store), 0);
         }
+    }
+
+    #[test]
+    fn migration_equivalence_corpus() {
+        // Expected rows/head/internal state captured from the
+        // pre-streaming in-RAM projection import: out-of-order
+        // seqs, a duplicate seq (later line wins), assistant and
+        // reasoning continuation, tool identity fold, a steered
+        // assistant merge across a user row, a provider switch
+        // resetting tool identity (same callId re-anchors after
+        // it), and a plugin identity fold must all land
+        // identically through staged streaming.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":7,"timestamp":"2026-12-11T10:00:07.000Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"completed"}"#,
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:03.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"lo"}"#,
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:01.000Z","turnId":"t1","type":"user_message","message_id":"m1","text":"start"}"#,
+                r#"{"seq":12,"timestamp":"2026-12-11T10:00:12.000Z","turnId":"t3","type":"tool_call","call_id":"c1","name":"shell","status":"running","input":{"cmd":"pwd"}}"#,
+                r#"{"seq":5,"timestamp":"2026-12-11T10:00:05.000Z","turnId":"t1","type":"reasoning","text":"think"}"#,
+                r#"{"seq":9,"timestamp":"2026-12-11T10:00:09.000Z","turnId":"t2","type":"user_message","message_id":"m2","text":"steer please"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:02.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"Hel"}"#,
+                r#"{"seq":14,"timestamp":"2026-12-11T10:00:14.000Z","turnId":"t3","type":"plugin","pluginId":"p1","id":"x","text":"v1"}"#,
+                r#"{"seq":4,"timestamp":"2026-12-11T10:00:04.000Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"running"}"#,
+                r#"{"seq":11,"timestamp":"2026-12-11T10:00:11.000Z","turnId":"t3","type":"provider_switch","fromProvider":"a","toProvider":"b"}"#,
+                r#"{"seq":6,"timestamp":"2026-12-11T10:00:06.000Z","turnId":"t1","type":"reasoning","text":"ing"}"#,
+                r#"{"seq":13,"timestamp":"2026-12-11T10:00:13.000Z","turnId":"t3","type":"tool_call","call_id":"c1","name":"shell","status":"completed"}"#,
+                r#"{"seq":8,"timestamp":"2026-12-11T10:00:08.000Z","turnId":"t2","type":"assistant_message","message_id":"a2","text":"Before "}"#,
+                r#"{"seq":15,"timestamp":"2026-12-11T10:00:15.000Z","turnId":"t3","type":"plugin","pluginId":"p1","id":"x","text":"v2"}"#,
+                r#"{"seq":10,"timestamp":"2026-12-11T10:00:10.000Z","turnId":"t2","type":"assistant_message","message_id":"a2","text":"after"}"#,
+                // Duplicate seq 4: this later line wins, so its
+                // input survives the seq-7 identity fold.
+                r#"{"seq":4,"timestamp":"2026-12-11T10:00:04.500Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"running","input":{"cmd":"ls"}}"#,
+            ],
+        );
+        let store = SqliteStore::open_in_memory().unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, 16);
+        assert_eq!(report.rows_imported, 15);
+        assert_eq!((report.max_seq, report.next_seq), (15, 16));
+        assert_eq!(staging_table_count(&store), 0);
+
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!(
+            (
+                head.seq,
+                head.min_seq,
+                head.next_seq,
+                head.size,
+                head.active_segment_start_seq,
+                head.retirement_count
+            ),
+            (15, 1, 16, 9, 11, 0)
+        );
+        let expected = serde_json::json!([
+            {"item":{"type":"user_message","message_id":"m1","text":"start","clientMessageId":"m1"},"timestamp":"2026-12-11T10:00:01.000Z","turnId":"t1","seqStart":1,"seqEnd":1,"sourceSeqRanges":[{"startSeq":1,"endSeq":1}],"collapsed":[],"seq":1},
+            {"item":{"type":"assistant_message","text":"Hello","messageId":"a1"},"timestamp":"2026-12-11T10:00:03.000Z","turnId":"t1","seqStart":2,"seqEnd":3,"sourceSeqRanges":[{"startSeq":2,"endSeq":3}],"collapsed":["assistant_merge"],"seq":3},
+            {"item":{"type":"tool_call","call_id":"c1","name":"shell","status":"completed","input":{"cmd":"ls"},"callId":"c1","error":null},"timestamp":"2026-12-11T10:00:07.000Z","turnId":"t1","seqStart":4,"seqEnd":7,"sourceSeqRanges":[{"startSeq":4,"endSeq":4},{"startSeq":7,"endSeq":7}],"collapsed":["tool_lifecycle"],"seq":7},
+            {"item":{"type":"reasoning","text":"thinking"},"timestamp":"2026-12-11T10:00:06.000Z","turnId":"t1","seqStart":5,"seqEnd":6,"sourceSeqRanges":[{"startSeq":5,"endSeq":6}],"collapsed":["reasoning_merge"],"seq":6},
+            {"item":{"type":"assistant_message","text":"Before after","messageId":"a2"},"timestamp":"2026-12-11T10:00:10.000Z","turnId":"t2","seqStart":8,"seqEnd":10,"sourceSeqRanges":[{"startSeq":8,"endSeq":8},{"startSeq":10,"endSeq":10}],"collapsed":["assistant_merge"],"seq":10},
+            {"item":{"type":"user_message","message_id":"m2","text":"steer please","clientMessageId":"m2"},"timestamp":"2026-12-11T10:00:09.000Z","turnId":"t2","seqStart":9,"seqEnd":9,"sourceSeqRanges":[{"startSeq":9,"endSeq":9}],"collapsed":[],"seq":9},
+            {"item":{"type":"provider_switch","fromProvider":"a","toProvider":"b"},"timestamp":"2026-12-11T10:00:11.000Z","turnId":"t3","seqStart":11,"seqEnd":11,"sourceSeqRanges":[{"startSeq":11,"endSeq":11}],"collapsed":[],"seq":11},
+            {"item":{"type":"tool_call","call_id":"c1","name":"shell","status":"completed","input":{"cmd":"pwd"},"callId":"c1","error":null},"timestamp":"2026-12-11T10:00:13.000Z","turnId":"t3","seqStart":12,"seqEnd":13,"sourceSeqRanges":[{"startSeq":12,"endSeq":13}],"collapsed":["tool_lifecycle"],"seq":13},
+            {"item":{"type":"plugin","pluginId":"p1","id":"x","text":"v2"},"timestamp":"2026-12-11T10:00:15.000Z","turnId":"t3","seqStart":14,"seqEnd":15,"sourceSeqRanges":[{"startSeq":14,"endSeq":15}],"collapsed":["identity"],"seq":15}
+        ]);
+        assert_eq!(
+            serde_json::Value::Array(store.read_rows("agent-1").unwrap()),
+            expected
+        );
+
+        // Span starts, live identities, and source-range
+        // coverage match the projection import too: the
+        // pre-switch tool call is not live, the post-switch
+        // re-anchor and the plugin are.
+        let conn = store.timeline_backend().connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq_start, seq_end, span_start, identity, identity_live, item_type \
+                 FROM timeline_rows ORDER BY seq_start",
+            )
+            .unwrap();
+        let internal: Vec<(i64, i64, i64, Option<String>, i64, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(
+            internal,
+            vec![
+                (1, 1, 1, None, 0, "user_message".to_string()),
+                (2, 3, 1, None, 0, "assistant_message".to_string()),
+                (4, 7, 1, Some("c1".to_string()), 0, "tool_call".to_string()),
+                (5, 6, 0, None, 0, "reasoning".to_string()),
+                (8, 10, 1, None, 0, "assistant_message".to_string()),
+                (9, 9, 0, None, 0, "user_message".to_string()),
+                (11, 11, 1, None, 0, "provider_switch".to_string()),
+                (
+                    12,
+                    13,
+                    1,
+                    Some("c1".to_string()),
+                    1,
+                    "tool_call".to_string()
+                ),
+                (14, 15, 1, Some("p1/x".to_string()), 1, "plugin".to_string()),
+            ]
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT start_seq, end_seq, row_seq_start \
+                 FROM timeline_source_ranges ORDER BY start_seq",
+            )
+            .unwrap();
+        let ranges: Vec<(i64, i64, Option<i64>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(
+            ranges,
+            vec![
+                (1, 1, Some(1)),
+                (2, 3, Some(2)),
+                (4, 4, Some(4)),
+                (5, 6, Some(5)),
+                (7, 7, Some(4)),
+                (8, 8, Some(8)),
+                (9, 9, Some(9)),
+                (10, 10, Some(8)),
+                (11, 11, Some(11)),
+                (12, 13, Some(12)),
+                (14, 15, Some(14)),
+            ]
+        );
+
+        // The post-switch tool identity is still live for
+        // appends: an update folds into the seq-12 row and
+        // continues the sequence without a new row.
+        let appended = store
+            .append(
+                "agent-1",
+                &[crate::TimelineEntry::with_turn(
+                    serde_json::json!({"type":"tool_call","callId":"c1","name":"shell","status":"completed"}),
+                    "t3",
+                    "2026-12-11T10:00:16.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!((appended.head.seq, appended.head.size), (16, 9));
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows[7]["seqStart"], 12);
+        assert_eq!(rows[7]["seqEnd"], 16);
+    }
+
+    #[test]
+    fn malformed_last_line_leaves_existing_scope_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v1"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:01.000Z","type":"system","text":"v1b"}"#,
+            ],
+        );
+        migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        let head_before = store.head("agent-1").unwrap().unwrap();
+        let rows_before = store.read_rows("agent-1").unwrap();
+
+        // Valid staged rows that would replace/extend the
+        // scope, then a malformed last line: the whole file is
+        // validated into staging before the scope is touched,
+        // so nothing lands and staging is dropped.
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v2"}"#,
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:02.000Z","type":"system","text":"v2c"}"#,
+                "not json",
+            ],
+        );
+        let err = migrate_jsonl_file(&path, &store, "agent-1").unwrap_err();
+        assert!(err.to_string().contains("line 3"), "{err}");
+        assert_eq!(store.head("agent-1").unwrap().unwrap(), head_before);
+        assert_eq!(store.read_rows("agent-1").unwrap(), rows_before);
+        assert_eq!(staging_table_count(&store), 0);
+
+        // A corrupt seq on the last line is likewise atomic.
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v2"}"#,
+                r#"{"seq":0,"timestamp":"2026-12-11T10:00:02.000Z","type":"system","text":"bad"}"#,
+            ],
+        );
+        let err = migrate_jsonl_file(&path, &store, "agent-1").unwrap_err();
+        assert!(err.to_string().contains("corrupt seq"), "{err}");
+        assert_eq!(store.head("agent-1").unwrap().unwrap(), head_before);
+        assert_eq!(store.read_rows("agent-1").unwrap(), rows_before);
+        assert_eq!(staging_table_count(&store), 0);
+
+        // The retry after fixing the file starts clean and
+        // replaces the scope.
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v2"}"#,
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:02.000Z","type":"system","text":"v2c"}"#,
+            ],
+        );
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!((report.rows_imported, report.next_seq), (2, 4));
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows[0]["item"]["text"], "v2");
+        assert_eq!(rows[1]["item"]["text"], "v2c");
+        assert_eq!(staging_table_count(&store), 0);
+    }
+
+    #[test]
+    fn migration_empty_file_replaces_scope_with_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[r#"{"seq":5,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v1"}"#],
+        );
+        migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        std::fs::write(&path, "\n\n").unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(
+            (
+                report.lines_read,
+                report.rows_imported,
+                report.max_seq,
+                report.next_seq
+            ),
+            (0, 0, 0, 1)
+        );
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!(
+            (
+                head.seq,
+                head.min_seq,
+                head.next_seq,
+                head.size,
+                head.active_segment_start_seq
+            ),
+            (0, 0, 1, 0, 0)
+        );
+        assert!(store.read_rows("agent-1").unwrap().is_empty());
+        assert_eq!(staging_table_count(&store), 0);
+    }
+
+    #[test]
+    fn migration_streams_large_timeline() {
+        // 200k rows written in descending seq order: staging
+        // (not RAM) holds them, the fold cursor replays them
+        // ascending, and neither the report nor the head needs
+        // the rows materialized.
+        use std::io::Write as _;
+        const ROWS: i64 = 200_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-1.jsonl");
+        {
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            for seq in (1..=ROWS).rev() {
+                writeln!(
+                    writer,
+                    r#"{{"seq":{seq},"timestamp":"2026-12-11T10:00:00.000Z","turnId":"t1","type":"user_message","message_id":"m{seq}","text":"row {seq}"}}"#
+                )
+                .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+        let store = SqliteStore::open_in_memory().unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, ROWS as usize);
+        assert_eq!(report.rows_imported, ROWS as usize);
+        assert_eq!((report.max_seq, report.next_seq), (ROWS, ROWS + 1));
+        assert_eq!(staging_table_count(&store), 0);
+
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!(
+            (head.seq, head.min_seq, head.next_seq, head.size),
+            (ROWS, 1, ROWS + 1, ROWS)
+        );
+        let conn = store.timeline_backend().connection();
+        let (row_count, range_count): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM timeline_rows), \
+                        (SELECT COUNT(*) FROM timeline_source_ranges)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((row_count, range_count), (ROWS, ROWS));
+
+        // Tail and cursor-after pages read the folded result
+        // without materializing the history in the test.
+        let page = store
+            .fetch(
+                "agent-1",
+                serde_json::json!({"direction": "tail", "limit": 1}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["seqStart"], ROWS);
+        assert_eq!(rows[0]["item"]["text"], format!("row {ROWS}"));
+        let page = store
+            .fetch(
+                "agent-1",
+                serde_json::json!({
+                    "direction": "after",
+                    "cursor": {"epoch": head.epoch, "seq": ROWS - 2}
+                }),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["seqStart"], ROWS - 1);
+        assert_eq!(rows[1]["seqStart"], ROWS);
+        assert_eq!(page["endSeq"], ROWS);
     }
 }

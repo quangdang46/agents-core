@@ -452,7 +452,7 @@ fn make_canonical_entry_owned(row: Value) -> Value {
 /// could merge at all (assistant/assistant or
 /// reasoning/reasoning — the only pairs either chunk merge
 /// joins); every other row moves through untouched.
-fn fold_timeline_row_owned(
+pub fn fold_timeline_row_owned(
     row: Value,
     identity_row: Option<&Value>,
     last_row: Option<&Value>,

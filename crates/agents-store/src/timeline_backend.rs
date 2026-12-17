@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use agents_timeline::timeline_projection::{
-    coalesce_timeline_retirements, fold_timeline_row, select_projected_entries_after,
-    TimelineProjection,
+    coalesce_timeline_retirements, fold_timeline_row, fold_timeline_row_owned,
+    select_projected_entries_after, TimelineProjection,
 };
 
 pub const DEFAULT_TIMELINE_FETCH_LIMIT: i64 = 200;
@@ -227,6 +227,15 @@ struct ScopeRecord {
     active_segment_start_seq: i64,
     descriptor: Option<String>,
     child_retired: i64,
+    /// Fold state, not persisted: the last source range this
+    /// record covered, so `cover_source_seq` does not re-query
+    /// it per row during a batch append or staged import.
+    /// `None` until the first cover in this operation loads it
+    /// from the database; records are re-read per operation,
+    /// and covers within one operation run in ascending seq
+    /// order under the write transaction, so the cached range
+    /// is always the latest by start seq.
+    last_covered_range: Option<SourceRangeRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -257,19 +266,30 @@ struct RetirementRecord {
 
 pub struct SqliteTimelineBackend {
     conn: Connection,
+    /// A staged replace is in progress on this connection.
+    /// Staging handles borrow the backend shared, so without
+    /// this guard a second `begin_staged_replace` would drop
+    /// the first handle's staging table out from under it.
+    staging_active: std::cell::Cell<bool>,
 }
 
 impl SqliteTimelineBackend {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            staging_active: std::cell::Cell::new(false),
+        })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            staging_active: std::cell::Cell::new(false),
+        })
     }
 
     /// Open an existing database read-only: no file creation, no
@@ -296,11 +316,17 @@ impl SqliteTimelineBackend {
                 min_reader.unwrap()
             )));
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            staging_active: std::cell::Cell::new(false),
+        })
     }
 
     pub fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            staging_active: std::cell::Cell::new(false),
+        }
     }
 
     pub fn connection(&self) -> &Connection {
@@ -384,6 +410,43 @@ impl SqliteTimelineBackend {
         let head = describe(&create_scope(&tx, scope, seed)?)?;
         tx.commit()?;
         Ok(head)
+    }
+
+    /// Begin a staged scope replace: source rows stream into a
+    /// TEMP staging table on this connection (see
+    /// [`StagedTimelineReplace`]) instead of being retained in
+    /// RAM, and the existing scope is only touched by
+    /// [`StagedTimelineReplace::commit_replace`] once every row
+    /// has been staged and validated by the caller.
+    pub fn begin_staged_replace(&self) -> Result<StagedTimelineReplace<'_>> {
+        if !self.conn.is_autocommit() {
+            return Err(TimelineError::Message(
+                "staged timeline replace cannot start inside a transaction".into(),
+            ));
+        }
+        if self.staging_active.get() {
+            return Err(TimelineError::Message(
+                "a staged timeline replace is already in progress on this connection".into(),
+            ));
+        }
+        // A leftover staging table can only be this connection's
+        // own aborted attempt (TEMP tables are per-connection);
+        // drop it so a retry starts empty.
+        self.conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS temp.{STAGING_TABLE};
+             CREATE TEMP TABLE {STAGING_TABLE} (
+               seq INTEGER PRIMARY KEY,
+               row_json TEXT NOT NULL
+             )"
+        ))?;
+        self.staging_active.set(true);
+        Ok(StagedTimelineReplace {
+            backend: self,
+            tx: None,
+            pending_rows: 0,
+            pending_bytes: 0,
+            cleaned: false,
+        })
     }
 
     pub fn delete(&self, scope: &TimelineScope) -> Result<()> {
@@ -866,6 +929,236 @@ impl SqliteTimelineBackend {
     }
 }
 
+/// TEMP staging table for [`StagedTimelineReplace`]. Qualified
+/// with `temp.` at every use so it can never shadow (or be
+/// shadowed by) a main-database table of the same name.
+pub(crate) const STAGING_TABLE: &str = "agents_timeline_migration_staging";
+
+const STAGING_INSERT_SQL: &str =
+    "INSERT OR REPLACE INTO temp.agents_timeline_migration_staging (seq, row_json) VALUES (?1, ?2)";
+
+/// Staging inserts commit in batches bounded by both row count
+/// and staged bytes, so neither a huge row count nor a few huge
+/// rows hold one transaction (or its page cache) open for the
+/// whole stream. A single row larger than the byte bound still
+/// stages alone in its batch.
+const STAGING_BATCH_ROWS: usize = 8192;
+const STAGING_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// What a committed [`StagedTimelineReplace`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedReplaceOutcome {
+    pub head: TimelineHead,
+    /// Unique staged seqs folded into the scope.
+    pub rows_staged: usize,
+    /// Highest staged seq, or 0 when nothing was staged.
+    pub max_seq: i64,
+    /// `max_seq + 1` (1 when nothing was staged).
+    pub next_seq: i64,
+}
+
+/// Streaming replace of one timeline scope, staged on disk
+/// instead of in RAM.
+///
+/// The caller parses/validates its source one row at a time and
+/// hands each kernel source row to
+/// [`stage_source_row`](Self::stage_source_row), which
+/// `INSERT OR REPLACE`s it into a TEMP staging table keyed by
+/// `seq` (a later row with the same seq wins) in batched
+/// transactions. The existing scope is untouched while staging,
+/// so a validation failure anywhere in the source leaves it
+/// exactly as it was. [`commit_replace`](Self::commit_replace)
+/// then, in one IMMEDIATE transaction, deletes the old scope
+/// and cursor-iterates the staging table in ascending `seq`
+/// order, folding each row incrementally through the same
+/// `fold_source_row` the append path uses — identity folds,
+/// assistant/reasoning continuation, steered merge,
+/// provider-switch segment reset, span and source-range
+/// coverage all land exactly as if the rows had been appended
+/// in seq order. RAM stays O(one row plus fold state)
+/// regardless of history size; the staging table spills through
+/// SQLite's page cache to its temp file.
+///
+/// Dropping the handle without committing aborts: the pending
+/// batch rolls back and the staging table is dropped.
+pub struct StagedTimelineReplace<'a> {
+    backend: &'a SqliteTimelineBackend,
+    tx: Option<Transaction<'a>>,
+    pending_rows: usize,
+    pending_bytes: usize,
+    cleaned: bool,
+}
+
+impl StagedTimelineReplace<'_> {
+    /// Stage one kernel source row (`{"seq", "timestamp",
+    /// "turnId"?, "item"}` as JSON text). A row staged later
+    /// with the same `seq` replaces the earlier one.
+    pub fn stage_source_row(&mut self, seq: i64, row_json: &str) -> Result<()> {
+        // Seqs are 1-based and `next_seq = max_seq + 1` must
+        // stay representable (migration validates with line
+        // context first; this keeps the invariant for any
+        // caller).
+        if !(1..i64::MAX).contains(&seq) {
+            return Err(TimelineError::Message(format!(
+                "staged timeline row has corrupt seq {seq}"
+            )));
+        }
+        if self.tx.is_none() {
+            // DEFERRED: staging writes only the TEMP database,
+            // so parsing a large source must not hold the main
+            // database's write lock between batches. The final
+            // replace takes the IMMEDIATE transaction.
+            self.tx = Some(Transaction::new_unchecked(
+                &self.backend.conn,
+                TransactionBehavior::Deferred,
+            )?);
+        }
+        {
+            let tx = self.tx.as_ref().expect("batch transaction just opened");
+            let mut stmt = tx.prepare_cached(STAGING_INSERT_SQL)?;
+            stmt.execute(params![seq, row_json])?;
+        }
+        self.pending_rows += 1;
+        self.pending_bytes = self.pending_bytes.saturating_add(row_json.len());
+        if self.pending_rows >= STAGING_BATCH_ROWS || self.pending_bytes >= STAGING_BATCH_BYTES {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(&mut self) -> Result<()> {
+        if let Some(tx) = self.tx.take() {
+            tx.commit()?;
+        }
+        self.pending_rows = 0;
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    /// Replace `scope` with the staged rows in one transaction:
+    /// delete the old scope, then fold the staging cursor in
+    /// ascending `seq` order into a fresh scope (new epoch,
+    /// counters reset, `next_seq` after the highest staged
+    /// seq). Any failure rolls the whole replace back, leaving
+    /// the pre-existing scope untouched; the staging table is
+    /// dropped either way.
+    pub fn commit_replace(mut self, scope: &TimelineScope) -> Result<StagedReplaceOutcome> {
+        let result = self.commit_replace_inner(scope);
+        self.cleanup();
+        result
+    }
+
+    fn commit_replace_inner(&mut self, scope: &TimelineScope) -> Result<StagedReplaceOutcome> {
+        self.flush_batch()?;
+        let (rows_staged, max_seq): (i64, i64) = self.backend.conn.query_row(
+            &format!("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM temp.{STAGING_TABLE}"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let next_seq = checked_inc("next_seq", max_seq)?;
+        let tx = self.backend.begin()?;
+        if let Some(existing) = find_scope(&tx, scope)? {
+            // Explicit dependent deletes, not FK cascade alone:
+            // the replace must clear the old scope's rows even
+            // on a connection where foreign_keys is off, and a
+            // reused scope id must never collide with orphans.
+            for table in [
+                "timeline_rows",
+                "timeline_text",
+                "timeline_source_ranges",
+                "timeline_retirements",
+                "timeline_retired_keys",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE scope_id = ?1"),
+                    params![existing.id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM timeline_scopes WHERE id = ?1",
+                params![existing.id],
+            )?;
+        }
+        let mut record = ScopeRecord {
+            id: 0,
+            epoch: default_uuid(),
+            next_seq,
+            min_seq: 0,
+            active_count: 0,
+            active_max_seq_end: 0,
+            retirement_count: 0,
+            rewind: None,
+            provider_switch: None,
+            active_segment_start_seq: 0,
+            descriptor: None,
+            child_retired: 0,
+            last_covered_range: None,
+        };
+        record.id = tx.query_row(
+            "INSERT INTO timeline_scopes (agent_id, subagent_id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, active_segment_start_seq) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0) RETURNING id",
+            params![scope.agent_id, scope.subagent_id, record.epoch, record.next_seq],
+            |row| row.get(0),
+        )?;
+        // Cursor-iterate the staging table in seq order, one
+        // row in RAM at a time, folding into the new scope.
+        // Writes go to the main tables, never the table being
+        // read, so the cursor stays valid across each fold.
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT seq, row_json FROM temp.{STAGING_TABLE} ORDER BY seq"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let (seq, row_json): (i64, String) = (row.get(0)?, row.get(1)?);
+                let source: Value = serde_json::from_str(&row_json).map_err(|e| {
+                    TimelineError::Message(format!("corrupt staged timeline row JSON: {e}"))
+                })?;
+                if seq_of(&source, "seq") != Some(seq) {
+                    return Err(TimelineError::Message(format!(
+                        "staged timeline row seq mismatch: staged under {seq}"
+                    )));
+                }
+                if record.min_seq == 0 {
+                    record.min_seq = seq;
+                }
+                fold_source_row_owned(&tx, &mut record, source)?;
+            }
+        }
+        save_scope_counters(&tx, &record)?;
+        let head = describe(&record)?;
+        tx.commit()?;
+        Ok(StagedReplaceOutcome {
+            head,
+            rows_staged: usize::try_from(rows_staged).unwrap_or(usize::MAX),
+            max_seq,
+            next_seq,
+        })
+    }
+
+    /// Roll back any pending batch and drop the staging table.
+    /// Best-effort: a leftover table is dropped by the next
+    /// `begin_staged_replace` on this connection, and TEMP
+    /// tables die with the connection regardless.
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        drop(self.tx.take());
+        self.backend.staging_active.set(false);
+        let _ = self
+            .backend
+            .conn
+            .execute_batch(&format!("DROP TABLE IF EXISTS temp.{STAGING_TABLE}"));
+    }
+}
+
+impl Drop for StagedTimelineReplace<'_> {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 fn unknown_message(scope: &TimelineScope) -> TimelineError {
     let message = match &scope.subagent_id {
         None => format!("Unknown agent '{}'", scope.agent_id),
@@ -937,6 +1230,7 @@ fn read_scope_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeRecord> {
         active_segment_start_seq: row.get(9)?,
         descriptor: row.get(10)?,
         child_retired: row.get(11)?,
+        last_covered_range: None,
     })
 }
 
@@ -1090,8 +1384,27 @@ fn parse_row(r: &RowRecord) -> Result<Value> {
     parse_row_json(&r.row)
 }
 
+/// Execute through the connection's prepared-statement cache:
+/// the fold path runs these statements once per source row, and
+/// re-parsing the SQL per row dominates a large staged import
+/// (and a large append batch) in debug builds.
+fn exec_cached(sql: &Connection, statement: &str, params: impl rusqlite::Params) -> Result<()> {
+    let mut stmt = sql.prepare_cached(statement)?;
+    stmt.execute(params)?;
+    Ok(())
+}
+
 fn last_source_range(sql: &Connection, scope_id: i64) -> Result<Option<SourceRangeRecord>> {
-    Ok(sql.query_row("SELECT start_seq,end_seq,row_seq_start FROM timeline_source_ranges WHERE scope_id=?1 ORDER BY start_seq DESC LIMIT 1", params![scope_id], |r| Ok(SourceRangeRecord{start_seq:r.get(0)?,end_seq:r.get(1)?,row_seq_start:r.get(2)?})).optional()?)
+    let mut stmt = sql.prepare_cached("SELECT start_seq,end_seq,row_seq_start FROM timeline_source_ranges WHERE scope_id=?1 ORDER BY start_seq DESC LIMIT 1")?;
+    Ok(stmt
+        .query_row(params![scope_id], |r| {
+            Ok(SourceRangeRecord {
+                start_seq: r.get(0)?,
+                end_seq: r.get(1)?,
+                row_seq_start: r.get(2)?,
+            })
+        })
+        .optional()?)
 }
 fn insert_source_range(
     sql: &Connection,
@@ -1100,8 +1413,7 @@ fn insert_source_range(
     end: i64,
     row_start: Option<i64>,
 ) -> Result<()> {
-    sql.execute("INSERT INTO timeline_source_ranges (scope_id,start_seq,end_seq,row_seq_start) VALUES (?1,?2,?3,?4)", params![scope_id,start,end,row_start])?;
-    Ok(())
+    exec_cached(sql, "INSERT INTO timeline_source_ranges (scope_id,start_seq,end_seq,row_seq_start) VALUES (?1,?2,?3,?4)", params![scope_id,start,end,row_start])
 }
 fn save_scope_counters(sql: &Connection, rec: &ScopeRecord) -> Result<()> {
     sql.execute("UPDATE timeline_scopes SET next_seq=?1,min_seq=?2,active_count=?3,active_max_seq_end=?4,retirement_count=?5,active_segment_start_seq=?6 WHERE id=?7", params![rec.next_seq,rec.min_seq,rec.active_count,rec.active_max_seq_end,rec.retirement_count,rec.active_segment_start_seq,rec.id])?;
@@ -1127,15 +1439,13 @@ fn insert_row(
     } else {
         None
     };
-    sql.execute("INSERT INTO timeline_rows (scope_id,seq_start,seq_end,retired_by,span_start,identity,identity_live,turn_id,turn_trigger,item_type,client_message_id,row) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
-      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, agents_timeline::timeline_identity::timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])?;
-    Ok(())
+    exec_cached(sql, "INSERT INTO timeline_rows (scope_id,seq_start,seq_end,retired_by,span_start,identity,identity_live,turn_id,turn_trigger,item_type,client_message_id,row) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
+      params![scope_id, seq_of(row,"seqStart").unwrap_or(0), seq_of(row,"seqEnd").unwrap_or(0), if span_start{1}else{0}, agents_timeline::timeline_identity::timeline_item_identity(item), if identity_live{1}else{0}, row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, item.get("type").and_then(Value::as_str).unwrap_or(""), cmid, encode_row(row)])
 }
 fn save_row(sql: &Connection, scope_id: i64, row: &Value) -> Result<()> {
     let item = &row["item"];
-    sql.execute("UPDATE timeline_rows SET seq_end=?1,turn_id=?2,turn_trigger=?3,row=?4 WHERE scope_id=?5 AND seq_start=?6",
-      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])?;
-    Ok(())
+    exec_cached(sql, "UPDATE timeline_rows SET seq_end=?1,turn_id=?2,turn_trigger=?3,row=?4 WHERE scope_id=?5 AND seq_start=?6",
+      params![seq_of(row,"seqEnd").unwrap_or(0), row.get("turnId").and_then(Value::as_str).map(str::to_string), if agents_timeline::timeline_turn::is_timeline_turn_trigger_item(item){1}else{0}, encode_row(row), scope_id, seq_of(row,"seqStart").unwrap_or(0)])
 }
 fn insert_text(
     sql: &Connection,
@@ -1144,7 +1454,8 @@ fn insert_text(
     seq: i64,
     row: &Value,
 ) -> Result<()> {
-    sql.execute(
+    exec_cached(
+        sql,
         "INSERT INTO timeline_text (scope_id,seq_start,seq,text_json) VALUES (?1,?2,?3,?4)",
         params![
             scope_id,
@@ -1152,8 +1463,7 @@ fn insert_text(
             seq,
             json_string(&json!(item_text(&row["item"])))
         ],
-    )?;
-    Ok(())
+    )
 }
 fn with_text(sql: &Connection, scope_id: i64, row: Value) -> Result<Value> {
     let t = row
@@ -1208,19 +1518,19 @@ fn read_active_rows(
     Ok(out)
 }
 fn last_active_text_row(sql: &Connection, scope_id: i64) -> Result<Option<Value>> {
-    let v: Option<Option<String>> = sql.query_row("SELECT CASE WHEN item_type IN ('assistant_message','reasoning') THEN row END AS row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL ORDER BY seq_start DESC LIMIT 1", params![scope_id], |r| r.get(0)).optional()?;
+    let mut stmt = sql.prepare_cached("SELECT CASE WHEN item_type IN ('assistant_message','reasoning') THEN row END AS row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL ORDER BY seq_start DESC LIMIT 1")?;
+    let v: Option<Option<String>> = stmt.query_row(params![scope_id], |r| r.get(0)).optional()?;
     Ok(match v {
         Some(Some(t)) => Some(parse_row_json(&t)?),
         _ => None,
     })
 }
 fn find_identity_row(sql: &Connection, scope_id: i64, identity: &str) -> Result<Option<RowRecord>> {
-    Ok(sql
-        .query_row(
-            "SELECT row FROM timeline_rows WHERE scope_id=?1 AND identity=?2 AND identity_live=1",
-            params![scope_id, identity],
-            read_row_record,
-        )
+    let mut stmt = sql.prepare_cached(
+        "SELECT row FROM timeline_rows WHERE scope_id=?1 AND identity=?2 AND identity_live=1",
+    )?;
+    Ok(stmt
+        .query_row(params![scope_id, identity], read_row_record)
         .optional()?)
 }
 fn find_submitted_prompt_record(
@@ -1255,16 +1565,31 @@ fn cover_source_seq(sql: &Connection, rec: &mut ScopeRecord, seq: i64, row: &Val
         .active_max_seq_end
         .max(seq_of(row, "seqEnd").unwrap_or(0));
     let rss = seq_of(row, "seqStart").unwrap_or(0);
-    if let Some(last) = last_source_range(sql, rec.id)? {
+    let last = match &rec.last_covered_range {
+        Some(last) => Some(last.clone()),
+        None => last_source_range(sql, rec.id)?,
+    };
+    if let Some(last) = last {
         if last.row_seq_start == Some(rss) && last.end_seq.checked_add(1) == Some(seq) {
-            sql.execute(
+            exec_cached(
+                sql,
                 "UPDATE timeline_source_ranges SET end_seq=?1 WHERE scope_id=?2 AND start_seq=?3",
                 params![seq, rec.id, last.start_seq],
             )?;
+            rec.last_covered_range = Some(SourceRangeRecord {
+                end_seq: seq,
+                ..last
+            });
             return Ok(());
         }
     }
-    insert_source_range(sql, rec.id, seq, seq, Some(rss))
+    insert_source_range(sql, rec.id, seq, seq, Some(rss))?;
+    rec.last_covered_range = Some(SourceRangeRecord {
+        start_seq: seq,
+        end_seq: seq,
+        row_seq_start: Some(rss),
+    });
+    Ok(())
 }
 
 fn create_scope(
@@ -1279,9 +1604,10 @@ fn create_scope(
         )?;
     }
     // Destructure the seed by value: `seed.rows` moves into
-    // the projection instead of cloning the whole source
-    // history beside it (the JSONL migration path), and the
-    // projected rows move back out via `into_rows`.
+    // the projection instead of cloning the seeded history
+    // beside it, and the projected rows move back out via
+    // `into_rows`. (JSONL migration does not seed through
+    // here; it streams via `StagedTimelineReplace`.)
     let TimelineSeed {
         entries,
         rows: seed_rows,
@@ -1329,6 +1655,7 @@ fn create_scope(
         active_segment_start_seq,
         descriptor: None,
         child_retired: 0,
+        last_covered_range: None,
     };
     record.id = sql.query_row(
         "INSERT INTO timeline_scopes (agent_id, subagent_id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, active_segment_start_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7) RETURNING id",
@@ -1478,23 +1805,21 @@ fn find_steered_assistant_row(
 
 fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> Result<()> {
     let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
+    let seq = seq_of(row, "seq").unwrap_or(0);
     if let Some(identity_name) = identity.as_deref() {
         if let Some(identity_record) = find_identity_row(sql, record.id, identity_name)? {
             let identity_row = parse_row(&identity_record)?;
             let fold = fold_timeline_row(row, Some(&identity_row), None);
             if fold.get("kind").and_then(Value::as_str) == Some("identity") {
-                let folded_row = fold["row"].clone();
-                save_row(sql, record.id, &folded_row)?;
-                sql.execute(
-                    "UPDATE timeline_rows SET span_start = 0 WHERE scope_id = ?1 AND retired_by IS NULL AND span_start = 1 AND seq_start > ?2 AND seq_start <= ?3",
-                    params![
-                        record.id,
-                        seq_of(&folded_row, "seqStart").unwrap_or(0),
-                        seq_of(&folded_row, "seqEnd").unwrap_or(0)
-                    ],
-                )?;
-                cover_source_seq(sql, record, seq_of(row, "seq").unwrap_or(0), &folded_row)?;
-                return Ok(());
+                return land_folded_source_row(
+                    sql,
+                    record,
+                    seq,
+                    "",
+                    identity.as_deref(),
+                    "identity",
+                    fold["row"].clone(),
+                );
             }
         }
     }
@@ -1510,20 +1835,104 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
         None
     };
     let fold = fold_timeline_row(row, None, last_row.as_ref());
-    if fold.get("kind").and_then(Value::as_str) == Some("adjacent") {
-        let folded_row = fold["row"].clone();
+    let kind = if fold.get("kind").and_then(Value::as_str) == Some("adjacent") {
+        "adjacent"
+    } else {
+        "new"
+    };
+    land_folded_source_row(
+        sql,
+        record,
+        seq,
+        &item_type,
+        identity.as_deref(),
+        kind,
+        fold["row"].clone(),
+    )
+}
+
+/// By-value [`fold_source_row`] for the staged import: the
+/// cursor owns each source row, so it moves through the fold
+/// instead of being deep-cloned beside the folded copy (the
+/// borrowed fold clones the row several times, which dominates
+/// a large import). One owned fold call covers the identity
+/// and adjacent probes the borrowed path makes separately:
+/// identity-bearing types (tool_call/plugin) are never text
+/// types, so the adjacent probe only ever runs when the
+/// identity probe did not land, exactly as in
+/// `fold_source_row`.
+fn fold_source_row_owned(sql: &Connection, record: &mut ScopeRecord, row: Value) -> Result<()> {
+    let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
+    let seq = seq_of(&row, "seq").unwrap_or(0);
+    let item_type = row["item"]
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let identity_row = match identity.as_deref() {
+        Some(identity_name) => match find_identity_row(sql, record.id, identity_name)? {
+            Some(identity_record) => Some(parse_row(&identity_record)?),
+            None => None,
+        },
+        None => None,
+    };
+    let last_row = if is_text_item_type(&item_type) {
+        last_active_text_row(sql, record.id)?
+    } else {
+        None
+    };
+    let (kind, folded_row) = fold_timeline_row_owned(row, identity_row.as_ref(), last_row.as_ref());
+    land_folded_source_row(
+        sql,
+        record,
+        seq,
+        &item_type,
+        identity.as_deref(),
+        kind,
+        folded_row,
+    )
+}
+
+/// Land one folded source row: identity/adjacent replacement,
+/// steered assistant merge, provider-switch segment reset,
+/// then a fresh insert. `seq` is the source row's seq,
+/// `item_type` its item type, `kind` the fold kind
+/// (`identity` / `adjacent` / `new`).
+fn land_folded_source_row(
+    sql: &Connection,
+    record: &mut ScopeRecord,
+    seq: i64,
+    item_type: &str,
+    identity: Option<&str>,
+    kind: &str,
+    folded_row: Value,
+) -> Result<()> {
+    if kind == "identity" {
+        save_row(sql, record.id, &folded_row)?;
+        exec_cached(
+            sql,
+            "UPDATE timeline_rows SET span_start = 0 WHERE scope_id = ?1 AND retired_by IS NULL AND span_start = 1 AND seq_start > ?2 AND seq_start <= ?3",
+            params![
+                record.id,
+                seq_of(&folded_row, "seqStart").unwrap_or(0),
+                seq_of(&folded_row, "seqEnd").unwrap_or(0)
+            ],
+        )?;
+        cover_source_seq(sql, record, seq, &folded_row)?;
+        return Ok(());
+    }
+    if kind == "adjacent" {
         insert_text(
             sql,
             record.id,
             seq_of(&folded_row, "seqStart").unwrap_or(0),
-            seq_of(row, "seq").unwrap_or(0),
+            seq,
             &folded_row,
         )?;
         save_row(sql, record.id, &folded_row)?;
-        cover_source_seq(sql, record, seq_of(row, "seq").unwrap_or(0), &folded_row)?;
+        cover_source_seq(sql, record, seq, &folded_row)?;
         return Ok(());
     }
-    let folded_row = fold["row"].clone();
 
     if folded_row["item"].get("type").and_then(Value::as_str) == Some("assistant_message")
         && folded_row["item"].get("messageId").is_some()
@@ -1543,11 +1952,12 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
                 sql,
                 record.id,
                 seq_of(&updated_value, "seqStart").unwrap_or(0),
-                seq_of(row, "seq").unwrap_or(0),
+                seq,
                 &updated_value,
             )?;
             save_row(sql, record.id, &updated_value)?;
-            sql.execute(
+            exec_cached(
+                sql,
                 "UPDATE timeline_rows SET span_start = 0 WHERE scope_id = ?1 AND retired_by IS NULL AND span_start = 1 AND seq_start > ?2 AND seq_start <= ?3",
                 params![
                     record.id,
@@ -1555,41 +1965,44 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
                     seq_of(&updated_value, "seqEnd").unwrap_or(0)
                 ],
             )?;
-            cover_source_seq(sql, record, seq_of(row, "seq").unwrap_or(0), &updated_value)?;
+            cover_source_seq(sql, record, seq, &updated_value)?;
             return Ok(());
         }
     }
 
     if folded_row["item"].get("type").and_then(Value::as_str) == Some("provider_switch") {
         record.active_segment_start_seq = seq_of(&folded_row, "seqStart").unwrap_or(0);
-        sql.execute(
+        exec_cached(
+            sql,
             "UPDATE timeline_rows SET identity_live = 0 WHERE scope_id = ?1 AND identity_live = 1 AND item_type = 'tool_call'",
             params![record.id],
         )?;
-        sql.execute(
+        exec_cached(
+            sql,
             "DELETE FROM timeline_retired_keys WHERE scope_id = ?1",
             params![record.id],
         )?;
     }
-    if let Some(identity_name) = identity.as_deref() {
-        sql.execute(
+    if let Some(identity_name) = identity {
+        exec_cached(
+            sql,
             "UPDATE timeline_rows SET identity_live = 0 WHERE scope_id = ?1 AND identity = ?2 AND identity_live = 1",
             params![record.id, identity_name],
         )?;
     }
     let span_start = record.active_max_seq_end < seq_of(&folded_row, "seqStart").unwrap_or(0);
     insert_row(sql, record.id, &folded_row, span_start, identity.is_some())?;
-    if is_text_item_type(&item_type) {
+    if is_text_item_type(item_type) {
         insert_text(
             sql,
             record.id,
             seq_of(&folded_row, "seqStart").unwrap_or(0),
-            seq_of(row, "seq").unwrap_or(0),
+            seq,
             &folded_row,
         )?;
     }
     record.active_count = checked_inc("active_count", record.active_count)?;
-    cover_source_seq(sql, record, seq_of(row, "seq").unwrap_or(0), &folded_row)
+    cover_source_seq(sql, record, seq, &folded_row)
 }
 
 fn turn_footer_seq(
@@ -2130,5 +2543,47 @@ mod corrupt_tests {
             .unwrap();
         let err = b.read_rows(&TimelineScope::root("agent")).unwrap_err();
         assert!(err.to_string().contains("corrupt timeline text"), "{err}");
+    }
+
+    #[test]
+    fn staged_replace_is_exclusive_and_abort_drops_staging() {
+        let b = seeded();
+        let mut staging = b.begin_staged_replace().unwrap();
+        // A second handle must not drop the first one's
+        // staging table out from under it.
+        let err = match b.begin_staged_replace() {
+            Ok(_) => panic!("second staged replace must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("already in progress"), "{err}");
+        staging
+            .stage_source_row(
+                1,
+                r#"{"seq":1,"timestamp":"2026-11-25T10:00:00.000Z","item":{"type":"system","text":"staged"}}"#,
+            )
+            .unwrap();
+        // Dropping without committing aborts: staging table
+        // gone, existing scope untouched, next attempt allowed.
+        drop(staging);
+        let staged_tables: i64 = b
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
+                params![STAGING_TABLE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_tables, 0);
+        assert_eq!(
+            b.read_rows(&TimelineScope::root("agent")).unwrap()[0]["item"]["text"],
+            "hello"
+        );
+        let staging = b.begin_staged_replace().unwrap();
+        let outcome = staging
+            .commit_replace(&TimelineScope::root("agent"))
+            .unwrap();
+        assert_eq!(outcome.rows_staged, 0);
+        assert_eq!(outcome.head.size, 0);
+        assert_eq!(outcome.next_seq, 1);
     }
 }
