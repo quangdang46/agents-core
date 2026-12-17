@@ -234,6 +234,10 @@ pub struct MessageQueue {
     /// Held after Stop (or a refused turn start) until a direct prompt
     /// reopens the queue. Held messages are never dropped.
     held: bool,
+    /// Running serialized-byte total, maintained on every
+    /// mutation so admission never re-serializes the whole
+    /// queue (quadratic when filling toward the byte cap).
+    cached_bytes: usize,
 }
 
 impl MessageQueue {
@@ -264,6 +268,9 @@ impl MessageQueue {
             AgentsError::Other("queue sequence exhausted; refusing to wrap".into())
         })?;
         message.seq = self.next_seq;
+        self.cached_bytes = self
+            .cached_bytes
+            .saturating_add(serialized_message_bytes(&message));
         self.queue.push_back(message);
         Ok(())
     }
@@ -318,6 +325,7 @@ impl MessageQueue {
         }
         self.next_seq = self.next_seq.max(seq).max(message.seq);
         self.queue.insert(pos, message);
+        self.cached_bytes = self.queue.iter().map(serialized_message_bytes).sum();
         Ok(())
     }
 
@@ -393,6 +401,9 @@ impl MessageQueue {
                 break; // switch divides the queue: ahead goes to the current provider
             }
             let mut msg = self.queue.pop_front().unwrap();
+            self.cached_bytes = self
+                .cached_bytes
+                .saturating_sub(serialized_message_bytes(&msg));
             msg.dispatching = true;
             let is_switch = msg.provider_switch.is_some();
             batch.push(msg);
@@ -409,6 +420,9 @@ impl MessageQueue {
         batch.reverse();
         for mut msg in batch {
             msg.dispatching = false;
+            self.cached_bytes = self
+                .cached_bytes
+                .saturating_add(serialized_message_bytes(&msg));
             self.queue.push_front(msg);
         }
     }
@@ -416,7 +430,13 @@ impl MessageQueue {
     /// Withdraw one message by id (edit/cancel from the queue track).
     pub fn withdraw(&mut self, message_id: &str) -> Option<QueuedMessage> {
         let pos = self.queue.iter().position(|m| m.message_id == message_id)?;
-        self.queue.remove(pos)
+        let removed = self.queue.remove(pos);
+        if let Some(msg) = &removed {
+            self.cached_bytes = self
+                .cached_bytes
+                .saturating_sub(serialized_message_bytes(msg));
+        }
+        removed
     }
 
     /// Position of one message by id, for rollback reinsertion.
@@ -428,6 +448,9 @@ impl MessageQueue {
     /// rollback). The position clamps to the current length.
     pub fn insert_at(&mut self, pos: usize, message: QueuedMessage) {
         let pos = pos.min(self.queue.len());
+        self.cached_bytes = self
+            .cached_bytes
+            .saturating_add(serialized_message_bytes(&message));
         self.queue.insert(pos, message);
     }
 
@@ -436,7 +459,13 @@ impl MessageQueue {
     pub fn set_dispatching(&mut self, message_id: &str, dispatching: bool) -> bool {
         match self.queue.iter_mut().find(|m| m.message_id == message_id) {
             Some(message) => {
+                let before = serialized_message_bytes(message);
                 message.dispatching = dispatching;
+                let after = serialized_message_bytes(message);
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
                 true
             }
             None => false,
@@ -451,7 +480,14 @@ impl MessageQueue {
         behavior: ActiveTurnBehavior,
     ) -> Option<ActiveTurnBehavior> {
         let message = self.queue.iter_mut().find(|m| m.message_id == message_id)?;
-        Some(std::mem::replace(&mut message.behavior, behavior))
+        let before = serialized_message_bytes(message);
+        let previous = std::mem::replace(&mut message.behavior, behavior);
+        let after = serialized_message_bytes(message);
+        self.cached_bytes = self
+            .cached_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        Some(previous)
     }
 
     /// Restore a persisted queue (restart recovery): items in
@@ -459,10 +495,12 @@ impl MessageQueue {
     /// past the restored maximum.
     pub fn restore(items: Vec<QueuedMessage>, held: bool) -> Self {
         let next_seq = items.iter().map(|m| m.seq).max().unwrap_or(0);
+        let cached_bytes = items.iter().map(serialized_message_bytes).sum();
         MessageQueue {
             queue: items.into(),
             next_seq,
             held,
+            cached_bytes,
         }
     }
 
@@ -473,7 +511,7 @@ impl MessageQueue {
     /// Aggregate serialized size of the queued rows, the unit
     /// [`MAX_QUEUE_BYTES`] charges.
     pub fn serialized_bytes(&self) -> usize {
-        self.queue.iter().map(serialized_message_bytes).sum()
+        self.cached_bytes
     }
 }
 
@@ -492,6 +530,26 @@ mod tests {
             dispatching: false,
             has_receipt: false,
         }
+    }
+
+    #[test]
+    fn cached_bytes_track_mutations() {
+        let mut q = MessageQueue::new();
+        q.admit(msg("m1", "hello")).unwrap();
+        q.admit(msg("m2", "world!")).unwrap();
+        let sum = |q: &MessageQueue| q.queue.iter().map(serialized_message_bytes).sum::<usize>();
+        assert_eq!(q.serialized_bytes(), sum(&q));
+        let batch = q.take_dispatch_batch().unwrap();
+        assert_eq!(q.serialized_bytes(), sum(&q));
+        q.return_batch(batch);
+        assert_eq!(q.serialized_bytes(), sum(&q));
+        q.set_dispatching("m1", true);
+        q.set_behavior("m2", ActiveTurnBehavior::Steer);
+        assert_eq!(q.serialized_bytes(), sum(&q));
+        q.withdraw("m1").unwrap();
+        assert_eq!(q.serialized_bytes(), sum(&q));
+        q.insert_at(0, msg("m3", "again"));
+        assert_eq!(q.serialized_bytes(), sum(&q));
     }
 
     #[test]

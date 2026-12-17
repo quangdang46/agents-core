@@ -92,9 +92,11 @@ impl CoreEvent {
 fn event_bytes(event: &CoreEvent) -> usize {
     match event {
         CoreEvent::AgentStream { agent_id, event } => {
-            agent_id.len() + serde_json::to_vec(event).map(|v| v.len()).unwrap_or(1024)
+            agent_id.len() + crate::provider::serialized_len_capped(event, 64 * 1024 * 1024)
         }
-        CoreEvent::ProviderSubagent { agent_id, event } => agent_id.len() + event.to_string().len(),
+        CoreEvent::ProviderSubagent { agent_id, event } => {
+            agent_id.len() + crate::provider::value_serialized_len(event)
+        }
         CoreEvent::BackgroundWork { agent_id, items } => {
             agent_id.len()
                 + items
@@ -102,7 +104,7 @@ fn event_bytes(event: &CoreEvent) -> usize {
                     .map(|items| {
                         items
                             .iter()
-                            .map(|item| item.to_string().len())
+                            .map(crate::provider::value_serialized_len)
                             .sum::<usize>()
                     })
                     .unwrap_or(0)
@@ -110,7 +112,7 @@ fn event_bytes(event: &CoreEvent) -> usize {
         CoreEvent::WorkspaceGitStatus {
             workspace_id,
             status,
-        } => workspace_id.len() + serde_json::to_vec(status).map(|v| v.len()).unwrap_or(1024),
+        } => workspace_id.len() + crate::provider::serialized_len_capped(status, 64 * 1024 * 1024),
         CoreEvent::Attention { agent_id, reason } => agent_id.len() + reason.len() + 64,
         other => other.agent_id().map(str::len).unwrap_or(0) + 64,
     }
