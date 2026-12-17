@@ -261,6 +261,125 @@ fn check_hosts_version(file: &HostsFile, path: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// Semantic validation of a loaded hosts file, same rules
+/// `add` enforces before persisting: a planted/legacy/corrupt
+/// but parseable file must fail closed instead of feeding
+/// host-link connect attempts and ambiguous first-match
+/// update/remove/pin. Legacy direct URLs may still carry a
+/// query (read views strip it); userinfo/fragment never load.
+fn validate_hosts_file(file: &HostsFile, path: &Path) -> crate::Result<()> {
+    let invalid = |reason: String| {
+        crate::AgentsError::InvalidConfig(format!(
+            "{} is invalid: {reason}; refusing to read or overwrite it",
+            path.display()
+        ))
+    };
+    if file.registrations.len() > MAX_HOST_REGISTRATIONS {
+        return Err(invalid(format!(
+            "{} registrations exceed the {MAX_HOST_REGISTRATIONS} limit",
+            file.registrations.len()
+        )));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut producer_keys = std::collections::HashSet::new();
+    for registration in &file.registrations {
+        check_host_field(
+            "registrationId",
+            &registration.registration_id,
+            MAX_HOST_SERVER_ID_BYTES,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        if !ids.insert(registration.registration_id.as_str()) {
+            return Err(invalid(format!(
+                "duplicate registrationId '{}'",
+                registration.registration_id
+            )));
+        }
+        check_host_field("producer", &registration.producer, MAX_HOST_PRODUCER_BYTES)
+            .map_err(|e| invalid(e.to_string()))?;
+        check_host_field(
+            "sourceKey",
+            &registration.source_key,
+            MAX_HOST_SOURCE_KEY_BYTES,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        if !producer_keys.insert((
+            registration.producer.as_str(),
+            registration.source_key.as_str(),
+        )) {
+            return Err(invalid(format!(
+                "duplicate producer/sourceKey '{}'/'{}'",
+                registration.producer, registration.source_key
+            )));
+        }
+        check_host_label(&registration.label).map_err(|e| invalid(e.to_string()))?;
+        if let Some(server_id) = &registration.server_id {
+            check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)
+                .map_err(|e| invalid(e.to_string()))?;
+        }
+        validate_host_target(&registration.target, true).map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Target validation shared by `add` and load. `legacy_load`
+/// tolerates a query in a stored direct URL (older builds
+/// persisted it; read views strip it) but never userinfo or
+/// a fragment.
+fn validate_host_target(target: &HostTarget, legacy_load: bool) -> crate::Result<()> {
+    check_host_field("url", &target.url, MAX_HOST_URL_BYTES)?;
+    if let Some(credential) = &target.credential {
+        check_host_field("credential", credential, MAX_HOST_CREDENTIAL_BYTES)?;
+    }
+    if let Some(auth_kind) = &target.auth_kind {
+        if !matches!(
+            auth_kind.as_str(),
+            "credential" | "password" | "localCredential"
+        ) {
+            return Err(crate::AgentsError::InvalidConfig(format!(
+                "host authKind '{auth_kind}' is not supported (credential, password, or localCredential)"
+            )));
+        }
+    }
+    match target.kind.as_str() {
+        "direct" => {
+            if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
+                return Err(crate::AgentsError::Other(
+                    "direct host target url must start with ws:// or wss://".to_string(),
+                ));
+            }
+            let authority = target
+                .url
+                .split("://")
+                .nth(1)
+                .unwrap_or_default()
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.contains('@')
+                || target.url.contains('#')
+                || (!legacy_load && target.url.contains('?'))
+                || target.url.chars().any(|c| c.is_control() || c == ' ')
+            {
+                return Err(crate::AgentsError::Other(
+                    "direct host target url must not contain userinfo, query, fragment, or whitespace (credentials belong in the credential field)"
+                        .to_string(),
+                ));
+            }
+        }
+        "ssh" => {
+            agents_host::ssh_transport::parse_ssh_transport_uri(&target.url)
+                .map_err(crate::AgentsError::Other)?;
+        }
+        other => {
+            return Err(crate::AgentsError::Other(format!(
+                "host target kind '{other}' is not supported yet (only 'direct' and 'ssh')"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub struct HostRegistry {
     path: PathBuf,
     lock: Mutex<()>,
@@ -279,6 +398,7 @@ impl HostRegistry {
             Ok(text) => {
                 let file: HostsFile = serde_json::from_str(&text)?;
                 check_hosts_version(&file, &self.path)?;
+                validate_hosts_file(&file, &self.path)?;
                 Ok(file)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostsFile::default()),
@@ -302,6 +422,7 @@ impl HostRegistry {
             HostsFile::default(),
             |file| {
                 check_hosts_version(file, &self.path)?;
+                validate_hosts_file(file, &self.path)?;
                 mutate(file)
             },
         )
@@ -331,60 +452,7 @@ impl HostRegistry {
         check_host_field("producer", producer, MAX_HOST_PRODUCER_BYTES)?;
         check_host_field("sourceKey", source_key, MAX_HOST_SOURCE_KEY_BYTES)?;
         check_host_label(&label)?;
-        check_host_field("url", &target.url, MAX_HOST_URL_BYTES)?;
-        if let Some(credential) = &target.credential {
-            check_host_field("credential", credential, MAX_HOST_CREDENTIAL_BYTES)?;
-        }
-        if let Some(auth_kind) = &target.auth_kind {
-            if !matches!(
-                auth_kind.as_str(),
-                "credential" | "password" | "localCredential"
-            ) {
-                return Err(crate::AgentsError::InvalidConfig(format!(
-                    "host authKind '{auth_kind}' is not supported (credential, password, or localCredential)"
-                )));
-            }
-        }
-        match target.kind.as_str() {
-            "direct" => {
-                if !(target.url.starts_with("ws://") || target.url.starts_with("wss://")) {
-                    return Err(crate::AgentsError::Other(
-                        "direct host target url must start with ws:// or wss://".to_string(),
-                    ));
-                }
-                // Userinfo would persist and be echoed in host.list;
-                // credentials belong in the credential field.
-                let authority = target
-                    .url
-                    .split("://")
-                    .nth(1)
-                    .unwrap_or_default()
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or_default();
-                if authority.contains('@')
-                    || target.url.contains('#')
-                    || target.url.contains('?')
-                    || target.url.chars().any(|c| c.is_control() || c == ' ')
-                {
-                    return Err(crate::AgentsError::Other(
-                        "direct host target url must not contain userinfo, query, fragment, or whitespace (credentials belong in the credential field)"
-                            .to_string(),
-                    ));
-                }
-            }
-            "ssh" => {
-                // Validate with the contract-tested kernel parser so a
-                // bad URI fails at registration, not at connect time.
-                agents_host::ssh_transport::parse_ssh_transport_uri(&target.url)
-                    .map_err(crate::AgentsError::Other)?;
-            }
-            other => {
-                return Err(crate::AgentsError::Other(format!(
-                    "host target kind '{other}' is not supported yet (only 'direct' and 'ssh')"
-                )));
-            }
-        }
+        validate_host_target(&target, false)?;
         self.update_file(|file| {
             if let Some(existing) = file
                 .registrations
@@ -937,5 +1005,77 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), 16);
+    }
+
+    #[test]
+    fn hosts_load_validation_fails_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let path = home.path().join(HOSTS_FILENAME);
+        let reg = |id: &str, producer: &str, key: &str, url: &str| {
+            format!(
+                r#"{{"registrationId":"{id}","producer":"{producer}","sourceKey":"{key}","target":{{"kind":"direct","url":"{url}"}},"enabled":true}}"#
+            )
+        };
+        // Duplicate registrationId.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"registrations":[{}.{}]}}"#,
+                reg("r1", "p", "k1", "ws://127.0.0.1:6767"),
+                reg("r1", "p", "k2", "ws://127.0.0.1:6768")
+            )
+            .replace("}.", "},"),
+        )
+        .unwrap();
+        assert!(registry.list().is_err());
+        // Duplicate producer/sourceKey.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"registrations":[{},{}]}}"#,
+                reg("r1", "p", "k", "ws://127.0.0.1:6767"),
+                reg("r2", "p", "k", "ws://127.0.0.1:6768")
+            ),
+        )
+        .unwrap();
+        assert!(registry.list().is_err());
+        // Userinfo URL never loads; file untouched by update.
+        let body = format!(
+            r#"{{"registrations":[{}]}}"#,
+            reg("r1", "p", "k", "ws://user:pass@127.0.0.1:6767")
+        );
+        std::fs::write(&path, &body).unwrap();
+        assert!(registry.list().is_err());
+        assert!(registry.update("r1", None, Some(false), false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        // Over the registration cap.
+        let many: Vec<String> = (0..=MAX_HOST_REGISTRATIONS)
+            .map(|i| {
+                reg(
+                    &format!("r{i}"),
+                    "p",
+                    &format!("k{i}"),
+                    "ws://127.0.0.1:6767",
+                )
+            })
+            .collect();
+        std::fs::write(
+            &path,
+            format!(r#"{{"registrations":[{}]}}"#, many.join(",")),
+        )
+        .unwrap();
+        assert!(registry.list().is_err());
+        // Legacy query URL still loads, stripped in the view.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"registrations":[{}]}}"#,
+                reg("r1", "p", "k", "ws://127.0.0.1:6767/?token=legacy")
+            ),
+        )
+        .unwrap();
+        let views = registry.list().unwrap();
+        assert_eq!(views[0].target_url, "ws://127.0.0.1:6767/");
     }
 }
