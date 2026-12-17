@@ -131,11 +131,39 @@ pub fn pi_launch_args(
 pub type PiEvent = Value;
 
 /// JSONL-RPC transport over a Pi child process's stdio.
-type PiPending = Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>;
+/// Pending waiters keyed by request id; the token identifies
+/// one insertion so a guard dropping after its response removed
+/// the entry cannot remove a successor that reused the id.
+type PiPending = Mutex<HashMap<String, (u64, oneshot::Sender<std::result::Result<Value, String>>)>>;
+
+/// RAII: dropping/aborting a request future must not leak its
+/// pending entry (see `jsonrpc::PendingRequestGuard`).
+/// Synchronous removal under the std mutex; poison-safe.
+struct PendingRequestGuard {
+    pending: Arc<PiPending>,
+    id: String,
+    token: u64,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .get(&self.id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            pending.remove(&self.id);
+        }
+    }
+}
 
 pub struct PiTransport {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
+    next_pending_token: AtomicU64,
     pending: Arc<PiPending>,
     closed: Arc<AtomicBool>,
     // Sole strong owner: the reader holds only a Weak, so dropping
@@ -162,6 +190,7 @@ impl PiTransport {
         let transport = Arc::new(PiTransport {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
+            next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             _child: Arc::new(Mutex::new(Some(child))),
@@ -210,7 +239,7 @@ impl PiTransport {
             }
             closed.store(true, Ordering::SeqCst);
             let mut pending = pending.lock().unwrap();
-            for (_, tx) in pending.drain() {
+            for (_, (_, tx)) in pending.drain() {
                 let _ = tx.send(Err("Pi process ended".to_string()));
             }
         });
@@ -239,7 +268,7 @@ async fn handle_pi_line(
     };
     if value.get("type").and_then(|t| t.as_str()) == Some("response") {
         if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
-            let tx = pending.lock().unwrap().remove(id);
+            let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
             if let Some(tx) = tx {
                 let out = if value
                     .get("success")
@@ -270,24 +299,47 @@ impl PiTransport {
     pub async fn request(&self, command: Value, wait_timeout: Option<Duration>) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst).to_string();
         let (tx, rx) = oneshot::channel();
-        {
-            // Check closed under the pending lock: the reader sets
-            // closed before draining under the same lock, so an
-            // insert either lands before the drain or is refused.
+        // Cap + duplicate + closed checks and the insert under
+        // one pending lock hold (see jsonrpc.rs): the reader
+        // sets closed before draining under the same lock, so an
+        // insert either lands before the drain or is refused,
+        // concurrent requests cannot insert past the cap, and a
+        // reused in-flight id never overwrites the first waiter.
+        // The guard removes the entry on every exit, including
+        // the caller dropping this future.
+        let token = self.next_pending_token.fetch_add(1, Ordering::SeqCst);
+        let _pending_guard = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.load(Ordering::SeqCst) {
                 return Err(AgentsError::provider("pi", "Pi process ended"));
             }
-            pending.insert(id.clone(), tx);
-        }
+            if pending.contains_key(&id) {
+                return Err(AgentsError::provider(
+                    "pi",
+                    format!("duplicate pending Pi RPC request id {id}"),
+                ));
+            }
+            if pending.len() >= crate::MAX_PENDING_REQUESTS {
+                return Err(AgentsError::provider(
+                    "pi",
+                    format!(
+                        "pi has {} requests already in flight",
+                        crate::MAX_PENDING_REQUESTS
+                    ),
+                ));
+            }
+            pending.insert(id.clone(), (token, tx));
+            PendingRequestGuard {
+                pending: self.pending.clone(),
+                id: id.clone(),
+                token,
+            }
+        };
         let mut frame = command;
         if let Some(obj) = frame.as_object_mut() {
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
-        if let Err(e) = self.send_frame(&frame).await {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(e);
-        }
+        self.send_frame(&frame).await?;
         let wait = async {
             rx.await
                 .map_err(|_| AgentsError::provider("pi", "Pi RPC request canceled"))?
@@ -296,10 +348,7 @@ impl PiTransport {
         match wait_timeout {
             Some(limit) => match timeout(limit, wait).await {
                 Ok(result) => result,
-                Err(_) => {
-                    self.pending.lock().unwrap().remove(&id);
-                    Err(AgentsError::provider("pi", "Pi RPC request timed out"))
-                }
+                Err(_) => Err(AgentsError::provider("pi", "Pi RPC request timed out")),
             },
             None => wait.await,
         }
@@ -1601,6 +1650,85 @@ mod tests {
     /// Full Pi loop against a mock `pi` (shell script speaking Pi's JSONL
     /// RPC): get_state → prompt with streamed text + tool execution →
     /// response.
+    #[tokio::test]
+    async fn pending_cap_duplicate_and_drop_cleanup() {
+        // Regression: dropping a Pi request future leaked its
+        // pending entry, a reused in-flight id overwrote the
+        // first waiter, and nothing capped in-flight requests
+        // against a wedged child.
+        const HANG_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+      printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"ok\":true}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-pi-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", HANG_SCRIPT);
+        let (transport, _events) = PiTransport::spawn(&script, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        // Drop cleanup: an aborted hang request leaves no entry.
+        let hang = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request(json!({ "type": "hang" }), None).await })
+        };
+        for _ in 0..200 {
+            if transport.pending.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        hang.abort();
+        assert!(hang.await.unwrap_err().is_cancelled());
+        for _ in 0..200 {
+            if transport.pending.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(transport.pending.lock().unwrap().is_empty());
+        // Duplicate: the next generated id is already in flight.
+        let next = transport.next_id.load(Ordering::SeqCst).to_string();
+        let (tx, _rx) = oneshot::channel();
+        transport.pending.lock().unwrap().insert(next, (0, tx));
+        let err = transport
+            .request(json!({ "type": "get_state" }), Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        transport.pending.lock().unwrap().clear();
+        // Cap: a full pending map refuses before sending.
+        {
+            let mut pending = transport.pending.lock().unwrap();
+            for i in 0..crate::MAX_PENDING_REQUESTS {
+                let (tx, _rx) = oneshot::channel();
+                pending.insert(format!("filler-{i}"), (0, tx));
+            }
+        }
+        let err = transport
+            .request(json!({ "type": "get_state" }), Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already in flight"), "{err}");
+        transport.pending.lock().unwrap().clear();
+        // Transport still usable after every refusal.
+        let result = transport
+            .request(json!({ "type": "get_state" }), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn pi_run_against_mock() {
         const MOCK_SCRIPT: &str = r#"#!/bin/sh

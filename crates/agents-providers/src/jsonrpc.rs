@@ -32,12 +32,46 @@ pub enum JsonRpcIncoming {
 }
 
 /// Newline-delimited JSON-RPC transport over a child process's stdio.
-type JsonRpcPending = Mutex<HashMap<Value, oneshot::Sender<std::result::Result<Value, Value>>>>;
+/// Pending waiters keyed by request id. The token identifies
+/// one insertion: a guard dropping after its response already
+/// removed the entry (and a new request reused the id) must not
+/// remove the successor's waiter.
+type JsonRpcPending =
+    Mutex<HashMap<Value, (u64, oneshot::Sender<std::result::Result<Value, Value>>)>>;
+
+/// RAII: dropping/aborting a request future (caller timeout
+/// wrapper, task abort) must not leak its pending entry — it
+/// would count against the pending cap forever and a late
+/// response would resolve a dead waiter. Removal is synchronous
+/// (`pending` is a std mutex), so drop outside a runtime or
+/// during runtime shutdown cannot panic; a poisoned lock still
+/// removes (the entry is ours either way).
+struct PendingRequestGuard {
+    pending: Arc<JsonRpcPending>,
+    id: Value,
+    token: u64,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .get(&self.id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            pending.remove(&self.id);
+        }
+    }
+}
 
 pub struct JsonRpcTransport {
     label: String,
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
+    next_pending_token: AtomicU64,
     pending: Arc<JsonRpcPending>,
     closed: Arc<AtomicBool>,
     // Sole strong owner (reader holds a Weak): dropping the
@@ -77,6 +111,7 @@ impl JsonRpcTransport {
             label: label.to_string(),
             stdin: tokio::sync::Mutex::new(stdin),
             next_id: AtomicU64::new(1),
+            next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             _child: Arc::new(Mutex::new(Some(child))),
@@ -128,7 +163,7 @@ impl JsonRpcTransport {
             }
             closed.store(true, Ordering::SeqCst);
             let mut pending = pending.lock().unwrap();
-            for (_, tx) in pending.drain() {
+            for (_, (_, tx)) in pending.drain() {
                 let _ = tx.send(Err(Value::String(format!("{label} process ended"))));
             }
         });
@@ -174,7 +209,7 @@ async fn handle_jsonrpc_line(
     // Response to one of our requests: has `id` and (`result`|`error`).
     if let Some(id) = value.get("id") {
         if value.get("result").is_some() || value.get("error").is_some() {
-            let tx = pending.lock().unwrap().remove(id);
+            let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
             if let Some(tx) = tx {
                 let out = match value.get("result") {
                     Some(result) => Ok(result.clone()),
@@ -334,13 +369,40 @@ impl JsonRpcTransport {
         wait_limit: Option<std::time::Duration>,
     ) -> std::result::Result<Value, Value> {
         let (tx, rx) = oneshot::channel();
-        {
+        // Cap + duplicate + closed checks and the insert happen
+        // under one pending lock hold: concurrent requests
+        // cannot all pass the cap and insert past it, a reused
+        // in-flight id is refused instead of overwriting (and
+        // canceling) the first waiter, and the reader's
+        // closed-then-drain either precedes this insert (refused
+        // here) or follows it (drains this entry). The guard
+        // removes the entry on every exit — response, send
+        // failure, deadline, or the caller dropping this future.
+        let token = self.next_pending_token.fetch_add(1, Ordering::SeqCst);
+        let _pending_guard = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Value::String(format!("{} process ended", self.label)));
             }
-            pending.insert(id.clone(), tx);
-        }
+            if pending.contains_key(&id) {
+                return Err(Value::String(format!(
+                    "duplicate pending JSON-RPC request id {id}"
+                )));
+            }
+            if pending.len() >= crate::MAX_PENDING_REQUESTS {
+                return Err(Value::String(format!(
+                    "{} has {} requests already in flight",
+                    self.label,
+                    crate::MAX_PENDING_REQUESTS
+                )));
+            }
+            pending.insert(id.clone(), (token, tx));
+            PendingRequestGuard {
+                pending: self.pending.clone(),
+                id: id.clone(),
+                token,
+            }
+        };
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -348,7 +410,6 @@ impl JsonRpcTransport {
             "params": params,
         });
         if let Err(e) = self.send_line(&message).await {
-            self.pending.lock().unwrap().remove(&id);
             return Err(Value::String(format!("send failed: {e}")));
         }
         let wait = async {
@@ -358,10 +419,7 @@ impl JsonRpcTransport {
         match wait_limit {
             Some(limit) => match tokio::time::timeout(limit, wait).await {
                 Ok(result) => result,
-                Err(_) => {
-                    self.pending.lock().unwrap().remove(&id);
-                    Err(Value::String(format!("{method} timed out")))
-                }
+                Err(_) => Err(Value::String(format!("{method} timed out"))),
             },
             None => wait.await,
         }
@@ -608,6 +666,122 @@ done
         assert_eq!(result, json!({ "ok": true }));
         transport.kill_child();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), drain).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock that answers `echo` and never answers `hang`.
+    const HANG_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"echo"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,]*' | sed 's/"id"://')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"echoed\":true}}"
+      ;;
+  esac
+done
+"#;
+
+    async fn wait_pending(transport: &JsonRpcTransport, want: usize) {
+        for _ in 0..200 {
+            if transport.pending.lock().unwrap().len() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "pending never reached {want}: {}",
+            transport.pending.lock().unwrap().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_request_removes_pending_and_duplicate_id_rejected() {
+        // Regression: dropping a request future leaked its
+        // pending entry forever, and a second request reusing
+        // the id overwrote (canceled) the first waiter.
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "hang.sh", HANG_SCRIPT);
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let first = {
+            let transport = transport.clone();
+            tokio::spawn(async move {
+                transport
+                    .request_with_id_raw(json!("dup"), "hang", json!({}))
+                    .await
+            })
+        };
+        wait_pending(&transport, 1).await;
+        // Let the hang frame land before aborting, so the abort
+        // cannot drop a write mid-frame (that corruption is the
+        // send deadline's job, not this test's).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let err = transport
+            .request_with_id_raw(json!("dup"), "echo", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.as_str().is_some_and(|e| e.contains("duplicate")),
+            "{err}"
+        );
+        // The first waiter is untouched by the refused duplicate.
+        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        wait_pending(&transport, 0).await;
+        // Transport still usable, and the id is free again.
+        let result = transport
+            .request_with_id(json!("dup"), "echo", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"echoed": true}));
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_cap_refuses_before_sending() {
+        // A wedged child plus unbounded callers must not pin
+        // unbounded waiters: at the cap the next request is
+        // refused, and aborting the in-flight ones drains the
+        // map back to empty (guard cleanup at scale).
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "hang.sh", HANG_SCRIPT);
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..crate::MAX_PENDING_REQUESTS {
+            let transport = transport.clone();
+            handles.push(tokio::spawn(async move {
+                transport.request("hang", json!({})).await
+            }));
+        }
+        wait_pending(&transport, crate::MAX_PENDING_REQUESTS).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request("echo", json!({})),
+        )
+        .await
+        .expect("cap refusal must be immediate")
+        .unwrap_err();
+        assert!(err.to_string().contains("already in flight"), "{err}");
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            assert!(handle.await.unwrap_err().is_cancelled());
+        }
+        wait_pending(&transport, 0).await;
+        let result = transport.request("echo", json!({})).await.unwrap();
+        assert_eq!(result, json!({"echoed": true}));
+        transport.kill_child();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

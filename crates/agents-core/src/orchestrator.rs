@@ -957,6 +957,218 @@ impl Drop for DispatchCleanupGuard {
     }
 }
 
+/// Cleanup for a turn whose owning future never settles it:
+/// dropping/aborting `run_agent` (daemon RPC task abort, embedder
+/// timeout, panic) used to detach the spawned provider task —
+/// `JoinHandle` drop does not abort — and leave the machine and
+/// record in `running` forever, so every later turn refused with
+/// an invalid transition. Installed as soon as the turn opens in
+/// the state machine and disarmed only after the normal settle
+/// sequence (machine, record status, error/persistence, parent
+/// notice) completes. On drop while armed it aborts the provider
+/// task synchronously, then spawns the async settle on the
+/// runtime handle captured at construction (drop may happen
+/// outside the runtime). The settle runs under the per-agent op
+/// lock and is generation-checked, so a newer turn, archive, or
+/// delete that already owns the agent is never overwritten; a
+/// session whose run future was aborted is evicted and closed
+/// (its transport receiver is gone, like the budget-abort path),
+/// so the next turn resumes/creates fresh.
+struct TurnOutcome {
+    success: bool,
+    error: Option<String>,
+    code: Option<String>,
+}
+
+struct TurnAbortGuard {
+    core: AgentsCore,
+    agent_id: String,
+    turn_generation: u64,
+    core_generation: u64,
+    session: Arc<dyn AgentSession>,
+    provider_abort: Option<tokio::task::AbortHandle>,
+    provider_finished: bool,
+    session_unusable: bool,
+    outcome: Option<TurnOutcome>,
+    runtime: Option<tokio::runtime::Handle>,
+    armed: bool,
+}
+
+impl TurnAbortGuard {
+    fn new(
+        core: &AgentsCore,
+        agent_id: &str,
+        turn_generation: u64,
+        core_generation: u64,
+        session: Arc<dyn AgentSession>,
+    ) -> Self {
+        TurnAbortGuard {
+            core: core.clone(),
+            agent_id: agent_id.to_string(),
+            turn_generation,
+            core_generation,
+            session,
+            provider_abort: None,
+            provider_finished: false,
+            session_unusable: false,
+            outcome: None,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
+        }
+    }
+
+    fn set_provider_abort(&mut self, abort: tokio::task::AbortHandle) {
+        self.provider_abort = Some(abort);
+    }
+
+    fn mark_provider_finished(&mut self) {
+        self.provider_finished = true;
+    }
+
+    fn mark_session_unusable(&mut self) {
+        self.session_unusable = true;
+    }
+
+    fn set_outcome(&mut self, success: bool, error: Option<String>, code: Option<String>) {
+        self.outcome = Some(TurnOutcome {
+            success,
+            error,
+            code,
+        });
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.provider_finished {
+            if let Some(abort) = &self.provider_abort {
+                abort.abort();
+            }
+        }
+        let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let core = self.core.clone();
+        let agent_id = self.agent_id.clone();
+        let turn_generation = self.turn_generation;
+        let core_generation = self.core_generation;
+        let session = self.session.clone();
+        let session_unusable = self.session_unusable || !self.provider_finished;
+        let TurnOutcome {
+            success,
+            error,
+            code,
+        } = self.outcome.take().unwrap_or_else(|| TurnOutcome {
+            success: false,
+            error: Some("turn aborted before it settled".to_string()),
+            code: Some("turn_aborted".to_string()),
+        });
+        eprintln!(
+            "warning: turn for agent {agent_id} dropped before settling; \
+             aborting provider task and settling the agent"
+        );
+        handle.spawn(async move {
+            // Serialize against the next turn / archive / delete
+            // for this agent: the aborted caller held this lock,
+            // so cleanup either wins it first (and settles before
+            // anyone else proceeds) or finds the state already
+            // owned by whoever took it next.
+            let lock = core.agent_op_lock(&agent_id).await;
+            let _op_guard = lock.lock().await;
+            let settled = {
+                let mut machines = core.inner.machines.lock().await;
+                match machines.get_mut(&agent_id) {
+                    Some(machine) if machine.run_generation == turn_generation => {
+                        match machine.status {
+                            AgentStatus::Running => machine.settle_turn(turn_generation, success),
+                            // The normal path settled the machine
+                            // and was dropped before the record
+                            // caught up: finish that settle below.
+                            AgentStatus::Idle if success => true,
+                            AgentStatus::Error if !success => true,
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            if !settled {
+                return;
+            }
+            if session_unusable {
+                let evicted = {
+                    let mut sessions = core.inner.sessions.lock().await;
+                    match sessions.get(&agent_id) {
+                        Some(current) if Arc::ptr_eq(current, &session) => {
+                            sessions.remove(&agent_id)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(evicted) = evicted {
+                    let _ = evicted.close().await;
+                }
+            }
+            let record_running = {
+                let registry = core.inner.registry.read().await;
+                registry
+                    .get(&agent_id)
+                    .map(|record| record.last_status == AgentStatus::Running)
+            };
+            if record_running == Some(true) {
+                let status = if success {
+                    AgentStatus::Idle
+                } else {
+                    AgentStatus::Error
+                };
+                let attention = if success {
+                    AttentionReason::Finished
+                } else {
+                    AttentionReason::Error
+                };
+                let _ = core.set_status(&agent_id, status, Some(attention)).await;
+            }
+            if record_running.is_some() {
+                let mut registry = core.inner.registry.write().await;
+                if let Some(record) = registry.get_mut(&agent_id) {
+                    let mut changed = false;
+                    if let Some(error) = &error {
+                        record.last_error = Some(error.clone());
+                        record.last_error_code =
+                            Some(code.clone().unwrap_or_else(|| "turn_failed".into()));
+                        changed = true;
+                    }
+                    if let Some(handle) = session.describe_persistence() {
+                        record.persistence = Some(handle);
+                        changed = true;
+                    }
+                    if changed {
+                        let snapshot = record.clone();
+                        let _ = registry.save(&snapshot);
+                    }
+                }
+            }
+            // A stop+restart superseded this epoch: settle the
+            // agent (above) but do not wake a parent in the new
+            // epoch for a turn it never saw run.
+            if core.is_current_generation(core_generation) {
+                core.notify_parent_finished(&agent_id, success);
+            }
+        });
+    }
+}
+
 /// Removes a schedule id from `schedule_running` on drop, so a
 /// panicking or aborted run task cannot wedge the schedule.
 struct ScheduleRunningGuard {
@@ -4659,6 +4871,11 @@ impl AgentsCore {
             }
             machine.start_turn().map(|_| machine.run_generation)?
         };
+        // From here the turn is open: any drop/abort/panic (or an
+        // early `?` below) must abort the provider task and
+        // settle the agent instead of stranding it in `running`.
+        let mut turn_guard =
+            TurnAbortGuard::new(self, id, turn_generation, generation, session.clone());
         self.set_status(id, AgentStatus::Running, None).await?;
         self.record_user_message(id, record_text, user_message_id)
             .await;
@@ -4674,6 +4891,7 @@ impl AgentsCore {
         let run_session = session.clone();
         let prompt_owned = prompt.to_string();
         let mut run_handle = tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await });
+        turn_guard.set_provider_abort(run_handle.abort_handle());
 
         let mut final_text = String::new();
         let mut final_message_id: Option<String> = None;
@@ -4764,6 +4982,7 @@ impl AgentsCore {
             // below — aborting the run future drops whatever
             // transport receiver it held, so the session cannot
             // be reused; the next turn resumes/creates fresh.
+            turn_guard.mark_session_unusable();
             run_handle.abort();
             let _ = (&mut run_handle).await;
             run_outcome = Some(Err(AgentsError::Other(format!(
@@ -4814,6 +5033,7 @@ impl AgentsCore {
                 Err(e) => Err(AgentsError::Other(format!("provider task failed: {e}"))),
             });
         }
+        turn_guard.mark_provider_finished();
         if !budget_aborted && sink.overflowed() {
             // The provider finished, but the sink refused events
             // on the way: the recorded stream is truncated, so
@@ -4848,6 +5068,14 @@ impl AgentsCore {
             None => {}
         }
 
+        // The outcome is final from here: a drop during the
+        // settle sequence below finishes this outcome instead
+        // of rewriting it as an abort.
+        turn_guard.set_outcome(
+            failed.is_none() && !canceled,
+            failed.clone(),
+            failed_code.clone(),
+        );
         if budget_aborted {
             // Surface the failure on the bus (the provider's own
             // terminal event may be among the refused events),
@@ -4915,13 +5143,15 @@ impl AgentsCore {
         }
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
+        let timeline = self.timeline_snapshot(id).await;
         self.notify_parent_finished(id, success);
+        turn_guard.disarm();
 
         Ok(AgentRunResult {
             session_id: session.id().unwrap_or_default(),
             final_text,
             usage,
-            timeline: self.timeline_snapshot(id).await,
+            timeline,
             canceled,
             code: if failed.is_some() {
                 Some(failed_code.unwrap_or_else(|| "turn_failed".into()))
@@ -9890,6 +10120,9 @@ mod idle_collection_tests {
         pending_permission: AtomicBool,
         wakeup: AtomicBool,
         closed: AtomicBool,
+        block_run: AtomicBool,
+        run_started: AtomicBool,
+        run_dropped: AtomicBool,
         interrupts: std::sync::atomic::AtomicUsize,
     }
 
@@ -9919,6 +10152,17 @@ mod idle_collection_tests {
             _p: &str,
             _e: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
+            if self.behavior.block_run.load(Ordering::SeqCst) {
+                struct DropFlag(Arc<FakeBehavior>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.run_dropped.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _flag = DropFlag(self.behavior.clone());
+                self.behavior.run_started.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
             Ok(AgentRunResult {
                 session_id: "fake".into(),
                 final_text: "ok".into(),
@@ -10128,6 +10372,85 @@ mod idle_collection_tests {
         assert!(core.snapshot(&record.id).is_some());
         core.stop().await.unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn aborted_run_agent_aborts_provider_and_settles_agent() {
+        // Regression: dropping/aborting the run_agent future
+        // detached the spawned provider task (JoinHandle drop
+        // does not abort) and left the agent in `running`
+        // forever. The turn guard must abort the provider run,
+        // evict/close its session, and settle the agent to
+        // `error` so a later turn can run.
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        behavior.block_run.store(true, Ordering::SeqCst);
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let run = {
+            let core = core.clone();
+            let id = record.id.clone();
+            tokio::spawn(async move { core.run_agent(&id, "block").await })
+        };
+        // Wait until the provider run is actually in flight.
+        for _ in 0..200 {
+            if behavior.run_started.load(Ordering::SeqCst)
+                && core.snapshot(&record.id).unwrap().record.last_status == AgentStatus::Running
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(behavior.run_started.load(Ordering::SeqCst));
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        // Cleanup is async (spawned from Drop): poll for settle.
+        let mut settled = None;
+        for _ in 0..200 {
+            let snapshot = core.snapshot(&record.id).unwrap();
+            if snapshot.record.last_status == AgentStatus::Error
+                && behavior.run_dropped.load(Ordering::SeqCst)
+                && behavior.closed.load(Ordering::SeqCst)
+            {
+                settled = Some(snapshot);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let settled = settled.expect("agent must settle to error after abort");
+        assert_eq!(
+            settled.record.last_error_code.as_deref(),
+            Some("turn_aborted")
+        );
+        assert!(
+            settled
+                .record
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("aborted")),
+            "{:?}",
+            settled.record.last_error
+        );
+        assert!(!core.inner.sessions.lock().await.contains_key(&record.id));
+        // Not stuck: the next turn runs on a fresh session.
+        behavior.block_run.store(false, Ordering::SeqCst);
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        assert_eq!(
+            core.snapshot(&record.id).unwrap().record.last_status,
+            AgentStatus::Idle
+        );
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
