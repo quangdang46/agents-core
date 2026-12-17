@@ -517,7 +517,7 @@ mod linux {
         GitMetadataScope,
     };
     use std::collections::{HashMap, HashSet};
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -569,6 +569,12 @@ mod linux {
         /// `add_watch` membership is O(1) instead of scanning
         /// every watched dir per add (O(n^2) setup at the cap).
         dir_index: HashMap<PathBuf, i32>,
+        /// parent dir -> watched child dirs, so subtree removal
+        /// is O(subtree), not O(all watches) per delete event.
+        children: HashMap<PathBuf, HashSet<PathBuf>>,
+        /// Cached pruned git-metadata rel paths per scope
+        /// (sorted; binary-searched), built once at start.
+        pruned_cache: [Vec<String>; 3],
         /// Watch descriptors of the workspace root and git roots:
         /// losing one breaks the topology, not just a subtree.
         top_wds: HashSet<i32>,
@@ -601,6 +607,11 @@ mod linux {
                 if self.dir_index.get(&dir) == Some(&wd) {
                     self.dir_index.remove(&dir);
                 }
+                if let Some(parent) = dir.parent() {
+                    if let Some(siblings) = self.children.get_mut(parent) {
+                        siblings.remove(&dir);
+                    }
+                }
             }
         }
 
@@ -624,6 +635,12 @@ mod linux {
                 }
             }
             self.dir_index.insert(dir.to_path_buf(), wd);
+            if let Some(parent) = dir.parent() {
+                self.children
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(dir.to_path_buf());
+            }
             Ok(wd)
         }
 
@@ -663,12 +680,18 @@ mod linux {
         /// would otherwise keep consuming the watch cap and report
         /// events under its old path.
         fn remove_subtree(&mut self, path: &Path) {
-            let wds: Vec<i32> = self
-                .dirs
-                .iter()
-                .filter(|(_, dir)| dir.as_path() == path || dir.starts_with(path))
-                .map(|(wd, _)| *wd)
-                .collect();
+            // O(subtree) via the children index; scanning every
+            // watch per delete made bulk deletes quadratic.
+            let mut stack = vec![path.to_path_buf()];
+            let mut wds = Vec::new();
+            while let Some(dir) = stack.pop() {
+                if let Some(wd) = self.dir_index.get(&dir) {
+                    wds.push(*wd);
+                }
+                if let Some(kids) = self.children.remove(&dir) {
+                    stack.extend(kids);
+                }
+            }
             for wd in wds {
                 self.forget_dir(wd);
                 self.top_wds.remove(&wd);
@@ -696,7 +719,7 @@ mod linux {
         /// directories release theirs, and losing a top root (or
         /// the event queue overflowing, or a runtime watch failing
         /// for cap/permission reasons) restarts the watcher.
-        fn handle_event(&mut self, mask: u32, wd: i32, name: &str) -> Action {
+        fn handle_event(&mut self, mask: u32, wd: i32, name: &OsStr) -> Action {
             if mask & libc::IN_Q_OVERFLOW != 0 {
                 // Events were lost; a snapshot refresh cannot repair
                 // watches that were never installed.
@@ -765,8 +788,16 @@ mod linux {
                         return true;
                     }
                     // Git roots get their own scoped watch tree.
-                    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                    if self.git_roots.iter().any(|(root, _)| *root == canon) {
+                    let could_be_git_root = self
+                        .git_roots
+                        .iter()
+                        .any(|(root, _)| root.file_name() == path.file_name());
+                    let canon = if could_be_git_root {
+                        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+                    } else {
+                        path.to_path_buf()
+                    };
+                    if could_be_git_root && self.git_roots.iter().any(|(root, _)| *root == canon) {
                         return true;
                     }
                     // Fallback when git dirs could not be resolved:
@@ -795,7 +826,13 @@ mod linux {
                         return true;
                     };
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    pruned_rel_paths(scope).contains(&rel)
+                    self.pruned_cache[match scope {
+                        Scope::Worktree => 0,
+                        Scope::Common => 1,
+                        Scope::Both => 2,
+                    }]
+                    .binary_search(&rel)
+                    .is_ok()
                 }
             }
         }
@@ -889,6 +926,12 @@ mod linux {
             fd,
             dirs: HashMap::new(),
             dir_index: HashMap::new(),
+            children: HashMap::new(),
+            pruned_cache: [
+                pruned_rel_paths(Scope::Worktree),
+                pruned_rel_paths(Scope::Common),
+                pruned_rel_paths(Scope::Both),
+            ],
             top_wds: HashSet::new(),
             tombstones: HashMap::new(),
             max_watches: MAX_WATCHES,
@@ -965,15 +1008,18 @@ mod linux {
                         let name_len =
                             u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap())
                                 as usize;
-                        let name = if name_len > 0 {
+                        // Keep raw bytes: a non-UTF8 directory
+                        // name must reconstruct its real path,
+                        // not a U+FFFD lookalike.
+                        let name: &OsStr = if name_len > 0 {
                             let raw = &buf[offset + 16..offset + 16 + name_len];
                             let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
-                            String::from_utf8_lossy(&raw[..end]).into_owned()
+                            OsStr::from_bytes(&raw[..end])
                         } else {
-                            String::new()
+                            OsStr::new("")
                         };
                         offset += 16 + name_len;
-                        match watcher.handle_event(mask, wd, &name) {
+                        match watcher.handle_event(mask, wd, name) {
                             Action::None => {}
                             Action::Pending => mark_pending(&mut pending),
                             Action::Restart => {
@@ -1025,6 +1071,8 @@ mod linux {
                 fd,
                 dirs: HashMap::new(),
                 dir_index: HashMap::new(),
+                children: HashMap::new(),
+                pruned_cache: [Vec::new(), Vec::new(), Vec::new()],
                 top_wds: HashSet::new(),
                 tombstones: HashMap::new(),
                 max_watches,
@@ -1066,12 +1114,12 @@ mod linux {
             // new watch's own removal) deletes it.
             watcher.dirs.insert(sub_wd, dir.path().join("elsewhere"));
             assert_eq!(
-                watcher.handle_event(libc::IN_IGNORED, sub_wd, ""),
+                watcher.handle_event(libc::IN_IGNORED, sub_wd, OsStr::new("")),
                 Action::None
             );
             assert!(watcher.dirs.contains_key(&sub_wd));
             assert_eq!(
-                watcher.handle_event(libc::IN_IGNORED, sub_wd, ""),
+                watcher.handle_event(libc::IN_IGNORED, sub_wd, OsStr::new("")),
                 Action::None
             );
             assert!(!watcher.dirs.contains_key(&sub_wd));
@@ -1105,18 +1153,18 @@ mod linux {
             // instead of silently leaving it unwatched.
             std::fs::create_dir_all(dir.path().join("d")).unwrap();
             assert_eq!(
-                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, "d"),
+                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, OsStr::new("d")),
                 Action::Restart
             );
 
             // Moving a subtree out frees cap for the new directory.
             assert_eq!(
-                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, "a"),
+                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, OsStr::new("a")),
                 Action::Pending
             );
             assert_eq!(watcher.dirs.len(), 2);
             assert_eq!(
-                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, "d"),
+                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, OsStr::new("d")),
                 Action::Pending
             );
             assert_eq!(watcher.dirs.len(), 3);
@@ -1131,7 +1179,7 @@ mod linux {
             let top = watcher.add_tree(dir.path(), None).unwrap();
             watcher.top_wds.insert(top);
             assert_eq!(
-                watcher.handle_event(libc::IN_MOVE_SELF, top, ""),
+                watcher.handle_event(libc::IN_MOVE_SELF, top, OsStr::new("")),
                 Action::Restart
             );
 
@@ -1139,13 +1187,35 @@ mod linux {
             // the later MOVE_SELF for the same descriptor is stale.
             let sub_wd = wd_of(&watcher, &dir.path().join("sub"));
             assert_eq!(
-                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, "sub"),
+                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, OsStr::new("sub")),
                 Action::Pending
             );
             assert_eq!(
-                watcher.handle_event(libc::IN_MOVE_SELF, sub_wd, ""),
+                watcher.handle_event(libc::IN_MOVE_SELF, sub_wd, OsStr::new("")),
                 Action::None
             );
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn non_utf8_dir_create_and_move_out_use_real_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut watcher = watcher(dir.path(), MAX_WATCHES);
+            let top = watcher.add_tree(dir.path(), None).unwrap();
+            watcher.top_wds.insert(top);
+            let name = OsStr::from_bytes(&[0xff, b'd']);
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            assert_eq!(
+                watcher.handle_event(libc::IN_CREATE | libc::IN_ISDIR, top, name),
+                Action::Pending
+            );
+            assert!(watcher.dir_index.contains_key(&dir.path().join(name)));
+            assert_eq!(
+                watcher.handle_event(libc::IN_MOVED_FROM | libc::IN_ISDIR, top, name),
+                Action::Pending
+            );
+            assert!(!watcher.dir_index.contains_key(&dir.path().join(name)));
+            assert_eq!(watcher.dirs.len(), 1);
             unsafe { libc::close(watcher.fd) };
         }
     }
