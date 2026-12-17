@@ -44,7 +44,7 @@ standard library only.
 }
 ```
 
-Restart the daemon after editing config. The settings seed
+Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
 applies on first start only; afterwards use
 `agents plugin settings set auto-check '{…}'`.
 

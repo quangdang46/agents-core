@@ -38,7 +38,7 @@ standard library only.
 }
 ```
 
-Restart the daemon after editing config. The settings seed
+Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
 applies on first start only; afterwards the counters live in
 `$AGENTS_CORE_HOME/plugin-settings/usage-quota.json` and change
 through the tools below or `agents plugin settings set`.
@@ -85,9 +85,11 @@ visible to the daemon's `usage.list_reports.request`.
 ## Limits
 
 - Manual numbers only; nothing measures real consumption.
-- Read-modify-write with no locking across processes: two
-  concurrent `record-usage` calls can lose one increment
-  (last write wins). Fine for a quota display, not for billing.
+- Read-modify-write is locked within the plugin process, so
+  concurrent `record-usage` calls through the daemon do not
+  lose increments; a second process (local CLI manager)
+  writing the same settings can still race (last write
+  wins). Fine for a quota display, not for billing.
 - Tools are operator-only; agents cannot record usage.
 
 ## Troubleshooting

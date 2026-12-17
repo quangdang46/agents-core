@@ -40,7 +40,7 @@ standard library only.
 }
 ```
 
-Restart the daemon after editing config. The settings seed
+Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
 applies on first start only; afterwards use
 `agents plugin settings set provider-template '{…}'`.
 
@@ -96,8 +96,9 @@ through config. A key file you own (0600) is the pattern.
 - Status/catalog/session is an explicit error: the matching
   `hasStatus`/`hasCatalog`/`hasSession` capability was not
   advertised in `initialize`.
-- Catalog ignores your models: every entry needs a string
-  `id`; otherwise the defaults are used.
+- Catalog rejects malformed models/modes: every entry needs
+  a string `id`, and a wrong-typed or empty list is an
+  explicit `-32602` error, never a silent default.
 
 ## Security
 
