@@ -744,6 +744,8 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
                 "title",
                 "modeId",
                 "model",
+                "thinkingOptionId",
+                "systemPrompt",
                 "prompt",
                 "idempotencyKey",
                 "workspaceId",
@@ -755,8 +757,19 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
                 params["background"] = json!(background);
             }
-            if let Some(options) = provider_options_arg(args)? {
+            // featureValues fold under providerOptions
+            // (explicit options win), matching schedule runs.
+            let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
+            if let Some(explicit) = provider_options_arg(args)? {
+                options.extend(explicit);
+            }
+            if !options.is_empty() {
                 params["providerOptions"] = json!(options);
+            }
+            if let Some(servers) = args.get("mcpServers").filter(|v| !v.is_null()) {
+                // Validate shape locally; forward verbatim.
+                mcp_servers_arg(args)?;
+                params["mcpServers"] = servers.clone();
             }
             ("agent.create", params)
         }
@@ -873,7 +886,14 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             // projectId is destination-local; omission lets the
             // destination open the project rooted at cwd.
             let mut params = json!({ "cwd": required_arg(args, "cwd")? });
-            for field in ["projectId", "kind", "idempotencyKey"] {
+            for field in [
+                "projectId",
+                "kind",
+                "idempotencyKey",
+                "worktreeSlug",
+                "refName",
+                "action",
+            ] {
                 if let Some(value) = arg(args, field) {
                     params[field] = json!(if field == "kind" && value == "local_checkout" {
                         "localCheckout"
@@ -1148,8 +1168,40 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             }
             _ => {}
         }
+        // Same conditional rules schedule_target_arg enforces
+        // in the executor, as protocol errors here: every
+        // new-agent field is mutually exclusive with agentId,
+        // timezone requires cron, and blank strings count as
+        // absent-then-required, never as values.
+        const NEW_AGENT_FIELDS: &[&str] = &[
+            "provider",
+            "cwd",
+            "model",
+            "modeId",
+            "thinkingOptionId",
+            "title",
+            "providerOptions",
+            "featureValues",
+            "systemPrompt",
+            "mcpServers",
+        ];
+        let blank = |field: &str| {
+            obj.get(field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.trim().is_empty())
+        };
+        if present("timezone") && !present("cron") {
+            return Err(ToolCallError(
+                "tool 'schedule_create' argument 'timezone' requires 'cron'".to_string(),
+            ));
+        }
         if present("agentId") {
-            for field in ["provider", "cwd"] {
+            if blank("agentId") {
+                return Err(ToolCallError(
+                    "tool 'schedule_create' argument 'agentId' must be non-empty".to_string(),
+                ));
+            }
+            for field in NEW_AGENT_FIELDS {
                 if present(field) {
                     return Err(ToolCallError(format!(
                         "tool 'schedule_create' arguments 'agentId' and '{field}' are mutually exclusive"
@@ -1158,12 +1210,49 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             }
         } else {
             for field in ["provider", "cwd"] {
-                if !present(field) {
+                if !present(field) || blank(field) {
                     return Err(ToolCallError(format!(
                         "tool 'schedule_create' argument '{field}' is required when 'agentId' is absent"
                     )));
                 }
             }
+        }
+    }
+    if name == "create_workspace" {
+        // Native worktree fields are conditional: kind=worktree
+        // requires worktreeSlug; slug/refName/action without
+        // kind=worktree would be silently dropped; checkout
+        // requires refName.
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let has_slug = obj
+            .get("worktreeSlug")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty());
+        if kind == "worktree" && !has_slug {
+            return Err(ToolCallError(
+                "tool 'create_workspace' argument 'worktreeSlug' is required when kind is 'worktree'"
+                    .to_string(),
+            ));
+        }
+        if kind != "worktree"
+            && ["worktreeSlug", "refName", "action"]
+                .iter()
+                .any(|f| matches!(obj.get(*f), Some(v) if !v.is_null()))
+        {
+            return Err(ToolCallError(
+                "tool 'create_workspace' worktree fields require kind 'worktree'".to_string(),
+            ));
+        }
+        if obj.get("action").and_then(|v| v.as_str()) == Some("checkout")
+            && obj
+                .get("refName")
+                .and_then(|v| v.as_str())
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            return Err(ToolCallError(
+                "tool 'create_workspace' argument 'refName' is required for action 'checkout'"
+                    .to_string(),
+            ));
         }
     }
     if let Some(notify) = obj.get("notifyAgentId") {
@@ -1409,17 +1498,18 @@ impl ToolExecutor for CoreToolExecutor {
             return routed;
         }
         // Secondary/read-only core (the MCP server's mode): the
-        // daemon may have created/changed agents since this
-        // process loaded. Reload before list/send/cancel/archive
-        // so they act on current state, not a stale snapshot
-        // (agent-not-found for daemon-created agents).
-        if matches!(
-            name,
-            "list_agents" | "send_agent_message" | "cancel_agent" | "archive_agent"
-        ) && matches!(
-            self.core.start_mode(),
-            Some(agents_core::StartMode::Secondary) | Some(agents_core::StartMode::ReadOnly)
-        ) {
+        // daemon may have created/changed agents, workspaces,
+        // or schedules since this process loaded. Reload before
+        // every state-touching tool so they act on current
+        // state, not a stale snapshot (agent-not-found for
+        // daemon-created agents).
+        if KNOWN_TOOLS.contains(&name)
+            && name != "list_hosts"
+            && matches!(
+                self.core.start_mode(),
+                Some(agents_core::StartMode::Secondary) | Some(agents_core::StartMode::ReadOnly)
+            )
+        {
             self.core
                 .reload_state()
                 .await
@@ -1470,7 +1560,20 @@ impl ToolExecutor for CoreToolExecutor {
                     workspace_id: arg(&args, "workspaceId")
                         .map(str::to_string)
                         .or(caller_workspace),
-                    provider_options: provider_options_arg(&args)?,
+                    thinking_option_id: arg(&args, "thinkingOptionId").map(str::to_string),
+                    system_prompt: arg(&args, "systemPrompt").map(str::to_string),
+                    mcp_servers: mcp_servers_arg(&args)?,
+                    provider_options: {
+                        let mut options = object_arg(&args, "featureValues")?.unwrap_or_default();
+                        if let Some(explicit) = provider_options_arg(&args)? {
+                            options.extend(explicit);
+                        }
+                        if options.is_empty() {
+                            None
+                        } else {
+                            Some(options)
+                        }
+                    },
                     background: args
                         .get("background")
                         .and_then(|v| v.as_bool())
@@ -1769,25 +1872,55 @@ impl ToolExecutor for CoreToolExecutor {
                     .and_then(|snapshot| snapshot.record.workspace_id);
                 let background = args.get("background").and_then(|v| v.as_bool());
                 let key = arg(&args, "idempotencyKey");
-                let ws = match key {
-                    Some(key) => self
-                        .core
-                        .create_workspace_detailed_idempotent(
-                            project_id,
-                            cwd.to_string(),
-                            kind,
-                            None,
-                            std::collections::HashMap::new(),
-                            background,
-                            parent.clone(),
-                            key,
-                        )
-                        .await
-                        .map(|(ws, _duplicate)| ws),
-                    None => {
-                        self.core
-                            .create_workspace(project_id, cwd.to_string(), kind)
+                let ws = if let Some(slug) = arg(&args, "worktreeSlug") {
+                    let action = arg(&args, "action").unwrap_or("branch-off");
+                    match key {
+                        Some(key) => self
+                            .core
+                            .create_native_worktree_workspace_idempotent(
+                                project_id,
+                                cwd,
+                                slug,
+                                arg(&args, "refName"),
+                                action,
+                                background,
+                                key,
+                            )
                             .await
+                            .map(|(ws, _duplicate)| ws),
+                        None => {
+                            self.core
+                                .create_native_worktree_workspace(
+                                    project_id,
+                                    cwd,
+                                    slug,
+                                    arg(&args, "refName"),
+                                    action,
+                                )
+                                .await
+                        }
+                    }
+                } else {
+                    match key {
+                        Some(key) => self
+                            .core
+                            .create_workspace_detailed_idempotent(
+                                project_id,
+                                cwd.to_string(),
+                                kind,
+                                None,
+                                std::collections::HashMap::new(),
+                                background,
+                                parent.clone(),
+                                key,
+                            )
+                            .await
+                            .map(|(ws, _duplicate)| ws),
+                        None => {
+                            self.core
+                                .create_workspace(project_id, cwd.to_string(), kind)
+                                .await
+                        }
                     }
                 }
                 .map_err(|e| ToolCallError(e.to_string()))?;
@@ -2094,7 +2227,11 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
                 "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
                 "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
+                "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
+                "systemPrompt": { "type": "string", "description": "System prompt for the new agent" },
                 "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
+                "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
+                "mcpServers": { "type": "object", "description": "MCP server configs for the new agent" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
@@ -2239,6 +2376,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "projectId": { "type": "string" },
                 "cwd": { "type": "string" },
                 "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
+                "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; required when kind is worktree" },
+                "refName": { "type": "string", "description": "Base/existing branch for the worktree (required for action checkout)" },
+                "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Worktree action; default branch-off" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                 "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
                 "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Daemon-wide creation key; a retry returns the same workspace" }
@@ -2290,7 +2430,11 @@ pub fn tool_input_schema(name: &str) -> Value {
                 ]},
                 { "oneOf": [
                     { "required": ["agentId"], "not": { "anyOf": [
-                        { "required": ["provider"] }, { "required": ["cwd"] }
+                        { "required": ["provider"] }, { "required": ["cwd"] },
+                        { "required": ["model"] }, { "required": ["modeId"] },
+                        { "required": ["thinkingOptionId"] }, { "required": ["title"] },
+                        { "required": ["providerOptions"] }, { "required": ["featureValues"] },
+                        { "required": ["systemPrompt"] }, { "required": ["mcpServers"] }
                     ]}},
                     { "required": ["provider", "cwd"],
                       "not": { "required": ["agentId"] } }
@@ -2457,38 +2601,67 @@ impl McpServer {
             executor: self.executor.clone(),
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        // Broken-pipe close signal: if the client closed stdout
+        // (EPIPE on write) the reader must stop too — otherwise
+        // serve hangs until stdin EOF while every response is
+        // discarded, and the process never exits.
+        let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
         let writer = tokio::spawn(async move {
             while let Some(response) = rx.recv().await {
                 if stdout.write_all(response.as_bytes()).await.is_err()
                     || stdout.write_all(b"\n").await.is_err()
                     || stdout.flush().await.is_err()
                 {
+                    let _ = close_tx.send(true);
                     break;
                 }
             }
         });
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut tasks = tokio::task::JoinSet::new();
+        let mut client_closed = false;
         loop {
+            if *close_rx.borrow() {
+                client_closed = true;
+                break;
+            }
             // Acquire the in-flight permit *before* reading the
             // line: the line being read (up to the 100 MiB byte
             // cap) counts against the same 32 bound as dispatched
             // requests, instead of the reader holding a 33rd
             // frame-sized line while waiting for a permit.
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("semaphore open");
-            let line = match agents_core::line_reader::read_line_bounded(
-                &mut reader,
-                agents_core::line_reader::MAX_STDIO_LINE_BYTES,
-            )
-            .await?
-            {
+            let permit = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    client_closed = true;
+                    break;
+                }
+                permit = semaphore.clone().acquire_owned() => {
+                    permit.expect("semaphore open")
+                }
+            };
+            let line = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    client_closed = true;
+                    break;
+                }
+                line = agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+                ) => line?,
+            };
+            let line = match line {
                 agents_core::line_reader::BoundedLine::Line(line) => line,
                 agents_core::line_reader::BoundedLine::TooLong => {
-                    agents_core::line_reader::discard_until_newline(&mut reader).await?;
+                    tokio::select! {
+                        biased;
+                        _ = close_rx.changed() => {
+                            client_closed = true;
+                            break;
+                        }
+                        result = agents_core::line_reader::discard_until_newline(&mut reader) => result?,
+                    }
                     let _ = tx
                         .send(error_response(None, -32700, "line exceeds 100 MiB cap"))
                         .await;
@@ -2515,6 +2688,11 @@ impl McpServer {
                 }
             });
             while tasks.try_join_next().is_some() {}
+        }
+        if client_closed {
+            // Nobody is reading responses; do not wait for
+            // in-flight calls to settle into a dead pipe.
+            tasks.abort_all();
         }
         while tasks.join_next().await.is_some() {}
         drop(tx);
@@ -2674,6 +2852,105 @@ mod tests {
         }
         assert_eq!(responses, 40);
         serve.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn parity_validators_and_schemas() {
+        // create_agent accepts the full config surface.
+        let schema = tool_input_schema("create_agent");
+        for field in [
+            "thinkingOptionId",
+            "systemPrompt",
+            "mcpServers",
+            "featureValues",
+        ] {
+            assert!(schema["properties"].get(field).is_some(), "{field}");
+        }
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({"provider": "mock", "cwd": "/tmp", "thinkingOptionId": "high"})
+        )
+        .is_ok());
+        // schedule_create conditional sync with the executor.
+        for bad in [
+            json!({"prompt": "x", "cron": "0 9 * * *", "agentId": "a1", "model": "m"}),
+            json!({"prompt": "x", "everyMs": 60000, "timezone": "UTC", "provider": "mock", "cwd": "/tmp"}),
+            json!({"prompt": "x", "cron": "0 9 * * *", "agentId": "  "}),
+            json!({"prompt": "x", "cron": "0 9 * * *", "provider": "", "cwd": "/tmp"}),
+        ] {
+            assert!(
+                validate_tool_args("schedule_create", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        // create_workspace worktree conditionals.
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "worktreeSlug": "feat-x"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x"})
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_broken_pipe_exits_cleanly() {
+        use tokio::io::AsyncWriteExt;
+        // Writer that always EPIPEs; reader stays open. Serve
+        // must return Ok promptly instead of hanging on stdin.
+        struct BrokenPipe;
+        impl tokio::io::AsyncWrite for BrokenPipe {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let server = mock_server();
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_inner(tokio::io::BufReader::new(server_in), BrokenPipe)
+                .await
+        });
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        // client_in deliberately stays open.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must not hang on broken pipe")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        drop(client_in);
     }
 
     #[tokio::test]
