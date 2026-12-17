@@ -1686,7 +1686,11 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
                 .collect::<Vec<_>>()
                 .join(", ");
             let error = format!("plugin config has unknown near-miss key(s): {detail}");
-            eprintln!("daemon: plugin '{id}' refused: {error}");
+            eprintln!(
+                "daemon: plugin '{}' refused: {}",
+                agents_text::log_sanitize::sanitize_log_field(id),
+                agents_text::log_sanitize::sanitize_log_field(&error)
+            );
             plugins
                 .record_failed(
                     id,
@@ -1714,7 +1718,11 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
         let directory = match resolved {
             Ok(directory) => directory,
             Err(e) => {
-                eprintln!("daemon: plugin '{id}' failed to resolve source: {e}");
+                eprintln!(
+                    "daemon: plugin '{}' failed to resolve source: {}",
+                    agents_text::log_sanitize::sanitize_log_field(id),
+                    agents_text::log_sanitize::sanitize_log_field(&e.to_string())
+                );
                 plugins
                     .record_failed(
                         id,
@@ -1741,7 +1749,11 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
                 info.hooks.len()
             ),
             Err(e) => {
-                eprintln!("daemon: plugin '{id}' failed to start: {e}");
+                eprintln!(
+                    "daemon: plugin '{}' failed to start: {}",
+                    agents_text::log_sanitize::sanitize_log_field(id),
+                    agents_text::log_sanitize::sanitize_log_field(&e.to_string())
+                );
                 // Manifest errors were never registered; spawn/
                 // initialize/settings failures already kept their
                 // entry, and record_failed never downgrades it.

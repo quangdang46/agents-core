@@ -9251,23 +9251,29 @@ impl AgentsCore {
                         else {
                             eprintln!(
                                 "warning: skipping schedule file {}: file name is not a valid schedule id",
-                                entry.path().display()
+                                agents_text::log_sanitize::sanitize_log_field(
+                                    &entry.path().display().to_string(),
+                                )
                             );
                             continue;
                         };
                         if stem != schedule.id || schedule.id.is_empty() {
                             eprintln!(
                                 "warning: skipping schedule file {}: record id '{}' does not match file name",
-                                entry.path().display(),
-                                schedule.id
+                                agents_text::log_sanitize::sanitize_log_field(
+                                    &entry.path().display().to_string(),
+                                ),
+                                agents_text::log_sanitize::sanitize_log_field(&schedule.id)
                             );
                             continue;
                         }
                         if map.contains_key(&schedule.id) {
                             eprintln!(
                                 "warning: skipping duplicate schedule file {} for id '{}'",
-                                entry.path().display(),
-                                schedule.id
+                                agents_text::log_sanitize::sanitize_log_field(
+                                    &entry.path().display().to_string(),
+                                ),
+                                agents_text::log_sanitize::sanitize_log_field(&schedule.id)
                             );
                             continue;
                         }
@@ -9278,7 +9284,9 @@ impl AgentsCore {
                         {
                             eprintln!(
                                 "warning: skipping invalid schedule file {}: {e}",
-                                entry.path().display()
+                                agents_text::log_sanitize::sanitize_log_field(
+                                    &entry.path().display().to_string(),
+                                )
                             );
                             continue;
                         }

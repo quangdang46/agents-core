@@ -1577,28 +1577,7 @@ fn normalize_routed_plugin_payload(
 /// is untouched: serde already escapes C0 controls there and
 /// the document must stay parseable.
 fn sanitize_display(input: &str, multiline: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '\n' if multiline => out.push('\n'),
-            '\t' if multiline => out.push('\t'),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{1b}' => out.push_str("\\x1b"),
-            // C0/C1 controls (incl. DEL, BEL, BS, VT, FF) and
-            // bidi overrides/isolates, which reorder displayed
-            // text without any control byte.
-            c if c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    agents_text::log_sanitize::sanitize_log(input, multiline)
 }
 
 #[allow(clippy::too_many_arguments)]
