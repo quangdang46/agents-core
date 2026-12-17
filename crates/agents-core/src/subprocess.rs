@@ -599,6 +599,9 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
 /// echo tokens, Authorization headers, or credentialed URLs,
 /// and the error crosses to less-trusted callers.
 pub fn redact_cli_stderr(text: &str) -> String {
+    // Bearer tokens and sk- keys first: they hide inside
+    // otherwise ordinary words (`Authorization: Bearer x`).
+    let text = crate::redact::redact_secret_text(text);
     let mut out = String::with_capacity(text.len());
     for token in text.split_inclusive(|c: char| c.is_whitespace()) {
         let trimmed = token.trim_end();

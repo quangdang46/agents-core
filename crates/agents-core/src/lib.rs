@@ -101,7 +101,7 @@ pub use provider::{
     FINAL_TEXT_TRUNCATION_MARKER, MAX_FINAL_TEXT_BYTES, MAX_PENDING_PERMISSIONS,
     TURN_EVENT_CHANNEL_CAPACITY, TURN_EVENT_QUEUED_BYTES_BUDGET,
 };
-pub use redact::{redact_secret_values, redacted_json};
+pub use redact::{redact_secret_text, redact_secret_values, redacted_json};
 pub use schedule::{
     schedule_wire_json, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus,
     ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS, MAX_SCHEDULE_PROMPT_BYTES,
@@ -114,7 +114,9 @@ pub use tasks::{
     QueuedMessage,
 };
 pub use timeline::{TimelineItem, TimelineKind};
-pub use workspace::{workspace_label_colors, Project, Workspace, WorkspaceKind, WorkspaceLabel};
+pub use workspace::{
+    workspace_label_colors, workspace_wire_json, Project, Workspace, WorkspaceKind, WorkspaceLabel,
+};
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 
 pub use hosts::{
@@ -212,7 +214,20 @@ pub fn is_secret_env_key(key: &str) -> bool {
     }
     if matches!(
         upper.as_str(),
-        "SSH_AUTH_SOCK"
+        "TOKEN"
+            | "SECRET"
+            | "PASSWORD"
+            | "PASSWD"
+            | "API_KEY"
+            | "APIKEY"
+            | "KEY"
+            | "AUTH"
+            | "COOKIE"
+            | "DSN"
+            | "CREDENTIAL"
+            | "CREDENTIALS"
+            | "PRIVATE_KEY"
+            | "SSH_AUTH_SOCK"
             | "GPG_AGENT_INFO"
             | "GOOGLE_APPLICATION_CREDENTIALS"
             | "DATABASE_URL"
@@ -233,6 +248,10 @@ pub fn is_secret_env_key(key: &str) -> bool {
         "_PRIVATE_KEY",
         "_CREDENTIAL",
         "_CREDENTIALS",
+        "_KEY",
+        "_AUTH",
+        "_COOKIE",
+        "_DSN",
     ]
     .iter()
     .any(|suffix| upper.ends_with(suffix))
@@ -281,6 +300,22 @@ mod secret_env_tests {
         assert!(!env.contains_key("PASEO_PASSWORD"));
         assert!(!env.contains_key("GH_TOKEN"));
         assert_eq!(env["ANTHROPIC_API_KEY"], "keep");
+        for key in [
+            "TOKEN",
+            "SECRET",
+            "KEY",
+            "AUTH",
+            "COOKIE",
+            "DSN",
+            "MY_KEY",
+            "MY_AUTH",
+            "SESSION_COOKIE",
+            "DB_DSN",
+        ] {
+            assert!(super::is_secret_env_key(key), "{key}");
+        }
+        assert!(!super::is_secret_env_key("MONKEY"));
+        assert!(!super::is_secret_env_key("PATH"));
         assert_eq!(env["PATH"], "/bin");
     }
 }

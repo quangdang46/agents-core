@@ -5011,7 +5011,7 @@ async fn dispatch_admitted_inner(
                     rpc_response(
                         "workspace.metadata.update",
                         request_id,
-                        json!({ "workspace": workspace }),
+                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
                 Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
@@ -5073,7 +5073,7 @@ async fn dispatch_admitted_inner(
                     rpc_response(
                         "workspace.title.set",
                         request_id,
-                        json!({ "workspace": workspace }),
+                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
                 Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
@@ -5121,7 +5121,7 @@ async fn dispatch_admitted_inner(
                     rpc_response(
                         "workspace.pin.set",
                         request_id,
-                        json!({ "workspace": workspace }),
+                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
                 Err(e) => {
@@ -5320,7 +5320,7 @@ async fn dispatch_admitted_inner(
                     rpc_response(
                         "workspace.labels.set",
                         request_id,
-                        json!({ "workspace": workspace }),
+                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
                 Err(e) => {
@@ -5414,12 +5414,12 @@ async fn dispatch_admitted_inner(
                 ctx.core
                     .archive_workspace(&workspace_id)
                     .await
-                    .map(|workspace| json!({ "workspace": workspace }))
+                    .map(|workspace| json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
             } else {
                 ctx.core
                     .restore_workspace(&workspace_id)
                     .await
-                    .map(|workspace| json!({ "workspace": workspace }))
+                    .map(|workspace| json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
             };
             match result {
                 Ok(payload) => send(out, rpc_response(rpc_name, request_id, payload)),
@@ -5735,7 +5735,7 @@ async fn dispatch_admitted_inner(
                             rpc_response(
                                 "workspace.create",
                                 request_id,
-                                json!({ "workspace": workspace, "worktree": result }),
+                                json!({ "workspace": agents_core::workspace_wire_json(&workspace), "worktree": result }),
                             ),
                         )
                     }
@@ -5819,7 +5819,7 @@ async fn dispatch_admitted_inner(
                                 rpc_response(
                                     "workspace.create",
                                     request_id,
-                                    json!({ "workspace": workspace }),
+                                    json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                                 ),
                             )
                         }
@@ -5876,7 +5876,7 @@ async fn dispatch_admitted_inner(
                     rpc_response(
                         "workspace.create",
                         request_id,
-                        json!({ "workspace": workspace }),
+                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {

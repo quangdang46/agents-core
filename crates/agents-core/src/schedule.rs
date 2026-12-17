@@ -426,20 +426,12 @@ pub struct Schedule {
 /// sentinel back.
 pub fn schedule_wire_json(schedule: &Schedule) -> serde_json::Value {
     let mut value = serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null);
-    if let Some(servers) = value
-        .pointer_mut("/target/config/mcpServers")
-        .and_then(|v| v.as_object_mut())
-    {
-        for server in servers.values_mut() {
-            for field in ["env", "headers"] {
-                if let Some(entries) = server.get_mut(field).and_then(|v| v.as_object_mut()) {
-                    for entry in entries.values_mut() {
-                        *entry = serde_json::Value::String("[redacted]".to_string());
-                    }
-                }
-            }
-        }
-    }
+    // Whole-record redaction, not only MCP env/headers:
+    // providerOptions/featureValues are opaque client data and
+    // routinely carry apiKey/env secrets; run output/error are
+    // free text that can echo Bearer/sk- credentials. The
+    // stored record keeps the real values for execution.
+    crate::redact::redact_secret_values(&mut value);
     value
 }
 
@@ -1433,6 +1425,7 @@ mod tests {
             "type": "new-agent",
             "config": {
                 "provider": "codex", "cwd": "/tmp",
+                "providerOptions": {"apiKey": "secret-3", "note": "Bearer abcdef123456"},
                 "mcpServers": {
                     "docs": {"type": "stdio", "command": "docs-mcp", "env": {"API_KEY": "secret-1"}},
                     "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer secret-2"}}
@@ -1449,7 +1442,10 @@ mod tests {
         let wire = schedule_wire_json(&schedule);
         let text = wire.to_string();
         assert!(
-            !text.contains("secret-1") && !text.contains("secret-2"),
+            !text.contains("secret-1")
+                && !text.contains("secret-2")
+                && !text.contains("secret-3")
+                && !text.contains("abcdef123456"),
             "{text}"
         );
         assert_eq!(

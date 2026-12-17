@@ -195,6 +195,18 @@ impl Workspace {
     }
 }
 
+/// Wire view of a workspace for daemon/MCP responses:
+/// `metadata` is plugin-owned opaque data and `extra` carries
+/// unknown fields from newer peers — either may hold
+/// secret-named values (apiKey, env, Bearer/sk- text), so the
+/// read view is redacted like agent/schedule views. The stored
+/// record keeps the real values.
+pub fn workspace_wire_json(workspace: &Workspace) -> Value {
+    let mut value = serde_json::to_value(workspace).unwrap_or(Value::Null);
+    crate::redact::redact_secret_values(&mut value);
+    value
+}
+
 /// One shared host-local label definition
 /// (`projects/workspace-labels.json`, docs/data-model.md). The
 /// display name is stored normalized (kernel

@@ -249,15 +249,39 @@ pub type GhCwdRunner = crate::forge::ForgeCliCwdRunner;
 /// `api` calls (GraphQL poll). Without this an explicit host
 /// would be validate-then-ignored and gh would use the
 /// operator default login host.
+fn qualify_repo(value: &str, host: &str) -> String {
+    // Already host-qualified (`HOST/owner/repo`, three or more
+    // segments whose first looks like a host) or not a plain
+    // owner/repo at all: leave the caller's value untouched
+    // instead of rewriting it into `host/HOST/owner/repo`.
+    let segments: Vec<&str> = value.split('/').collect();
+    if segments.len() == 2
+        && segments
+            .iter()
+            .all(|s| !s.is_empty() && !s.starts_with('-'))
+    {
+        format!("{host}/{value}")
+    } else {
+        value.to_string()
+    }
+}
+
 pub fn pin_gh_args(args: &[String], host: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(args.len() + 2);
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--repo" && i + 1 < args.len() {
+        if arg == "--repo" && i + 1 < args.len() && !args[i + 1].starts_with('-') {
             out.push(arg.clone());
-            out.push(format!("{host}/{}", args[i + 1]));
+            out.push(qualify_repo(&args[i + 1], host));
             i += 2;
+        } else if let Some(value) = arg.strip_prefix("--repo=") {
+            if value.starts_with('-') || value.is_empty() {
+                out.push(arg.clone());
+            } else {
+                out.push(format!("--repo={}", qualify_repo(value, host)));
+            }
+            i += 1;
         } else if arg == "api" && out.is_empty() {
             out.push(arg.clone());
             out.push("--hostname".into());
@@ -270,7 +294,7 @@ pub fn pin_gh_args(args: &[String], host: &str) -> Vec<String> {
             && !args[i + 1].starts_with('-')
         {
             out.push(arg.clone());
-            out.push(format!("{host}/{}", args[i + 1]));
+            out.push(qualify_repo(&args[i + 1], host));
             i += 2;
         } else {
             out.push(arg.clone());
@@ -958,6 +982,23 @@ mod tests {
                 "-f",
                 "query=x"
             ])
+        );
+        // Already-qualified and --repo= values are not rewritten
+        // into host/HOST/owner/repo; a flag value is left alone.
+        assert_eq!(
+            pin_gh_args(
+                &v(&["pr", "view", "9", "--repo", "github.com/o/r"]),
+                "github.com"
+            ),
+            v(&["pr", "view", "9", "--repo", "github.com/o/r"])
+        );
+        assert_eq!(
+            pin_gh_args(&v(&["pr", "view", "9", "--repo=o/r"]), "github.com"),
+            v(&["pr", "view", "9", "--repo=github.com/o/r"])
+        );
+        assert_eq!(
+            pin_gh_args(&v(&["repo", "view", "github.com/o/r"]), "github.com"),
+            v(&["repo", "view", "github.com/o/r"])
         );
         // Pinned client: recorded argv carries the host.
         let (client, calls) = mock_client();
