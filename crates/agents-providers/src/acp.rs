@@ -34,10 +34,10 @@ use std::sync::{Arc, Mutex};
 /// Static spec for one ACP agent binary.
 #[derive(Debug, Clone)]
 pub struct AcpSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub binary: &'static str,
-    pub args: Vec<&'static str>,
+    pub id: std::borrow::Cow<'static, str>,
+    pub label: std::borrow::Cow<'static, str>,
+    pub binary: std::borrow::Cow<'static, str>,
+    pub args: Vec<std::borrow::Cow<'static, str>>,
     /// Extra env from a custom-provider override.
     pub env: HashMap<String, String>,
     /// Extra argv from a custom-provider override.
@@ -54,37 +54,40 @@ pub struct AcpSpec {
 pub fn builtin_acp_specs() -> Vec<AcpSpec> {
     vec![
         AcpSpec {
-            id: "cursor",
-            label: "Cursor (ACP)",
-            binary: "cursor-agent",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("cursor"),
+            label: std::borrow::Cow::Borrowed("Cursor (ACP)"),
+            binary: std::borrow::Cow::Borrowed("cursor-agent"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
         },
         AcpSpec {
-            id: "kimi",
-            label: "Kimi (ACP)",
-            binary: "kimi",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("kimi"),
+            label: std::borrow::Cow::Borrowed("Kimi (ACP)"),
+            binary: std::borrow::Cow::Borrowed("kimi"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
         },
         AcpSpec {
-            id: "kiro",
-            label: "Kiro (ACP)",
-            binary: "kiro-cli",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("kiro"),
+            label: std::borrow::Cow::Borrowed("Kiro (ACP)"),
+            binary: std::borrow::Cow::Borrowed("kiro-cli"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
         },
         AcpSpec {
-            id: "trae",
-            label: "Trae (ACP)",
-            binary: "traecli",
-            args: vec!["acp", "serve"],
+            id: std::borrow::Cow::Borrowed("trae"),
+            label: std::borrow::Cow::Borrowed("Trae (ACP)"),
+            binary: std::borrow::Cow::Borrowed("traecli"),
+            args: vec![
+                std::borrow::Cow::Borrowed("acp"),
+                std::borrow::Cow::Borrowed("serve"),
+            ],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -94,10 +97,10 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
         // (`defaultCommand: ["copilot", "--acp"]`); modes agent/plan/allow-all
         // are ACP session modes, not CLI flags.
         AcpSpec {
-            id: "copilot",
-            label: "GitHub Copilot (ACP)",
-            binary: "copilot",
-            args: vec!["--acp"],
+            id: std::borrow::Cow::Borrowed("copilot"),
+            label: std::borrow::Cow::Borrowed("GitHub Copilot (ACP)"),
+            binary: std::borrow::Cow::Borrowed("copilot"),
+            args: vec![std::borrow::Cow::Borrowed("--acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -110,10 +113,10 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
         // assistant text framed "\n⚠ <message>\n" while still ending the
         // turn with end_turn.
         AcpSpec {
-            id: "antigravity",
-            label: "Antigravity (ACP)",
-            binary: "agy",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("antigravity"),
+            label: std::borrow::Cow::Borrowed("Antigravity (ACP)"),
+            binary: std::borrow::Cow::Borrowed("agy"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -126,10 +129,10 @@ pub fn builtin_acp_specs() -> Vec<AcpSpec> {
         // opt-in ACP alternative, which also accepts per-session
         // `mcpServers` that serve cannot.
         AcpSpec {
-            id: "opencode-acp",
-            label: "OpenCode (ACP)",
-            binary: "opencode",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("opencode-acp"),
+            label: std::borrow::Cow::Borrowed("OpenCode (ACP)"),
+            binary: std::borrow::Cow::Borrowed("opencode"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::new(),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -520,7 +523,7 @@ impl AcpClient {
     }
 
     pub fn new(spec: AcpSpec) -> Self {
-        let binary_path = crate::process::find_binary(spec.binary);
+        let binary_path = crate::process::find_binary(&spec.binary);
         AcpClient {
             spec,
             capabilities: acp_capabilities(true, None),
@@ -649,7 +652,7 @@ impl AcpClient {
 #[async_trait]
 impl AgentClient for AcpClient {
     fn provider(&self) -> &str {
-        self.spec.id
+        &self.spec.id
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
@@ -677,7 +680,7 @@ impl AgentClient for AcpClient {
             .get("sessionId")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                AgentsError::provider(self.spec.id, "ACP session/new gave no sessionId")
+                AgentsError::provider(&*self.spec.id, "ACP session/new gave no sessionId")
             })?
             .to_string();
         let session = self.build_session(
@@ -718,7 +721,7 @@ impl AgentClient for AcpClient {
             .unwrap_or_else(|| handle.session_id.clone());
         if session_id.is_empty() {
             return Err(AgentsError::stale_session_handle(
-                self.spec.id,
+                &*self.spec.id,
                 "ACP resume handle has no session id",
             ));
         }
@@ -726,7 +729,7 @@ impl AgentClient for AcpClient {
         if !learned.load_session {
             transport.kill_child();
             return Err(AgentsError::stale_session_handle(
-                self.spec.id,
+                &*self.spec.id,
                 "ACP agent does not advertise loadSession; cannot resume",
             ));
         }
@@ -746,7 +749,7 @@ impl AgentClient for AcpClient {
             ),
         )
         .await
-        .map_err(|e| crate::common::resume_rpc_error(self.spec.id, &e))?;
+        .map_err(|e| crate::common::resume_rpc_error(&self.spec.id, &e))?;
         let session = self.build_session(
             session_id,
             transport,
@@ -773,8 +776,8 @@ impl AgentClient for AcpClient {
                 }
                 _ => (
                     vec![AgentMode {
-                        id: "default".into(),
-                        label: "Default".into(),
+                        id: std::borrow::Cow::Borrowed("default").into(),
+                        label: std::borrow::Cow::Borrowed("Default").into(),
                         description: None,
                         icon: None,
                         color_tier: None,
@@ -798,11 +801,11 @@ impl AgentClient for AcpClient {
         }
         Ok(ProviderCatalog {
             models: vec![AgentModelDefinition {
-                provider: self.spec.id.into(),
+                provider: self.spec.id.to_string(),
                 id: format!("{}-default", self.spec.id),
                 aliases: None,
                 is_selectable: Some(true),
-                label: self.spec.label.into(),
+                label: self.spec.label.to_string(),
                 description: None,
                 is_default: Some(true),
                 context_window_max_tokens: None,
@@ -811,8 +814,8 @@ impl AgentClient for AcpClient {
                 legacy: None,
             }],
             modes: vec![AgentMode {
-                id: "default".into(),
-                label: "Default".into(),
+                id: std::borrow::Cow::Borrowed("default").into(),
+                label: std::borrow::Cow::Borrowed("Default").into(),
                 description: None,
                 icon: None,
                 color_tier: None,
@@ -1409,8 +1412,8 @@ impl AgentSession for AcpSession {
             }
         }
         Ok(vec![AgentMode {
-            id: "default".into(),
-            label: "Default".into(),
+            id: std::borrow::Cow::Borrowed("default").into(),
+            label: std::borrow::Cow::Borrowed("Default").into(),
             description: None,
             icon: None,
             color_tier: None,
@@ -1572,7 +1575,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(AgentPermissionRequest {
-                id: "perm-1".into(),
+                id: std::borrow::Cow::Borrowed("perm-1").into(),
                 provider: "cursor".into(),
                 name: "Bash".into(),
                 kind: "tool".into(),
@@ -1692,14 +1695,17 @@ mod tests {
 
     #[test]
     fn acp_specs_are_known_binaries() {
-        let ids: Vec<&str> = builtin_acp_specs().iter().map(|s| s.id).collect();
-        assert!(ids.contains(&"cursor"));
-        assert!(ids.contains(&"kimi"));
-        assert!(ids.contains(&"kiro"));
-        assert!(ids.contains(&"trae"));
-        assert!(ids.contains(&"copilot"));
-        assert!(ids.contains(&"antigravity"));
-        assert!(ids.contains(&"opencode-acp"));
+        let ids: Vec<String> = builtin_acp_specs()
+            .into_iter()
+            .map(|s| s.id.into_owned())
+            .collect();
+        assert!(ids.iter().any(|i| i == "cursor"));
+        assert!(ids.iter().any(|i| i == "kimi"));
+        assert!(ids.iter().any(|i| i == "kiro"));
+        assert!(ids.iter().any(|i| i == "trae"));
+        assert!(ids.iter().any(|i| i == "copilot"));
+        assert!(ids.iter().any(|i| i == "antigravity"));
+        assert!(ids.iter().any(|i| i == "opencode-acp"));
         let opencode = builtin_acp_specs()
             .into_iter()
             .find(|s| s.id == "opencode-acp")
@@ -1765,9 +1771,9 @@ done
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
 
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Owned(script.to_string_lossy().into_owned()),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -1878,10 +1884,10 @@ done
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
         let log = dir.join("mock.log");
         let spec = AcpSpec {
-            id: "opencode-acp",
-            label: "OpenCode (ACP)",
-            binary: "opencode",
-            args: vec!["acp"],
+            id: std::borrow::Cow::Borrowed("opencode-acp"),
+            label: std::borrow::Cow::Borrowed("OpenCode (ACP)"),
+            binary: std::borrow::Cow::Borrowed("opencode"),
+            args: vec![std::borrow::Cow::Borrowed("acp")],
             env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
             extra_args: Vec::new(),
             models: Vec::new(),
@@ -2067,9 +2073,9 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Owned(script.to_string_lossy().into_owned()),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -2140,9 +2146,9 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: "mock-acp",
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -2199,9 +2205,9 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: "mock-acp",
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -2264,9 +2270,9 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: "mock-acp",
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),
@@ -2360,9 +2366,9 @@ done
         );
         let script = crate::write_mock_script(&dir, "mock-acp.sh", &script_body);
         let spec = AcpSpec {
-            id: "mock-acp",
-            label: "Mock ACP",
-            binary: "mock-acp",
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
             args: vec![],
             env: HashMap::new(),
             extra_args: Vec::new(),

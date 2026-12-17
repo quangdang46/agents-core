@@ -485,7 +485,7 @@ impl CodexClient {
         CodexClient {
             id: spec.id.to_string(),
             label: spec.label.to_string(),
-            binary: find_binary(spec.binary),
+            binary: find_binary(&spec.binary),
             binary_name: spec.binary.to_string(),
             args,
             env: spec.env.clone(),
@@ -1971,9 +1971,9 @@ done
             .into_iter()
             .find(|s| s.base_id == "codex")
             .unwrap();
-        spec.id = "my-codex";
-        spec.label = "My Codex";
-        spec.binary = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        spec.id = std::borrow::Cow::Borrowed("my-codex");
+        spec.label = std::borrow::Cow::Borrowed("My Codex");
+        spec.binary = std::borrow::Cow::Owned(script.to_string_lossy().into_owned());
         spec.env = HashMap::from([
             (
                 "OPENAI_BASE_URL".to_string(),

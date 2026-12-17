@@ -513,7 +513,7 @@ impl PiClient {
     pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         PiClient {
             id: spec.id.to_string(),
-            binary: find_binary(spec.binary),
+            binary: find_binary(&spec.binary),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
