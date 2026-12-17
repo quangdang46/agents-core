@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -138,6 +138,15 @@ fn format_params_capped(params: &Value, cap: usize) -> String {
 /// registration, so crash-respawn and reload do not reset it.
 const HOST_CALLBACK_BURST: f64 = 20.0;
 const HOST_CALLBACK_REFILL_PER_SEC: f64 = 10.0;
+/// In-flight host-callback tasks per plugin process. The
+/// token bucket limits host-handler executions, but the
+/// reader spawns a task per callback line before the bucket
+/// is checked inside it; without this bound a flooding
+/// plugin grows task count (each retaining its line, up to
+/// the 100 MiB line cap) without limit. Past the bound the
+/// reader drops the callback and counts it — the plugin
+/// gets no reply for dropped ids, same as a lost frame.
+const MAX_HOST_CALLBACK_TASKS: usize = 32;
 
 #[derive(Clone)]
 struct TokenBucket {
@@ -1062,7 +1071,6 @@ struct ProcessInner {
     /// (the child leads its own group), retained after the leader
     /// exits so shutdown/oversize kills still reach grandchildren.
     pid: Option<u32>,
-    stdin: Option<ChildStdin>,
     next_id: u64,
     status: PluginStatus,
     /// Declarations of the current generation. Cleared when a
@@ -1093,6 +1101,26 @@ struct PluginProcess {
     manifest: Option<PluginManifest>,
     granted: HashSet<String>,
     inner: Mutex<ProcessInner>,
+    /// Plugin stdin under its own lock, tagged with the
+    /// generation that owns it: a write to a plugin that
+    /// stopped reading must not hold `inner` (status,
+    /// shutdown, pending insert) hostage for the write
+    /// timeout. Frame atomicity is the stdin lock alone;
+    /// the generation tag stops a stale writer clearing or
+    /// writing a successor's stream. Lock order is
+    /// `inner` -> `stdin` where both are taken (spawn);
+    /// write/shutdown paths take `stdin` alone (shutdown
+    /// only `try_lock`, so it never queues behind a wedged
+    /// write).
+    stdin: Mutex<Option<(u64, ChildStdin)>>,
+    /// Mirror of `inner.pid` for write-error paths that hold
+    /// the stdin lock and must group-kill without taking
+    /// `inner`. 0 = none.
+    pid_atomic: AtomicU32,
+    /// Bounded host-callback task slots (see
+    /// MAX_HOST_CALLBACK_TASKS) + dropped-callback count.
+    host_callback_slots: Arc<tokio::sync::Semaphore>,
+    dropped_host_callbacks: AtomicU64,
     /// In-flight host->plugin requests, under a synchronous
     /// lock separate from `inner`: the request RAII guard must
     /// remove its entry in `Drop`, and `tokio::spawn` there
@@ -1448,7 +1476,6 @@ impl PluginManager {
             inner: Mutex::new(ProcessInner {
                 child: None,
                 pid: None,
-                stdin: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
                 declarations: DeclaredSet::default(),
@@ -1457,6 +1484,10 @@ impl PluginManager {
                 last_error: None,
                 malformed_lines: 0,
             }),
+            stdin: Mutex::new(None),
+            pid_atomic: AtomicU32::new(0),
+            host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
+            dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -1575,7 +1606,6 @@ impl PluginManager {
                         inner: Mutex::new(ProcessInner {
                             child: None,
                             pid: None,
-                            stdin: None,
                             next_id: 1,
                             status: PluginStatus::Failed,
                             declarations: DeclaredSet::default(),
@@ -1584,6 +1614,12 @@ impl PluginManager {
                             last_error: Some(error.to_string()),
                             malformed_lines: 0,
                         }),
+                        stdin: Mutex::new(None),
+                        pid_atomic: AtomicU32::new(0),
+                        host_callback_slots: Arc::new(tokio::sync::Semaphore::new(
+                            MAX_HOST_CALLBACK_TASKS,
+                        )),
+                        dropped_host_callbacks: AtomicU64::new(0),
                         pending: StdMutex::new(HashMap::new()),
                         lifecycle: Mutex::new(()),
                         generation: AtomicU64::new(0),
@@ -1648,11 +1684,8 @@ impl PluginManager {
         // even if that grandchild escaped the group kill.
         let has_previous = {
             let inner = process.inner.lock().await;
-            inner.child.is_some()
-                || inner.stdin.is_some()
-                || inner.pid.is_some()
-                || !process.lock_pending().is_empty()
-        };
+            inner.child.is_some() || inner.pid.is_some() || !process.lock_pending().is_empty()
+        } || process.stdin.lock().await.is_some();
         if has_previous {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         }
@@ -1755,7 +1788,8 @@ impl PluginManager {
             let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
             inner.child = Some(child);
             inner.pid = pid;
-            inner.stdin = Some(stdin);
+            process.pid_atomic.store(pid.unwrap_or(0), Ordering::SeqCst);
+            *process.stdin.lock().await = Some((generation, stdin));
             // No write-poison reset: it is generation-scoped,
             // so the previous generation's poison cannot refuse
             // writes to this one.
@@ -1832,14 +1866,86 @@ impl PluginManager {
                         // block tool responses queued behind it
                         // in stdout. Responses/notifications stay
                         // inline and ordered.
-                        let is_host_callback = serde_json::from_str::<Value>(&line)
+                        // Parse once: classification and the
+                        // handler share the value.
+                        let parsed = serde_json::from_str::<Value>(&line).ok();
+                        let is_host_callback = parsed
+                            .as_ref()
                             .map(|v| v.get("method").is_some() && v.get("id").is_some())
                             .unwrap_or(false);
                         if is_host_callback {
-                            let (p, host, settings) = (p.clone(), host.clone(), settings.clone());
-                            tokio::spawn(async move {
-                                handle_plugin_line(&p, generation, host, settings, &line).await;
-                            });
+                            // Charge the token bucket in the
+                            // reader, before spawning: the
+                            // bucket limits host executions and
+                            // the semaphore bounds in-flight
+                            // tasks, so a flooding plugin can
+                            // grow neither. Excess callbacks get
+                            // an immediate rate_limited reply
+                            // written inline with a short bound
+                            // (dropped + counted if stdin is
+                            // wedged, rather than stalling the
+                            // reader behind it).
+                            let admitted = p.try_take_host_callback()
+                                && p.host_callback_slots.available_permits() > 0;
+                            if admitted {
+                                match p.host_callback_slots.clone().try_acquire_owned() {
+                                    Ok(permit) => {
+                                        let (p, host, settings) =
+                                            (p.clone(), host.clone(), settings.clone());
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            handle_plugin_line(
+                                                &p, generation, host, settings, &line, parsed,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    Err(_) => {
+                                        // Lost the slot race; fall
+                                        // through to the reply below
+                                        // by requeueing as excess.
+                                        let id = parsed
+                                            .as_ref()
+                                            .and_then(|v| v.get("id").cloned())
+                                            .unwrap_or(Value::Null);
+                                        let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"rate_limited: host callback rate limit exceeded"}});
+                                        if write_line(
+                                            &p,
+                                            &response.to_string(),
+                                            Duration::from_millis(250),
+                                            generation,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            p.dropped_host_callbacks.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let id = parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("id").cloned())
+                                    .unwrap_or(Value::Null);
+                                let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"rate_limited: host callback rate limit exceeded"}});
+                                if write_line(
+                                    &p,
+                                    &response.to_string(),
+                                    Duration::from_millis(250),
+                                    generation,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let dropped =
+                                        p.dropped_host_callbacks.fetch_add(1, Ordering::SeqCst) + 1;
+                                    if dropped == 1 || dropped.is_multiple_of(1000) {
+                                        p.log(format!(
+                                            "host callback reply dropped: {dropped} dropped (stdin wedged or generation gone)"
+                                        ));
+                                    }
+                                }
+                            }
                         } else {
                             handle_plugin_line(
                                 &p,
@@ -1847,6 +1953,7 @@ impl PluginManager {
                                 host.clone(),
                                 settings.clone(),
                                 &line,
+                                parsed,
                             )
                             .await;
                         }
@@ -3217,7 +3324,6 @@ impl PluginManager {
             inner: Mutex::new(ProcessInner {
                 child: None,
                 pid: None,
-                stdin: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
                 declarations: DeclaredSet::default(),
@@ -3226,6 +3332,10 @@ impl PluginManager {
                 last_error: None,
                 malformed_lines: 0,
             }),
+            stdin: Mutex::new(None),
+            pid_atomic: AtomicU32::new(0),
+            host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
+            dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -3409,21 +3519,30 @@ impl Drop for WriteGuard {
         self.process
             .write_poisoned_generation
             .fetch_max(self.generation, Ordering::SeqCst);
-        if let Ok(mut inner) = self.process.inner.try_lock() {
-            if self.process.generation.load(Ordering::SeqCst) == self.generation {
-                kill_process_group(inner.pid);
-                inner.stdin = None;
+        if self.process.generation.load(Ordering::SeqCst) == self.generation {
+            let pid = self.process.pid_atomic.load(Ordering::SeqCst);
+            kill_process_group((pid != 0).then_some(pid));
+            if let Ok(mut stdin) = self.process.stdin.try_lock() {
+                if stdin
+                    .as_ref()
+                    .is_some_and(|(tag, _)| *tag == self.generation)
+                {
+                    *stdin = None;
+                }
+                return;
             }
+        } else {
             return;
         }
         if let Some(handle) = &self.handle {
             let process = self.process.clone();
             let generation = self.generation;
             handle.spawn(async move {
-                let mut inner = process.inner.lock().await;
                 if process.generation.load(Ordering::SeqCst) == generation {
-                    kill_process_group(inner.pid);
-                    inner.stdin = None;
+                    let mut stdin = process.stdin.lock().await;
+                    if stdin.as_ref().is_some_and(|(tag, _)| *tag == generation) {
+                        *stdin = None;
+                    }
                 }
             });
         }
@@ -3438,6 +3557,12 @@ async fn request_process(
     write_timeout: Duration,
     generation: Option<u64>,
 ) -> Result<Value> {
+    let stdin_present = process
+        .stdin
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|(tag, _)| Some(*tag) == generation);
     let (id, rx, generation) = {
         let mut inner = process.inner.lock().await;
         let current = process.generation.load(Ordering::SeqCst);
@@ -3445,7 +3570,7 @@ async fn request_process(
         // generation that is not `Running` yet; ordinary
         // requests require a running, non-terminal plugin.
         let allowed = match generation {
-            Some(expected) => expected == current && inner.stdin.is_some(),
+            Some(expected) => expected == current && stdin_present,
             None => {
                 inner.status == PluginStatus::Running && !process.terminal.load(Ordering::SeqCst)
             }
@@ -4174,12 +4299,22 @@ async fn shutdown_process_inner_locked(
         process.terminal.store(true, Ordering::SeqCst);
     }
     let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let (mut child, stdin, pid, pending) = {
+    let (mut child, pid, pending) = {
         let mut inner = process.inner.lock().await;
         inner.status = PluginStatus::Stopped;
         let pending: Vec<Pending> = process.drain_pending();
-        (inner.child.take(), inner.stdin.take(), inner.pid, pending)
+        (inner.child.take(), inner.pid, pending)
     };
+    // Never queue behind a wedged write for the shutdown
+    // frame: if a writer holds stdin, skip the frame (the
+    // group-kill below still lands) and leave the tagged
+    // stream for the next spawn to replace.
+    let stdin = process
+        .stdin
+        .try_lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .map(|(_, stdin)| stdin);
     for pending in pending {
         let _ = pending
             .tx
@@ -4264,13 +4399,19 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: 
     // shutdown bumps the generation first and owns its own
     // group-kill, so only a still-current generation whose
     // leader was running (or still initializing) is a crash.
+    let stdin_present = process
+        .stdin
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|(tag, _)| *tag == generation);
     let (crash_pid, pending) = {
         let mut inner = process.inner.lock().await;
         if process.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         let crash_pid = if inner.status == PluginStatus::Running
-            || (inner.status == PluginStatus::Stopped && inner.stdin.is_some())
+            || (inner.status == PluginStatus::Stopped && stdin_present)
         {
             inner.status = PluginStatus::Crashed;
             if inner.last_error.is_none() {
@@ -4320,10 +4461,24 @@ async fn write_line(
     timeout: Duration,
     generation: u64,
 ) -> Result<()> {
-    let mut inner = process.inner.lock().await;
-    if process.generation.load(Ordering::SeqCst) != generation {
-        // The generation this frame belongs to is gone; never
-        // write it into a successor's stdin.
+    // The stdin lock alone serializes frames; `inner` is
+    // never held across the write, so a plugin that stopped
+    // reading cannot wedge status/shutdown/pending behind
+    // the write timeout. Generation + poison are checked
+    // before and rechecked under the stdin lock (the tag
+    // must still be this generation's stream).
+    let mut guard = match tokio::time::timeout(timeout, process.stdin.lock()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            return Err(PluginError::Timeout {
+                plugin: process.id.clone(),
+                millis: timeout.as_millis() as u64,
+            })
+        }
+    };
+    if process.generation.load(Ordering::SeqCst) != generation
+        || guard.as_ref().is_some_and(|(tag, _)| *tag != generation)
+    {
         return Err(PluginError::NotRunning {
             plugin: process.id.clone(),
             message: "plugin generation superseded".to_string(),
@@ -4335,23 +4490,18 @@ async fn write_line(
             message: "stdin poisoned by a cancelled write".to_string(),
         });
     }
-    let stdin = inner
-        .stdin
-        .as_mut()
-        .ok_or_else(|| PluginError::NotRunning {
+    let Some((_, stdin)) = guard.as_mut() else {
+        return Err(PluginError::NotRunning {
             plugin: process.id.clone(),
             message: "stdin closed".to_string(),
-        })?;
+        });
+    };
     // RAII: if this write future is cancelled mid-frame, the
     // pipe may hold a partial frame. Poison the stream and
     // kill the process group (same posture as write error /
     // timeout below) so the next frame cannot append to the
     // fragment and corrupt both.
     let mut write_guard = WriteGuard::new(process.clone(), generation);
-    // One buffer, one deadline: the inner lock is held across the
-    // write (frame atomicity), so an unbounded write to a plugin
-    // that stopped reading stdin would wedge status/shutdown and
-    // every other caller behind it.
     let mut frame = Vec::with_capacity(line.len() + 1);
     frame.extend_from_slice(line.as_bytes());
     frame.push(b'\n');
@@ -4369,8 +4519,9 @@ async fn write_line(
             // would be lost. Kill the process instead of reusing
             // a corrupt stream — the reader EOF path settles
             // status/pending and auto-restart may respawn.
-            kill_process_group(inner.pid);
-            inner.stdin = None;
+            let pid = process.pid_atomic.load(Ordering::SeqCst);
+            kill_process_group((pid != 0).then_some(pid));
+            *guard = None;
             Err(PluginError::Io {
                 plugin: process.id.clone(),
                 message: e.to_string(),
@@ -4378,8 +4529,9 @@ async fn write_line(
         }
         Err(_) => {
             // Timed-out write: same partial-frame corruption.
-            kill_process_group(inner.pid);
-            inner.stdin = None;
+            let pid = process.pid_atomic.load(Ordering::SeqCst);
+            kill_process_group((pid != 0).then_some(pid));
+            *guard = None;
             Err(PluginError::Timeout {
                 plugin: process.id.clone(),
                 millis: timeout.as_millis() as u64,
@@ -4394,6 +4546,7 @@ async fn handle_plugin_line(
     host: Option<Arc<dyn PluginHost>>,
     settings: Option<PluginSettingsStore>,
     line: &str,
+    parsed: Option<Value>,
 ) {
     // A stale generation's output is dropped whole: no host
     // callbacks, no settings writes, no pending resolution,
@@ -4401,9 +4554,12 @@ async fn handle_plugin_line(
     if process.generation.load(Ordering::SeqCst) != generation {
         return;
     }
-    let value: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
+    let value: Value = match parsed {
+        Some(v) => v,
+        None => {
+            // Reader already failed to parse this line;
+            // reparse only to name the error for the log.
+            let e = serde_json::from_str::<Value>(line).unwrap_err();
             let mut inner = process.inner.lock().await;
             if process.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -4495,21 +4651,11 @@ async fn handle_plugin_line(
             .await;
             return;
         }
-        // Rate limit before dispatch (unknown/denied methods
-        // count too: they still cost reader work). Excess
-        // callbacks answer immediately so the reader reaches
-        // the plugin's tool responses queued behind the flood.
-        if !process.try_take_host_callback() {
-            let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"rate_limited: host callback rate limit exceeded"}});
-            let _ = write_line(
-                process,
-                &response.to_string(),
-                Duration::from_secs(10),
-                generation,
-            )
-            .await;
-            return;
-        }
+        // The host-callback token bucket was charged in the
+        // reader before this task spawned (unknown/denied
+        // methods count too: they still cost reader work);
+        // excess callbacks already got a rate_limited reply
+        // there and never reach this handler.
         let response = match host_method_permission(method) {
             None => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unknown host method '{method}'")}})
@@ -6631,7 +6777,6 @@ for line in sys.stdin:
             inner: Mutex::new(ProcessInner {
                 child: None,
                 pid: None,
-                stdin: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
                 declarations: DeclaredSet::default(),
@@ -6640,6 +6785,10 @@ for line in sys.stdin:
                 last_error: None,
                 malformed_lines: 0,
             }),
+            stdin: Mutex::new(None),
+            pid_atomic: AtomicU32::new(0),
+            host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
+            dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(1),
@@ -6694,14 +6843,17 @@ for line in sys.stdin:
             {
                 let mut inner = process.inner.lock().await;
                 inner.pid = child.id();
-                inner.stdin = child.stdin.take();
+                process
+                    .pid_atomic
+                    .store(child.id().unwrap_or(0), Ordering::SeqCst);
+                *process.stdin.lock().await = child.stdin.take().map(|stdin| (1, stdin));
             }
             (WriteGuard::new(process.clone(), 1), child)
         });
         drop(runtime);
         drop(guard);
         assert_eq!(process.write_poisoned_generation.load(Ordering::SeqCst), 1);
-        assert!(process.inner.try_lock().unwrap().stdin.is_none());
+        assert!(process.stdin.try_lock().unwrap().is_none());
         let mut exited = false;
         for _ in 0..200 {
             if child.try_wait().unwrap().is_some() {

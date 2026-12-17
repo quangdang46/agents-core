@@ -426,6 +426,11 @@ returns `-32601`. Host callbacks are rate-limited per plugin
 or reload); excess callbacks return `-32000` with a
 `rate_limited` message and never reach the host, so a callback
 flood cannot queue ahead of the plugin's own tool responses.
+In-flight host-callback tasks are also capped (32 per plugin);
+the bucket is charged in the stdout reader before any task
+spawns, and excess replies are written with a short bound —
+dropped and counted if the plugin's stdin is wedged, rather
+than stalling the reader behind it.
 Plugins may send `plugin.log` / `plugin.event`
 notifications; they land in the plugin log buffer.
 
