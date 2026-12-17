@@ -1283,6 +1283,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
     use agents_core::AgentsError as E;
     match e {
         E::AgentNotFound(_) => ("agent_not_found", 3),
+        E::AgentArchived(_) => ("agent_archived", 1),
         E::WorkspaceNotFound(_) => ("workspace_not_found", 3),
         E::ProjectNotFound(_) => ("project_not_found", 3),
         E::ScheduleNotFound(_) => ("schedule_not_found", 3),
@@ -1316,6 +1317,7 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
                 .unwrap_or("");
             for (known, exit) in [
                 ("agent_not_found", 3),
+                ("agent_archived", 1),
                 ("workspace_not_found", 3),
                 ("project_not_found", 3),
                 ("schedule_not_found", 3),
@@ -4669,6 +4671,14 @@ mod cli_taxonomy_tests {
             assert_eq!(exit, 3, "{message}");
             assert!(code.ends_with("_not_found"), "{code}");
         }
+        assert_eq!(
+            error_code_exit(&E::AgentArchived("a".into())),
+            ("agent_archived", 1)
+        );
+        assert_eq!(
+            error_code_exit(&E::Other("agent_archived: agent a is archived".into())),
+            ("agent_archived", 1)
+        );
         assert_eq!(
             error_code_exit(&E::Other("invalid_request: bad".into())),
             ("invalid_request", 2)

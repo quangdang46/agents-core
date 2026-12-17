@@ -24,6 +24,12 @@ pub enum AgentsError {
     #[error("agent not found: {0}")]
     AgentNotFound(String),
 
+    /// The agent exists but is archived (soft-deleted): prompts,
+    /// turns, provider switches, and schedule targets refuse
+    /// instead of resurrecting it. Wire code `agent_archived`.
+    #[error("agent {0} is archived")]
+    AgentArchived(String),
+
     #[error("agent already exists: {0}")]
     AgentAlreadyExists(String),
 

@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 
 use crate::error::{AgentsError, Result};
 use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, ProviderSwitch, QueuedMessage};
-use crate::timeline::TimelineItem;
+use crate::timeline::{is_known_timeline_item_type, TimelineItem};
 
 pub use agents_store::MessageQueueStore as SqliteMessageQueueStore;
 pub use agents_store::TimelineStore as SqliteTimelineStore;
@@ -236,6 +236,35 @@ pub fn timeline_row_to_item(row: &Value) -> Result<TimelineItem> {
     serde_json::from_value(Value::Object(item)).map_err(AgentsError::from)
 }
 
+/// Convert stored rows to typed items, skipping (with a
+/// warning) rows whose `type` this build does not understand —
+/// a newer/foreign writer's row must not fail the whole fetch.
+/// The raw row stays in SQLite and on the wire fetch; only the
+/// typed view omits it. A malformed row of a known type is
+/// corruption and still errors.
+fn timeline_rows_to_items(rows: &[Value]) -> Result<Vec<TimelineItem>> {
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        match timeline_row_to_item(row) {
+            Ok(item) => items.push(item),
+            Err(e) => {
+                let unknown_type = row
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !is_known_timeline_item_type(t));
+                match unknown_type {
+                    Some(item_type) => {
+                        eprintln!("warning: skipping timeline row with unknown type '{item_type}'");
+                    }
+                    None => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
 /// Fingerprint for queue duplicate detection: the kernel compares
 /// fingerprints, so it must cover id + text + staged switch — the
 /// same rule as the in-memory queue (same id + same text + same
@@ -423,7 +452,7 @@ impl SqliteTimeline {
             Err(e) if is_unknown_timeline(&e) => return Ok(Vec::new()),
             Err(e) => return Err(store_error(e)),
         };
-        rows.iter().map(timeline_row_to_item).collect()
+        timeline_rows_to_items(&rows)
     }
 
     /// Authoritative catch-up page: rows after `after_seq`, oldest first.
@@ -465,12 +494,10 @@ impl SqliteTimeline {
             })
         };
         let page = self.store.fetch(agent_id, options).map_err(store_error)?;
-        let mut items = Vec::new();
-        if let Some(rows) = page.get("rows").and_then(Value::as_array) {
-            for row in rows {
-                items.push(timeline_row_to_item(row)?);
-            }
-        }
+        let items = match page.get("rows").and_then(Value::as_array) {
+            Some(rows) => timeline_rows_to_items(rows)?,
+            None => Vec::new(),
+        };
         let retirements = page
             .get("retirements")
             .and_then(Value::as_array)
@@ -992,6 +1019,48 @@ mod tests {
             persisted_to_queued(&legacy).unwrap().provider_switch,
             Some(ProviderSwitch::new("codex"))
         );
+    }
+
+    #[test]
+    fn unknown_row_type_skipped_in_typed_fetch_kept_on_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        timeline
+            .append_item("a1", &assistant("m1", "before", "t1"))
+            .unwrap();
+        // A newer writer's row kind, stored opaquely.
+        timeline
+            .store
+            .append(
+                "a1",
+                &[TimelineEntry {
+                    item: json!({"type": "future_kind", "payload": 1}),
+                    provider: None,
+                    timestamp: Some("2026-12-16T00:00:00Z".into()),
+                    turn_id: None,
+                    provider_message_id: None,
+                    provider_prompt_text: None,
+                    rejected: false,
+                    turn_metrics: None,
+                }],
+            )
+            .unwrap();
+        timeline
+            .append_item("a1", &assistant("m2", "after", "t1"))
+            .unwrap();
+        // Typed reads skip the unknown row, keep the rest.
+        let loaded = timeline.load_items("a1").unwrap();
+        assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 3]);
+        let page = timeline.fetch_page("a1", 0, 10).unwrap();
+        assert_eq!(page.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 3]);
+        // The wire page preserves the raw unknown row; only the
+        // derived typed `items` omit it.
+        let wire = timeline
+            .fetch_wire("a1", json!({"direction": "tail", "limit": 10}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(wire["items"].as_array().unwrap().len(), 2);
     }
 
     #[test]

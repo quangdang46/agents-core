@@ -2576,6 +2576,20 @@ impl AgentsCore {
         Ok(session)
     }
 
+    /// Refuse work for an archived (soft-deleted) agent: a prompt
+    /// or turn must never resurrect it or its provider session.
+    /// Unknown agents keep the `AgentNotFound` taxonomy.
+    async fn require_agent_not_archived(&self, id: &str) -> Result<()> {
+        let registry = self.inner.registry.read().await;
+        let record = registry
+            .get(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if record.is_archived() {
+            return Err(AgentsError::AgentArchived(id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Run one turn on an agent, then drain any queued follow-ups.
     /// Serialized per agent by the operation lock: a concurrent
     /// run / switch dispatch / archive for the same agent waits
@@ -3398,9 +3412,7 @@ impl AgentsCore {
                 .get(id)
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
             if record.is_archived() {
-                return Err(AgentsError::Other(format!(
-                    "agent {id} is archived; cannot switch provider"
-                )));
+                return Err(AgentsError::AgentArchived(id.to_string()));
             }
         }
         let message_id = format!(
@@ -3607,9 +3619,9 @@ impl AgentsCore {
             }
         };
         if record.is_archived() {
-            return Err(DispatchFailure::return_batch(AgentsError::Other(format!(
-                "agent {id} is archived; cannot switch provider"
-            ))));
+            return Err(DispatchFailure::return_batch(AgentsError::AgentArchived(
+                id.to_string(),
+            )));
         }
         if switch.target_provider == record.provider {
             return self
@@ -3878,15 +3890,7 @@ impl AgentsCore {
                 return self.fetch_timeline(id, 0, limit).await;
             }
         }
-        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
-            std::collections::BTreeMap::new();
-        for item in self.inner.timelines.load(id).unwrap_or_default() {
-            by_seq.insert(item.seq, item);
-        }
-        for item in self.timeline_snapshot(id).await {
-            by_seq.insert(item.seq, item);
-        }
-        let mut rows: Vec<TimelineItem> = by_seq.into_values().collect();
+        let mut rows = self.merged_jsonl_rows(id).await;
         if rows.len() > limit {
             rows.drain(..rows.len() - limit);
         }
@@ -3909,6 +3913,10 @@ impl AgentsCore {
         record_text: &str,
         user_message_id: Option<&str>,
     ) -> Result<AgentRunResult> {
+        // Every turn path (direct run, queue drain, schedule,
+        // provider switch) funnels here: an archived agent takes
+        // no turn, whatever admitted the prompt before archive.
+        self.require_agent_not_archived(id).await?;
         // A failed session open lands the agent in `error` with the
         // failure recorded, mirroring the TS manager.
         let session = self.ensure_session(id).await?;
@@ -4407,6 +4415,37 @@ impl AgentsCore {
             .unwrap_or_default()
     }
 
+    /// JSONL-fallback rows: the durable on-disk rows merged with
+    /// the live projection mirror by seq (mirror wins a shared
+    /// seq — it holds the folded version). A projection created
+    /// by this process's first append holds only this process's
+    /// rows, so serving the mirror alone would drop every
+    /// pre-restart row from fetch/handoff/rewind. A JSONL load
+    /// failure (corrupt middle line) is logged and the mirror
+    /// rows still serve, instead of the whole fetch reading
+    /// empty.
+    async fn merged_jsonl_rows(&self, agent_id: &str) -> Vec<TimelineItem> {
+        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
+            std::collections::BTreeMap::new();
+        match self.inner.timelines.load(agent_id) {
+            Ok(rows) => {
+                for item in rows {
+                    by_seq.insert(item.seq, item);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: JSONL timeline for agent {agent_id} could not be loaded: {e}; \
+                     serving the in-memory mirror only"
+                );
+            }
+        }
+        for item in self.timeline_snapshot(agent_id).await {
+            by_seq.insert(item.seq, item);
+        }
+        by_seq.into_values().collect()
+    }
+
     /// Append one raw timeline entry to the agent's durable store, and
     /// mirror it in the in-memory projection.
     ///
@@ -4521,12 +4560,7 @@ impl AgentsCore {
             if !projections.contains_key(agent_id) {
                 // Seed the sequence from the durable JSONL rows so a
                 // restart does not re-assign seqs 1.. over existing rows.
-                let seed = self
-                    .inner
-                    .timelines
-                    .load(agent_id)
-                    .map(|rows| rows.iter().map(|r| r.seq).max().unwrap_or(0))
-                    .unwrap_or(0);
+                let seed = self.inner.timelines.max_seq(agent_id).unwrap_or(0);
                 projections.insert(
                     agent_id.to_string(),
                     TimelineProjection::with_next_seq(seed),
@@ -4601,30 +4635,26 @@ impl AgentsCore {
             // 0 reads the tail page, like the TS `agent.logs` fetch.
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
-                return sqlite
-                    .fetch_page_with_retirements(agent_id, after_seq, limit)
-                    .unwrap_or_default();
+                return match sqlite.fetch_page_with_retirements(agent_id, after_seq, limit) {
+                    Ok(page) => page,
+                    Err(e) => {
+                        eprintln!("warning: timeline fetch for agent {agent_id} failed: {e}");
+                        (Vec::new(), Vec::new())
+                    }
+                };
             }
         }
-        // JSONL fallback (SQLite unavailable for this process): the live
-        // mirror when it exists, else a cold load of the JSONL file.
-        let projections = self.inner.projections.lock().await;
-        let items = match projections.get(agent_id) {
-            Some(p) => p
-                .fetch_page(after_seq, limit)
-                .into_iter()
-                .cloned()
-                .collect(),
-            None => {
-                // Cold start: load the durable JSONL rows.
-                drop(projections);
-                let rows = self.inner.timelines.load(agent_id).unwrap_or_default();
-                rows.into_iter()
-                    .filter(|r| r.seq > after_seq)
-                    .take(limit)
-                    .collect()
-            }
-        };
+        // JSONL fallback (SQLite unavailable for this process):
+        // durable rows merged with the live mirror — after this
+        // process's first append the mirror alone would hide
+        // every pre-restart row.
+        let items = self
+            .merged_jsonl_rows(agent_id)
+            .await
+            .into_iter()
+            .filter(|r| r.seq > after_seq)
+            .take(limit)
+            .collect();
         (items, Vec::new())
     }
 
@@ -4657,16 +4687,7 @@ impl AgentsCore {
         agent_id: &str,
         options: &serde_json::Value,
     ) -> serde_json::Value {
-        let all: Vec<TimelineItem> = {
-            let projections = self.inner.projections.lock().await;
-            match projections.get(agent_id) {
-                Some(p) => p.fetch_page(0, usize::MAX).into_iter().cloned().collect(),
-                None => {
-                    drop(projections);
-                    self.inner.timelines.load(agent_id).unwrap_or_default()
-                }
-            }
-        };
+        let all: Vec<TimelineItem> = self.merged_jsonl_rows(agent_id).await;
         let direction = options
             .get("direction")
             .and_then(serde_json::Value::as_str)
@@ -5264,14 +5285,19 @@ impl AgentsCore {
             }
         }
         let behavior = behavior.unwrap_or_else(|| sender.default_behavior());
-        let mut status = self
-            .inner
-            .registry
-            .read()
-            .await
-            .get(id)
-            .map(|r| r.last_status)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let mut status = {
+            let registry = self.inner.registry.read().await;
+            let record = registry
+                .get(id)
+                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+            // Before any receipt claim or queue admission: an
+            // archived agent accepts no prompt (the receipt must
+            // not be claimed for a prompt that can never run).
+            if record.is_archived() {
+                return Err(AgentsError::AgentArchived(id.to_string()));
+            }
+            record.last_status
+        };
         if status == AgentStatus::Running {
             // Stale `running` with no live turn (persisted
             // record after restart, machine settled by an
@@ -6610,15 +6636,7 @@ impl AgentsCore {
                 return sqlite.load_items(id).unwrap_or_default();
             }
         }
-        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
-            std::collections::BTreeMap::new();
-        for item in self.inner.timelines.load(id).unwrap_or_default() {
-            by_seq.insert(item.seq, item);
-        }
-        for item in self.timeline_snapshot(id).await {
-            by_seq.insert(item.seq, item);
-        }
-        by_seq.into_values().collect()
+        self.merged_jsonl_rows(id).await
     }
 
     // -- rewind intent journal --------------------------------------
@@ -7903,18 +7921,25 @@ impl AgentsCore {
         // registry is authoritative and never reloaded.
         if let ScheduleTarget::Agent { agent_id } = &target {
             let exists = self.inner.registry.read().await.get(agent_id).is_some();
-            if !exists {
-                if !matches!(self.start_mode(), Some(StartMode::Primary)) {
-                    let _ = self
-                        .inner
-                        .registry
-                        .write()
-                        .await
-                        .load_from_disk_without_migration();
-                }
-                if self.inner.registry.read().await.get(agent_id).is_none() {
-                    return Err(AgentsError::AgentNotFound(agent_id.clone()));
-                }
+            if !exists && !matches!(self.start_mode(), Some(StartMode::Primary)) {
+                let _ = self
+                    .inner
+                    .registry
+                    .write()
+                    .await
+                    .load_from_disk_without_migration();
+            }
+            // A schedule targeting an archived agent could only
+            // fail every run (archived agents take no turn), so
+            // refuse it at creation like a missing target. A
+            // target archived *after* creation fails its runs
+            // with `agent_archived` instead of running.
+            let registry = self.inner.registry.read().await;
+            let record = registry
+                .get(agent_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(agent_id.clone()))?;
+            if record.is_archived() {
+                return Err(AgentsError::AgentArchived(agent_id.clone()));
             }
         }
         let mut schedule = Schedule::new(prompt, cadence, target)?;
@@ -9276,6 +9301,148 @@ mod idle_collection_tests {
         async fn is_available(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn archived_agent_rejects_run_admit_switch_and_schedule_target() {
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior).await;
+        // Created while active; archived before it fires.
+        let schedule = core
+            .create_schedule(
+                "scheduled hi".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::Agent {
+                    agent_id: id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        core.archive_agent(&id).await.unwrap();
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        for _ in 0..100 {
+            if core.inner.schedule_running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let fired = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(fired.runs.len(), 1, "run recorded, not silently skipped");
+        assert_eq!(fired.runs[0].status, ScheduleRunStatus::Failed);
+        assert!(
+            fired.runs[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("archived")),
+            "run error: {:?}",
+            fired.runs[0].error
+        );
+        // Direct turn.
+        assert!(matches!(
+            core.run_agent(&id, "again").await,
+            Err(AgentsError::AgentArchived(ref a)) if a == &id
+        ));
+        // Prompt admission (before any receipt claim / queueing).
+        assert!(matches!(
+            core.admit_message(
+                &id,
+                "again",
+                MessageSenderKind::Human,
+                None,
+                Some("archived-msg-1"),
+            )
+            .await,
+            Err(AgentsError::AgentArchived(ref a)) if a == &id
+        ));
+        assert!(
+            core.queued_messages(&id).await.is_empty(),
+            "archived admission must not queue"
+        );
+        // Provider switch keeps its block, now typed.
+        assert!(matches!(
+            core.queue_provider_switch(
+                &id,
+                "mock",
+                ProviderSwitchSettings::default(),
+                "switch",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await,
+            Err(AgentsError::AgentArchived(ref a)) if a == &id
+        ));
+        // A schedule targeting the archived agent is refused at
+        // creation instead of failing every run.
+        assert!(matches!(
+            core.create_schedule(
+                "hi".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                ScheduleTarget::Agent {
+                    agent_id: id.clone(),
+                },
+            )
+            .await,
+            Err(AgentsError::AgentArchived(ref a)) if a == &id
+        ));
+        assert_eq!(core.list_schedules().await.len(), 1);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jsonl_fallback_fetch_merges_disk_rows_after_append() {
+        // New process on the JSONL fallback: the first append
+        // creates a mirror holding only that row; fetch must
+        // still serve the pre-restart on-disk rows merged in.
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior).await;
+        #[cfg(feature = "sqlite")]
+        {
+            *core.inner.sqlite_timeline.lock().await = None;
+        }
+        core.inner.projections.lock().await.remove(&id);
+        for (seq, text) in [(1u64, "old one"), (2, "old two")] {
+            let mut item = TimelineItem::new(
+                Some("t0".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: format!("old-{seq}"),
+                    text: text.into(),
+                },
+            );
+            item.seq = seq;
+            core.inner.timelines.append(&id, &item).unwrap();
+        }
+        core.append_timeline_item(
+            &id,
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: "new-1".into(),
+                    text: "new row".into(),
+                },
+            ),
+        )
+        .await;
+        let (page, _) = core.fetch_timeline_page(&id, 0, 10).await;
+        assert_eq!(
+            page.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "page merges disk + mirror"
+        );
+        let (after, _) = core.fetch_timeline_page(&id, 1, 10).await;
+        assert_eq!(after.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2, 3]);
+        let wire = core
+            .fetch_timeline_wire(&id, serde_json::json!({"direction": "tail", "limit": 10}))
+            .await;
+        let wire_seqs: Vec<u64> = wire["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(wire_seqs, vec![1, 2, 3], "wire fallback merges too");
+        assert_eq!(wire["window"]["minSeq"], 1);
+        assert_eq!(wire["window"]["maxSeq"], 3);
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

@@ -48,6 +48,12 @@ deleting the agent, or a provider removing one of its own children, deletes hist
 - **Archive and reload** keep the history and the provider children. An archived chat reads them
   without its provider. Opening a stored agent that has no provider session to resume starts its
   first session on the same history.
+- **Unknown row types** (written by a newer or foreign writer) never fail a fetch: the raw row
+  stays stored and on the wire page, typed reads skip it with a logged warning, and its sequence
+  still counts so later appends cannot reuse it. A malformed row of a known type is corruption
+  and still errors. On the JSONL fallback, fetch merges the on-disk rows with the in-memory
+  mirror, so rows from before a restart stay visible after the new process's first append; a
+  tool-call update never folds across a `provider_switch` marker.
 - **Delete** removes the agent's history and every child's, retired ones included, before the
   agent record. If the history cannot be removed, the request fails and the agent stays listed. The
   user can keep using it and delete it again.
