@@ -6,6 +6,19 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 38 (2026-12-17, stacked on main `c3fd057`, 10 units
+  + docs): loop-37 backlog done — Cow provider specs (no
+  registry `Box::leak` reload growth), schedule id collision
+  retry, observer non-UTF8 names + O(subtree) removal,
+  shared log sanitize, OpenCode excerpt budget, byte-budget
+  without serialize-to-measure; plus audit units: Debug
+  secret redaction, CLI EPIPE/caps/plugin-init symlink,
+  sqlite chmod-before-open + HTTP chunk/header strictness,
+  canonical_json single-buffer + docs link-check CI.
+  Tests 1354 passed / 0 failed / 2 ignored measured
+  workspace stack head. Real 4-provider dogfood NOT run in
+  loop 38 (provider key absent from coordinator env);
+  parent must run the real gate before shipping.
 - Loop 37 (2026-12-17, stacked on main `c35b7d0`, 13 units
   + docs): loop-36 backlog done — registry refresh
   fingerprint skip + coalesce, timeline mirror row/byte
@@ -827,15 +840,10 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop 37 audit backlog (non-owner, not yet shipped):
-  provider registry `Box::leak` reload growth, file
-  observer non-UTF8 names + watcher hot-path quadratic,
-  OpenCode error excerpt quadratic, byte-budget
-  serialize-to-measure, daemon/core log sanitize,
-  schedule id collision retry, plus further new-angle
-  audit finds. Owner/design list below is unchanged in
-  loop 37. Real 4-provider dogfood PASS on main
-  `c35b7d0`.
+- Loop-37 audit backlog shipped in loop 38 (above).
+  Owner/design list below is unchanged in loop 38.
+  Real 4-provider dogfood PASS on main `c35b7d0`;
+  loop-38 real gate pending parent (key absent here).
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
