@@ -1,12 +1,53 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 41 stacked on main `4559508`
-(12 units + docs, see Current state). Loop 40 is merged to
-main (`4559508`, PR through #543).
+Resumed 2026-12-17; loop 43 stacked on main `4cf5a43`
+(11 units + docs, see Current state). Loop 42 is merged to
+main (`4cf5a43`, PR through #566).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
+
+- Loop 43 (2026-12-17, stacked on main `4cf5a43`, 11 units
+  + docs): mutating inline RPCs abort-registered (evict/
+  attenuate mid-await cannot commit) + auth commit-point
+  authority recheck; pairing invitations bound to issuer
+  principal (redeem rechecks issuer live + grants, revoke
+  expires its live invitations, CLI/legacy grandfathered);
+  plugin host-callback bucket charged in reader + 32-task
+  cap with bounded rate_limited replies, stdin lock split
+  from `inner` (generation-tagged, bounded lock wait,
+  shutdown never queues behind a wedged write); schedule
+  run permit acquired before claim/record (unpermitted
+  stays due, no interrupted/maxRuns burn); finish-
+  subscriptions count cap 1024 (coalesce passes), resume
+  scan throttled, observer RAII started-mark, unaccepted-
+  terminal + dispatch-retry caps; provider doctor
+  broken-config before mock/muse shortcuts, ls/catalog
+  catalog-only + no false binary claim, routed detach
+  `pid: null`; plugin `-32602` invalid-params parity
+  local/routed + non-object tool arguments refused;
+  permission response cross-behavior fields refused
+  (core strict parse, CLI `--message` deny-only, MCP
+  validator + schema); MCP `schedule_update` cadence
+  exclusivity validator/schema, daemon `agent.create`
+  `featureValues` fold, virtual-channel sessionPermissions
+  caps; provider-template mode/cwd validation, docs drift;
+  retired-client pruning per client instance (session ->
+  client tracking) + bounded idle/close. Tests 1412 passed
+  / 0 failed / 2 ignored measured workspace stack head
+  (loop 42 baseline 1403); fmt --check clean on the CI
+  package list on every loop-43 branch (agents-protocol
+  excluded); clippy touched crates clean after the
+  is_multiple_of fix. Real 4-provider dogfood attempted
+  outside `.dogfood` (model `xxx`) but NOT claimed:
+  provider key absent from coordinator env and claude/
+  opencode/pi binaries absent (codex present, auth error
+  honest); mock run, `scripts/smoke.sh`, plugin
+  validate/ls/call, MCP tools/list + error paths, and CLI
+  failure-path exit codes PASS real. Parent must run the
+  real Claude/Codex/OpenCode/Pi file-edit gate with the
+  key before shipping.
 
 - Loop 42 (2026-12-17, stacked on main `2cd446f`, 9 units
   + docs): finish-subscription polls include
@@ -384,8 +425,8 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1402 passed / 0 failed / 2 ignored (measured workspace,
-  loop 41 stack head).
+- Tests: 1412 passed / 0 failed / 2 ignored (measured workspace,
+  loop 43 stack head).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace `--all-targets` clean at loop 41 head;
   clippy is advisory in CI,
@@ -425,15 +466,18 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-41 since loop 32 (1402 tests at loop 41 head;
-   real 4-provider dogfood PASS on main `c35b7d0`, loop 41
+   Loops 33-43 since loop 32 (1412 tests at loop 43 head;
+   real 4-provider dogfood PASS on main `c35b7d0`, loop 43
    real gate still owed by parent with provider key).
-2. Loop-41 audit leftovers, if still real on re-check:
-   inline mutating RPC admission-generation recheck after
-   revoke, plugin stdin lock split, finish-subscription
-   cap/resume-once. Timeline wholeTurns has no per-turn
-   cap by documented contract (docs/timeline-sync.md);
-   do not cap it without an owner decision.
+2. Loop-43 audit leftovers, if still real on re-check:
+   SQLite sync calls under the global timeline mutex on
+   async workers (spawn_blocking/dedicated thread slice);
+   JSONL-fallback `agent.logs` loads full history inline
+   when SQLite is unavailable (bounded tail/page or
+   spawn_blocking + cache). Timeline wholeTurns has no
+   per-turn cap by documented contract
+   (docs/timeline-sync.md); do not cap it without an
+   owner decision.
 
 ## Owner / design decisions (do not invent)
 
