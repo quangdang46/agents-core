@@ -754,7 +754,7 @@ impl AgentSession for CliSession {
         let args = self.spec.one_shot_args.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' has no one-shot mode yet; install its interactive CLI or use another provider",
-                &self.spec.id
+                self.spec.id
             ))
         })?;
         self.cancelled.store(false, Ordering::SeqCst);

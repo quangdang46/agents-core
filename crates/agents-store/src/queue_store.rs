@@ -456,11 +456,7 @@ impl SqliteAgentMessageQueueStore {
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        Ok(query_items(
-            &self.conn,
-            "WHERE recipient_id = ?1",
-            &[&recipient_id],
-        )?)
+        query_items(&self.conn, "WHERE recipient_id = ?1", &[&recipient_id])
     }
 
     pub fn enqueue(&self, input: EnqueueStoreInput) -> Result<EnqueueStoreResult, QueueStoreError> {

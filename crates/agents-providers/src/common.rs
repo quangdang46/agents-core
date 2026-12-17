@@ -393,6 +393,10 @@ pub(crate) fn resume_error(provider: &str, error: AgentsError) -> AgentsError {
     }
 }
 
+pub(crate) fn bound_permission_field(value: &str) -> String {
+    agents_core::bound_permission_field(value)
+}
+
 #[cfg(test)]
 mod turn_claim_tests {
     use super::*;
@@ -417,8 +421,4 @@ mod turn_claim_tests {
         let transport = Value::String("codex process ended".into());
         assert!(!resume_rpc_error("codex", &transport).is_stale_session_handle());
     }
-}
-
-pub(crate) fn bound_permission_field(value: &str) -> String {
-    agents_core::bound_permission_field(value)
 }
