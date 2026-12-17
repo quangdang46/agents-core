@@ -58,7 +58,13 @@ pinned (`gh` host-qualified `--repo`, `api --hostname`); every
 other explicit host fails closed on all operations and forges,
 because `glab`/`tea` pinning is not wired/proven yet. Omit it to
 use the operator-configured CLI default, including self-hosted
-instances the operator already authenticated to.
+instances the operator already authenticated to. The github.com
+token env keys (`GH_TOKEN`/`GITHUB_TOKEN`) ride along only when
+the target host is github.com (or the unpinned operator default
+with no `GH_HOST` naming another instance): a self-hosted/GHES
+probe, lookup, pin, or checkout from a self-hosted origin runs
+`gh` secret-stripped, so the cloud token neither satisfies that
+host's auth probe nor is routed to it.
 
 Execution bounds: daemon forge RPCs share a concurrency cap of 8
 in-flight operations; a ninth concurrent call is refused with

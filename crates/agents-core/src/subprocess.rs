@@ -129,11 +129,7 @@ pub fn resolve_trusted_program(name: &str) -> Option<PathBuf> {
         let canon = std::fs::canonicalize(path).ok()?;
         return executable(&canon).then_some(canon);
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if !dir.is_absolute() {
-            continue;
-        }
+    for dir in trusted_path_dirs_from(std::env::var_os("PATH").as_deref()) {
         let candidate = dir.join(name);
         if executable(&candidate) {
             // Not canonicalized: multicall binaries (git wrappers)
@@ -144,18 +140,45 @@ pub fn resolve_trusted_program(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// `PATH` with empty/relative entries dropped, for trusted
-/// children whose grandchildren resolve helpers by name.
-pub fn sanitized_path() -> String {
-    std::env::var_os("PATH")
+/// Absolute `PATH` entries from `path_var`; when none survive
+/// (unset, empty, or relative-only `PATH` — a daemon started
+/// from a stripped environment), the system default
+/// `/usr/bin:/bin` on Unix. Resolution and the child `PATH`
+/// share this list, so a binary the child `PATH` advertises is
+/// one the parent could have resolved, and vice versa.
+fn trusted_path_dirs_from(path_var: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = path_var
         .map(|v| {
-            std::env::split_paths(&v)
+            std::env::split_paths(v)
                 .filter(|d| d.is_absolute())
-                .map(|d| d.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(":")
+                .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        #[cfg(unix)]
+        return vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        #[cfg(not(unix))]
+        return dirs;
+    }
+    dirs
+}
+
+fn sanitized_path_from(path_var: Option<&std::ffi::OsStr>) -> String {
+    trusted_path_dirs_from(path_var)
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// `PATH` with empty/relative entries dropped, for trusted
+/// children whose grandchildren resolve helpers by name. Never
+/// empty on Unix: an empty child `PATH` makes helper lookup
+/// fall back to implementation-defined defaults (execvp's
+/// confstr path, or the cwd on some libcs), so a stripped
+/// daemon `PATH` yields `/usr/bin:/bin` instead.
+pub fn sanitized_path() -> String {
+    sanitized_path_from(std::env::var_os("PATH").as_deref())
 }
 
 pub struct BoundedCommand {
@@ -168,7 +191,7 @@ pub struct BoundedCommand {
     /// Secret env keys to keep (the child's own auth), e.g.
     /// `GH_TOKEN` when running `gh`. Everything else in
     /// [`crate::SECRET_ENV_KEYS`] is removed.
-    pub keep_secret_keys: &'static [&'static str],
+    pub keep_secret_keys: Vec<&'static str>,
     pub env_set: Vec<(String, String)>,
     /// Git process lane (`docs/data-model.md` git limits); only
     /// consulted when `program == "git"`. `None` inherits the
@@ -185,7 +208,7 @@ impl BoundedCommand {
             timeout: Duration::from_secs(60),
             stdout_cap: 8 * 1024 * 1024,
             stderr_cap: 64 * 1024,
-            keep_secret_keys: &[],
+            keep_secret_keys: Vec::new(),
             env_set: Vec::new(),
             git_priority: None,
         }
@@ -497,6 +520,19 @@ const GIT_NEUTRALIZE_ARGS: &[&str] = &[
 ];
 
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
+    // Fail closed on an unresolvable program: falling back to
+    // the bare name would let `Command`'s own search (child
+    // `PATH`, and on some platforms the cwd) choose the binary
+    // the trusted resolution just refused — a workspace-planted
+    // `git`/`gh` shim in a relative `PATH` entry or the child
+    // cwd. Resolve before taking a git permit so an
+    // unspawnable command consumes no rate slot.
+    let program = resolve_trusted_program(&cmd.program).ok_or_else(|| {
+        BoundedError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "program not found in trusted PATH",
+        ))
+    })?;
     // Every git command through the shared runner counts against
     // the daemon-global rate/concurrency limits, in its lane.
     let _git_permit = if cmd.program == "git" {
@@ -508,12 +544,15 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     } else {
         None
     };
-    let program =
-        resolve_trusted_program(&cmd.program).unwrap_or_else(|| PathBuf::from(&cmd.program));
     let mut command = Command::new(&program);
-    if !cmd.env_set.iter().any(|(k, _)| k == "PATH") {
-        command.env("PATH", sanitized_path());
-    }
+    // A caller-supplied `PATH` is sanitized the same way: a
+    // relative/empty entry must not redirect the child's
+    // grandchildren (forge CLIs run git, git runs helpers).
+    let child_path = match cmd.env_set.iter().rev().find(|(k, _)| k == "PATH") {
+        Some((_, value)) => sanitized_path_from(Some(std::ffi::OsStr::new(value))),
+        None => sanitized_path(),
+    };
+    command.env("PATH", child_path);
     if cmd.program == "git" {
         command.args(GIT_NEUTRALIZE_ARGS);
     }
@@ -525,10 +564,29 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     if let Some(cwd) = &cmd.cwd {
         command.current_dir(cwd);
     }
+    for (key, value) in &cmd.env_set {
+        if key != "PATH" {
+            command.env(key, value);
+        }
+    }
+    // Secret stripping runs after `env_set`, so an explicit
+    // entry cannot reintroduce a secret the keep list did not
+    // name (the keep list is the one explicit channel, e.g.
+    // `GH_TOKEN` for a github.com-pinned `gh`).
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy();
         if crate::is_secret_env_key(&key) && !cmd.keep_secret_keys.contains(&key.as_ref()) {
             command.env_remove(key.as_ref());
+        }
+    }
+    for key in crate::SECRET_ENV_KEYS {
+        if !cmd.keep_secret_keys.contains(key) {
+            command.env_remove(key);
+        }
+    }
+    for (key, _) in &cmd.env_set {
+        if crate::is_secret_env_key(key) && !cmd.keep_secret_keys.contains(&key.as_str()) {
+            command.env_remove(key);
         }
     }
     // The bounded runner only spawns non-provider children
@@ -537,18 +595,22 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     for key in crate::PROVIDER_API_KEY_ENV_KEYS {
         command.env_remove(key);
     }
-    for (key, value) in &cmd.env_set {
-        command.env(key, value);
-    }
     if matches!(cmd.program.as_str(), "git" | "gh" | "glab" | "tea") {
         for key in GIT_ENV_STRIP {
             command.env_remove(key);
         }
-        // Also drop any inherited GIT_CONFIG_KEY_n/VALUE_n pairs.
+        // Also drop any GIT_CONFIG_KEY_n/VALUE_n pairs, inherited
+        // or injected via `env_set` (the neutralize pairs below
+        // are then the only ones present).
         for (key, _) in std::env::vars_os() {
             let key = key.to_string_lossy();
             if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
                 command.env_remove(key.as_ref());
+            }
+        }
+        for (key, _) in &cmd.env_set {
+            if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+                command.env_remove(key);
             }
         }
         command.env("GIT_CONFIG_COUNT", GIT_NEUTRALIZE_CONFIG.len().to_string());
@@ -666,12 +728,12 @@ pub fn run_cli_text(
     args: &[String],
     cwd: Option<PathBuf>,
     timeout: Duration,
-    keep_secret_keys: &'static [&'static str],
+    keep_secret_keys: &[&'static str],
 ) -> crate::Result<String> {
     let mut cmd = BoundedCommand::new(program, args);
     cmd.cwd = cwd;
     cmd.timeout = timeout;
-    cmd.keep_secret_keys = keep_secret_keys;
+    cmd.keep_secret_keys = keep_secret_keys.to_vec();
     let output = run_bounded(cmd).map_err(|e| match e {
         BoundedError::Spawn(io) => crate::AgentsError::Io(std::io::Error::new(
             io.kind(),
@@ -988,6 +1050,73 @@ mod tests {
         if let Some(sh) = resolve_trusted_program("sh") {
             assert!(sh.is_absolute());
         }
+    }
+
+    #[test]
+    fn run_bounded_fails_closed_on_untrusted_program() {
+        // Bare name no trusted PATH entry provides: Spawn error,
+        // never a bare-name fallback search (which could pick a
+        // workspace/cwd shim the trusted resolution refused).
+        let cmd = BoundedCommand::new("definitely-not-a-real-binary-xyz", &[]);
+        match run_bounded(cmd) {
+            Err(BoundedError::Spawn(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound)
+            }
+            other => panic!("expected Spawn error, got {:?}", other.map(|_| ())),
+        }
+        // Slash path to a non-executable file fails the same way.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        let cmd = BoundedCommand::new(&plain.to_string_lossy(), &[]);
+        assert!(matches!(run_bounded(cmd), Err(BoundedError::Spawn(_))));
+    }
+
+    #[test]
+    fn sanitized_path_never_empty() {
+        // Unset/empty/relative-only PATH yields the system
+        // default on Unix, never an empty child PATH.
+        #[cfg(unix)]
+        {
+            assert_eq!(sanitized_path_from(None), "/usr/bin:/bin");
+            assert_eq!(
+                sanitized_path_from(Some(std::ffi::OsStr::new(""))),
+                "/usr/bin:/bin"
+            );
+            assert_eq!(
+                sanitized_path_from(Some(std::ffi::OsStr::new(".:relative::"))),
+                "/usr/bin:/bin"
+            );
+        }
+        assert_eq!(
+            sanitized_path_from(Some(std::ffi::OsStr::new("/opt/bin:.:/usr/bin"))),
+            "/opt/bin:/usr/bin"
+        );
+        // A caller-supplied PATH in env_set is sanitized too.
+        let mut cmd = sh("printenv PATH");
+        cmd.env_set = vec![("PATH".to_string(), ".:/usr/bin:".to_string())];
+        let out = run_bounded(cmd).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/usr/bin");
+        let mut cmd = sh("printenv PATH");
+        cmd.env_set = vec![("PATH".to_string(), String::new())];
+        let out = run_bounded(cmd).unwrap();
+        #[cfg(unix)]
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/usr/bin:/bin");
+    }
+
+    #[test]
+    fn env_set_secret_stripped_unless_kept() {
+        // env_set cannot reintroduce a secret the keep list did
+        // not name; naming it in the keep list is the channel.
+        let mut cmd = sh("printenv GH_TOKEN || echo absent");
+        cmd.env_set = vec![("GH_TOKEN".to_string(), "planted".to_string())];
+        let out = run_bounded(cmd).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "absent");
+        let mut cmd = sh("printenv GH_TOKEN || echo absent");
+        cmd.env_set = vec![("GH_TOKEN".to_string(), "planted".to_string())];
+        cmd.keep_secret_keys = vec!["GH_TOKEN"];
+        let out = run_bounded(cmd).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "planted");
     }
 
     #[test]

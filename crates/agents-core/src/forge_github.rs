@@ -305,9 +305,23 @@ pub fn pin_gh_args(args: &[String], host: &str) -> Vec<String> {
 }
 
 /// GitHub client over the `gh` CLI.
+///
+/// Token scoping: `runner`/`cwd_runner` preserve the
+/// github.com token keys (`GH_TOKEN`/`GITHUB_TOKEN`);
+/// `strip_runner`/`strip_cwd_runner` preserve nothing and are
+/// selected whenever the target host is known not to be
+/// github.com — a self-hosted/GHES pin, probe, or checkout
+/// whose origin host is self-hosted — so the cloud token is
+/// never routed to (or satisfies auth for) another instance.
+/// An unpinned client targets the operator-configured `gh`
+/// default; the default runner additionally strips by argv
+/// pin / `GH_HOST` (see `forge::preserve_env_for`).
 pub struct GitHubClient {
     runner: GhRunner,
     cwd_runner: GhCwdRunner,
+    strip_runner: Option<GhRunner>,
+    strip_cwd_runner: Option<GhCwdRunner>,
+    pinned_host: Option<String>,
 }
 
 impl Default for GitHubClient {
@@ -319,8 +333,14 @@ impl Default for GitHubClient {
 impl GitHubClient {
     pub fn new() -> Self {
         GitHubClient {
-            runner: crate::forge::default_cli_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
-            cwd_runner: crate::forge::default_cli_cwd_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
+            runner: crate::forge::default_cli_runner("gh", crate::forge::GH_CLOUD_TOKEN_KEYS),
+            cwd_runner: crate::forge::default_cli_cwd_runner(
+                "gh",
+                crate::forge::GH_CLOUD_TOKEN_KEYS,
+            ),
+            strip_runner: Some(crate::forge::default_cli_runner("gh", &[])),
+            strip_cwd_runner: Some(crate::forge::default_cli_cwd_runner("gh", &[])),
+            pinned_host: None,
         }
     }
 
@@ -331,15 +351,19 @@ impl GitHubClient {
     }
 
     pub fn pinned(self, host: &str) -> Self {
-        let host = host.to_string();
-        let runner = self.runner;
-        let host2 = host.clone();
-        let cwd_runner = self.cwd_runner;
+        let pinned_host = crate::forge::normalize_host(host);
+        let pin = |runner: GhRunner, host: String| -> GhRunner {
+            Arc::new(move |args: &[String]| runner(&pin_gh_args(args, &host)))
+        };
+        let pin_cwd = |runner: GhCwdRunner, host: String| -> GhCwdRunner {
+            Arc::new(move |args: &[String], cwd: &Path| runner(&pin_gh_args(args, &host), cwd))
+        };
         GitHubClient {
-            runner: Arc::new(move |args: &[String]| runner(&pin_gh_args(args, &host))),
-            cwd_runner: Arc::new(move |args: &[String], cwd: &Path| {
-                cwd_runner(&pin_gh_args(args, &host2), cwd)
-            }),
+            runner: pin(self.runner, host.to_string()),
+            cwd_runner: pin_cwd(self.cwd_runner, host.to_string()),
+            strip_runner: self.strip_runner.map(|r| pin(r, host.to_string())),
+            strip_cwd_runner: self.strip_cwd_runner.map(|r| pin_cwd(r, host.to_string())),
+            pinned_host: Some(pinned_host),
         }
     }
 
@@ -348,17 +372,48 @@ impl GitHubClient {
             let runner = runner.clone();
             Arc::new(move |args: &[String], _cwd: &Path| runner(args))
         };
-        GitHubClient { runner, cwd_runner }
+        // Injected runner owns its env; callers that need the
+        // stripped variant inject it themselves (forge_web
+        // selects by host before constructing the client).
+        GitHubClient {
+            runner,
+            cwd_runner,
+            strip_runner: None,
+            strip_cwd_runner: None,
+            pinned_host: None,
+        }
+    }
+
+    /// Runner for a known target host: stripped unless the
+    /// host is github.com.
+    fn runner_for_host(&self, host: &str) -> &GhRunner {
+        if crate::forge::gh_token_keys_for_host(host).is_empty() {
+            if let Some(strip) = &self.strip_runner {
+                return strip;
+            }
+        }
+        &self.runner
+    }
+
+    /// Runner for this client's operations: by pinned host
+    /// when pinned, else the operator-default runner.
+    fn active_runner(&self) -> &GhRunner {
+        match &self.pinned_host {
+            Some(host) => self.runner_for_host(host),
+            None => &self.runner,
+        }
     }
 
     fn run_json(&self, args: &[&str]) -> crate::Result<Value> {
         let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let stdout = (self.runner)(&owned)?;
+        let stdout = (self.active_runner())(&owned)?;
         serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
     }
 
     /// True when `gh` is already authenticated to exactly this host.
     /// Never makes an anonymous request to a remote-derived host.
+    /// A non-github.com probe runs secret-stripped, so the
+    /// github.com env token cannot satisfy it.
     pub fn probe_host(&self, host: &str) -> bool {
         let args: Vec<String> = vec![
             "auth".into(),
@@ -366,7 +421,7 @@ impl GitHubClient {
             "--hostname".into(),
             host.to_string(),
         ];
-        (self.runner)(&args).is_ok()
+        (self.runner_for_host(host))(&args).is_ok()
     }
 
     pub fn repository(&self, repo: &str) -> crate::Result<GitHubRepository> {
@@ -558,7 +613,7 @@ impl GitHubClient {
             "-f".into(),
             format!("query={query}"),
         ];
-        let stdout = (self.runner)(&args)?;
+        let stdout = (self.active_runner())(&args)?;
         let payload: Value = serde_json::from_str(&stdout).map_err(crate::AgentsError::from)?;
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let rate = data.get("rateLimit").cloned().unwrap_or(Value::Null);
@@ -636,7 +691,7 @@ impl GitHubClient {
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
-        (self.runner)(args)
+        (self.active_runner())(args)
     }
 
     /// Create an issue; returns the created issue URL printed by `gh`.
@@ -760,7 +815,25 @@ impl GitHubClient {
             )));
         }
         let args = Self::checkout_pull_request_args(repo, number);
-        (self.cwd_runner)(&args, cwd)?;
+        // Target host: the pin when pinned, else the checkout's
+        // origin host (`gh` infers it from the remote for an
+        // unpinned `--repo owner/name`). A known non-github.com
+        // target checks out secret-stripped; no origin at all
+        // is the operator default.
+        let target_host = self
+            .pinned_host
+            .clone()
+            .or_else(|| crate::workspace_git::origin_remote_host(&cwd.to_string_lossy()));
+        let runner = match &target_host {
+            Some(host)
+                if crate::forge::gh_token_keys_for_host(host).is_empty()
+                    && self.strip_cwd_runner.is_some() =>
+            {
+                self.strip_cwd_runner.as_ref().unwrap()
+            }
+            _ => &self.cwd_runner,
+        };
+        runner(&args, cwd)?;
         Ok(())
     }
 }
@@ -1005,5 +1078,88 @@ mod tests {
         let client = client.pinned("github.com");
         let _ = client.pull_request("o/r", 9).unwrap();
         assert!(calls.lock().unwrap()[0].contains(&"github.com/o/r".to_string()));
+    }
+
+    #[test]
+    fn cloud_token_runner_only_for_github_com_targets() {
+        // Labeled runners record which env variant ran each call.
+        let labels: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let labeled = |label: &'static str| -> GhRunner {
+            let labels = labels.clone();
+            Arc::new(move |args: &[String]| {
+                labels.lock().unwrap().push(label);
+                if args.first().map(String::as_str) == Some("auth") {
+                    Ok("Logged in".to_string())
+                } else {
+                    Ok(r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":null,"url":null}"#.to_string())
+                }
+            })
+        };
+        let labeled_cwd = |label: &'static str| -> GhCwdRunner {
+            let labels = labels.clone();
+            Arc::new(move |_args: &[String], _cwd: &Path| {
+                labels.lock().unwrap().push(label);
+                Ok(String::new())
+            })
+        };
+        let client = GitHubClient {
+            runner: labeled("preserve"),
+            cwd_runner: labeled_cwd("preserve-cwd"),
+            strip_runner: Some(labeled("strip")),
+            strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
+            pinned_host: None,
+        };
+        // Probe: github.com preserves, self-hosted/GHES strips.
+        assert!(client.probe_host("github.com"));
+        assert!(client.probe_host("ghe.corp.example"));
+        // Pinned operations follow the pin.
+        let ghe = GitHubClient {
+            runner: labeled("preserve"),
+            cwd_runner: labeled_cwd("preserve-cwd"),
+            strip_runner: Some(labeled("strip")),
+            strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
+            pinned_host: None,
+        }
+        .pinned("ghe.corp.example");
+        ghe.repository("me/fork").unwrap();
+        let cloud = GitHubClient {
+            runner: labeled("preserve"),
+            cwd_runner: labeled_cwd("preserve-cwd"),
+            strip_runner: Some(labeled("strip")),
+            strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
+            pinned_host: None,
+        }
+        .pinned("github.com");
+        cloud.repository("me/fork").unwrap();
+        assert_eq!(
+            labels.lock().unwrap().as_slice(),
+            ["preserve", "strip", "strip", "preserve"]
+        );
+
+        // Unpinned checkout follows the checkout's origin host.
+        let checkout_labels = |origin: &str| -> Vec<&'static str> {
+            labels.lock().unwrap().clear();
+            let dir = tempfile::tempdir().unwrap();
+            for args in [
+                vec!["init", "-b", "main"],
+                vec!["remote", "add", "origin", origin],
+            ] {
+                let status = std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            }
+            client.checkout_pull_request("o/r", 9, dir.path()).unwrap();
+            labels.lock().unwrap().clone()
+        };
+        assert_eq!(
+            checkout_labels("https://ghe.corp.example/o/r.git"),
+            ["strip-cwd"]
+        );
+        assert_eq!(checkout_labels("git@github.com:o/r.git"), ["preserve-cwd"]);
     }
 }

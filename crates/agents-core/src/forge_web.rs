@@ -188,7 +188,7 @@ impl ForgeWebResolver {
 
     /// Parse `origin` and derive the browsable host + forge.
     /// `None` for a remote the kernel parser does not recognize.
-    fn resolve_remote(&self, remote_url: &str) -> Option<ForgeResolution> {
+    pub(crate) fn resolve_remote(&self, remote_url: &str) -> Option<ForgeResolution> {
         let location = agents_forge::git_remote::parse_git_remote_location(remote_url)?;
         let mut host = location.host.clone();
         // Only SSH transports carry aliases; an https host is the
@@ -471,7 +471,16 @@ fn parse_ssh_g_hostname(text: &str) -> Option<String> {
 
 /// Forge CLI runners for the default lookup (injectable in tests).
 pub struct ForgeCliRunners {
+    /// `gh` with the github.com token keys preserved; used
+    /// only for a github.com target.
     pub gh: crate::forge::ForgeCliRunner,
+    /// `gh` with every secret stripped; used for self-hosted/
+    /// GHES probe and lookup, whose host is remote-derived —
+    /// the cloud token must neither satisfy the auth probe
+    /// nor be routed to that host. (The default runner also
+    /// strips by argv pin; this selection makes the lookup
+    /// path explicit rather than relying on argv shape.)
+    pub gh_strip: crate::forge::ForgeCliRunner,
     pub glab: crate::forge::ForgeCliRunner,
     pub tea: crate::forge::ForgeCliRunner,
 }
@@ -479,10 +488,24 @@ pub struct ForgeCliRunners {
 impl Default for ForgeCliRunners {
     fn default() -> Self {
         ForgeCliRunners {
-            gh: crate::forge::default_cli_runner("gh", &["GH_TOKEN", "GITHUB_TOKEN"]),
+            gh: crate::forge::default_cli_runner("gh", crate::forge::GH_CLOUD_TOKEN_KEYS),
+            gh_strip: crate::forge::default_cli_runner("gh", &[]),
             glab: crate::forge::default_cli_runner("glab", &[]),
             tea: crate::forge::default_cli_runner("tea", &[]),
         }
+    }
+}
+
+/// The `gh` runner for a lookup target host: token-preserving
+/// only for github.com, secret-stripped for self-hosted/GHES.
+fn gh_runner_for_host<'a>(
+    runners: &'a ForgeCliRunners,
+    host: &str,
+) -> &'a crate::forge::ForgeCliRunner {
+    if crate::forge::gh_token_keys_for_host(host).is_empty() {
+        &runners.gh_strip
+    } else {
+        &runners.gh
     }
 }
 
@@ -509,7 +532,14 @@ pub fn reference_repository_lookup(
         }
         None => {
             // Self-hosted: the authenticated CLI decides the forge.
-            if crate::forge_github::GitHubClient::with_runner(runners.gh.clone()).probe_host(host) {
+            // The gh probe runs secret-stripped (see `gh_strip`):
+            // a github.com env token must not make an
+            // unauthenticated self-hosted host look trusted.
+            if crate::forge_github::GitHubClient::with_runner(
+                gh_runner_for_host(runners, host).clone(),
+            )
+            .probe_host(host)
+            {
                 ("github", github_reference(runners, host, repo)?)
             } else if crate::forge_gitlab::GitLabClient::with_runner(runners.glab.clone())
                 .probe_host(host)
@@ -534,8 +564,11 @@ pub fn reference_repository_lookup(
 
 fn github_reference(runners: &ForgeCliRunners, host: &str, repo: &str) -> crate::Result<String> {
     // Existing repository view, pinned to the host so `gh` cannot
-    // fall back to the operator's default login instance.
-    let client = crate::forge_github::GitHubClient::with_runner(runners.gh.clone()).pinned(host);
+    // fall back to the operator's default login instance. A
+    // self-hosted host reads through the secret-stripped runner.
+    let client =
+        crate::forge_github::GitHubClient::with_runner(gh_runner_for_host(runners, host).clone())
+            .pinned(host);
     Ok(client.repository(repo)?.reference_repository().to_string())
 }
 
@@ -815,6 +848,9 @@ mod tests {
                 );
                 Ok(r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":{"nameWithOwner":"up/repo","defaultBranchRef":{"name":"main"},"parent":null,"url":"https://github.com/up/repo"},"url":"https://github.com/me/fork"}"#.to_string())
             }),
+            // github.com reads through the token-preserving
+            // runner; the stripped runner must not be used.
+            gh_strip: failing_runner(&calls),
             glab: failing_runner(&calls),
             tea: failing_runner(&calls),
         };
@@ -833,6 +869,7 @@ mod tests {
         let calls: Recorded = Arc::default();
         let runners = ForgeCliRunners {
             gh: failing_runner(&calls),
+            gh_strip: failing_runner(&calls),
             glab: fake_runner(&calls, |joined| {
                 assert_eq!(
                     joined,
@@ -857,6 +894,7 @@ mod tests {
         let calls: Recorded = Arc::default();
         let runners = ForgeCliRunners {
             gh: failing_runner(&calls),
+            gh_strip: failing_runner(&calls),
             glab: failing_runner(&calls),
             tea: fake_runner(&calls, |joined| {
                 match joined {
@@ -893,7 +931,8 @@ mod tests {
             })
         };
         let runners = ForgeCliRunners {
-            gh: unauthenticated(&calls),
+            gh: failing_runner(&calls),
+            gh_strip: unauthenticated(&calls),
             glab: unauthenticated(&calls),
             tea: fake_runner(&calls, |joined| match joined {
                 "login list" => Ok("│ other │ https://git.example.com │ x │ me │".to_string()),
@@ -928,7 +967,8 @@ mod tests {
         // lookup; the read stays pinned to that host.
         let calls: Recorded = Arc::default();
         let runners = ForgeCliRunners {
-            gh: unauthenticated(&calls),
+            gh: failing_runner(&calls),
+            gh_strip: unauthenticated(&calls),
             glab: fake_runner(&calls, |joined| {
                 match joined {
                 "auth status --hostname git.corp.example.com" => Ok("Logged in".to_string()),
@@ -956,6 +996,7 @@ mod tests {
         let calls: Recorded = Arc::default();
         let runners = ForgeCliRunners {
             gh: failing_runner(&calls),
+            gh_strip: failing_runner(&calls),
             glab: fake_runner(&calls, |_| {
                 Ok(r#"{"path_with_namespace":"../../etc"}"#.to_string())
             }),
@@ -966,6 +1007,36 @@ mod tests {
             &runners
         )
         .is_err());
+    }
+
+    #[test]
+    fn self_hosted_github_lookup_uses_stripped_runner() {
+        // GHES authenticated in gh's own config owns the lookup,
+        // and both probe and read run through the
+        // secret-stripped runner: the token-preserving runner
+        // (github.com only) is never invoked for this host.
+        let calls: Recorded = Arc::default();
+        let runners = ForgeCliRunners {
+            gh: failing_runner(&calls),
+            gh_strip: fake_runner(&calls, |joined| {
+                match joined {
+                "auth status --hostname ghe.corp.example" => Ok("Logged in".to_string()),
+                "repo view ghe.corp.example/me/fork --json nameWithOwner,defaultBranchRef,parent,url" => Ok(
+                    r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":{"nameWithOwner":"up/repo","defaultBranchRef":{"name":"main"},"parent":null,"url":"https://ghe.corp.example/up/repo"},"url":"https://ghe.corp.example/me/fork"}"#
+                        .to_string(),
+                ),
+                other => Err(crate::AgentsError::Other(format!("unexpected: {other}"))),
+            }
+            }),
+            glab: failing_runner(&calls),
+            tea: failing_runner(&calls),
+        };
+        assert_eq!(
+            reference_repository_lookup(&resolution(None, "ghe.corp.example", "me/fork"), &runners)
+                .unwrap()
+                .as_deref(),
+            Some("up/repo")
+        );
     }
 
     #[test]
