@@ -160,6 +160,9 @@ pub enum AuthError {
     PermissionDenied(Vec<String>),
     ManagedByEnv,
     InvalidPassword,
+    /// The stored password changed between proof and write
+    /// (rotation race): the caller's proof is stale.
+    PasswordChanged,
     NotFound,
     Io(std::io::Error),
 }
@@ -179,6 +182,7 @@ impl AuthError {
             AuthError::PermissionDenied(_) => "permission_denied",
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
+            AuthError::PasswordChanged => "password_changed",
             AuthError::NotFound => "not_found",
             AuthError::Io(_) => "auth_store_error",
         }
@@ -214,6 +218,9 @@ impl std::fmt::Display for AuthError {
             }
             AuthError::ManagedByEnv => "password is managed by environment",
             AuthError::InvalidPassword => "password must be non-empty and at most 72 UTF-8 bytes",
+            AuthError::PasswordChanged => {
+                "daemon password changed while this request was in flight; retry"
+            }
             AuthError::NotFound => "not found",
             AuthError::Io(e) => return write!(f, "auth store error: {e}"),
         };
@@ -1249,15 +1256,47 @@ impl AuthManager {
 
     /// Verify a password candidate. bcrypt is deliberately slow — call
     /// from `spawn_blocking` in async contexts, under the attempt limiter.
+    /// Opaque epoch of the currently configured password
+    /// (env / stored hash / legacy hash / none). Compare
+    /// before/after a slow bcrypt verify or hash so a rotation
+    /// landing mid-flight cannot admit a session on the old
+    /// password or be overwritten by a stale proof. The value
+    /// is internal only — never log or return it.
+    pub fn password_epoch(&self) -> Option<String> {
+        if self.env_password.is_some() {
+            return Some("env".to_string());
+        }
+        self.read_store(|s| s.password_hash.clone())
+            .ok()
+            .flatten()
+            .map(|h| format!("store:{h}"))
+            .or_else(|| {
+                (!self.legacy_password_retired())
+                    .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
+                    .flatten()
+                    .map(|h| format!("legacy:{h}"))
+            })
+    }
+
     pub fn verify_password(&self, candidate: &str) -> bool {
+        self.verify_password_with_epoch(candidate).0
+    }
+
+    /// Verify and report the epoch the proof was checked
+    /// against, captured before the slow bcrypt comparison.
+    pub fn verify_password_with_epoch(&self, candidate: &str) -> (bool, Option<String>) {
+        let epoch = self.password_epoch();
         // The env password is compared directly, not through
         // bcrypt, so the 72-byte bcrypt limit does not apply to
         // it: a longer env password must still log in.
         if let Some(env) = &self.env_password {
-            return constant_time_eq(candidate.as_bytes(), env.as_bytes());
+            return (
+                constant_time_eq(candidate.as_bytes(), env.as_bytes()),
+                epoch,
+            );
         }
         if candidate.len() > MAX_PASSWORD_BYTES {
-            return false;
+            return (false, epoch);
         }
         let hash = self
             .read_store(|s| s.password_hash.clone())
@@ -1268,10 +1307,11 @@ impl AuthManager {
                     .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
                     .flatten()
             });
-        match hash {
+        let ok = match hash {
             Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
             None => false,
-        }
+        };
+        (ok, epoch)
     }
 
     /// Hash a new password for persistence (bcrypt cost 12).
@@ -1285,6 +1325,47 @@ impl AuthManager {
 
     /// Persist (or clear, with `None`) the password hash. Refuses when
     /// the password is managed by env.
+    /// Compare-and-swap variant: refuse when the configured
+    /// password epoch moved since `expected` was captured
+    /// (another rotation landed while this caller proved /
+    /// hashed), instead of silently overwriting it.
+    pub fn set_password_hash_cas(
+        &self,
+        expected: &Option<String>,
+        hash: Option<String>,
+    ) -> AuthResult<()> {
+        if self.password_managed_by_env() {
+            return Err(AuthError::ManagedByEnv);
+        }
+        // Atomic under the store flock for the stored-hash
+        // epoch; legacy/none epochs additionally pre-check the
+        // full epoch (config file is outside the flock).
+        if !matches!(expected.as_deref(), Some(e) if e.starts_with("store:"))
+            && &self.password_epoch() != expected
+        {
+            return Err(AuthError::PasswordChanged);
+        }
+        let expected_store = expected
+            .as_deref()
+            .and_then(|e| e.strip_prefix("store:"))
+            .map(str::to_string);
+        let expect_no_store = expected_store.is_none();
+        self.with_store(|store| {
+            let current_ok = if expect_no_store {
+                store.password_hash.is_none()
+            } else {
+                store.password_hash == expected_store
+            };
+            if !current_ok {
+                return Err(AuthError::PasswordChanged);
+            }
+            store.password_hash = hash;
+            store.legacy_password_retired = true;
+            Ok(((), true))
+        })?;
+        self.remove_legacy_config_password()
+    }
+
     pub fn set_password_hash(&self, hash: Option<String>) -> AuthResult<()> {
         if self.password_managed_by_env() {
             return Err(AuthError::ManagedByEnv);
@@ -2362,6 +2443,32 @@ mod tests {
             env_auth.set_password_hash(None),
             Err(AuthError::ManagedByEnv)
         ));
+    }
+
+    #[test]
+    fn password_epoch_cas_rejects_stale_rotation() {
+        let (auth, _home) = manager();
+        let hash1 = AuthManager::hash_password("first password").unwrap();
+        auth.set_password_hash_cas(&None, Some(hash1)).unwrap();
+        let epoch = auth.password_epoch();
+        assert!(epoch.is_some());
+        // Another rotation lands; the stale epoch must not
+        // overwrite it, and a proof against the old epoch is
+        // detectably stale.
+        let hash2 = AuthManager::hash_password("second password").unwrap();
+        auth.set_password_hash(Some(hash2)).unwrap();
+        assert_ne!(auth.password_epoch(), epoch);
+        let hash3 = AuthManager::hash_password("third password").unwrap();
+        assert!(matches!(
+            auth.set_password_hash_cas(&epoch, Some(hash3)),
+            Err(AuthError::PasswordChanged)
+        ));
+        assert!(auth.verify_password("second password"));
+        assert!(!auth.verify_password("third password"));
+        // Current epoch CAS succeeds.
+        let current = auth.password_epoch();
+        auth.set_password_hash_cas(&current, None).unwrap();
+        assert!(!auth.password_configured());
     }
 
     #[test]

@@ -2221,9 +2221,13 @@ async fn verify_password_limited(
 ) -> Result<bool, ()> {
     let _permit = ctx.auth.password_limiter.acquire_from(peer_ip).await?;
     let auth = ctx.auth.clone();
-    let ok = tokio::task::spawn_blocking(move || auth.verify_password(&candidate))
-        .await
-        .unwrap_or(false);
+    let (ok, epoch) =
+        tokio::task::spawn_blocking(move || auth.verify_password_with_epoch(&candidate))
+            .await
+            .unwrap_or((false, None));
+    // Rotation race: password changed/removed while bcrypt
+    // verified — the proof is stale, do not admit on it.
+    let ok = ok && ctx.auth.password_epoch() == epoch;
     if ok {
         ctx.auth.password_limiter.record_success_from(peer_ip);
     } else {
@@ -3095,6 +3099,7 @@ async fn handle_password_set(
         let s = session.lock().await;
         (s.auth_kind.clone(), s.conn_id)
     };
+    let password_epoch = ctx.auth.password_epoch();
     if ctx.auth.password_configured() && auth_kind.as_deref() != Some("localCredential") {
         let Some(current) = req_str(body, "currentPassword") else {
             err(
@@ -3139,7 +3144,7 @@ async fn handle_password_set(
         }
         None => None,
     };
-    if let Err(e) = ctx.auth.set_password_hash(hash) {
+    if let Err(e) = ctx.auth.set_password_hash_cas(&password_epoch, hash) {
         err(out, request_id, e.code(), &e.to_string());
         return;
     }

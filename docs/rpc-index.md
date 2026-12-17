@@ -281,8 +281,9 @@ and auth failures use `invalid_hello`, `invalid_credential`,
 `invalid_password`, `invalid_permission`, `invalid_label`,
 `invalid_external_subject`, `invitation_expired`,
 `invitation_used`, `too_many_invitations`,
-`too_many_principals`, `managed_by_env`, and
-`auth_store_error`. Domain failures use their own codes
+`too_many_principals`, `managed_by_env`, `current_password_required`, `password_required`,
+`credential_required`,
+`password_changed`, `not_found`, and `auth_store_error`. Domain failures use their own codes
 (`agent_not_found`, `workspace_not_found`, `schedule_not_found`,
 `host_not_found`, `plugin_not_found`, `project_not_found`,
 `workspace_label_not_found`, `message_not_found`,
