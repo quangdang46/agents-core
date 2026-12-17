@@ -4439,7 +4439,7 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: 
         .await
         .as_ref()
         .is_some_and(|(tag, _)| *tag == generation);
-    let (crash_pid, pending) = {
+    let (crash_pid, mut crash_child, pending) = {
         let mut inner = process.inner.lock().await;
         if process.generation.load(Ordering::SeqCst) != generation {
             return;
@@ -4455,14 +4455,27 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: 
         } else {
             None
         };
+        // Take the child handle on the crash path too: leaving
+        // it for a later list/restart/shutdown kept a zombie
+        // per crashed plugin indefinitely in a daemon nobody
+        // polls. Reaped below, outside the lock.
+        let crash_child = if crash_pid.is_some() || inner.status == PluginStatus::Crashed {
+            inner.child.take()
+        } else {
+            None
+        };
         let pending: Vec<Pending> = process
             .lock_pending()
             .extract_if(|_, pending| pending.generation == generation)
             .map(|(_, pending)| pending)
             .collect();
-        (crash_pid, pending)
+        (crash_pid, crash_child, pending)
     };
     kill_process_group(crash_pid);
+    if let Some(child) = crash_child.as_mut() {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
     for pending in pending {
         let _ = pending
             .tx
