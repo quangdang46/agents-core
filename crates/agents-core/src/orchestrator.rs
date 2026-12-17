@@ -9368,19 +9368,32 @@ impl AgentsCore {
         schedule.refresh_completion(created_at);
         crate::schedule::validate_schedule_admission(&schedule)?;
         let _io = self.inner.schedules_io.lock().await;
+        let mut schedules = self.inner.schedules.lock().await;
+        // 8-hex ids collide by birthday; retry instead of
+        // failing the create, and check the in-memory map too
+        // (a file deleted externally must not let insert
+        // silently overwrite a live schedule).
+        let first = schedule.id.clone();
+        let mut first = Some(first);
+        let picked = crate::ids::fresh_schedule_id(
+            |id| schedules.contains_key(id) || self.schedule_file(id).exists(),
+            || first.take().unwrap_or_else(crate::ids::new_schedule_id),
+        );
+        let Some(id) = picked else {
+            return Err(AgentsError::Other(
+                "could not allocate a unique schedule id".to_string(),
+            ));
+        };
+        schedule.id = id;
         let _lock = self.schedule_file_lock(&schedule.id)?;
-        if self.schedule_file(&schedule.id).exists() {
+        if schedules.contains_key(&schedule.id) || self.schedule_file(&schedule.id).exists() {
             return Err(AgentsError::Other(format!(
                 "schedule '{}' already exists",
                 schedule.id
             )));
         }
         self.persist_schedule(&schedule)?;
-        self.inner
-            .schedules
-            .lock()
-            .await
-            .insert(schedule.id.clone(), schedule.clone());
+        schedules.insert(schedule.id.clone(), schedule.clone());
         Ok(schedule)
     }
 

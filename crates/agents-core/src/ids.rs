@@ -80,3 +80,39 @@ mod tests {
         );
     }
 }
+
+/// Pick a schedule id not already taken, retrying collisions
+/// (8 hex = 32 bits; birthday collisions are reachable) up to
+/// 16 attempts. `None` when every candidate collided.
+pub fn fresh_schedule_id(
+    mut taken: impl FnMut(&str) -> bool,
+    mut gen: impl FnMut() -> String,
+) -> Option<String> {
+    (0..16).map(|_| gen()).find(|id| !taken(id))
+}
+
+#[cfg(test)]
+mod schedule_id_tests {
+    use super::fresh_schedule_id;
+
+    #[test]
+    fn collision_retries_then_succeeds() {
+        let mut ids = ["taken000", "taken000", "fresh001"].into_iter();
+        let picked = fresh_schedule_id(|id| id == "taken000", || ids.next().unwrap().to_string());
+        assert_eq!(picked.as_deref(), Some("fresh001"));
+    }
+
+    #[test]
+    fn persistent_collision_is_bounded() {
+        let mut calls = 0;
+        let picked = fresh_schedule_id(
+            |_| true,
+            || {
+                calls += 1;
+                "taken000".to_string()
+            },
+        );
+        assert_eq!(picked, None);
+        assert_eq!(calls, 16);
+    }
+}
