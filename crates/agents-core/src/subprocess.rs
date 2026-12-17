@@ -252,51 +252,143 @@ impl std::fmt::Display for BoundedError {
 /// shared snapshot lets [`DrainHandle::collect`] return what was
 /// read by the drain deadline and leave the thread to finish
 /// (bounded by the stored cap) whenever the pipe finally closes.
+struct DrainShared {
+    stored: Vec<u8>,
+    truncated: bool,
+    /// Set when the handle is collected/dropped before EOF:
+    /// the drain thread must stop and release `stored` instead
+    /// of reading (and pinning the cap) for the detached
+    /// grandchild's whole lifetime.
+    abandoned: bool,
+}
+
 struct DrainHandle {
-    shared: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    shared: std::sync::Arc<std::sync::Mutex<DrainShared>>,
     done: std::sync::mpsc::Receiver<()>,
 }
 
 impl DrainHandle {
+    fn abandon(&self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.abandoned = true;
+            guard.stored.clear();
+            guard.stored.shrink_to_fit();
+        }
+    }
+
     /// Wait for pipe EOF until `deadline`, then snapshot whatever
     /// arrived. A snapshot taken before EOF is marked truncated:
     /// output may still be in flight from a detached grandchild.
+    /// Either way the drain is abandoned afterwards: the thread
+    /// exits on its next poll tick and frees the stored buffer.
     fn collect(self, deadline: Instant) -> (Vec<u8>, bool) {
         let finished = match deadline.checked_duration_since(Instant::now()) {
             Some(wait) => self.done.recv_timeout(wait).is_ok(),
             None => self.done.try_recv().is_ok(),
         };
-        let (stored, truncated) = self
+        let snapshot = self
             .shared
             .lock()
-            .map(|guard| guard.clone())
+            .map(|guard| (guard.stored.clone(), guard.truncated))
             .unwrap_or_default();
-        (stored, truncated || !finished)
+        self.abandon();
+        (snapshot.0, snapshot.1 || !finished)
     }
 }
 
-fn drain<R: Read + Send + 'static>(mut reader: R, cap: usize) -> DrainHandle {
-    let shared = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+impl Drop for DrainHandle {
+    fn drop(&mut self) {
+        // Timeout path drops the handles: same abandon, so the
+        // detached drain thread is bounded, not leaked.
+        self.abandon();
+    }
+}
+
+fn drain<R: Read + Send + 'static>(reader: R, cap: usize) -> DrainHandle {
+    drain_inner(reader, cap, None)
+}
+
+#[cfg(unix)]
+fn drain_pipe<R: Read + std::os::unix::io::AsRawFd + Send + 'static>(
+    reader: R,
+    cap: usize,
+) -> DrainHandle {
+    // Non-blocking + poll with a short tick: a blocking read on
+    // a pipe a detached grandchild holds open (and never writes
+    // to) would park the drain thread forever, abandon flag or
+    // not. Polling bounds thread lifetime after abandon to one
+    // tick.
+    let fd = reader.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    drain_inner(reader, cap, Some(fd))
+}
+
+fn drain_inner<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+    poll_fd: Option<i32>,
+) -> DrainHandle {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(DrainShared {
+        stored: Vec::new(),
+        truncated: false,
+        abandoned: false,
+    }));
     let (done_tx, done) = std::sync::mpsc::channel();
     let thread_shared = shared.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
+            if thread_shared
+                .lock()
+                .map(|guard| guard.abandoned)
+                .unwrap_or(true)
+            {
+                break;
+            }
+            #[cfg(unix)]
+            if let Some(fd) = poll_fd {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if ready == 0 {
+                    continue;
+                }
+                if ready < 0 {
+                    break;
+                }
+            }
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut guard) = thread_shared.lock() {
-                        let (stored, truncated) = &mut *guard;
-                        let room = cap.saturating_sub(stored.len());
+                        if guard.abandoned {
+                            break;
+                        }
+                        let room = cap.saturating_sub(guard.stored.len());
                         if room >= n {
-                            stored.extend_from_slice(&buf[..n]);
+                            guard.stored.extend_from_slice(&buf[..n]);
                         } else {
-                            stored.extend_from_slice(&buf[..room]);
-                            *truncated = true;
+                            guard.stored.extend_from_slice(&buf[..room]);
+                            guard.truncated = true;
                         }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
+            }
+        }
+        if let Ok(mut guard) = thread_shared.lock() {
+            if guard.abandoned {
+                guard.stored.clear();
+                guard.stored.shrink_to_fit();
             }
         }
         let _ = done_tx.send(());
@@ -705,7 +797,13 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     }
     die_with_parent_std(&mut command);
     let mut child = command.spawn().map_err(BoundedError::Spawn)?;
+    #[cfg(unix)]
+    let stdout_thread = child.stdout.take().map(|r| drain_pipe(r, cmd.stdout_cap));
+    #[cfg(not(unix))]
     let stdout_thread = child.stdout.take().map(|r| drain(r, cmd.stdout_cap));
+    #[cfg(unix)]
+    let stderr_thread = child.stderr.take().map(|r| drain_pipe(r, cmd.stderr_cap));
+    #[cfg(not(unix))]
     let stderr_thread = child.stderr.take().map(|r| drain(r, cmd.stderr_cap));
     let status = loop {
         match child.try_wait().map_err(BoundedError::Io)? {
@@ -953,6 +1051,37 @@ mod tests {
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(out.stdout_truncated, "pre-EOF snapshot is truncated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_drain_exits_and_clears_stored() {
+        // Grandchild holds stdout open silently: after collect
+        // abandons the drain, the thread must exit on its poll
+        // tick (not park in a blocking read for 30s) and the
+        // stored buffer must be released.
+        let mut child = Command::new("sh")
+            .args(["-c", "echo hi; sleep 30 &"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let handle = drain_pipe(child.stdout.take().unwrap(), 1024);
+        let shared = handle.shared.clone();
+        let (stored, truncated) = handle.collect(Instant::now() + Duration::from_millis(500));
+        assert!(String::from_utf8_lossy(&stored).contains("hi"));
+        assert!(truncated);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let guard = shared.lock().unwrap();
+            if guard.abandoned && guard.stored.is_empty() {
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "drain not abandoned/cleared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

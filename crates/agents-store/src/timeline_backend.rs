@@ -473,7 +473,7 @@ impl SqliteTimelineBackend {
         let rows = stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(parse_row(&row?));
+            out.push(parse_row(&row?)?);
         }
         Ok(out)
     }
@@ -669,7 +669,7 @@ impl SqliteTimelineBackend {
             tx.commit()?;
             return Ok(None);
         };
-        let mut row = parse_row(&record);
+        let mut row = parse_row(&record)?;
         if let Some(obj) = row.as_object_mut() {
             obj.insert("providerMessageId".to_string(), json!(provider_message_id));
             if let Some(text) = provider_prompt_text {
@@ -700,7 +700,7 @@ impl SqliteTimelineBackend {
             params![record.id, footer],
             |row| Ok(RowRecord { row: row.get(0)? }),
         )?;
-        let mut row = parse_row(&row_record);
+        let mut row = parse_row(&row_record)?;
         if let Some(obj) = row.as_object_mut() {
             obj.insert("turnMetrics".to_string(), metrics.clone());
         }
@@ -716,10 +716,10 @@ impl SqliteTimelineBackend {
         client_message_id: &str,
     ) -> Result<Option<Value>> {
         let record = require_scope(&self.conn, scope)?;
-        Ok(
-            find_submitted_prompt_record(&self.conn, record.id, client_message_id)?
-                .map(|r| parse_row(&r)),
-        )
+        match find_submitted_prompt_record(&self.conn, record.id, client_message_id)? {
+            Some(record) => Ok(Some(parse_row(&record)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn fetch(&self, scope: &TimelineScope, options: Value) -> Result<Value> {
@@ -853,7 +853,7 @@ impl SqliteTimelineBackend {
             if item_type_str != "assistant_message" && item_type_str != "notification" {
                 break;
             }
-            let parsed: Value = serde_json::from_str(&row_json).unwrap_or(Value::Null);
+            let parsed: Value = parse_row_json(&row_json)?;
             rows.push(with_text(&self.conn, record.id, parsed)?);
         }
         // rows are newest-first; readLastAssistantMessage expects that order.
@@ -869,7 +869,7 @@ impl SqliteTimelineBackend {
             stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
         let mut out = Vec::new();
         for r in records {
-            out.push(with_text(&self.conn, record.id, parse_row(&r?))?);
+            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
         }
         Ok(out)
     }
@@ -889,6 +889,20 @@ fn json_string(value: &Value) -> String {
 
 fn parse_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// Fail-closed parse for stored timeline rows: corrupt JSON (or
+/// a non-object row) is an error, never a silent `Null` row that
+/// later reads as an empty/missing timeline entry.
+fn parse_row_json(text: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| TimelineError::Message(format!("corrupt timeline row JSON: {e}")))?;
+    if !value.is_object() {
+        return Err(TimelineError::Message(
+            "corrupt timeline row JSON: row is not an object".into(),
+        ));
+    }
+    Ok(value)
 }
 
 fn describe(record: &ScopeRecord) -> TimelineHead {
@@ -1057,8 +1071,8 @@ fn encode_row(row: &Value) -> String {
     }
     json_string(&Value::Object(c))
 }
-fn parse_row(r: &RowRecord) -> Value {
-    parse_json(&r.row)
+fn parse_row(r: &RowRecord) -> Result<Value> {
+    parse_row_json(&r.row)
 }
 
 fn last_source_range(sql: &Connection, scope_id: i64) -> Result<Option<SourceRangeRecord>> {
@@ -1144,7 +1158,8 @@ fn with_text(sql: &Connection, scope_id: i64, row: Value) -> Result<Value> {
     let mut text = String::new();
     for c in chunks {
         let cj = c?;
-        let d: String = serde_json::from_str(&cj).unwrap_or_default();
+        let d: String = serde_json::from_str(&cj)
+            .map_err(|e| TimelineError::Message(format!("corrupt timeline text JSON: {e}")))?;
         text.push_str(&d);
     }
     let mut o = row.as_object().cloned().unwrap_or_default();
@@ -1159,7 +1174,7 @@ fn read_row(sql: &Connection, scope_id: i64, seq_start: i64) -> Result<Value> {
         params![scope_id, seq_start],
         read_row_record,
     )?;
-    with_text(sql, scope_id, parse_row(&rec))
+    with_text(sql, scope_id, parse_row(&rec)?)
 }
 fn read_active_rows(
     sql: &Connection,
@@ -1173,14 +1188,14 @@ fn read_active_rows(
     let recs = stmt.query_map(params![scope_id, from, before], read_row_record)?;
     let mut out = Vec::new();
     for r in recs {
-        out.push(with_text(sql, scope_id, parse_row(&r?))?);
+        out.push(with_text(sql, scope_id, parse_row(&r?)?)?);
     }
     Ok(out)
 }
 fn last_active_text_row(sql: &Connection, scope_id: i64) -> Result<Option<Value>> {
     let v: Option<Option<String>> = sql.query_row("SELECT CASE WHEN item_type IN ('assistant_message','reasoning') THEN row END AS row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL ORDER BY seq_start DESC LIMIT 1", params![scope_id], |r| r.get(0)).optional()?;
     Ok(match v {
-        Some(Some(t)) => Some(parse_json(&t)),
+        Some(Some(t)) => Some(parse_row_json(&t)?),
         _ => None,
     })
 }
@@ -1431,7 +1446,7 @@ fn find_steered_assistant_row(
     if max_end.checked_add(1) != Some(seq_of(entry, "seqStart").unwrap_or(0)) {
         return Ok(None);
     }
-    let previous = parse_json(&candidate_row_json);
+    let previous = parse_row_json(&candidate_row_json)?;
     Ok(continues_assistant_rows(&previous, entry).then_some(previous))
 }
 
@@ -1439,7 +1454,7 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
     let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
     if let Some(identity_name) = identity.as_deref() {
         if let Some(identity_record) = find_identity_row(sql, record.id, identity_name)? {
-            let identity_row = parse_row(&identity_record);
+            let identity_row = parse_row(&identity_record)?;
             let fold = fold_timeline_row(row, Some(&identity_row), None);
             if fold.get("kind").and_then(Value::as_str) == Some("identity") {
                 let folded_row = fold["row"].clone();
@@ -2036,5 +2051,58 @@ impl StoredPageSelection<'_> {
             selected_end < max_seq,
             self.retirements_in_span(start, selected_end)?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::*;
+
+    fn seeded() -> SqliteTimelineBackend {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("e".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        b.append(
+            &scope,
+            &[TimelineEntry::with_turn(
+                json!({"type":"assistant_message","text":"hello"}),
+                "t1",
+                "2026-11-25T10:00:00.000Z",
+            )],
+        )
+        .unwrap();
+        b
+    }
+
+    #[test]
+    fn corrupt_row_json_fails_closed() {
+        let b = seeded();
+        b.conn
+            .execute("UPDATE timeline_rows SET row = '{not json'", [])
+            .unwrap();
+        let err = b.read_rows(&TimelineScope::root("agent")).unwrap_err();
+        assert!(err.to_string().contains("corrupt timeline row"), "{err}");
+        // Non-object row is corrupt too, not an empty entry.
+        b.conn
+            .execute("UPDATE timeline_rows SET row = 'null'", [])
+            .unwrap();
+        assert!(b.read_rows(&TimelineScope::root("agent")).is_err());
+    }
+
+    #[test]
+    fn corrupt_text_json_fails_closed() {
+        let b = seeded();
+        b.conn
+            .execute("UPDATE timeline_text SET text_json = '{bad'", [])
+            .unwrap();
+        let err = b.read_rows(&TimelineScope::root("agent")).unwrap_err();
+        assert!(err.to_string().contains("corrupt timeline text"), "{err}");
     }
 }
