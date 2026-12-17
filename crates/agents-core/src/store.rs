@@ -66,6 +66,9 @@ fn is_unknown_timeline(error: &agents_store::StoreError) -> bool {
 /// Open the home's `paseo.db` (creating it, with both modules' schemas,
 /// when missing). Does not migrate JSONL — see [`ensure_sqlite_store`].
 pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
+    // Ensure the 0700 home leaf before the store's generic
+    // parent creation can make it with a default mode.
+    crate::config::ensure_core_home(home)?;
     SqliteStore::open(&agents_db_path(home)?).map_err(store_error)
 }
 
@@ -130,6 +133,9 @@ fn has_jsonl_timelines(home: &Path) -> bool {
 /// first-starts serialize on a home flock so two processes
 /// cannot both decide the database is new and race the import.
 pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
+    // As in `open_sqlite_store`: 0700 home before the flock
+    // parent creation below can make it loose.
+    crate::config::ensure_core_home(home)?;
     let _lock = agents_fs::file_lock::FileLock::acquire(
         &home.join(".jsonl-migration.lock"),
         std::time::Duration::from_secs(10),

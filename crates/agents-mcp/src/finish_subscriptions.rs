@@ -145,7 +145,8 @@ pub fn load(home: &Path) -> Result<Vec<FinishSubscription>, String> {
 }
 
 fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String> {
-    std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    agents_core::config::ensure_core_home(home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
     let path = store_path(home);
     let body = Value::Array(subscriptions.iter().map(|s| s.to_json()).collect()).to_string();
     // Never write a store the capped loader would refuse:
@@ -183,7 +184,8 @@ fn store_lock(home: &Path) -> Result<StoreLock, String> {
     let mutex = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // Cross-process RMW lock: several MCP processes plus the daemon
     // observer share this store; unlocked load->save lost intents.
-    std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    agents_core::config::ensure_core_home(home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
     let file = agents_fs::file_lock::FileLock::acquire(
         &agents_fs::file_lock::lock_path_for(&store_path(home)),
         Duration::from_secs(10),

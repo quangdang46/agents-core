@@ -72,6 +72,8 @@ agent catalog during startup, raise the limit in milliseconds:
 
 The limit applies independently to every provider refresh and covers availability plus the entire
 catalog probe. `AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
+The maximum is 3600000 ms (1 hour): config patches above it are rejected, and hand-edited or
+environment values above it are clamped to it.
 
 ## Provider options
 

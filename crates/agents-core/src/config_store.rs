@@ -56,7 +56,10 @@
 //! the daemon, CLI skills writer, and any other process sharing
 //! the home cannot lose each other's fields.
 
-use crate::config::{near_miss_config_key, parse_listen, DaemonConfig, PROVIDER_OVERRIDE_KEYS};
+use crate::config::{
+    ensure_core_home, near_miss_config_key, parse_listen, DaemonConfig,
+    MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
+};
 use crate::{AgentsError, Result};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -130,6 +133,17 @@ impl DaemonConfigStore {
         &self.path
     }
 
+    /// Ensure the config file's parent (the core home) exists
+    /// at 0700 before generic lock/atomic parents create it
+    /// loose. An empty parent (relative `config.json`) is the
+    /// caller's cwd and is left alone.
+    fn ensure_home(&self) -> Result<()> {
+        if let Some(home) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_core_home(home)?;
+        }
+        Ok(())
+    }
+
     /// Raw stored document (`{}` when absent). A malformed or
     /// non-object file is an error, never a silent reset.
     pub fn read_raw(&self) -> Result<Value> {
@@ -198,6 +212,10 @@ impl DaemonConfigStore {
                 config.version
             )));
         }
+        // The store owns `$HOME/config.json`: create/tighten
+        // the home (0700, no symlink leaf) before the lock and
+        // atomic-write parents can create it with a default mode.
+        self.ensure_home()?;
         let _guard = self.lock.lock().unwrap();
         let _file_lock = agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&self.path),
@@ -211,6 +229,9 @@ impl DaemonConfigStore {
     pub fn apply_patch(&self, patch: &Value) -> Result<ConfigPatchResult> {
         let patch = normalize_patch(patch)?;
         validate_patch(&patch)?;
+        // As in `save_typed`: the home leaf is ensured 0700
+        // before the flock/atomic parents create it loose.
+        self.ensure_home()?;
         let _guard = self.lock.lock().unwrap();
         let launch = self.launch.lock().unwrap().clone();
         agents_fs::file_lock::update_json_atomic(
@@ -1332,10 +1353,19 @@ fn validate_agents_patch(value: &Value) -> Result<()> {
             }
             "resumePrompt" => check_string(value, "agents.resumePrompt")?,
             "catalogRefreshTimeoutMs" => {
-                if !value.is_null() && !value.as_u64().is_some_and(|ms| ms > 0) {
+                // Bounded: the value feeds a timer deadline, so
+                // an over-cap write is rejected here instead of
+                // being clamped silently at resolve time.
+                if !value.is_null()
+                    && !value
+                        .as_u64()
+                        .is_some_and(|ms| ms > 0 && ms <= MAX_CATALOG_REFRESH_TIMEOUT_MS)
+                {
                     return Err(invalid(
                         "agents.catalogRefreshTimeoutMs",
-                        "a positive integer or null",
+                        &format!(
+                            "a positive integer up to {MAX_CATALOG_REFRESH_TIMEOUT_MS} or null"
+                        ),
                     ));
                 }
             }
@@ -1995,6 +2025,14 @@ mod tests {
             stored(home.path())["agents"]["catalogRefreshTimeoutMs"],
             180000
         );
+        // The 1h ceiling itself is accepted.
+        store
+            .apply_patch(&json!({"agents": {"catalogRefreshTimeoutMs": 3_600_000}}))
+            .unwrap();
+        assert_eq!(
+            stored(home.path())["agents"]["catalogRefreshTimeoutMs"],
+            3_600_000
+        );
         // Null removes it, restoring env/default resolution.
         let result = store
             .apply_patch(&json!({"agents": {"catalogRefreshTimeoutMs": null}}))
@@ -2153,6 +2191,8 @@ mod tests {
             json!({"agents": {"catalogRefreshTimeoutMs": -5}}),
             json!({"agents": {"catalogRefreshTimeoutMs": 1.5}}),
             json!({"agents": {"catalogRefreshTimeoutMs": "180000"}}),
+            json!({"agents": {"catalogRefreshTimeoutMs": 3_600_001}}),
+            json!({"agents": {"catalogRefreshTimeoutMs": u64::MAX}}),
             json!({"version": 2}),
             json!({"daemon": {"terminalProfiles": {"id": "a"}}}),
             json!(["not", "an", "object"]),

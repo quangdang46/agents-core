@@ -77,7 +77,7 @@ pub use config::{
     AgentsSettings, CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig,
     PluginSourceConfig, ProviderCommand, ProviderModel, ProviderModelDetailed, ProviderOverride,
     ProviderThinkingOption, RelaySettings, SkillsSettings, ToolPolicyConfig,
-    PROVIDER_OVERRIDE_KEYS,
+    MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
 };
 pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 pub use error::{AgentsError, Result, INVALID_CONFIG_CLI_ALIAS};
