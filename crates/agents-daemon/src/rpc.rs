@@ -1878,6 +1878,17 @@ async fn handle_channel_envelope(
     let requested: Option<Vec<String>> = match body.get("sessionPermissions") {
         None => None,
         Some(Value::Array(items)) => {
+            // Same caps as hello.sessionPermissions, checked
+            // before cloning: a max-size frame of tiny strings
+            // must not force unbounded clone/validation work.
+            if items.len() > MAX_PERMISSION_ENTRIES
+                || items
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|perm| perm.len() > 128))
+            {
+                err(out, None, "invalid_channel", "invalid sessionPermissions");
+                return;
+            }
             let strings: Option<Vec<String>> = items
                 .iter()
                 .map(|v| v.as_str().map(str::to_string))
@@ -4139,6 +4150,28 @@ async fn dispatch_admitted_inner(
             // background/workspaceId/thinking/systemPrompt/
             // providerOptions/mcpServers made clients believe they
             // applied (audit loop 10).
+            // Legacy featureValues fold under providerOptions
+            // (explicit options win), matching CLI/MCP: a
+            // direct RPC client's values must not vanish.
+            let feature_values = match body.get("featureValues") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    match serde_json::from_value::<std::collections::HashMap<String, Value>>(
+                        v.clone(),
+                    ) {
+                        Ok(map) => Some(map),
+                        Err(_) => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "agent.create 'featureValues' must be an object",
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
             let provider_options = match body.get("providerOptions") {
                 None | Some(Value::Null) => None,
                 Some(v) => {
@@ -4156,6 +4189,17 @@ async fn dispatch_admitted_inner(
                             return;
                         }
                     }
+                }
+            };
+            let provider_options = {
+                let mut options = feature_values.unwrap_or_default();
+                if let Some(explicit) = provider_options {
+                    options.extend(explicit);
+                }
+                if options.is_empty() {
+                    None
+                } else {
+                    Some(options)
                 }
             };
             let mcp_servers = match body.get("mcpServers") {
