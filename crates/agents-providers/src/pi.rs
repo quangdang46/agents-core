@@ -583,10 +583,18 @@ impl PiClient {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| handle.session_id.clone())
         });
+        // Custom provider models[0] is the catalog default
+        // (registry); it must reach the launch argv, not just
+        // the session's reported model — otherwise Pi falls
+        // back to its own default model on a custom endpoint.
+        let effective_model = config
+            .model
+            .clone()
+            .or_else(|| crate::common::default_model(&self.models));
         let mut args = self.args.clone();
         args.extend(pi_launch_args(
             PiProtocolMode::Rpc,
-            config.model.as_deref(),
+            effective_model.as_deref(),
             config.thinking_option_id.as_deref(),
             session_arg.as_deref(),
             false,
@@ -612,12 +620,7 @@ impl PiClient {
             active: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(
-                config
-                    .model
-                    .clone()
-                    .or_else(|| crate::common::default_model(&self.models)),
-            ),
+            model: Mutex::new(effective_model),
             modes: self.modes.clone(),
             session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),
@@ -2283,6 +2286,49 @@ done
             .unwrap();
         let frames = std::fs::read_to_string(&log).unwrap();
         assert!(frames.contains(r#""entryId":"e2""#), "{frames}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_first_model_is_launch_default() {
+        // models[0] flagged default by the registry must reach
+        // the launch argv when the session config has no model.
+        let dir = std::env::temp_dir().join(format!("agents-pi-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_file = dir.join("argv.txt");
+        let script_text = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n      printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\"\n      ;;\n  esac\ndone\n",
+            argv_file.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_text);
+        let mut client = PiClient::with_command(script, vec![]);
+        client.models = vec![AgentModelDefinition {
+            provider: "pi-ultra".into(),
+            id: "xxx".into(),
+            aliases: None,
+            is_selectable: Some(true),
+            label: "xxx".into(),
+            description: None,
+            is_default: Some(true),
+            context_window_max_tokens: None,
+            thinking_options: None,
+            default_thinking_option_id: None,
+            legacy: None,
+        }];
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(argv.contains("--model\nxxx"), "argv: {argv}");
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

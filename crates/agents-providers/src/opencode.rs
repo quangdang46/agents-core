@@ -1114,6 +1114,33 @@ pub fn message_error(value: &Value) -> Option<String> {
     if error.is_null() {
         return None;
     }
+    // When the error carries status/code/body detail (e.g. an
+    // upstream 410 deprecated endpoint nested under data),
+    // surface the bounded excerpt of the whole object —
+    // data.message alone hid it (same fix as HTTP errors).
+    // Plain errors keep their exact message.
+    fn has_detail(value: &Value, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match value {
+            Value::Object(map) => {
+                map.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "statusCode" | "status" | "code" | "responseBody" | "body"
+                    )
+                }) || map.values().any(|v| has_detail(v, depth + 1))
+            }
+            Value::Array(items) => items.iter().any(|v| has_detail(v, depth + 1)),
+            _ => false,
+        }
+    }
+    if has_detail(error, 0) {
+        if let Some(excerpt) = http_error_excerpt(error) {
+            return Some(excerpt);
+        }
+    }
     Some(
         error
             .get("data")
@@ -1123,6 +1150,52 @@ pub fn message_error(value: &Value) -> Option<String> {
             .unwrap_or("OpenCode provider error")
             .to_string(),
     )
+}
+
+/// `session.error` properties -> bounded error text with the
+/// upstream body excerpt, not just `error.message`.
+fn session_error_message(properties: &Value) -> String {
+    if let Some(error) = properties.get("error") {
+        // Reuse message_error's detail-aware excerpting.
+        if let Some(message) = message_error(&json!({ "info": { "error": error } })) {
+            return message;
+        }
+    }
+    http_error_excerpt(properties).unwrap_or_else(|| "session error".to_string())
+}
+
+/// Find the serve provider offering bare model `id` in a
+/// `/config/providers` or `/provider` payload: provider
+/// objects carry `id` plus `models` as an object keyed by
+/// model id or an array of ids/objects. Bounded walk.
+fn provider_for_bare_model(value: &Value, id: &str, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            if let (Some(provider), Some(models)) =
+                (map.get("id").and_then(|v| v.as_str()), map.get("models"))
+            {
+                let offers = match models {
+                    Value::Object(models) => models.contains_key(id),
+                    Value::Array(models) => models.iter().any(|m| {
+                        m.as_str() == Some(id) || m.get("id").and_then(|v| v.as_str()) == Some(id)
+                    }),
+                    _ => false,
+                };
+                if offers && !provider.is_empty() {
+                    return Some(provider.to_string());
+                }
+            }
+            map.values()
+                .find_map(|v| provider_for_bare_model(v, id, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|v| provider_for_bare_model(v, id, depth + 1)),
+        _ => None,
+    }
 }
 
 /// An OpenCode client: either bound to a fixed server (tests /
@@ -1348,6 +1421,7 @@ impl OpenCodeClient {
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
+            resolved_model_body: Mutex::new(None),
         })
     }
 }
@@ -1542,6 +1616,10 @@ pub struct OpenCodeSession {
     /// foreign sessions on the shared server are never admitted.
     children: Mutex<ChildSessions>,
     first_progress_timeout: Duration,
+    /// Bare model id -> resolved `{providerID, modelID}` body
+    /// (custom provider models[0] is often bare, e.g. `xxx`;
+    /// serve requires the provider prefix).
+    resolved_model_body: Mutex<Option<(String, Value)>>,
 }
 
 /// Unseen suffix of a cumulative part text. Normal growth:
@@ -1641,6 +1719,53 @@ impl OpenCodeSession {
 
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
+    }
+
+    /// Prompt body with the model resolved: a bare model id
+    /// (the custom-provider default, models[0]) is resolved to
+    /// the serve provider offering it via `/config/providers`
+    /// (fallback `/provider`), cached per session. Without
+    /// this the bare default was silently omitted and serve
+    /// used its own default model instead. Unresolvable bare
+    /// ids stay omitted (serve default), as before.
+    async fn prompt_body_resolved(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        mode: Option<&str>,
+        options: Option<&HashMap<String, Value>>,
+    ) -> Value {
+        let mut body = prompt_body_with_options(prompt, model, mode, options);
+        if body.get("model").is_some() {
+            return body;
+        }
+        let Some(bare) = model.filter(|m| !m.is_empty() && !m.contains('/')) else {
+            return body;
+        };
+        if let Some((cached_id, cached_body)) = self.resolved_model_body.lock().unwrap().clone() {
+            if cached_id == bare {
+                body["model"] = cached_body;
+                return body;
+            }
+        }
+        for path in ["/config/providers", "/provider"] {
+            if let Ok((status, value)) = self
+                .http()
+                .request("GET", path, None, Some(Duration::from_secs(5)))
+                .await
+            {
+                if (200..300).contains(&status) {
+                    if let Some(provider) = provider_for_bare_model(&value, bare, 0) {
+                        let model_body = json!({ "providerID": provider, "modelID": bare });
+                        *self.resolved_model_body.lock().unwrap() =
+                            Some((bare.to_string(), model_body.clone()));
+                        body["model"] = model_body;
+                        return body;
+                    }
+                }
+            }
+        }
+        body
     }
 
     /// Abort the running turn on serve, bounded: if the abort
@@ -2249,12 +2374,14 @@ impl AgentSession for OpenCodeSession {
         let http = self.http();
         let model = self.model.lock().unwrap().clone();
         let mode = self.mode.lock().unwrap().clone();
-        let body = prompt_body_with_options(
-            prompt,
-            model.as_deref(),
-            Some(&mode),
-            self.provider_options.as_ref(),
-        );
+        let body = self
+            .prompt_body_resolved(
+                prompt,
+                model.as_deref(),
+                Some(&mode),
+                self.provider_options.as_ref(),
+            )
+            .await;
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
@@ -2303,10 +2430,7 @@ impl AgentSession for OpenCodeSession {
                             {
                                 outcome = Err(AgentsError::provider(
                                     &self.provider_id,
-                                    event.properties.get("error")
-                                        .and_then(|e| e.get("message"))
-                                        .and_then(|m| m.as_str())
-                                        .unwrap_or("session error"),
+                                    session_error_message(&event.properties),
                                 ));
                                 break;
                             }
@@ -2484,12 +2608,13 @@ impl AgentSession for OpenCodeSession {
                 Some({
                     let model = self.model.lock().unwrap().clone();
                     let mode = self.mode.lock().unwrap().clone();
-                    prompt_body_with_options(
+                    self.prompt_body_resolved(
                         prompt,
                         model.as_deref(),
                         Some(&mode),
                         self.provider_options.as_ref(),
                     )
+                    .await
                 }),
                 Some(DEFAULT_TIMEOUT),
             )
@@ -2652,6 +2777,7 @@ mod tests {
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
+            resolved_model_body: Mutex::new(None),
         };
         assert!(session.can_stop_runtime().await.unwrap());
         session.active.store(true, Ordering::SeqCst);
@@ -2717,6 +2843,7 @@ mod tests {
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
+            resolved_model_body: Mutex::new(None),
         };
         let event = OpenCodeEvent {
             event_type: "permission.asked".into(),
@@ -2791,6 +2918,7 @@ mod tests {
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
+            resolved_model_body: Mutex::new(None),
         }
     }
 
@@ -3566,5 +3694,69 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             "abort sent: {:?}",
             paths.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn session_error_surfaces_upstream_410_body() {
+        let message = session_error_message(&json!({
+            "sessionID": "ses_1",
+            "error": {
+                "name": "APIError",
+                "data": {
+                    "message": "deprecated",
+                    "statusCode": 410,
+                    "responseBody": "endpoint gone, use v2"
+                }
+            }
+        }));
+        assert!(message.contains("410"), "{message}");
+        assert!(message.contains("deprecated"), "{message}");
+        let from_message = message_error(&json!({"info": {"error": {
+            "name": "APIError",
+            "data": {"message": "gone", "statusCode": 410}
+        }}}))
+        .unwrap();
+        assert!(from_message.contains("410"), "{from_message}");
+    }
+
+    #[tokio::test]
+    async fn bare_default_model_resolves_to_serve_provider() {
+        // Custom provider models[0] = bare "xxx": prompt body
+        // must carry {providerID, modelID} resolved from serve,
+        // not silently omit the model.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"providers":[{"id":"ultra","models":{"xxx":{"id":"xxx"}}}],"default":{}}"#;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let session = test_session(port, "build", false);
+        let body = session
+            .prompt_body_resolved("hi", Some("xxx"), Some("build"), None)
+            .await;
+        assert_eq!(body["model"]["providerID"], "ultra");
+        assert_eq!(body["model"]["modelID"], "xxx");
+        // Prefixed ids pass through without resolution.
+        let body = session
+            .prompt_body_resolved("hi", Some("ultra/yyy"), Some("build"), None)
+            .await;
+        assert_eq!(body["model"]["modelID"], "yyy");
     }
 }

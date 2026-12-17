@@ -29,8 +29,12 @@ fn valid_custom_id(id: &str) -> bool {
 /// from provider children by default) reaches this provider's
 /// child, and only this provider's. Daemon secrets are refused
 /// even when declared; an explicit `env` entry wins over a
-/// pass-through of the same name; a missing variable is logged
-/// and skipped, never silently invented.
+/// pass-through of the same name; a missing variable is skipped,
+/// never invented. Resolution is silent: registry construction
+/// runs on every CLI invocation, so warning here spammed every
+/// command. Undelivered names surface where relevant instead —
+/// `provider doctor` (missing_env_pass_through) and one warning
+/// per provider at daemon startup.
 fn resolved_env(over: &ProviderOverride) -> HashMap<String, String> {
     resolved_env_from(over, |name| std::env::var(name).ok())
 }
@@ -103,14 +107,7 @@ fn resolved_env_from(
 ) -> HashMap<String, String> {
     let mut env = over.env.clone();
     for name in &over.env_pass_through {
-        if !env_pass_through_name_valid(name) {
-            eprintln!("provider envPassThrough: ignoring invalid env name {name:?}");
-            continue;
-        }
-        if env_pass_through_refused(name) {
-            eprintln!(
-                "provider envPassThrough: refusing daemon secret {name};                  it is never passed to a provider child"
-            );
+        if !env_pass_through_name_valid(name) || env_pass_through_refused(name) {
             continue;
         }
         if env.contains_key(name) {
@@ -120,11 +117,7 @@ fn resolved_env_from(
             Some(value) => {
                 env.insert(name.clone(), value);
             }
-            None => {
-                eprintln!(
-                    "provider envPassThrough: {name} is not set in the daemon                      environment; provider child will not receive it"
-                );
-            }
+            None => {}
         }
     }
     env
@@ -226,6 +219,24 @@ fn merged_models(
                 }
             }
             None => models.push(definition),
+        }
+    }
+    // additionalModels-only custom provider: the first
+    // additional model is the default when neither the base
+    // catalog nor an explicit isDefault flags one (same
+    // models[0]-is-default rule as configured_models).
+    if !over.additional_models.is_empty()
+        && !models.iter().any(|m| m.is_default == Some(true))
+        && !over
+            .additional_models
+            .iter()
+            .any(|m| m.is_default() == Some(true))
+    {
+        let first_additional = over.additional_models[0].id().to_string();
+        for model in &mut models {
+            if model.id == first_additional {
+                model.is_default = Some(true);
+            }
         }
     }
     if over
@@ -1281,5 +1292,45 @@ mod tests {
             catalog_model_ids(&registry, "claude").await,
             ["claude-opus-4-6"]
         );
+    }
+
+    #[tokio::test]
+    async fn pi_opencode_custom_first_model_is_catalog_default() {
+        for (id, extends) in [("pi-ultra", "pi"), ("opencode-ultra", "opencode")] {
+            let mut overrides = HashMap::new();
+            overrides.insert(
+                id.to_string(),
+                ProviderOverride {
+                    extends: Some(extends.to_string()),
+                    models: vec!["xxx".into(), "yyy".into()],
+                    ..Default::default()
+                },
+            );
+            let registry = registry_with_overrides(&overrides);
+            let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
+            assert_eq!(catalog.models[0].id, "xxx", "{id}");
+            assert_eq!(catalog.models[0].is_default, Some(true), "{id}");
+        }
+        // additionalModels-only: first additional is default.
+        let over: ProviderOverride = serde_json::from_value(serde_json::json!({
+            "extends": "pi",
+            "additionalModels": [{ "id": "xxx" }, { "id": "yyy" }],
+        }))
+        .unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("pi-extra".to_string(), over);
+        let registry = registry_with_overrides(&overrides);
+        let catalog = registry
+            .get("pi-extra")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        let default = catalog
+            .models
+            .iter()
+            .find(|m| m.is_default == Some(true))
+            .expect("a default model");
+        assert_eq!(default.id, "xxx");
     }
 }
