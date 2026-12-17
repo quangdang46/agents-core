@@ -5160,11 +5160,9 @@ impl AgentsCore {
                 return self.fetch_timeline(id, 0, limit).await;
             }
         }
-        let mut rows = self.merged_jsonl_rows(id).await;
-        if rows.len() > limit {
-            rows.drain(..rows.len() - limit);
-        }
-        rows
+        self.merged_jsonl_window(id, crate::timeline::TimelineWindow::Tail(limit))
+            .await
+            .0
     }
 
     /// Execute a single turn (no queue draining).
@@ -5769,11 +5767,37 @@ impl AgentsCore {
     /// rows still serve, instead of the whole fetch reading
     /// empty.
     async fn merged_jsonl_rows(&self, agent_id: &str) -> Vec<TimelineItem> {
+        self.merged_jsonl_window(agent_id, crate::timeline::TimelineWindow::All)
+            .await
+            .0
+    }
+
+    /// Windowed [`Self::merged_jsonl_rows`]: the on-disk scan
+    /// streams on the blocking pool retaining only the window
+    /// slice, the mirror (itself capped) merges over it, and
+    /// the union is trimmed back to the window. Returns the
+    /// rows plus the true min/max seq over disk + mirror, so
+    /// gap/hasOlder/hasNewer stay honest without holding the
+    /// full history. A load failure logs and serves the
+    /// mirror window only.
+    async fn merged_jsonl_window(
+        &self,
+        agent_id: &str,
+        window: crate::timeline::TimelineWindow,
+    ) -> (Vec<TimelineItem>, Option<u64>, Option<u64>) {
+        let store = self.inner.timelines.clone();
+        let agent_owned = agent_id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || store.load_window(&agent_owned, window))
+            .await
+            .expect("jsonl load task panicked");
         let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
             std::collections::BTreeMap::new();
-        match self.inner.timelines.load(agent_id) {
-            Ok(rows) => {
-                for item in rows {
+        let (mut min_seq, mut max_seq) = (None, None);
+        match loaded {
+            Ok(windowed) => {
+                min_seq = windowed.min_seq;
+                max_seq = windowed.max_seq;
+                for item in windowed.rows {
                     by_seq.insert(item.seq, item);
                 }
             }
@@ -5785,9 +5809,31 @@ impl AgentsCore {
             }
         }
         for item in self.timeline_snapshot(agent_id).await {
+            min_seq = Some(min_seq.map_or(item.seq, |m: u64| m.min(item.seq)));
+            max_seq = Some(max_seq.map_or(item.seq, |m: u64| m.max(item.seq)));
             by_seq.insert(item.seq, item);
         }
-        by_seq.into_values().collect()
+        // Trim the union back to the window (the mirror may
+        // hold rows outside the disk slice).
+        let rows: Vec<TimelineItem> = match window {
+            crate::timeline::TimelineWindow::All => by_seq.into_values().collect(),
+            crate::timeline::TimelineWindow::Tail(n) => {
+                let skip = by_seq.len().saturating_sub(n);
+                by_seq.into_values().skip(skip).collect()
+            }
+            crate::timeline::TimelineWindow::After { seq, limit } => by_seq
+                .into_values()
+                .filter(|item| item.seq > seq)
+                .take(limit)
+                .collect(),
+            crate::timeline::TimelineWindow::Before { seq, limit } => {
+                let kept: Vec<TimelineItem> =
+                    by_seq.into_values().filter(|item| item.seq < seq).collect();
+                let skip = kept.len().saturating_sub(limit);
+                kept.into_iter().skip(skip).collect()
+            }
+        };
+        (rows, min_seq, max_seq)
     }
 
     /// Append one raw timeline entry to the agent's durable store, and
@@ -6020,13 +6066,17 @@ impl AgentsCore {
         // durable rows merged with the live mirror — after this
         // process's first append the mirror alone would hide
         // every pre-restart row.
-        let items = self
-            .merged_jsonl_rows(agent_id)
-            .await
-            .into_iter()
-            .filter(|r| r.seq > after_seq)
-            .take(limit)
-            .collect();
+        // `after_seq` 0 is the tail page (same as SQLite);
+        // the fallback previously returned the FIRST page.
+        let window = if after_seq == 0 {
+            crate::timeline::TimelineWindow::Tail(limit)
+        } else {
+            crate::timeline::TimelineWindow::After {
+                seq: after_seq,
+                limit,
+            }
+        };
+        let items = self.merged_jsonl_window(agent_id, window).await.0;
         (items, Vec::new())
     }
 
@@ -6060,11 +6110,11 @@ impl AgentsCore {
         agent_id: &str,
         options: &serde_json::Value,
     ) -> serde_json::Value {
-        let all: Vec<TimelineItem> = self.merged_jsonl_rows(agent_id).await;
         let direction = options
             .get("direction")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("tail");
+            .unwrap_or("tail")
+            .to_string();
         let cursor_seq = options
             .get("cursor")
             .and_then(|c| c.get("seq"))
@@ -6078,15 +6128,44 @@ impl AgentsCore {
             .get("wholeTurns")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-        let min_seq = all.first().map(|i| i.seq as i64).unwrap_or(0);
-        let max_seq = all.last().map(|i| i.seq as i64).unwrap_or(0);
+        // Bounded retention: only the requested page slice is
+        // held, however long the JSONL history is. wholeTurns
+        // has no per-turn cap by documented contract
+        // (docs/timeline-sync.md), so it alone loads all rows
+        // (still streamed off the async worker).
+        let window = if whole_turns {
+            crate::timeline::TimelineWindow::All
+        } else {
+            match direction.as_str() {
+                "after" => crate::timeline::TimelineWindow::After {
+                    seq: cursor_seq.unwrap_or(0).max(0) as u64,
+                    limit,
+                },
+                "before" => crate::timeline::TimelineWindow::Before {
+                    seq: cursor_seq.map_or(u64::MAX, |seq| seq.max(0) as u64),
+                    limit,
+                },
+                _ => crate::timeline::TimelineWindow::Tail(limit),
+            }
+        };
+        let (mut all, min_bound, max_bound) = self.merged_jsonl_window(agent_id, window).await;
+        let min_seq = min_bound.map(|seq| seq as i64).unwrap_or(0);
+        let max_seq = max_bound.map(|seq| seq as i64).unwrap_or(0);
         let gap = direction == "after"
             && cursor_seq
-                .is_some_and(|seq| (!all.is_empty() && seq < min_seq - 1) || seq > max_seq);
-        let (mut start, mut end) = if gap {
-            (all.len().saturating_sub(limit), all.len())
+                .is_some_and(|seq| (max_bound.is_some() && seq < min_seq - 1) || seq > max_seq);
+        if gap && !whole_turns {
+            // A gap resets to the tail page, which the After
+            // window did not retain; reload that slice.
+            all = self
+                .merged_jsonl_window(agent_id, crate::timeline::TimelineWindow::Tail(limit))
+                .await
+                .0;
+        }
+        let (mut start, mut end) = if gap || !whole_turns {
+            (0, all.len())
         } else {
-            match direction {
+            match direction.as_str() {
                 "after" => {
                     let seq = cursor_seq.unwrap_or(0);
                     let start = all
@@ -6141,8 +6220,12 @@ impl AgentsCore {
             "staleCursor": false,
             "gap": gap,
             "window": { "minSeq": min_seq, "maxSeq": max_seq, "nextSeq": max_seq + 1 },
-            "hasOlder": start > 0,
-            "hasNewer": end < all.len(),
+            "hasOlder": selected
+                .first()
+                .is_some_and(|first| min_bound.is_some_and(|min| min < first.seq)),
+            "hasNewer": selected
+                .last()
+                .is_some_and(|last| max_bound.is_some_and(|max| max > last.seq)),
             "startSeq": selected.first().map(|i| i.seq),
             "endSeq": selected.last().map(|i| i.seq),
             "rows": rows,
