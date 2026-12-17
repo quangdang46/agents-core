@@ -69,6 +69,12 @@ const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_LOG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
+/// Redact then truncate one retained log line (see
+/// `PluginProcess::log`).
+fn sanitize_log_line(line: &str) -> String {
+    truncate_log_line(agents_core::redact::redact_free_text(line))
+}
+
 fn truncate_log_line(mut line: String) -> String {
     if line.len() <= MAX_LOG_LINE_BYTES {
         return line;
@@ -765,6 +771,13 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
         ".extraheader",
         ".cookiefile",
         ".sslcainfo",
+        // Client cert/key/CA path substitution and redirect
+        // following reroute or re-credential the fetch just
+        // like the keys above.
+        ".sslcert",
+        ".sslkey",
+        ".sslcapath",
+        ".followredirects",
     ];
     subsection("url.", &[".insteadof", ".pushinsteadof"])
         || subsection("credential.", &[".helper"])
@@ -795,11 +808,19 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
                 | "http.extraheader"
                 | "http.cookiefile"
                 | "http.sslcainfo"
+                | "http.sslcert"
+                | "http.sslkey"
+                | "http.sslcapath"
+                | "http.followredirects"
                 | "https.sslverify"
                 | "https.proxy"
                 | "https.extraheader"
                 | "https.cookiefile"
                 | "https.sslcainfo"
+                | "https.sslcert"
+                | "https.sslkey"
+                | "https.sslcapath"
+                | "https.followredirects"
         )
         || lower.starts_with("fetch.fsck.")
         || subsection("includeif.", &[".path"])
@@ -1148,7 +1169,13 @@ impl PluginProcess {
     }
 
     fn log(&self, line: String) {
-        let line = truncate_log_line(line);
+        // Single sink for every log source (stderr, plugin.log
+        // params, malformed-line and start errors): redact
+        // secrets before retention, so `plugin.logs` (a
+        // daemon.read surface) never echoes a credential the
+        // plugin printed. Redact before truncation so a secret
+        // split by the cap cannot leak its prefix.
+        let line = sanitize_log_line(&line);
         let mut logs = self.logs.lock().unwrap();
         logs.push_back(line);
         while logs.len() > MAX_LOG_LINES
@@ -7410,6 +7437,18 @@ for line in sys.stdin:
             "http.cookieFile",
             "https.sslCAInfo",
             "https.https://evil.example.cookieFile",
+            "http.sslCert",
+            "http.sslKey",
+            "http.sslCAPath",
+            "http.followRedirects",
+            "https.sslCert",
+            "https.sslKey",
+            "https.sslCAPath",
+            "https.followRedirects",
+            "http.https://evil.example.sslCert",
+            "http.https://evil.example.sslKey",
+            "https.https://evil.example.sslCAPath",
+            "https.https://evil.example.followRedirects",
             "core.worktree",
             "fetch.recurseSubmodules",
             "submodule.recurse",
@@ -7434,7 +7473,6 @@ for line in sys.stdin:
             "merge..driver",
             "remote.origin.url",
             "remote.origin.fetch",
-            "http.followRedirects",
             "protocol.version",
             "fetch.prune",
             "core.repositoryformatversion",
@@ -7474,5 +7512,18 @@ for line in sys.stdin:
             err.to_string().contains("stdout truncated"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn plugin_log_sink_redacts_secrets() {
+        // Assembled at runtime, never a literal token fixture.
+        let fake = format!("sk-{}", "a1b2c3d4".repeat(4));
+        let line = sanitize_log_line(&format!("stderr: auth failed api_key={fake} retry"));
+        assert!(!line.contains(&fake), "{line}");
+        assert!(line.contains("[redacted]"), "{line}");
+        let url_line = sanitize_log_line(&format!(
+            "plugin.log: {{\"url\":\"https://user:{fake}@example.invalid/\"}}"
+        ));
+        assert!(!url_line.contains(&fake), "{url_line}");
     }
 }

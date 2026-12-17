@@ -39,6 +39,14 @@ fn strip_request_id(payload: &mut Value) {
 /// Validate a daemon URL before any credential is read: `ws://`
 /// with a loopback host only.
 pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsError> {
+    // Backslash/tab/CR/LF are delimiter/stripped characters to
+    // WHATWG parsers and can flip which host is authoritative;
+    // a daemon URL never needs them (or any whitespace/control).
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return Err(err(
+            "daemon URL must not contain backslash, whitespace, or control characters",
+        ));
+    }
     let rest = url
         .strip_prefix("ws://")
         .ok_or_else(|| err("daemon URL must be ws:// (loopback only)"))?;
@@ -267,6 +275,11 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://[::1]@evil.example").is_err());
         // An `@` in the path is not userinfo.
         assert!(validate_loopback_ws_url("ws://127.0.0.1:6767/@x").is_ok());
+        // Backslash/tab/CR/LF delimiter confusion.
+        assert!(validate_loopback_ws_url("ws://evil.example\\@127.0.0.1").is_err());
+        assert!(validate_loopback_ws_url("ws://127.0.0.1\\@evil.example").is_err());
+        assert!(validate_loopback_ws_url("ws://evil.example\t@127.0.0.1").is_err());
+        assert!(validate_loopback_ws_url("ws://127.0.0.1\r\n@evil.example").is_err());
     }
 
     #[test]
