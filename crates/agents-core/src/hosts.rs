@@ -373,10 +373,13 @@ fn validate_host_target(target: &HostTarget, legacy_load: bool) -> crate::Result
             if authority.contains('@')
                 || target.url.contains('#')
                 || (!legacy_load && target.url.contains('?'))
-                || target.url.chars().any(|c| c.is_control() || c == ' ')
+                || target
+                    .url
+                    .chars()
+                    .any(|c| c.is_control() || c == ' ' || c == '\\')
             {
                 return Err(crate::AgentsError::Other(
-                    "direct host target url must not contain userinfo, query, fragment, or whitespace (credentials belong in the credential field)"
+                    "direct host target url must not contain userinfo, query, fragment, backslash, or whitespace (credentials belong in the credential field)"
                         .to_string(),
                 ));
             }
@@ -710,6 +713,23 @@ mod tests {
                 false
             )
             .is_err());
+    }
+
+    #[test]
+    fn host_url_backslash_and_controls_rejected() {
+        for url in [
+            "ws://evil.example\\@127.0.0.1:6767",
+            "ws://127.0.0.1\\@evil.example",
+            "ws://evil.example\t@127.0.0.1",
+            "ws://127.0.0.1\r\n@evil.example",
+        ] {
+            assert!(
+                validate_host_target(&target(url), false).is_err(),
+                "{url:?}"
+            );
+            assert!(validate_host_target(&target(url), true).is_err(), "{url:?}");
+        }
+        assert!(validate_host_target(&target("ws://127.0.0.1:6767"), false).is_ok());
     }
 
     #[test]

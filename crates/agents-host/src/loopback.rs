@@ -41,10 +41,17 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 /// facts, so they do not count where a credential would ride
 /// plaintext. Unparseable URLs are not loopback.
 pub fn url_host_is_loopback(url: &str) -> bool {
+    // Backslash is a path delimiter to WHATWG URL parsers and
+    // tab/CR/LF are stripped by them: `ws://evil\\@127.0.0.1`
+    // would classify by the loopback suffix while a real
+    // parser connects to evil. Never loopback.
+    if url.chars().any(|c| matches!(c, '\\' | '\t' | '\r' | '\n')) {
+        return false;
+    }
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(stripped) = hostport.strip_prefix('[') {
         match stripped.split_once(']') {
@@ -98,6 +105,10 @@ mod tests {
             "ws://user@evil.example@127.0.0.1.evil.example/",
             "ws://[::ffff:192.168.1.5]/",
             "ws://0.0.0.0/",
+            "ws://evil.example\\@127.0.0.1/",
+            "ws://127.0.0.1\\@evil.example/",
+            "ws://evil.example\t@127.0.0.1/",
+            "ws://127.0.0.1\r\n@evil.example/",
             "not-a-url",
             "ws:///path",
         ] {
