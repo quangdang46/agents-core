@@ -191,7 +191,7 @@ with `--json`. Forge commands print their JSON payload with or
 without `--json`.
 
 Routed and local `--json` shapes match: agent documents
-(`create`/`archive`/`fork`/`ls`) are the one core projection
+(`create`/`archive`/`fork`/`ls`/`inspect`) are the one core projection
 (`agent_wire_json`) on both paths — local output previously
 printed the raw persisted record, so its keys changed to the
 daemon shape (a published-contract shape change; secret-named
