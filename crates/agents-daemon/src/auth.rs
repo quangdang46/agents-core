@@ -640,38 +640,66 @@ impl AttemptLimiter {
         }
     }
 
-    /// Acquire a verify slot, sleeping out any failure backoff first.
-    /// `Err(())` means throttled (queue full).
+    /// Time left until the failure backoff expires, if any:
+    /// the deadline is `last_failure + backoff_delay`, so an
+    /// attempt arriving partway through the window waits only
+    /// the remainder. Resets the failure history once 60s have
+    /// passed without a failure.
+    fn backoff_remaining(&self) -> Option<Duration> {
+        let mut state = self.state.lock().expect("limiter lock");
+        let last_failure = state.last_failure?;
+        let since = last_failure.elapsed();
+        if since >= Duration::from_secs(60) {
+            state.consecutive_failures = 0;
+            state.last_failure = None;
+            return None;
+        }
+        let delay = backoff_delay(state.consecutive_failures, Some(since));
+        (last_failure + delay).checked_duration_since(Instant::now())
+    }
+
+    /// Acquire a verify slot, sleeping out any failure backoff
+    /// first. `Err(())` means throttled (queue full).
+    ///
+    /// The backoff sleep happens *before* the semaphore permit
+    /// is taken, so a permit is held only during the verify
+    /// itself: sleeping attackers no longer occupy both verify
+    /// slots and stall unrelated attempts behind them. The
+    /// waiting count still bounds sleepers plus queued callers
+    /// together, so the sleep cannot be used to queue without
+    /// limit. After taking a permit the deadline is rechecked:
+    /// a failure recorded while this caller slept or queued
+    /// pushes the deadline out, and the caller drops the
+    /// permit and sleeps again instead of verifying early —
+    /// a batch that slept in parallel cannot burst past the
+    /// backoff two verifies at a time.
     #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return Err(());
         }
-        // RAII: a caller cancelled while queued must not leak
-        // its waiting slot (the queue would throttle forever).
+        // RAII: a caller cancelled while sleeping/queued must
+        // not leak its waiting slot (the queue would throttle
+        // forever).
         struct WaitingGuard<'a>(&'a AtomicUsize);
         impl Drop for WaitingGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        let waiting = WaitingGuard(&self.waiting);
-        let permit = self.semaphore.acquire().await.map_err(|_| ())?;
-        drop(waiting);
-        let delay = {
-            let mut state = self.state.lock().expect("limiter lock");
-            let since = state.last_failure.map(|t| t.elapsed());
-            if since.map(|d| d >= Duration::from_secs(60)).unwrap_or(false) {
-                state.consecutive_failures = 0;
-                state.last_failure = None;
+        let _waiting = WaitingGuard(&self.waiting);
+        loop {
+            if let Some(remaining) = self.backoff_remaining() {
+                tokio::time::sleep(remaining).await;
+                continue;
             }
-            backoff_delay(state.consecutive_failures, since)
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            let permit = self.semaphore.acquire().await.map_err(|_| ())?;
+            if self.backoff_remaining().is_none() {
+                return Ok(permit);
+            }
+            drop(permit);
         }
-        Ok(permit)
     }
 
     pub fn record_failure(&self) {
@@ -1503,6 +1531,128 @@ mod tests {
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 1);
         queued.abort();
         let _ = queued.await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn backoff_sleep_holds_no_permit_password_and_pairing() {
+        // The permit is held only during the verify: while an
+        // attempt sleeps out its failure backoff, both verify
+        // slots stay free (a success clearing the backoff, or
+        // an unrelated attempt, is not stalled behind sleeping
+        // attackers). Applies to both limiters — password and
+        // pairing share AttemptLimiter.
+        let (auth, _home) = manager();
+        let auth = Arc::new(auth);
+        for limiter in [&auth.password_limiter, &auth.pairing_limiter] {
+            for _ in 0..FREE_FAILURES {
+                limiter.record_failure();
+            }
+        }
+        // Spawn one acquire per limiter; both sleep ~500ms.
+        let mut sleeping = Vec::new();
+        for pairing in [false, true] {
+            let auth = auth.clone();
+            sleeping.push(tokio::spawn(async move {
+                let limiter = if pairing {
+                    &auth.pairing_limiter
+                } else {
+                    &auth.password_limiter
+                };
+                let started = Instant::now();
+                let permit = limiter.acquire().await.expect("not throttled");
+                drop(permit);
+                started.elapsed()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for limiter in [&auth.password_limiter, &auth.pairing_limiter] {
+            assert_eq!(
+                limiter.semaphore.available_permits(),
+                MAX_CONCURRENT_VERIFIES,
+                "backoff sleep must not hold a verify permit"
+            );
+            assert_eq!(limiter.waiting.load(Ordering::SeqCst), 1);
+        }
+        // Backoff still enforced: the sleepers waited it out.
+        for task in sleeping {
+            let elapsed = task.await.unwrap();
+            assert!(
+                elapsed >= Duration::from_millis(400),
+                "backoff delay applied: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_during_backoff_pushes_deadline_without_holding_permit() {
+        // A failure recorded while a caller sleeps/queues
+        // pushes the deadline out: the caller re-sleeps
+        // (permit dropped) instead of verifying at the old
+        // deadline, so parallel sleepers cannot burst past
+        // the backoff.
+        let limiter = Arc::new(AttemptLimiter::new());
+        for _ in 0..FREE_FAILURES {
+            limiter.record_failure();
+        }
+        let waiter = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let permit = limiter.acquire().await.expect("not throttled");
+                drop(permit);
+                started.elapsed()
+            })
+        };
+        // At ~400ms (before the 500ms deadline) another
+        // failure lands: 4 failures => 1s from that failure.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        limiter.record_failure();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiter.is_finished(), "old deadline must not release it");
+        assert_eq!(
+            limiter.semaphore.available_permits(),
+            MAX_CONCURRENT_VERIFIES,
+            "re-sleep must not hold a verify permit"
+        );
+        let elapsed = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter settles")
+            .unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(1_300),
+            "pushed deadline applied: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backoff_sleepers_count_against_queue_bound() {
+        // Sleeping before the permit must not become an
+        // unbounded queue: sleepers count against
+        // MAX_QUEUED_VERIFIES and the next caller throttles.
+        let limiter = Arc::new(AttemptLimiter::new());
+        for _ in 0..FREE_FAILURES {
+            limiter.record_failure();
+        }
+        let mut sleepers = Vec::new();
+        for _ in 0..MAX_QUEUED_VERIFIES {
+            let limiter = limiter.clone();
+            sleepers.push(tokio::spawn(
+                async move { limiter.acquire().await.map(|_| ()) },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), MAX_QUEUED_VERIFIES);
+        assert_eq!(
+            limiter.semaphore.available_permits(),
+            MAX_CONCURRENT_VERIFIES
+        );
+        assert!(limiter.acquire().await.is_err(), "queue full throttles");
+        for task in sleepers {
+            task.abort();
+            let _ = task.await;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
     }

@@ -1602,6 +1602,12 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({ "agents": agents }))
             }
             "create_agent" => {
+                // Blank initial prompt rejects before creation,
+                // same as daemon agent.create: no orphan agent
+                // for a prompt that can never run.
+                if let Some(prompt) = arg(&args, "prompt") {
+                    agents_core::validate_prompt(prompt).map_err(ToolCallError::from)?;
+                }
                 // Agent-scoped creation stamps the caller as
                 // parent and inherits its workspace when the
                 // caller did not pick one (docs/agent-lifecycle.md).
@@ -3660,6 +3666,30 @@ mod tests {
             .record
             .labels
             .contains_key("paseo.notify-on-finish"));
+    }
+
+    #[tokio::test]
+    async fn create_agent_blank_prompt_rejected_without_creating() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+        let err = executor
+            .call(
+                "create_agent",
+                json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                    "prompt": "   ",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("must be non-empty"), "{}", err.0);
+        assert!(core.list_snapshots(true, true).is_empty());
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

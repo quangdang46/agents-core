@@ -527,12 +527,50 @@ impl SessionState {
     /// and abort in-flight long RPCs admitted under the wider
     /// set — they must not complete a mutation the attenuated
     /// session no longer holds.
-    fn attenuate(&mut self, requested: &[String]) {
+    ///
+    /// Virtual channels admitted under the wider set are closed
+    /// the same way: a channel whose grants are not a subset of
+    /// the attenuated set is removed and evicted (its long RPCs
+    /// abort), so a later bare envelope cannot keep exercising
+    /// grants the physical session just gave up — it re-admits
+    /// under current authority instead. Channels already within
+    /// the attenuated set stay admitted. Returns the closed
+    /// channels for the caller to unregister and report with a
+    /// `closed`/`grants_changed` frame. Lock order is physical
+    /// session -> channel session, as in channel admission.
+    async fn attenuate(&mut self, requested: &[String]) -> Vec<(String, VirtualChannel)> {
         self.permissions.retain(|p| requested.contains(p));
         self.admission_generation = self.admission_generation.wrapping_add(1);
         for task in self.long_rpc_tasks.drain(..) {
             task.abort();
         }
+        let mut closed = Vec::new();
+        let channel_ids: Vec<String> = self.channels.keys().cloned().collect();
+        for channel_id in channel_ids {
+            let Some(channel) = self.channels.get(&channel_id).cloned() else {
+                continue;
+            };
+            let mut channel_session = channel.session.lock().await;
+            if channel_session.permissions.is_subset(&self.permissions) {
+                continue;
+            }
+            // Evict under the channel lock before removal is
+            // visible elsewhere: authority (and its in-flight
+            // long RPCs) ends here, not when the caller gets
+            // around to unregistering/reporting the close.
+            channel_session.evict();
+            drop(channel_session);
+            if let Some(removed) = self.channels.remove(&channel_id) {
+                // Only report the incarnation we evicted; a
+                // racing re-admission under the same id (the
+                // forwarder exit path can remove/replace map
+                // entries) is a different channel.
+                if removed.registry_id == channel.registry_id {
+                    closed.push((channel_id, removed));
+                }
+            }
+        }
+        closed
     }
 
     fn evict(&mut self) {
@@ -1616,9 +1654,16 @@ async fn handle_channel_envelope(
                 );
                 return;
             }
-            if requested.is_some() && admitted != effective {
+            if !admitted.is_subset(&physical.permissions)
+                || (requested.is_some() && admitted != effective)
+            {
                 // Grant change closes the channel; it does not
-                // silently re-scope a live virtual session.
+                // silently re-scope a live virtual session. The
+                // subset check covers a bare envelope (no
+                // sessionPermissions) arriving after the
+                // physical session attenuated below the
+                // channel's grants: re-admission under current
+                // authority, never the stale wider set.
                 physical.channels.remove(&channel_id);
                 drop(physical);
                 evict_session_state(&existing.session).await;
@@ -2034,15 +2079,39 @@ async fn handle_hello(
             // (intersection only); omission keeps them. It was
             // previously ignored, so a client that believed it
             // had narrowed its session still held full grants.
-            if let Some(requested) = &session_permissions {
-                s.attenuate(requested);
-            }
+            // Channels whose grants fall outside the attenuated
+            // set close with it (evicted inside `attenuate`);
+            // unregister and report each after the status reply
+            // so fan-out stops targeting them and the peer
+            // re-admits under current authority.
+            let closed_channels = match &session_permissions {
+                Some(requested) => s.attenuate(requested).await,
+                None => Vec::new(),
+            };
             let payload = session_server_info(ctx, &s);
             drop(s);
             send(
                 out,
                 session_wrap(json!({ "type": "status", "payload": payload })),
             );
+            if !closed_channels.is_empty() {
+                let mut registry = ctx.registry.lock().await;
+                for (_, channel) in &closed_channels {
+                    registry.remove(&channel.registry_id);
+                }
+                drop(registry);
+                for (channel_id, _) in closed_channels {
+                    send(
+                        out,
+                        json!({
+                            "type": "session",
+                            "channelId": channel_id,
+                            "closed": true,
+                            "reason": "grants_changed",
+                        }),
+                    );
+                }
+            }
             return;
         }
     }
@@ -3572,6 +3641,16 @@ async fn dispatch_admitted_inner(
             let Some(prompt) = opt_str_or_err(body, "prompt", out, request_id) else {
                 return;
             };
+            // A blank initial prompt rejects before creation:
+            // validating only in the spawned run_agent left a
+            // created agent behind for a prompt that can never
+            // run (and journaled an idempotency key for it).
+            if let Some(prompt) = &prompt {
+                if let Err(e) = agents_core::validate_prompt(prompt) {
+                    err(out, request_id, e.wire_code(), &e.to_string());
+                    return;
+                }
+            }
             let Some(auto_archive) = opt_bool_option_or_err(body, "autoArchive", out, request_id)
             else {
                 return;
@@ -7744,8 +7823,8 @@ mod bounds_tests {
         );
     }
 
-    #[test]
-    fn rehello_attenuation_intersects_never_widens() {
+    #[tokio::test]
+    async fn rehello_attenuation_intersects_never_widens() {
         let mut session = SessionState {
             authenticated: true,
             permissions: ["daemon.read".to_string(), "workspace.write".to_string()]
@@ -7754,13 +7833,94 @@ mod bounds_tests {
             ..Default::default()
         };
         let generation = session.admission_generation;
-        session.attenuate(&["daemon.read".to_string(), "daemon.manage".to_string()]);
+        let closed = session
+            .attenuate(&["daemon.read".to_string(), "daemon.manage".to_string()])
+            .await;
+        assert!(closed.is_empty());
         assert_eq!(
             session.permissions,
             ["daemon.read".to_string()].into_iter().collect()
         );
         assert_ne!(session.admission_generation, generation);
         assert!(session.authenticated);
+    }
+
+    #[tokio::test]
+    async fn rehello_attenuation_closes_channels_outside_new_grants() {
+        // A channel admitted under the wider set must not keep
+        // exercising grants the physical session attenuated
+        // away: it is removed and evicted (long RPC aborted),
+        // while a channel already within the new set stays.
+        let channel_session = |permissions: &[&str]| {
+            Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                virtual_channel: true,
+                permissions: permissions.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            }))
+        };
+        let wide = channel_session(&["workspace.read", "workspace.write"]);
+        let narrow = channel_session(&["workspace.read"]);
+        let mut session = SessionState {
+            authenticated: true,
+            permissions: [
+                "daemon.read".to_string(),
+                "workspace.read".to_string(),
+                "workspace.write".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        for (channel_id, channel) in [("wide", &wide), ("narrow", &narrow)] {
+            session.channels.insert(
+                channel_id.to_string(),
+                VirtualChannel {
+                    session: channel.clone(),
+                    registry_id: Uuid::new_v4(),
+                    out: Out::channel(1 << 20).out,
+                },
+            );
+        }
+        // In-flight long RPC on the wide channel.
+        let mutated = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handle = {
+            let mutated = mutated.clone();
+            let started = started.clone();
+            let release = release.clone();
+            spawn_long_rpc(&wide, async move {
+                started.notify_one();
+                release.notified().await;
+                mutated.store(true, Ordering::SeqCst);
+            })
+            .await
+        };
+        started.notified().await;
+
+        let closed = session
+            .attenuate(&["daemon.read".to_string(), "workspace.read".to_string()])
+            .await;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, "wide");
+        assert!(!session.channels.contains_key("wide"));
+        assert!(session.channels.contains_key("narrow"));
+        // Evicted: authority gone, long RPC aborted.
+        assert!(!wide.lock().await.authenticated);
+        assert!(wide.lock().await.permissions.is_empty());
+        release.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("aborted task settles");
+        assert!(outcome.is_err(), "task was aborted, not completed");
+        assert!(!mutated.load(Ordering::SeqCst), "mutation never ran");
+        // Subset channel untouched.
+        assert!(narrow.lock().await.authenticated);
+        assert_eq!(
+            narrow.lock().await.permissions,
+            ["workspace.read".to_string()].into_iter().collect()
+        );
     }
 
     #[tokio::test]

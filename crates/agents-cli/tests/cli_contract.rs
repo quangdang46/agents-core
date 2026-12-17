@@ -755,6 +755,31 @@ fn json_exit_matrix_schedule_doctor_revoke_validation() {
     }
 }
 
+/// Blank run prompt is exit 2 (invalid_config) and creates no
+/// agent — validation happens before the create, local path.
+#[test]
+fn blank_run_prompt_rejected_without_creating_agent() {
+    let home = TempHome::new();
+    let out = agents(home.path(), &["--json", "run", "--provider", "mock", "   "]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "invalid_config", "{doc}");
+    let out = agents(home.path(), &["--json", "ls"]);
+    assert!(out.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc,
+        serde_json::json!([]),
+        "blank run created an agent: {doc}"
+    );
+}
+
 /// Label/rewind not-found are exit 3 with machine codes, local.
 #[test]
 fn label_and_rewind_not_found_exit_3() {
