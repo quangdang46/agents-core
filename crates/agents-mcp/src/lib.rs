@@ -270,12 +270,22 @@ impl CoreToolExecutor {
                         ));
                     }
                 }
+                // The caller default applies only to the two
+                // tools that accept a finish watch: defaulting
+                // it for every routed tool made the check below
+                // refuse all other routed calls (list, cancel,
+                // schedule, ...) from an agent-scoped MCP server
+                // unless the model passed notifyOnFinish:false.
+                // An explicit notifyAgentId on those tools is
+                // still refused, not ignored.
                 let notify_agent_id = if args.get("notifyOnFinish").and_then(|v| v.as_bool())
                     == Some(false)
                 {
                     None
-                } else {
+                } else if matches!(name, "create_agent" | "send_agent_message") {
                     arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref())
+                } else {
+                    arg(args, "notifyAgentId")
                 };
                 if notify_agent_id.is_some()
                     && !matches!(name, "create_agent" | "send_agent_message")
@@ -3264,6 +3274,59 @@ mod tests {
         assert_eq!(schema["properties"]["serverId"]["type"], "string");
         let schema = tool_input_schema("create_agent");
         assert_eq!(schema["properties"]["serverId"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn routed_notify_default_only_create_and_send() {
+        // Agent-scoped MCP (--caller-agent): the caller default
+        // for notifyAgentId must not leak into routed tools that
+        // have no finish watch. Before the fix every such call
+        // failed with "does not accept notifyAgentId" before it
+        // ever reached the destination lookup.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core).with_caller_agent(Some("caller-1".to_string()));
+        for (tool, args) in [
+            ("list_agents", json!({ "serverId": "no-such-host" })),
+            ("list_workspaces", json!({ "serverId": "no-such-host" })),
+            (
+                "cancel_agent",
+                json!({ "agentId": "agt_1", "serverId": "no-such-host" }),
+            ),
+            ("schedule_list", json!({ "serverId": "no-such-host" })),
+        ] {
+            let err = executor.call(tool, args).await.unwrap_err();
+            assert!(
+                err.0.contains("no connected host"),
+                "{tool} must reach destination lookup, got: {}",
+                err.0
+            );
+        }
+        // An explicit notifyAgentId on a non-create/send tool is
+        // still refused, even when it names the caller.
+        let err = executor
+            .call(
+                "list_agents",
+                json!({ "serverId": "no-such-host", "notifyAgentId": "caller-1" }),
+            )
+            .await
+            .unwrap_err();
+        // Refused at schema validation (unknown argument for
+        // this tool) before routing; either way it is not
+        // silently ignored or forwarded.
+        assert!(err.0.contains("notifyAgentId"), "{}", err.0);
+        assert!(!err.0.contains("no connected host"), "{}", err.0);
+        // create/send keep the caller default: the call proceeds
+        // to the destination lookup (and fails there), it is not
+        // refused for carrying the defaulted notifyAgentId.
+        let err = executor
+            .call(
+                "send_agent_message",
+                json!({ "agentId": "agt_1", "message": "hi", "serverId": "no-such-host" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
     }
 
     #[test]

@@ -193,9 +193,11 @@ retrying a mutation. Mutations are not automatically replayed. Multiplexing chan
 transport: ordinary permission RPC codes pass through unchanged.
 
 Forwarded-call deadlines are per RPC. Prompt RPCs time out after 30s with outcome unknown.
-Settle-answered RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
-`agent.fork`, and `agent.timeline.rewind`, whose responses wait for a turn to settle — have
-no per-call deadline: a healthy long turn must not be misreported as a timeout. They are
+Long RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
+`agent.fork`, and `agent.timeline.rewind`, whose responses wait for a turn to settle, plus
+`workspace.archive`, `workspace.unarchive`, and `workspace.recovery.restore`, which cascade
+into agent teardown and git worktree removal/recreation — have
+no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome
 unknown.

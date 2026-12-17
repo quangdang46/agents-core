@@ -81,8 +81,10 @@ reader, so one slow call does not head-of-line block `ping`,
 reads, or sibling virtual channels on the same connection:
 `forge.*`, `plugin.*`, `agent.skills.*`, `provider.list`,
 `usage.list_reports`, `host.call`, `host.probe`,
-`workspace.git.status`, `workspace.create`, `agent.create`,
-`agent.archive`, `agent.delete`, `daemon.config.update`, and the
+`workspace.git.status`, `workspace.create`, `workspace.archive`,
+`workspace.unarchive`, `workspace.recovery.restore`,
+`agent.create`, `agent.archive`, `agent.delete`,
+`daemon.config.update`, and the
 settle-answered agent operations (`agent.run`,
 `agent.queue.promote`, `agent.provider.switch`, `agent.fork`,
 `agent.timeline.rewind`).
@@ -98,7 +100,9 @@ Responses may therefore arrive out of order; correlate by
 spawned one: await the first response before sending a
 dependent call (`agent.create` before `agent.run` on the new
 agent, `workspace.create` before `agent.create` naming its
-`workspaceId`, `agent.archive`/`agent.delete` before a list
+`workspaceId`, `agent.archive`/`agent.delete` and
+`workspace.archive`/`workspace.unarchive`/
+`workspace.recovery.restore` before a list
 that must reflect them, `daemon.config.update` before
 `daemon.config.get`/`provider.list`, an `agent.skills.*`
 mutation before `agent.skills.get_status`). Two pipelined

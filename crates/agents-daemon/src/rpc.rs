@@ -3002,6 +3002,16 @@ fn is_long_rpc(msg_type: &str) -> bool {
                 | "host.probe.request"
                 | "workspace.git.status.request"
                 | "workspace.create.request"
+                // Workspace archive/unarchive/recovery cascade
+                // into agent archive/teardown, git worktree
+                // removal/recreation, and native unarchive
+                // hooks: minutes-scale work that must not
+                // head-of-line block the connection (the CLI
+                // already allows these 600s routed). The
+                // recovery *inspect* read stays inline.
+                | "workspace.archive.request"
+                | "workspace.unarchive.request"
+                | "workspace.recovery.restore.request"
                 | "agent.create.request"
                 | "agent.archive.request"
                 | "agent.delete.request"
@@ -8158,6 +8168,9 @@ mod hostlink_daemon_tests {
             // Slow mutations that used to head-of-line block the
             // connection reader (and sibling virtual channels).
             "workspace.create.request",
+            "workspace.archive.request",
+            "workspace.unarchive.request",
+            "workspace.recovery.restore.request",
             "agent.create.request",
             "agent.archive.request",
             "agent.delete.request",
@@ -8184,6 +8197,7 @@ mod hostlink_daemon_tests {
             "agent.subscribe.request",
             "daemon.config.get.request",
             "workspace.list.request",
+            "workspace.recovery.inspect.request",
             // Admission-acknowledged: dispatch is the core's
             // spawned drain, admission itself is bounded work.
             "agent.prompt.request",

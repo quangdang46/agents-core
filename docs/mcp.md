@@ -148,7 +148,11 @@ Notes on individual tools:
 - `create_agent` / `send_agent_message` accept `notifyAgentId`
   for durable finish notification of a remote child; it requires
   a remote `serverId` and is refused (not ignored) without one.
-  With `--caller-agent` injection it defaults to the caller.
+  With `--caller-agent` injection it defaults to the caller —
+  on those two tools only. Other routed tools (list, cancel,
+  schedule, …) get no defaulted `notifyAgentId` and route
+  normally from an agent-scoped server; passing one explicitly
+  there is still refused.
 - `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
   discovery surface for `serverId` values.
 - `run_script` runs a named `package.json` script in a workspace

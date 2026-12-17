@@ -44,16 +44,21 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for a forwarded RPC whose destination handler answers
-/// promptly. Settle-answered RPCs (see [`call_timeout`]) are exempt:
-/// their response legitimately waits for a turn to settle, which
-/// routinely takes longer than this.
+/// promptly. Long RPCs (see [`call_timeout`]) are exempt: their
+/// response legitimately waits for a turn to settle or for
+/// workspace archive/restore work, which routinely takes longer
+/// than this.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Per-RPC response deadline for a forwarded call. `None` for the
-/// settle-answered RPCs — `agent.run`, `agent.queue.promote`, and
+/// long RPCs — `agent.run`, `agent.queue.promote`, and
 /// `agent.provider.switch` answer when the dispatched turn settles,
 /// `agent.fork` and `agent.timeline.rewind` may first have to
-/// interrupt/settle a running turn — so a fixed 30s deadline would
+/// interrupt/settle a running turn, and `workspace.archive`,
+/// `workspace.unarchive`, and `workspace.recovery.restore` cascade
+/// into agent teardown, git worktree removal/recreation, and
+/// native unarchive hooks (the CLI already allows these 600s
+/// routed to a local daemon) — so a fixed 30s deadline would
 /// report `outcome unknown` for a call that is still healthily in
 /// flight and invite a duplicate retry. Those calls are bounded by
 /// the link instead: the keepalive reader declares the link dead
@@ -68,7 +73,10 @@ fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
         | "agent.queue.promote"
         | "agent.provider.switch"
         | "agent.fork"
-        | "agent.timeline.rewind" => None,
+        | "agent.timeline.rewind"
+        | "workspace.archive"
+        | "workspace.unarchive"
+        | "workspace.recovery.restore" => None,
         _ => Some(prompt_deadline),
     }
 }
@@ -498,7 +506,7 @@ pub struct HostLinkManager {
     /// Per-link outbound budget limit; injectable for tests.
     transport_budget_limit: i64,
     /// Prompt-RPC response deadline; injectable for tests.
-    /// Settle-answered RPCs ignore it (see `call_timeout`).
+    /// Long RPCs ignore it (see `call_timeout`).
     call_timeout: Duration,
 }
 
@@ -1306,7 +1314,7 @@ impl HostLinkManager {
                 return Err("host link lost before send (outcome unknown)".to_string());
             }
         }
-        // Settle-answered RPCs wait without a per-call deadline:
+        // Long RPCs wait without a per-call deadline:
         // the keepalive reader fails this pending call if the
         // link actually dies, so a healthy long turn is never
         // misreported as a timeout (see `call_timeout`).
@@ -1602,13 +1610,16 @@ mod tests {
     }
 
     #[test]
-    fn settle_answered_rpcs_have_no_call_deadline() {
+    fn long_rpcs_have_no_call_deadline() {
         for rpc in [
             "agent.run",
             "agent.queue.promote",
             "agent.provider.switch",
             "agent.fork",
             "agent.timeline.rewind",
+            "workspace.archive",
+            "workspace.unarchive",
+            "workspace.recovery.restore",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
@@ -1618,6 +1629,7 @@ mod tests {
             "agent.create",
             "agent.stop",
             "workspace.create",
+            "workspace.recovery.inspect",
             "server.info",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), Some(CALL_TIMEOUT), "{rpc}");
