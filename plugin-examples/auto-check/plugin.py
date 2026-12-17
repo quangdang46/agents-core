@@ -142,11 +142,79 @@ class Plugin:
 
 MAX_OUTPUT_CHARS = 8000
 
+def _clean_env():
+    # GIT_* in the inherited environment (GIT_DIR, GIT_WORK_TREE,
+    # GIT_INDEX_FILE, ...) would redirect every git invocation
+    # away from the checked cwd. Strip them; never prompt.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run_bounded(argv, cwd, timeout, cap, keep="tail"):
+    """Run argv capturing at most `cap` bytes per stream.
+
+    subprocess.run(capture_output=True) buffers unbounded output
+    in memory before any cap applies -- a check/git command
+    printing gigabytes OOMs the plugin. Reader threads drain
+    both pipes keeping only the head or tail; on timeout the
+    whole process group is killed. Returns
+    (returncode, stdout, stderr, timed_out).
+    """
+    proc = subprocess.Popen(
+        argv, cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=_clean_env(),
+        start_new_session=True)
+    buffers = {"out": bytearray(), "err": bytearray()}
+
+    def drain(stream, buf):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                if keep == "tail":
+                    buf += chunk
+                    if len(buf) > cap:
+                        del buf[:len(buf) - cap]
+                elif len(buf) < cap:
+                    buf += chunk[:cap - len(buf)]
+        except (OSError, ValueError):
+            return
+
+    threads = [
+        threading.Thread(target=drain, args=(proc.stdout, buffers["out"]),
+                         daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, buffers["err"]),
+                         daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, 9)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+        returncode = proc.wait()
+    for thread in threads:
+        thread.join(timeout=2)
+    return (returncode,
+            buffers["out"].decode("utf-8", "replace"),
+            buffers["err"].decode("utf-8", "replace"),
+            timed_out)
+
+
 
 class AutoCheck(Plugin):
     def __init__(self):
         super().__init__()
         self._seen = {}          # agentId -> dedupe key last checked
+        self._inflight = set()   # agentIds with a check running
         self._seen_lock = threading.Lock()
         self._last_result = None
 
@@ -223,12 +291,25 @@ class AutoCheck(Plugin):
         key = (agent.get("status"), agent.get("lastActivityAt"),
                agent.get("updatedAt"))
         with self._seen_lock:
-            if self._seen.get(agent_id) == key:
+            if self._seen.get(agent_id) == key \
+                    or agent_id in self._inflight:
                 return {"ok": True, "skipped": True,
                         "reason": "already checked this state"}
+            self._inflight.add(agent_id)
+        try:
+            result = self.run_check(agent.get("cwd") or "",
+                                    agent_id=agent_id)
+        finally:
+            with self._seen_lock:
+                self._inflight.discard(agent_id)
+        # Record dedupe only after a completed check: recording
+        # before the run meant a raised check (bad settings,
+        # spawn failure) was never retried for this state.
+        # Bounded: evict oldest beyond 512 agents.
+        with self._seen_lock:
             self._seen[agent_id] = key
-        result = self.run_check(agent.get("cwd") or "",
-                                agent_id=agent_id)
+            while len(self._seen) > 512:
+                self._seen.pop(next(iter(self._seen)))
         if settings.get("notifyOnFailure", True) \
                 and not result.get("passed"):
             try:
@@ -279,18 +360,14 @@ class AutoCheck(Plugin):
         try:
             # argv directly, never a shell. The command comes from
             # operator settings only -- never from the agent, the
-            # hook payload, or tool arguments.
-            proc = subprocess.run(
-                command, cwd=real_cwd, capture_output=True,
-                text=True, timeout=timeout)
-            exit_code = proc.returncode
-            output = (proc.stdout or "") + (proc.stderr or "")
-            timed_out = False
-        except subprocess.TimeoutExpired as e:
-            exit_code = None
-            output = ((e.stdout or b"").decode("utf-8", "replace")
-                      if isinstance(e.stdout, bytes) else (e.stdout or ""))
-            timed_out = True
+            # hook payload, or tool arguments. Capture is bounded
+            # during the run (tail kept), not after it.
+            exit_code, out, err, timed_out = run_bounded(
+                command, real_cwd, timeout, MAX_OUTPUT_CHARS,
+                keep="tail")
+            output = out + err
+            if timed_out:
+                exit_code = None
         except OSError as e:
             raise PluginError(-32000, f"cannot run check: {e}")
         result = {

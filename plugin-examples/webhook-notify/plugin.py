@@ -6,6 +6,7 @@ Hooks carry {agentId, status, title, cwd, ...} (plus reason), so
 the payload is enriched through host.agent.list before posting.
 """
 import json
+import re
 import sys
 import threading
 import time
@@ -239,10 +240,29 @@ class WebhookNotify(Plugin):
         headers = {"Content-Type": "application/json",
                    "User-Agent": "agents-core-webhook-notify"}
         extra = settings.get("headers")
-        if isinstance(extra, dict):
+        if extra is not None:
+            # Validate, never silently skip or pass through:
+            # CRLF/control bytes are header injection, and
+            # hop-by-hop/framing headers would corrupt the
+            # request urllib builds.
+            if not isinstance(extra, dict) or len(extra) > 32:
+                raise PluginError(
+                    -32602, "settings.headers must be an object of "
+                    "at most 32 entries")
             for key, value in extra.items():
-                if isinstance(key, str) and isinstance(value, str):
-                    headers[key] = value
+                if not isinstance(key, str) \
+                        or not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", key) \
+                        or key.lower() in ("host", "content-length",
+                                           "transfer-encoding",
+                                           "connection", "content-type") \
+                        or not isinstance(value, str) \
+                        or len(value) > 4096 \
+                        or any(ord(c) < 32 or ord(c) == 127
+                               for c in value):
+                    raise PluginError(
+                        -32602, f"settings.headers entry {key!r} is "
+                        "not a valid header")
+                headers[key] = value
         request = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),

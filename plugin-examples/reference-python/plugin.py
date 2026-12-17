@@ -49,6 +49,7 @@ class Plugin:
         self._next_id = 100000
         self._id_lock = threading.Lock()
         self._shutdown = threading.Event()
+        self._settings_lock = threading.Lock()
         # Filled in from the initialize params.
         self.settings = {}
         self.permissions = []
@@ -304,12 +305,15 @@ class Plugin:
                 raise PluginError(-32602,
                                   "settings-set requires object 'values'")
             # host.settings.set replaces the whole object, so merge
-            # against a fresh read first.
-            merged = dict(self.refresh_settings())
-            merged.update(values)
-            result = self.host_call("host.settings.set",
-                                    {"settings": merged})
-            self.settings = merged
+            # against a fresh read first. The read-merge-write
+            # runs under a lock: concurrent settings-set calls
+            # would otherwise lose each other's keys.
+            with self._settings_lock:
+                merged = dict(self.refresh_settings())
+                merged.update(values)
+                result = self.host_call("host.settings.set",
+                                        {"settings": merged})
+                self.settings = merged
             return result
         raise PluginError(-32601, f"unknown tool {name}")
 

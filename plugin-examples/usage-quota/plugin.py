@@ -33,6 +33,7 @@ class Plugin:
         self._next_id = 100000
         self._id_lock = threading.Lock()
         self._shutdown = threading.Event()
+        self._settings_lock = threading.Lock()
         self.settings = {}
         self.permissions = []
         self.plugin_id = None
@@ -227,18 +228,22 @@ class UsageQuota(Plugin):
                 raise PluginError(-32602,
                                   "record-usage requires numeric "
                                   "'amount'")
-            settings = dict(self.refresh_settings())
-            settings["used"] = number(settings.get("used"), 0) + amount
-            self.save_settings(settings)
+            # Read-modify-write under a lock: concurrent
+            # record-usage calls must not lose increments.
+            with self._settings_lock:
+                settings = dict(self.refresh_settings())
+                settings["used"] = number(settings.get("used"), 0) + amount
+                self.save_settings(settings)
             return self.report()
         if name == "reset-usage":
             used = arguments.get("used", 0)
             if isinstance(used, bool) \
                     or not isinstance(used, (int, float)):
                 raise PluginError(-32602, "'used' must be numeric")
-            settings = dict(self.refresh_settings())
-            settings["used"] = used
-            self.save_settings(settings)
+            with self._settings_lock:
+                settings = dict(self.refresh_settings())
+                settings["used"] = used
+                self.save_settings(settings)
             return self.report()
         raise PluginError(-32601, f"unknown tool {name}")
 
