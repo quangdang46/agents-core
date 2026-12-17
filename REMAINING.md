@@ -1,13 +1,39 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 45 stacked on main `dd7b054`
-(11 units + docs, see Current state). Loop 44 is merged to
-main (`dd7b054`, PR through #593).
+Resumed 2026-12-17; loop 46 stacked on main `fa5c2ce`
+(11 units + docs, see Current state). Loop 45 is merged to
+main (`fa5c2ce`, PR through #605).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 46 (2026-12-17, stacked on main `fa5c2ce`, 11 units
+  + docs): loop-45 backlog done — JSONL migration streams
+  through TEMP staging (later-duplicate-wins, validate
+  before replace, O(one row) RAM), home subdirs private
+  0700/symlink-refusing via agents-fs ensure_private_dir,
+  generic private parents, rewind journal writes off the
+  async worker. New audit units: forge permits held in
+  the blocking closure + auth authority rechecked under
+  the store flock; plugin write/callback generation
+  guards; credential revalidation at admission; ssh -G
+  gated on Match-exec config scan; broken builtin
+  provider config unregisters the builtin + runnable
+  flag; MCP live config reload of registry/tool policy;
+  detach unknown/archived refused, blank model/thinking
+  rejected in core; routed timeout exit 124, catalog/
+  skills/MCP exit parity, Pi/OpenCode error honesty;
+  JSON parse-expansion charge on a shared 512 MiB
+  budget (daemon/host-link/plugin). Tests 1487 passed /
+  0 failed / 2 ignored measured workspace stack head
+  (loop 45 baseline 1447); fmt --check CI package list
+  clean on every loop-46 branch. Real 4-provider dogfood
+  NOT claimed in coordinator env (key absent; mock/smoke/
+  error paths pass) — parent re-runs the real gate
+  before shipping. Owner/design/external list unchanged;
+  forge cancellation token, MCP/provider stdio parse
+  charge, receipt retention TTL remain audit backlog.
 - Loop 45 (2026-12-17, stacked on main `dd7b054`, 11 units
   + docs): loop-44 sync-IO backlog done — config/host,
   schedule, workspace-registry, and agent-registry file IO
