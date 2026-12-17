@@ -507,44 +507,58 @@ pub fn creation_request_hash(fields: &[&str]) -> String {
 /// legitimate retry into a conflict). Array order is payload and
 /// stays.
 pub(crate) fn canonical_json(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Object(map) => {
-            let sorted: std::collections::BTreeMap<&String, &serde_json::Value> =
-                map.iter().collect();
-            let parts: Vec<String> = sorted
-                .into_iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(key).unwrap_or_default(),
-                        canonical_json(value)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
+    // Single output buffer: the recursive Vec<String>+join
+    // version copied every subtree O(depth) times. Byte output
+    // is unchanged (idempotency receipts must not conflict).
+    fn write(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, key) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                    out.push(':');
+                    write(&map[key], out);
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
         }
-        serde_json::Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(canonical_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        other => serde_json::to_string(other).unwrap_or_default(),
     }
+    let mut out = String::new();
+    write(value, &mut out);
+    out
 }
 
 /// Canonical JSON of a string-keyed map (sorted keys, recursive).
 pub(crate) fn canonical_map_json(map: &HashMap<String, serde_json::Value>) -> String {
-    let sorted: std::collections::BTreeMap<&String, &serde_json::Value> = map.iter().collect();
-    let parts: Vec<String> = sorted
-        .into_iter()
-        .map(|(key, value)| {
-            format!(
-                "{}:{}",
-                serde_json::to_string(key).unwrap_or_default(),
-                canonical_json(value)
-            )
-        })
-        .collect();
-    format!("{{{}}}", parts.join(","))
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut out = String::from("{");
+    for (i, key) in keys.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).unwrap_or_default());
+        out.push(':');
+        out.push_str(&canonical_json(&map[key]));
+    }
+    out.push('}');
+    out
 }
 
 /// Tri-state field encoding for creation hashes: absent,
