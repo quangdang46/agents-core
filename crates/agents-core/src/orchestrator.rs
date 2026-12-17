@@ -1218,6 +1218,15 @@ impl Drop for TurnAbortGuard {
                     _ => false,
                 }
             };
+            // Even when a newer turn already owns the agent,
+            // this turn's unanswered permissions are stale;
+            // the generation scope keeps the newer turn's.
+            core.clear_pending_permissions(
+                &agent_id,
+                Some(turn_generation),
+                "turn ended without a permission response",
+            )
+            .await;
             if !settled {
                 return;
             }
@@ -1395,6 +1404,19 @@ impl WorkerShutdown {
     }
 }
 
+/// One core-side pending permission request, scoped to the
+/// turn that raised it. Providers clear their own pending list
+/// at turn end / interrupt / respawn without emitting
+/// `PermissionResolved`, so the core entry must not outlive
+/// its turn: the generation lets a settle drain exactly the
+/// requests its turn (or an earlier, already-settled one)
+/// raised, never a concurrently starting next turn's.
+struct PendingPermission {
+    turn_generation: u64,
+    turn_id: Option<String>,
+    request: crate::provider::AgentPermissionRequest,
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -1495,7 +1517,7 @@ struct Inner {
     /// In-flight session creations per provider (see
     /// [`SessionCreationGuard`]).
     session_creations: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
+    pending_permissions: Mutex<HashMap<String, Vec<PendingPermission>>>,
     /// Fresh-idle-hour clocks for idle collection
     /// (docs/agent-lifecycle.md): when a sweep finds an
     /// otherwise-collectible agent blocked by protected work or
@@ -3165,6 +3187,21 @@ impl AgentsCore {
             let mut map = self.inner.sessions.lock().await;
             map.drain().map(|(_, s)| s).collect()
         };
+        // Pending permissions die with their sessions; a
+        // restart in this process must not resurrect them as
+        // answerable prompts or an idle-collection veto.
+        let pending_ids: Vec<String> = self
+            .inner
+            .pending_permissions
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        for pending_id in pending_ids {
+            self.clear_pending_permissions(&pending_id, None, "core stopped")
+                .await;
+        }
         // Parallel: one hung provider close must not serialize
         // stop behind every other session.
         close_sessions_parallel(sessions).await;
@@ -5443,7 +5480,8 @@ impl AgentsCore {
             .as_ref()
             .and_then(|s| s.id())
             .or_else(|| record.persistence.as_ref().map(|p| p.session_id.clone()));
-        self.inner.pending_permissions.lock().await.remove(id);
+        self.clear_pending_permissions(id, None, "provider switched")
+            .await;
         if let Some(old_session) = old_session {
             if let Err(e) = old_session.close().await {
                 eprintln!(
@@ -5575,6 +5613,10 @@ impl AgentsCore {
     /// Best-effort persistence, like the turn-failure path: the
     /// original error propagates either way.
     async fn settle_session_open_failure(&self, id: &str, error: &AgentsError) {
+        // No session opened, so nothing pending can be answered
+        // through one; drain any stale entry with the settle.
+        self.clear_pending_permissions(id, None, "session failed to open")
+            .await;
         {
             let mut machines = self.inner.machines.lock().await;
             let machine = machines
@@ -5715,6 +5757,7 @@ impl AgentsCore {
                             let outputs = coalescer.handle(id, event);
                             self.process_stream_outputs(
                                 id,
+                                turn_generation,
                                 outputs,
                                 &mut final_text,
                                 &mut final_message_id,
@@ -5740,6 +5783,7 @@ impl AgentsCore {
                     let outputs = coalescer.tick();
                     self.process_stream_outputs(
                         id,
+                        turn_generation,
                         outputs,
                         &mut final_text,
                         &mut final_message_id,
@@ -5789,6 +5833,7 @@ impl AgentsCore {
                 let outputs = coalescer.handle(id, event);
                 self.process_stream_outputs(
                     id,
+                    turn_generation,
                     outputs,
                     &mut final_text,
                     &mut final_message_id,
@@ -5803,6 +5848,7 @@ impl AgentsCore {
         let outputs = coalescer.flush(id);
         self.process_stream_outputs(
             id,
+            turn_generation,
             outputs,
             &mut final_text,
             &mut final_message_id,
@@ -5874,6 +5920,7 @@ impl AgentsCore {
                 .unwrap_or_else(|| "turn event budget exceeded".into());
             self.process_stream_outputs(
                 id,
+                turn_generation,
                 vec![AgentStreamEvent::TurnFailed {
                     provider: session.provider().to_string(),
                     error,
@@ -5891,6 +5938,19 @@ impl AgentsCore {
             self.inner.sessions.lock().await.remove(id);
             let _ = session.close().await;
         }
+        // The turn is over (completed, failed, canceled, or the
+        // provider died): any permission it raised unanswered
+        // can never be answered now — the provider already
+        // dropped its side. Drain it before the settled status
+        // publishes so idle/error never coexists with a stale
+        // pending count or idle-collection veto. Scoped to this
+        // turn's generation so a next turn's requests survive.
+        self.clear_pending_permissions(
+            id,
+            Some(turn_generation),
+            "turn ended without a permission response",
+        )
+        .await;
         let success = failed.is_none() && !canceled;
         {
             let mut machines = self.inner.machines.lock().await;
@@ -5969,6 +6029,7 @@ impl AgentsCore {
     async fn process_stream_outputs(
         &self,
         agent_id: &str,
+        turn_generation: u64,
         outputs: Vec<AgentStreamEvent>,
         final_text: &mut String,
         final_message_id: &mut Option<String>,
@@ -5978,8 +6039,15 @@ impl AgentsCore {
         canceled: &mut bool,
     ) {
         for event in &outputs {
-            self.handle_stream_event(agent_id, event, final_text, final_message_id, usage)
-                .await;
+            self.handle_stream_event(
+                agent_id,
+                turn_generation,
+                event,
+                final_text,
+                final_message_id,
+                usage,
+            )
+            .await;
             if let AgentStreamEvent::TurnFailed { error, code, .. } = event {
                 if failed.is_none() {
                     *failed = Some(error.clone());
@@ -5992,9 +6060,70 @@ impl AgentsCore {
         }
     }
 
+    /// Drain core-side pending permissions that can no longer
+    /// be answered and publish a `PermissionResolved` deny for
+    /// each, so subscribers drop them instead of showing an
+    /// approval prompt for a turn/session that is gone.
+    /// `up_to_turn_generation` scopes the drain to requests
+    /// raised by that turn or an earlier one (turn settle: a
+    /// next turn's requests, if any somehow already exist,
+    /// stay answerable); `None` drains all (session teardown:
+    /// delete/close/archive/switch/stop). Providers clear
+    /// their own pending list at turn end without emitting
+    /// `PermissionResolved`, so without this the core entry
+    /// leaked forever: snapshot counts stayed wrong, idle
+    /// collection was vetoed for good, and `respond` treated
+    /// the stale id as known.
+    async fn clear_pending_permissions(
+        &self,
+        id: &str,
+        up_to_turn_generation: Option<u64>,
+        reason: &str,
+    ) {
+        let stale: Vec<PendingPermission> = {
+            let mut pending = self.inner.pending_permissions.lock().await;
+            let Some(list) = pending.get_mut(id) else {
+                return;
+            };
+            let mut stale = Vec::new();
+            let mut kept = Vec::new();
+            for entry in list.drain(..) {
+                if up_to_turn_generation
+                    .is_none_or(|generation| entry.turn_generation <= generation)
+                {
+                    stale.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            if kept.is_empty() {
+                pending.remove(id);
+            } else {
+                *list = kept;
+            }
+            stale
+        };
+        for entry in stale {
+            self.inner.bus.publish(CoreEvent::AgentStream {
+                agent_id: id.to_string(),
+                event: AgentStreamEvent::PermissionResolved {
+                    provider: entry.request.provider.clone(),
+                    request_id: entry.request.id.clone(),
+                    resolution: AgentPermissionResponse::Deny {
+                        selected_action_id: None,
+                        message: Some(reason.to_string()),
+                        interrupt: None,
+                    },
+                    turn_id: entry.turn_id,
+                },
+            });
+        }
+    }
+
     async fn handle_stream_event(
         &self,
         agent_id: &str,
+        turn_generation: u64,
         event: &AgentStreamEvent,
         final_text: &mut String,
         final_message_id: &mut Option<String>,
@@ -6043,13 +6172,15 @@ impl AgentsCore {
             AgentStreamEvent::UsageUpdated { usage: u, .. } => {
                 *usage = Some(u.clone());
             }
-            AgentStreamEvent::PermissionRequested { request, .. } => {
+            AgentStreamEvent::PermissionRequested {
+                request, turn_id, ..
+            } => {
                 let mut bounded = request.clone();
                 crate::provider::bound_permission_request(&mut bounded);
                 let request = &bounded;
                 let mut pending = self.inner.pending_permissions.lock().await;
                 let list = pending.entry(agent_id.to_string()).or_default();
-                if list.iter().any(|r| r.id == request.id) {
+                if list.iter().any(|r| r.request.id == request.id) {
                     // Duplicate id: keep the first, still publish.
                 } else if list.len() >= crate::provider::MAX_PENDING_PERMISSIONS {
                     // Cap: excess requests are not stored and not
@@ -6058,7 +6189,11 @@ impl AgentsCore {
                     // provider side auto-denies past the same cap.
                     return;
                 } else {
-                    list.push(request.clone());
+                    list.push(PendingPermission {
+                        turn_generation,
+                        turn_id: turn_id.clone(),
+                        request: request.clone(),
+                    });
                 }
             }
             AgentStreamEvent::PermissionResolved { request_id, .. } => {
@@ -6069,7 +6204,7 @@ impl AgentsCore {
                     .await
                     .get_mut(agent_id)
                 {
-                    list.retain(|r| r.id != *request_id);
+                    list.retain(|r| r.request.id != *request_id);
                 }
             }
             AgentStreamEvent::AttentionRequired { reason, .. } => {
@@ -7746,7 +7881,7 @@ impl AgentsCore {
             .lock()
             .await
             .get(id)
-            .is_some_and(|list| list.iter().any(|r| r.id == request_id))
+            .is_some_and(|list| list.iter().any(|r| r.request.id == request_id))
             || session
                 .get_pending_permissions()
                 .iter()
@@ -7760,7 +7895,7 @@ impl AgentsCore {
             .respond_to_permission(request_id, response.clone())
             .await?;
         if let Some(list) = self.inner.pending_permissions.lock().await.get_mut(id) {
-            list.retain(|r| r.id != request_id);
+            list.retain(|r| r.request.id != request_id);
         }
         self.inner.bus.publish(CoreEvent::AgentStream {
             agent_id: id.to_string(),
@@ -8106,6 +8241,8 @@ impl AgentsCore {
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
+        self.clear_pending_permissions(id, None, "agent closed")
+            .await;
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             match tokio::time::timeout(STOP_TASK_DEADLINE, session.close()).await {
                 Ok(result) => result?,
@@ -8252,6 +8389,8 @@ impl AgentsCore {
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }
+        self.clear_pending_permissions(id, None, "agent archived")
+            .await;
         {
             let mut machines = self.inner.machines.lock().await;
             if let Some(m) = machines.get_mut(id) {
@@ -8339,6 +8478,10 @@ impl AgentsCore {
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }
+        // Before `AgentRemoved`: subscribers drop the pending
+        // prompts, and the entry does not leak for a gone id.
+        self.clear_pending_permissions(id, None, "agent deleted")
+            .await;
         self.inner.machines.lock().await.remove(id);
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
@@ -15821,6 +15964,7 @@ mod turn_event_budget_tests {
         for i in 0..(crate::provider::MAX_PENDING_PERMISSIONS + 10) {
             core.handle_stream_event(
                 "agent-1",
+                1,
                 &AgentStreamEvent::PermissionRequested {
                     provider: "mock".into(),
                     request: crate::provider::AgentPermissionRequest {
@@ -15844,6 +15988,7 @@ mod turn_event_budget_tests {
         // Duplicate ids do not grow the list either.
         core.handle_stream_event(
             "agent-1",
+            1,
             &AgentStreamEvent::PermissionRequested {
                 provider: "mock".into(),
                 request: crate::provider::AgentPermissionRequest {
@@ -15868,6 +16013,339 @@ mod turn_event_budget_tests {
             pending["agent-1"].len(),
             crate::provider::MAX_PENDING_PERMISSIONS
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_permission_settle_tests {
+    use super::*;
+
+    /// Session that raises one permission request per turn and
+    /// then settles however the prompt names, without ever
+    /// emitting `PermissionResolved` or keeping the request in
+    /// its own pending list — the ACP/Codex/OpenCode shape.
+    struct UnansweredPermissionSession {
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    fn permission_request(id: &str) -> crate::provider::AgentPermissionRequest {
+        crate::provider::AgentPermissionRequest {
+            id: id.to_string(),
+            provider: "mock".into(),
+            name: "tool".into(),
+            kind: "tool".into(),
+            title: None,
+            description: None,
+            input: None,
+            detail: None,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for UnansweredPermissionSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("unanswered".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            prompt: &str,
+            events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            let _ = events.send(AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: permission_request(&format!("perm-{prompt}")),
+                turn_id: Some(format!("turn-{prompt}")),
+            });
+            let result = |canceled: bool, error: Option<String>| AgentRunResult {
+                session_id: "unanswered".into(),
+                final_text: String::new(),
+                usage: None,
+                timeline: vec![],
+                canceled,
+                error,
+                code: None,
+            };
+            match prompt {
+                "complete" => {
+                    let _ = events.send(AgentStreamEvent::TurnCompleted {
+                        provider: "mock".into(),
+                        usage: None,
+                        turn_id: Some("turn-complete".into()),
+                        metrics: None,
+                    });
+                    Ok(result(false, None))
+                }
+                "fail" => {
+                    let _ = events.send(AgentStreamEvent::TurnFailed {
+                        provider: "mock".into(),
+                        error: "boom".into(),
+                        code: None,
+                        turn_id: Some("turn-fail".into()),
+                    });
+                    Ok(result(false, Some("boom".into())))
+                }
+                "cancel" => {
+                    let _ = events.send(AgentStreamEvent::TurnCanceled {
+                        provider: "mock".into(),
+                        reason: "cancelled".into(),
+                        turn_id: Some("turn-cancel".into()),
+                    });
+                    Ok(result(true, None))
+                }
+                // Provider death: the run errors with no
+                // terminal stream event at all.
+                _ => Err(AgentsError::Other("provider died".into())),
+            }
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct UnansweredPermissionClient {
+        session: Arc<UnansweredPermissionSession>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for UnansweredPermissionClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(self.session.clone())
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Ok(self.session.clone())
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    async fn fixture() -> (AgentsCore, String, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(UnansweredPermissionClient {
+            session: Arc::new(UnansweredPermissionSession {
+                flags: Default::default(),
+            }),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (core, record.id, home)
+    }
+
+    fn resolved_denies(events: &mut crate::events::EventReceiver) -> Vec<(String, Option<String>)> {
+        let mut resolved = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let CoreEvent::AgentStream {
+                event:
+                    AgentStreamEvent::PermissionResolved {
+                        request_id,
+                        resolution: AgentPermissionResponse::Deny { .. },
+                        turn_id,
+                        ..
+                    },
+                ..
+            } = event
+            {
+                resolved.push((request_id, turn_id));
+            }
+        }
+        resolved
+    }
+
+    #[tokio::test]
+    async fn unanswered_permission_clears_at_every_turn_settle() {
+        let (core, agent_id, _home) = fixture().await;
+        let mut events = core.subscribe();
+        for prompt in ["complete", "fail", "cancel", "die"] {
+            core.run_agent(&agent_id, prompt).await.unwrap();
+            assert!(
+                !core
+                    .inner
+                    .pending_permissions
+                    .lock()
+                    .await
+                    .contains_key(&agent_id),
+                "{prompt}: pending entry leaked past turn settle"
+            );
+            assert_eq!(
+                core.snapshot(&agent_id).unwrap().pending_permissions,
+                0,
+                "{prompt}: snapshot pending count"
+            );
+            assert!(
+                !core.has_idle_protected_work(&agent_id, &[]).await,
+                "{prompt}: stale permission vetoes idle collection"
+            );
+            // The stale id is no longer treated as known.
+            assert!(matches!(
+                core.respond_to_permission(
+                    &agent_id,
+                    &format!("perm-{prompt}"),
+                    AgentPermissionResponse::Allow {
+                        selected_action_id: None,
+                        updated_input: None,
+                    },
+                )
+                .await,
+                Err(AgentsError::PermissionRequestNotFound(_))
+            ));
+            // Subscribers were told, with the raising turn id.
+            assert_eq!(
+                resolved_denies(&mut events),
+                vec![(format!("perm-{prompt}"), Some(format!("turn-{prompt}")))],
+                "{prompt}: PermissionResolved deny published"
+            );
+        }
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_drain_keeps_next_turn_permissions() {
+        let (core, agent_id, _home) = fixture().await;
+        let mut events = core.subscribe();
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        for (generation, request_id) in [(1, "perm-old"), (2, "perm-next")] {
+            core.handle_stream_event(
+                &agent_id,
+                generation,
+                &AgentStreamEvent::PermissionRequested {
+                    provider: "mock".into(),
+                    request: permission_request(request_id),
+                    turn_id: Some(format!("turn-{generation}")),
+                },
+                &mut final_text,
+                &mut final_message_id,
+                &mut usage,
+            )
+            .await;
+        }
+        core.clear_pending_permissions(&agent_id, Some(1), "turn ended")
+            .await;
+        let pending = core.inner.pending_permissions.lock().await;
+        let kept: Vec<&str> = pending[&agent_id]
+            .iter()
+            .map(|entry| entry.request.id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["perm-next"]);
+        drop(pending);
+        assert_eq!(
+            resolved_denies(&mut events),
+            vec![("perm-old".to_string(), Some("turn-1".to_string()))]
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_agent_removes_pending_permissions() {
+        let (core, agent_id, _home) = fixture().await;
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        core.handle_stream_event(
+            &agent_id,
+            1,
+            &AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: permission_request("perm-delete"),
+                turn_id: Some("turn-1".into()),
+            },
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+        )
+        .await;
+        assert_eq!(core.snapshot(&agent_id).unwrap().pending_permissions, 1);
+        let mut events = core.subscribe();
+        core.delete_agent(&agent_id).await.unwrap();
+        assert!(
+            !core
+                .inner
+                .pending_permissions
+                .lock()
+                .await
+                .contains_key(&agent_id),
+            "delete leaked the pending entry"
+        );
+        assert_eq!(
+            resolved_denies(&mut events),
+            vec![("perm-delete".to_string(), Some("turn-1".to_string()))]
+        );
+        core.stop().await.unwrap();
     }
 }
 
