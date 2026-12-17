@@ -88,8 +88,10 @@ reads, or sibling virtual channels on the same connection:
 settle-answered agent operations (`agent.run`,
 `agent.queue.promote`, `agent.provider.switch`, `agent.fork`,
 `agent.timeline.rewind`).
-At most 16 spawned RPCs are in flight per session; past that
-the daemon answers `resource_limit` instead of queueing. The
+At most 16 spawned RPCs are in flight per session and 64
+daemon-wide across all sessions and virtual channels; past
+either cap the daemon answers `resource_limit` instead of
+queueing. The
 settle-answered operations run under that same cap: they used
 to spawn unbounded detached tasks inside the handler, so one
 connection could queue unlimited stale runs behind an agent's
