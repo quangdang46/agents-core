@@ -929,6 +929,10 @@ struct PluginProcess {
     /// resurrect this registration. An explicit `restart`
     /// issued after the shutdown completed clears it.
     terminal: AtomicBool,
+    /// Set when a stdin write future is cancelled mid-frame:
+    /// the stream may hold a partial frame, so no further
+    /// frame may be written to this generation.
+    write_poisoned: AtomicBool,
     logs: StdMutex<VecDeque<String>>,
     restart_count: AtomicU64,
     auto_restart: bool,
@@ -1225,6 +1229,7 @@ impl PluginManager {
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
+            write_poisoned: AtomicBool::new(false),
             logs: StdMutex::new(VecDeque::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
@@ -1350,6 +1355,7 @@ impl PluginManager {
                         lifecycle: Mutex::new(()),
                         generation: AtomicU64::new(0),
                         terminal: AtomicBool::new(false),
+                        write_poisoned: AtomicBool::new(false),
                         logs: StdMutex::new(VecDeque::new()),
                         restart_count: AtomicU64::new(0),
                         auto_restart: self.auto_restart,
@@ -1505,6 +1511,7 @@ impl PluginManager {
             inner.child = Some(child);
             inner.pid = pid;
             inner.stdin = Some(stdin);
+            process.write_poisoned.store(false, Ordering::SeqCst);
             inner.pending.clear();
             inner.declarations = DeclaredSet::default();
             inner.status = PluginStatus::Stopped;
@@ -2938,6 +2945,7 @@ impl PluginManager {
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
+            write_poisoned: AtomicBool::new(false),
             logs: StdMutex::new(logs),
             restart_count: AtomicU64::new(restart_count),
             auto_restart: self.auto_restart,
@@ -3095,6 +3103,26 @@ async fn request_process(
             },
         );
         (id, rx, current)
+    };
+    // RAII: cancellation of this future (caller dropped it)
+    // must not leak the pending entry — it would count
+    // against MAX_PENDING_REQUESTS forever.
+    struct PendingGuard {
+        process: Arc<PluginProcess>,
+        id: u64,
+    }
+    impl Drop for PendingGuard {
+        fn drop(&mut self) {
+            let process = self.process.clone();
+            let id = self.id;
+            tokio::spawn(async move {
+                process.inner.lock().await.pending.remove(&id);
+            });
+        }
+    }
+    let _pending_guard = PendingGuard {
+        process: process.clone(),
+        id,
     };
     let line = serde_json::to_string(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
@@ -3916,6 +3944,12 @@ async fn write_line(
             message: "plugin generation superseded".to_string(),
         });
     }
+    if process.write_poisoned.load(Ordering::SeqCst) {
+        return Err(PluginError::NotRunning {
+            plugin: process.id.clone(),
+            message: "stdin poisoned by a cancelled write".to_string(),
+        });
+    }
     let stdin = inner
         .stdin
         .as_mut()
@@ -3923,6 +3957,38 @@ async fn write_line(
             plugin: process.id.clone(),
             message: "stdin closed".to_string(),
         })?;
+    // RAII: if this write future is cancelled mid-frame, the
+    // pipe may hold a partial frame. Poison the stream and
+    // kill the process group (same posture as write error /
+    // timeout below) so the next frame cannot append to the
+    // fragment and corrupt both.
+    struct WriteGuard {
+        process: Arc<PluginProcess>,
+        generation: u64,
+        armed: bool,
+    }
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.process.write_poisoned.store(true, Ordering::SeqCst);
+            let process = self.process.clone();
+            let generation = self.generation;
+            tokio::spawn(async move {
+                let mut inner = process.inner.lock().await;
+                if process.generation.load(Ordering::SeqCst) == generation {
+                    kill_process_group(inner.pid);
+                    inner.stdin = None;
+                }
+            });
+        }
+    }
+    let mut write_guard = WriteGuard {
+        process: process.clone(),
+        generation,
+        armed: true,
+    };
     // One buffer, one deadline: the inner lock is held across the
     // write (frame atomicity), so an unbounded write to a plugin
     // that stopped reading stdin would wedge status/shutdown and
@@ -3934,7 +4000,9 @@ async fn write_line(
         stdin.write_all(&frame).await?;
         stdin.flush().await
     };
-    match tokio::time::timeout(timeout, write).await {
+    let result = tokio::time::timeout(timeout, write).await;
+    write_guard.armed = false;
+    match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
             // A failed write may leave a partial frame in the

@@ -586,8 +586,17 @@ impl AttemptLimiter {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return Err(());
         }
+        // RAII: a caller cancelled while queued must not leak
+        // its waiting slot (the queue would throttle forever).
+        struct WaitingGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaitingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let waiting = WaitingGuard(&self.waiting);
         let permit = self.semaphore.acquire().await.map_err(|_| ())?;
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        drop(waiting);
         let delay = {
             let mut state = self.state.lock().expect("limiter lock");
             let since = state.last_failure.map(|t| t.elapsed());
@@ -1361,6 +1370,24 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             r#"{"version":2,"principals":[]}"#
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_leak_waiting_slot() {
+        let limiter = Arc::new(AttemptLimiter::new());
+        let _p1 = limiter.acquire().await.unwrap();
+        let _p2 = limiter.acquire().await.unwrap();
+        let queued = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move { limiter.acquire().await.map(|_| ()) })
+        };
+        // Let the third caller queue, then cancel it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 1);
+        queued.abort();
+        let _ = queued.await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
     }
 
     #[test]

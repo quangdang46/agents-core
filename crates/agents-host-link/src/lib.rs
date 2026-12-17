@@ -755,8 +755,7 @@ impl HostLinkManager {
                     _ => break,
                 }
             }
-            *writer_link.alive.lock().await = false;
-            kill_transport(&writer_link.transport_child).await;
+            HostLinkManager::close_link(&writer_link, "host link lost (outcome unknown)").await;
         });
         // Keepalive: ping on an interval so a silently dead peer is
         // noticed by the reader timeout below instead of hanging a
@@ -776,7 +775,11 @@ impl HostLinkManager {
                     .try_send(QueuedFrame::control(Message::Ping(Vec::new().into())))
                     .is_err()
                 {
-                    *keepalive_link.alive.lock().await = false;
+                    HostLinkManager::close_link(
+                        &keepalive_link,
+                        "host link lost (outcome unknown)",
+                    )
+                    .await;
                     break;
                 }
             }
@@ -847,11 +850,7 @@ impl HostLinkManager {
                     _ => continue,
                 }
             }
-            *reader_link.alive.lock().await = false;
-            kill_transport(&reader_link.transport_child).await;
-            for (_, tx) in reader_link.pending.lock().await.drain() {
-                let _ = tx.send(Err("host link lost (outcome unknown)".to_string()));
-            }
+            HostLinkManager::close_link(&reader_link, "host link lost (outcome unknown)").await;
         });
         Ok(link)
     }
@@ -880,6 +879,12 @@ impl HostLinkManager {
         }
     }
 
+    /// The single close path for every death cause (writer,
+    /// keepalive, reader, invalidate, disconnect_all):
+    /// idempotent — mark dead, signal writer, kill transport,
+    /// drain pending with outcome-unknown. A death that only
+    /// flipped `alive` left pending calls hanging until the
+    /// reader keepalive timeout.
     async fn close_link(link: &Arc<Link>, reason: &str) {
         *link.alive.lock().await = false;
         // Signal, not a queued frame: a full outbound queue
@@ -1070,6 +1075,25 @@ impl HostLinkManager {
             }
             pending.insert(request_id.clone(), tx);
         }
+        // RAII: a cancelled caller must not leak its pending
+        // entry (counts against MAX_PENDING_CALLS forever).
+        struct PendingGuard {
+            link: Arc<Link>,
+            request_id: String,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                let link = self.link.clone();
+                let request_id = self.request_id.clone();
+                tokio::spawn(async move {
+                    link.pending.lock().await.remove(&request_id);
+                });
+            }
+        }
+        let _pending_guard = PendingGuard {
+            link: link.clone(),
+            request_id: request_id.clone(),
+        };
         let message = build_forwarded_message(rpc, &request_id, &params);
         // Multiplexed destinations admit one virtual session per
         // effective grant set on this physical link; the channel
@@ -1208,9 +1232,7 @@ impl HostLinkManager {
     pub async fn disconnect_all(&self) {
         let links: Vec<Arc<Link>> = self.links.lock().await.drain().map(|(_, l)| l).collect();
         for link in links {
-            *link.alive.lock().await = false;
-            let _ = link.close_tx.send(true);
-            kill_transport(&link.transport_child).await;
+            Self::close_link(&link, "host link disconnected (outcome unknown)").await;
         }
     }
 
