@@ -1,13 +1,40 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 38 stacked on main `c3fd057`
-(10 units + docs, see Current state). Loop 37 is merged to
-main (`c3fd057`, PR through #512).
+Resumed 2026-12-17; loop 39 stacked on main `56e4f99`
+(9 units + docs, see Current state). Loop 38 is merged to
+main (`56e4f99`, PR through #523).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 39 (2026-12-17, stacked on main `56e4f99`, 9 units
+  + docs): daemon outbound rollback exact + WAL
+  journal_size_limit/checkpoint busy surfacing + EventBus
+  clone outside lock; provider kill-group-before-stdin-lock,
+  bounded detached sends (cap 128, excess drops frame and
+  kills child), OpenCode shutdown not queued behind spawn;
+  subprocess drain abandon (poll deadline, stored cleared) +
+  timeline corrupt row/text fail-closed; plugin git local
+  config denylist extended + manifest name/description/
+  media/build caps; tea login host port/fragment parse,
+  per-session forge cap 2 + global 8, auth store load caps +
+  externalSubject revalidation on redeem; one
+  `agent_wire_json` projection for daemon/CLI local/MCP local
+  fork (published-contract shape change, documented);
+  autoArchive + CLI create idempotency-key parity, schedule
+  timezone-alone retime, MCP inheritance honesty; workspace
+  relative path canonicalized at create (CLI/RPC/MCP local —
+  dogfood39 `cwd: "."` bug); ServerFeatures table + drift
+  tests, rpc-index error codes, daemon-client home rules,
+  exit 141 docs. Tests 1369 passed / 0 failed / 2 ignored
+  measured workspace stack head; clippy workspace: 2
+  pre-existing warnings remain (providers cli.rs redundant
+  reference, core provider.rs items-after-test-module), none
+  introduced. Real 4-provider dogfood NOT claimed by the
+  coordinator in loop 39 (provider key absent from
+  coordinator env); parent/sibling must run the real gate
+  before shipping. Owner/design/external list unchanged.
 - Loop 38 (2026-12-17, stacked on main `c3fd057`, 10 units
   + docs): loop-37 backlog done — Cow provider specs (no
   registry `Box::leak` reload growth), schedule id collision
