@@ -530,6 +530,36 @@ pub enum AgentPermissionResponse {
     },
 }
 
+/// Strict wire parse for a permission response: cross-behavior
+/// fields (`allow`+`message`/`interrupt`, `deny`+`updatedInput`)
+/// and unknown/typo'd keys are refused, never silently dropped
+/// by serde's internally-tagged enum. Snake-case spellings of
+/// the known fields stay accepted (serde aliases above).
+pub fn parse_permission_response(value: &Value) -> Option<AgentPermissionResponse> {
+    let object = value.as_object()?;
+    let allowed: &[&str] = match object.get("behavior")?.as_str()? {
+        "allow" => &[
+            "behavior",
+            "selectedActionId",
+            "selected_action_id",
+            "updatedInput",
+            "updated_input",
+        ],
+        "deny" => &[
+            "behavior",
+            "selectedActionId",
+            "selected_action_id",
+            "message",
+            "interrupt",
+        ],
+        _ => return None,
+    };
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
 /// Stream events a provider session emits.
 ///
 /// Port of `AgentStreamEvent` in `agent-sdk-types.ts`. The `timeline`
@@ -1287,6 +1317,32 @@ pub(crate) fn value_serialized_len(value: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_response_strict_cross_behavior_fields() {
+        let ok_allow = serde_json::json!({"behavior": "allow", "selectedActionId": "a",
+            "updatedInput": {"x": 1}});
+        assert!(matches!(
+            parse_permission_response(&ok_allow),
+            Some(AgentPermissionResponse::Allow { .. })
+        ));
+        let ok_deny = serde_json::json!({"behavior": "deny", "message": "no",
+            "interrupt": true});
+        assert!(matches!(
+            parse_permission_response(&ok_deny),
+            Some(AgentPermissionResponse::Deny { .. })
+        ));
+        for bad in [
+            serde_json::json!({"behavior": "allow", "message": "no"}),
+            serde_json::json!({"behavior": "allow", "interrupt": true}),
+            serde_json::json!({"behavior": "deny", "updatedInput": {}}),
+            serde_json::json!({"behavior": "allow", "selectedActionID": "a"}),
+            serde_json::json!({"behavior": "maybe"}),
+            serde_json::json!("allow"),
+        ] {
+            assert!(parse_permission_response(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn mcp_server_shapes_per_provider() {

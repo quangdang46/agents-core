@@ -1235,6 +1235,16 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             _ => {}
         }
     }
+    if name == "respond_to_permission"
+        && obj.get("behavior").and_then(|v| v.as_str()) == Some("allow")
+        && matches!(obj.get("message"), Some(v) if !v.is_null())
+    {
+        // message is a deny field; allow+message would be
+        // silently dropped by the executor.
+        return Err(ToolCallError(
+            "tool 'respond_to_permission' argument 'message' requires behavior 'deny'".to_string(),
+        ));
+    }
     if name == "create_agent" && obj.contains_key("idempotencyKey") && obj.contains_key("prompt") {
         // A keyed create is a dedupe retry surface: running the
         // prompt on only the first attempt (or replaying it on a
@@ -2592,16 +2602,25 @@ pub fn tool_input_schema(name: &str) -> Value {
             ]);
             schema
         }
-        "respond_to_permission" => object(
-            json!({
-                "agentId": { "type": "string" },
-                "requestId": { "type": "string" },
-                "behavior": { "type": "string", "enum": ["allow", "deny"], "description": "Required; omission is never consent" },
-                "selectedActionId": { "type": "string" },
-                "message": { "type": "string" }
-            }),
-            &["agentId", "requestId", "behavior"],
-        ),
+        "respond_to_permission" => {
+            let mut schema = object(
+                json!({
+                    "agentId": { "type": "string" },
+                    "requestId": { "type": "string" },
+                    "behavior": { "type": "string", "enum": ["allow", "deny"], "description": "Required; omission is never consent" },
+                    "selectedActionId": { "type": "string" },
+                    "message": { "type": "string", "description": "Deny only; refused with behavior allow" }
+                }),
+                &["agentId", "requestId", "behavior"],
+            );
+            schema["allOf"] = json!([{
+                "not": {
+                    "properties": { "behavior": { "const": "allow" } },
+                    "required": ["behavior", "message"]
+                }
+            }]);
+            schema
+        }
         // Custom-catalog tools have no schema in this table:
         // advertise an open object, never a closed empty one
         // claiming no arguments are accepted. A declared
