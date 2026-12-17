@@ -643,8 +643,8 @@ impl Daemon {
     /// env, and embedder overrides. Taken once at serve time;
     /// changing it requires a restart (docs/data-model.md: env and
     /// startup fields are launch snapshots).
-    fn handshake_policy(&self) -> HandshakePolicy {
-        let file = match self.core.load_daemon_config() {
+    async fn handshake_policy(&self) -> HandshakePolicy {
+        let file = match self.core.load_daemon_config_async().await {
             Ok(file) => file,
             Err(e) => {
                 // Explicit degraded mode, never silent: config
@@ -791,7 +791,7 @@ impl Daemon {
             }
         });
 
-        let handshake = Arc::new(self.handshake_policy());
+        let handshake = Arc::new(self.handshake_policy().await);
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let mut conns = tokio::task::JoinSet::new();
         loop {
@@ -1719,7 +1719,7 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
 /// (`plugin.list`/`logs`/`restart` answer for it); it never blocks
 /// the daemon.
 async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugins::PluginManager>) {
-    let config = match core.load_daemon_config() {
+    let config = match core.load_daemon_config_async().await {
         Ok(config) => config,
         Err(e) => {
             eprintln!("daemon: could not load config.json for plugins: {e}");

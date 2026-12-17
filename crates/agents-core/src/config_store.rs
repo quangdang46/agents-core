@@ -60,7 +60,7 @@ use crate::config::{near_miss_config_key, parse_listen, DaemonConfig, PROVIDER_O
 use crate::{AgentsError, Result};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Sentinel replacing secret values in the read view.
@@ -134,6 +134,16 @@ impl DaemonConfigStore {
     /// non-object file is an error, never a silent reset.
     pub fn read_raw(&self) -> Result<Value> {
         read_raw_file(&self.path)
+    }
+
+    /// Typed config (`DaemonConfig::default()` when absent).
+    /// A malformed file is an error, never a silent reset.
+    pub fn load_typed(&self) -> Result<DaemonConfig> {
+        match crate::read_to_string_capped(&self.path, crate::MAX_STATE_FILE_BYTES) {
+            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Redacted read view plus pending restart paths.
@@ -268,6 +278,58 @@ impl DaemonConfigStore {
                 Ok((result, dirty))
             },
         )
+    }
+
+    // -- async wrappers ------------------------------------------------------
+    //
+    // The sync operations above take the instance mutex, wait up
+    // to 10s on the cross-process flock, and fsync on write.
+    // Running them inline on an async worker pins that worker
+    // for the whole wait, so async callers use these wrappers:
+    // the store is cloned as an `Arc` (owned data only) and the
+    // sync operation runs on the blocking pool. Serialization
+    // is unchanged — the same instance mutex + flock order the
+    // operations; only the waiting thread differs. The sync API
+    // stays for CLI/MCP/startup callers with no runtime worker
+    // to protect.
+
+    async fn run_blocking<T, F>(self: &Arc<Self>, op: F) -> Result<T>
+    where
+        F: FnOnce(&Self) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || op(&store))
+            .await
+            .map_err(|e| AgentsError::Other(format!("config blocking task: {e}")))?
+    }
+
+    /// [`Self::load_typed`] on the blocking pool.
+    pub async fn load_typed_async(self: &Arc<Self>) -> Result<DaemonConfig> {
+        self.run_blocking(|store| store.load_typed()).await
+    }
+
+    /// [`Self::get`] on the blocking pool.
+    pub async fn get_async(self: &Arc<Self>) -> Result<ConfigView> {
+        self.run_blocking(|store| store.get()).await
+    }
+
+    /// [`Self::save_typed`] on the blocking pool.
+    pub async fn save_typed_async(self: &Arc<Self>, config: DaemonConfig) -> Result<()> {
+        self.run_blocking(move |store| store.save_typed(&config))
+            .await
+    }
+
+    /// [`Self::apply_patch`] on the blocking pool.
+    pub async fn apply_patch_async(self: &Arc<Self>, patch: Value) -> Result<ConfigPatchResult> {
+        self.run_blocking(move |store| store.apply_patch(&patch))
+            .await
+    }
+
+    /// [`Self::mark_providers_live_applied`] on the blocking pool.
+    pub async fn mark_providers_live_applied_async(self: &Arc<Self>) -> Result<()> {
+        self.run_blocking(|store| store.mark_providers_live_applied())
+            .await
     }
 }
 
@@ -1560,6 +1622,69 @@ mod tests {
         drop(held);
         saver.join().unwrap().unwrap();
         assert_eq!(stored(home.path())["daemon"]["listen"], "127.0.0.1:6767");
+    }
+
+    /// Regression: an async config update waiting on a contended
+    /// flock must not pin the async worker. On a current-thread
+    /// runtime a timer can only fire while the patch waits if
+    /// the wait happens on the blocking pool.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_patch_waits_on_flock_without_pinning_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(store_with(home.path(), Some(r#"{"version":1}"#)));
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let patch = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .apply_patch_async(json!({"daemon": {"appendSystemPrompt": "async"}}))
+                    .await
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::time::sleep(Duration::from_millis(100)),
+        )
+        .await
+        .expect("timer must progress while the patch waits on the flock");
+        assert!(!patch.is_finished(), "patch must still wait on the flock");
+        drop(held);
+        patch.await.unwrap().unwrap();
+        assert_eq!(stored(home.path())["daemon"]["appendSystemPrompt"], "async");
+    }
+
+    /// Concurrent async patches serialize on the store mutex +
+    /// flock: neither field is lost.
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_async_patches_lose_no_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(store_with(home.path(), Some(r#"{"version":1}"#)));
+        let first = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .apply_patch_async(json!({"daemon": {"appendSystemPrompt": "one"}}))
+                    .await
+            })
+        };
+        let second = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .apply_patch_async(json!({"agents": {"idleRuntimeCleanup": false}}))
+                    .await
+            })
+        };
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let stored = stored(home.path());
+        assert_eq!(stored["daemon"]["appendSystemPrompt"], "one");
+        assert_eq!(stored["agents"]["idleRuntimeCleanup"], false);
     }
 
     #[test]
