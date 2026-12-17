@@ -1,14 +1,49 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 40 stacked on main `fdf74f8`
-(9 units + dogfood unit + docs, see Current state). Loop 39
-is merged to main (`fdf74f8`, PR through #533).
+Resumed 2026-12-17; loop 41 stacked on main `4559508`
+(12 units + docs, see Current state). Loop 40 is merged to
+main (`4559508`, PR through #543).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 40 (2026-12-17, stacked on main `fdf74f8`, 9 units
+- Loop 41 (2026-12-17, stacked on main `4559508`, 12 units
+  + docs): queue corrupt rows fail closed; schedule outcome
+  error bounded, loaded history normalized to newest 50,
+  memory follows disk on persist failure; provider tracking
+  bounds (OpenCode parts/messages, ACP catalog/permission
+  options, permission fields) + aggregate stale-reject
+  deadline; password rotation epoch CAS (stale proof cannot
+  admit or overwrite, `password_changed`); inbound flood
+  bounds (daemon binary frames, host-link pre-hello +
+  unsolicited window, plugin log/malformed bucket + envelope
+  caps); `inspect --json` wire projection (no
+  nativeHandle/systemPrompt), `workspaceId` must exist at
+  create; CLI `host add --kind ssh`, `permission respond`,
+  `daemon password set|clear`; MCP envelope `-32600`, exit
+  taxonomy, workspace kind default parity; FIFO-safe
+  regular-file reads, flock/auth/fingerprint off async
+  workers; workspace archive provenance stamped before
+  cascade, JSONL mirror rolls back on write failure;
+  plugin-examples routing/settings truth + KNOWN_SETTINGS
+  drift test; clippy workspace `--all-targets` clean.
+  Tests 1402 passed / 0 failed / 2 ignored measured
+  workspace stack head (loop 40 baseline 1391); fmt
+  --check clean on the CI package list on every loop-41
+  branch (agents-protocol excluded). Real 4-provider
+  dogfood attempted outside `.dogfood` (model `xxx`) but
+  NOT claimed: provider key absent from coordinator env
+  (Claude not logged in, Codex/OpenCode missing
+  `PROVIDER_API_KEY`, Pi no API key; all exit 1 with honest
+  errors). Parent must run the real Claude/Codex/OpenCode/
+  Pi file-edit gate with the key before shipping. New CLI/
+  MCP surfaces real-checked with the built binary (ssh host
+  add/ls, password set/clear, permission respond no-daemon
+  exit 1, unknown workspaceId exit 3, plugin validate
+  missing exit 3, inspect JSON shape, MCP `-32600`).
+  Owner/design/external list unchanged.
+- Loop 40 (2026-12-17, merged to main `4559508` through PR #543, 9 units
   + dogfood unit + docs): provider one-shot stdout errors
   fail the turn, ACP/Codex/MSP setup RPCs bounded (30s,
   kill on timeout), Claude task/OpenCode children maps
@@ -327,10 +362,11 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1347 passed / 0 failed / 2 ignored (measured workspace,
-  loop 37 stack).
+- Tests: 1402 passed / 0 failed / 2 ignored (measured workspace,
+  loop 41 stack head).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
-  Clippy workspace 0 at last full run; clippy is advisory in CI,
+  Clippy workspace `--all-targets` clean at loop 41 head;
+  clippy is advisory in CI,
   not a required gate (owner decision below).
 - Providers proven live end-to-end: Codex AppServer, Claude Code
   interactive, OpenCode serve, Pi RPC, ACP generic, custom
@@ -367,10 +403,15 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-38 since loop 32 (1354 tests; real
-   4-provider dogfood PASS on main `c35b7d0`).
-2. Loop-37 audit backlog shipped in loop 38 (above);
-   continue new-angle audits for further finds.
+   Loops 33-41 since loop 32 (1402 tests at loop 41 head;
+   real 4-provider dogfood PASS on main `c35b7d0`, loop 41
+   real gate still owed by parent with provider key).
+2. Loop-41 audit leftovers, if still real on re-check:
+   inline mutating RPC admission-generation recheck after
+   revoke, plugin stdin lock split, finish-subscription
+   cap/resume-once. Timeline wholeTurns has no per-turn
+   cap by documented contract (docs/timeline-sync.md);
+   do not cap it without an owner decision.
 
 ## Owner / design decisions (do not invent)
 
