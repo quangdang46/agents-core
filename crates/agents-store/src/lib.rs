@@ -61,7 +61,28 @@ pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Res
         .unwrap_or(None);
     let file_backed = file.as_deref().is_some_and(|f| !f.is_empty());
     if file_backed {
-        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        // Journal-mode changes do not invoke the busy handler:
+        // a peer connection mid-setup (concurrent first open of
+        // the same file) makes this return SQLITE_BUSY
+        // immediately despite busy_timeout. Retry bounded —
+        // the peer's setup transaction is short, and once it
+        // commits the mode is WAL (or this call sets it).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mode: String = loop {
+            match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+                Ok(mode) => break mode,
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(
+                        e.code,
+                        rusqlite::ffi::ErrorCode::DatabaseBusy
+                            | rusqlite::ffi::ErrorCode::DatabaseLocked
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),

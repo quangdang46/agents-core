@@ -321,22 +321,52 @@ def main(argv=None):
         parser.error("--timeout must be a positive finite number")
 
     # Home resolution mirrors the core (config.rs
-    # resolve_home_from_env): explicit --home wins (blank is an
-    # error), then a non-blank AGENTS_CORE_HOME, then a
-    # non-blank legacy PASEO_HOME, then ~/.agents-core. A blank
-    # primary must not shadow a usable legacy value.
-    if args.home is not None and not args.home.strip():
-        parser.error("--home must not be empty")
-    home = (
-        args.home
-        or (os.environ.get("AGENTS_CORE_HOME") or "").strip()
-        or (os.environ.get("PASEO_HOME") or "").strip()
-        or "~/.agents-core"
-    )
+    # resolve_home_from_env): explicit --home wins (blank or
+    # tilde is an error, never expanded/stripped), then a
+    # non-blank AGENTS_CORE_HOME, then a non-blank legacy
+    # PASEO_HOME, then ~/.agents-core. A blank primary must
+    # not shadow a usable legacy value; a blank primary with
+    # no legacy is an error. Values are used byte-for-byte:
+    # surrounding whitespace is part of the path, exactly as
+    # the core treats it (only all-whitespace is blank).
+    def is_blank(value):
+        return value is None or value.strip(" \t\r\n\f\v") == ""
+
+    def is_tilde(value):
+        return value == "~" or value.startswith("~/") or value.startswith("~\\")
+
+    def checked(source, value):
+        if is_tilde(value):
+            parser.error(
+                f"{source} {value!r} is not expanded by agents; "
+                "pass an absolute path or omit it for ~/.agents-core"
+            )
+        return value
+
+    if args.home is not None:
+        if is_blank(args.home):
+            parser.error("--home must not be empty")
+        home = checked("--home", args.home)
+    else:
+        primary = os.environ.get("AGENTS_CORE_HOME")
+        legacy = os.environ.get("PASEO_HOME")
+        if primary is not None and not is_blank(primary):
+            home = checked("AGENTS_CORE_HOME", primary)
+        elif primary is not None and legacy is not None and not is_blank(legacy):
+            home = checked("PASEO_HOME", legacy)
+        elif primary is not None:
+            parser.error(
+                "AGENTS_CORE_HOME must not be empty; unset it or "
+                "set PASEO_HOME, or omit both for ~/.agents-core"
+            )
+        elif legacy is not None and not is_blank(legacy):
+            home = checked("PASEO_HOME", legacy)
+        else:
+            home = os.path.join(os.path.expanduser("~"), ".agents-core")
 
     try:
         host, port, path = parse_loopback_ws_url(args.url)
-        token = read_local_credential(os.path.expanduser(home))
+        token = read_local_credential(home)
         deadline = time.monotonic() + args.timeout
         ws = WebSocket(host, port, path, deadline)
         try:

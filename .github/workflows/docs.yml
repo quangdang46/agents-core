@@ -6,6 +6,10 @@ on:
     paths:
       - "docs/**"
       - "*.md"
+      - "plugin-examples/**"
+      - "examples/**"
+      - "plugin-examples/**"
+      - "examples/**"
       - "scripts/check-doc-links.py"
       - ".github/workflows/docs.yml"
   pull_request:
