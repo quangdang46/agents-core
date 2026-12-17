@@ -325,7 +325,9 @@ impl MessageQueue {
     /// of an already-queued message (same id, text, and switch).
     fn check_admissible(&self, message: &QueuedMessage) -> Result<bool> {
         if message.text.trim().is_empty() {
-            return Err(AgentsError::Other("cannot queue an empty message".into()));
+            return Err(AgentsError::InvalidConfig(
+                "prompt must be non-empty".into(),
+            ));
         }
         if let Some(existing) = self
             .queue

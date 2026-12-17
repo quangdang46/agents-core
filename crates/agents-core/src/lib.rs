@@ -85,8 +85,8 @@ pub use events::{CoreEvent, EventBus, EventReceiver};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use forge_web::ForgeWeb;
 pub use orchestrator::{
-    prompt_request_hash, AgentSnapshot, AgentsCore, AgentsHandle, MessageAdmission,
-    ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata, ProviderRegistry,
+    prompt_request_hash, validate_prompt, AgentSnapshot, AgentsCore, AgentsHandle,
+    MessageAdmission, ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata, ProviderRegistry,
     ProviderSwitchReceipt, QueuePromoteReceipt, QueueSnapshot, SendMessageReceipt,
     SendMessageStatus, StartMode, TimelineHeadInfo, PROMPT_RECEIPT_NAMESPACE,
 };

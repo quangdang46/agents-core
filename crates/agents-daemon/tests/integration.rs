@@ -3124,6 +3124,148 @@ async fn virtual_channel_admission_attenuates_and_grant_change_closes() {
 }
 
 #[tokio::test]
+async fn rehello_attenuation_closes_wide_channel_and_bare_envelope_is_denied() {
+    // Re-hello with narrower sessionPermissions closes virtual
+    // channels whose grants are not a subset of the new set
+    // (closed/grants_changed), keeps subset channels, and a
+    // later bare envelope on the closed channel re-admits
+    // under the attenuated authority — its write is denied,
+    // not exercised under the stale wider grants.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    for (channel_id, permissions) in [
+        ("wide", json!(["workspace.read", "workspace.write"])),
+        ("narrow", json!(["workspace.read"])),
+    ] {
+        owner
+            .send(json!({
+                "type": "session",
+                "channelId": channel_id,
+                "sessionPermissions": permissions,
+            }))
+            .await;
+        let admitted = owner.next().await;
+        assert_eq!(admitted["admitted"], true, "frame: {admitted}");
+    }
+
+    // Attenuate the physical session to read-only.
+    owner
+        .send(json!({
+            "type": "hello",
+            "sessionPermissions": ["daemon.read", "workspace.read"],
+        }))
+        .await;
+    let status = owner.next().await;
+    assert_eq!(
+        status["message"]["payload"]["permissions"],
+        json!(["daemon.read", "workspace.read"]),
+        "frame: {status}"
+    );
+    let closed = owner.next().await;
+    assert_eq!(closed["channelId"], "wide", "frame: {closed}");
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["reason"], "grants_changed");
+
+    // Bare envelope (no sessionPermissions) on the closed
+    // channel: re-admits read-only, so the write is denied.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "wide",
+            "message": {
+                "type": "workspace.create.request",
+                "requestId": "w1",
+                "cwd": "/tmp",
+            },
+        }))
+        .await;
+    let denied = owner.next().await;
+    assert_eq!(denied["channelId"], "wide", "frame: {denied}");
+    assert_eq!(denied["message"]["type"], "rpc_error");
+    assert_eq!(denied["message"]["error"]["code"], "permission_denied");
+
+    // The subset channel stayed admitted and still reads.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "narrow",
+            "message": { "type": "agent.list.request", "requestId": "n1" },
+        }))
+        .await;
+    let listed = owner.next().await;
+    assert_eq!(listed["channelId"], "narrow", "frame: {listed}");
+    assert_eq!(listed["message"]["type"], "agent.list.response");
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn blank_initial_prompt_create_rejected_without_side_effect() {
+    // agent.create with a blank initial prompt is
+    // invalid_request and creates nothing; agent.run with a
+    // blank prompt on a real agent is likewise invalid_request
+    // (core InvalidConfig), not a turn.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    owner
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "blank-create",
+            "provider": "mock",
+            "cwd": ".",
+            "prompt": "   ",
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "frame: {err}");
+
+    owner
+        .send(json!({ "type": "agent.list.request", "requestId": "list-1" }))
+        .await;
+    let listed = owner.next_of_type("agent.list.response").await;
+    assert_eq!(
+        listed["payload"]["agents"].as_array().map(Vec::len),
+        Some(0),
+        "blank create left an agent behind: {listed}"
+    );
+
+    owner
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "create-1",
+            "provider": "mock",
+            "cwd": ".",
+        }))
+        .await;
+    let created = owner.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+
+    owner
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "blank-run",
+            "agentId": agent_id,
+            "prompt": "\n\t",
+        }))
+        .await;
+    let err = owner.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "frame: {err}");
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn routed_producer_qualification_avoids_source_key_collision() {
     // docs/connected-hosts.md: a producer registering through a
     // routed (virtual-channel) session is qualified on B as

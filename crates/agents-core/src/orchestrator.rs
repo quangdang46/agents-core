@@ -417,6 +417,21 @@ impl MessageAdmission {
     }
 }
 
+/// Reject a blank (empty or whitespace-only) prompt as
+/// [`AgentsError::InvalidConfig`] — wire `invalid_request`,
+/// CLI exit 2. The single core check behind `run_agent`,
+/// `admit_message`, and the pre-creation validation callers
+/// (daemon `agent.create`, CLI `run`) run so a blank initial
+/// prompt leaves no agent or other side effect behind.
+pub fn validate_prompt(prompt: &str) -> Result<()> {
+    if prompt.trim().is_empty() {
+        return Err(AgentsError::InvalidConfig(
+            "prompt must be non-empty".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// SHA-256 (hex) of one prompt request: agent id, text, sender
 /// kind, and effective behaviour, each length-prefixed so field
 /// boundaries cannot be forged by crafted text. This is the
@@ -3400,6 +3415,7 @@ impl AgentsCore {
         prompt: &str,
         user_message_id: Option<&str>,
     ) -> Result<AgentRunResult> {
+        validate_prompt(prompt)?;
         let generation = self.require_started_generation()?;
         self.require_writable("run_agent")?;
         let lock = self.agent_op_lock(id).await;
@@ -4270,6 +4286,7 @@ impl AgentsCore {
         prompt: &str,
         behavior: ProviderSwitchBehavior,
     ) -> Result<ProviderSwitchReceipt> {
+        validate_prompt(prompt)?;
         let generation = self.require_started_generation()?;
         self.require_writable("queue_provider_switch")?;
         if target_provider.trim().is_empty() {
@@ -6251,11 +6268,9 @@ impl AgentsCore {
         behavior: Option<ActiveTurnBehavior>,
         message_id: Option<&str>,
     ) -> Result<MessageAdmission> {
+        validate_prompt(text)?;
         let generation = self.require_started_generation()?;
         self.require_writable("admit_message")?;
-        if text.trim().is_empty() {
-            return Err(AgentsError::Other("cannot queue an empty message".into()));
-        }
         if let Some(message_id) = message_id {
             if message_id.is_empty() || message_id.len() > 256 {
                 return Err(AgentsError::InvalidConfig(
@@ -10340,6 +10355,72 @@ mod idle_collection_tests {
         async fn is_available(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn blank_prompt_rejected_invalid_config_without_side_effects() {
+        // Blank prompts are input validation, not a turn: both
+        // entry points reject as InvalidConfig (wire
+        // invalid_request / CLI exit 2) before any timeline row,
+        // queue row, or receipt is written, and the agent still
+        // runs a real prompt afterwards.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for blank in ["", "   ", "\n\t "] {
+            let err = core.run_agent(&record.id, blank).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "run_agent {blank:?}: {err:?}"
+            );
+            let err = match core
+                .admit_message(
+                    &record.id,
+                    blank,
+                    MessageSenderKind::Human,
+                    None,
+                    Some("blank-1"),
+                )
+                .await
+            {
+                Ok(_) => panic!("blank admit_message must reject"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "admit_message {blank:?}: {err:?}"
+            );
+        }
+        assert!(core.fetch_timeline(&record.id, 0, 100).await.is_empty());
+        assert!(core
+            .queue_snapshot(&record.id)
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
+        // The message id was never claimed: a real prompt with
+        // the same id admits and runs.
+        let admission = core
+            .admit_message(
+                &record.id,
+                "hello",
+                MessageSenderKind::Human,
+                None,
+                Some("blank-1"),
+            )
+            .await
+            .unwrap();
+        admission.wait().await.unwrap();
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

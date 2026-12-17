@@ -1720,6 +1720,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 };
                 return run_worker(home, worker_id, prompt).await;
             }
+            // Blank prompt is invalid_config (exit 2) before
+            // any side effect: without this, `run` created the
+            // agent (locally or via the daemon) and only then
+            // failed in run_agent, leaving an orphan behind.
+            agents_core::validate_prompt(&prompt)?;
             if daemon_holds_home(&home) {
                 // Live session/queue belong to the daemon: create
                 // + run/prompt there, never a second session here.
@@ -5066,6 +5071,7 @@ async fn run_worker(
     agent_id: String,
     prompt: String,
 ) -> Result<(), agents_core::AgentsError> {
+    agents_core::validate_prompt(&prompt)?;
     std::fs::create_dir_all(home.join("workers"))?;
     let (pid_file, _claim) = claim_worker_pid_file(&home, &agent_id)?;
     let core = build_core(home.clone(), StartMode::Secondary).await?;

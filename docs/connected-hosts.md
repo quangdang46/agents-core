@@ -44,8 +44,11 @@
 > admits `{type:"session",channelId,sessionPermissions,message}`
 > envelopes as isolated virtual sessions under the physical link
 > principal (grants attenuated by the envelope, capped channels,
-> grant change closes the channel, explicit `close:true` releases
-> it), wraps channel replies and fan-out in the same envelope, and
+> grant change closes the channel — including a re-hello that
+> attenuates the physical session below a channel's grants, which
+> closes that channel with `grants_changed` — explicit
+> `close:true` releases it), wraps channel replies and fan-out in
+> the same envelope, and
 > the host link rides one channel per effective grant set when the
 > destination advertises the flag (plain frames for older
 > destinations). Durable finish-notification observation landed
