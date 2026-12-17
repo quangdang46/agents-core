@@ -6,7 +6,18 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 33 (2026-12-17, stacked on main `34b1a6e`, 5 units
+- Loop 34 (2026-12-17, stacked on main `972d198`, 6 units
+  + docs): host-link pending-after-close + RAII Drop panic;
+  cron Feb29/impossible-date, wait cap, deterministic lists;
+  project-dir cap, terminal sanitize, non-UTF8 env fail-closed;
+  MCP routed notify scope, Claude idle-death respawn, workspace
+  long RPCs; retired-client prune, parallel teardown, weak
+  per-id maps, checked timeline seq, collision-free ids;
+  wire_code taxonomy single source + CI/Docker pins.
+  Tests 1273 passed / 0 failed / 2 ignored measured workspace
+  stack head. Real 4-provider dogfood: key absent in child env,
+  parent rerun required before claiming proven.
+- Loop 33 (2026-12-17, merged to main `972d198` PR #474-478, 5 units
   + docs): plugin-examples strict settings `98c02b1`
   (wrong-typed settings fail closed, dead plugin.ping
   handlers removed); routed bad-model `e7a7ed0`
