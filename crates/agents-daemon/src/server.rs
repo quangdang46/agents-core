@@ -850,7 +850,7 @@ impl Daemon {
                 conns.drain().map(|(_, handle)| handle.session).collect()
             };
             for session in &sessions {
-                crate::rpc::evict_session_state(session).await;
+                let _ = crate::rpc::evict_session_state(session).await;
             }
         }
         conns.abort_all();
@@ -1484,18 +1484,10 @@ async fn serve_connection(
     // every scope's authority: in-flight long RPCs abort
     // instead of completing mutations for a disconnected
     // session (same as revocation/channel close).
-    let channels: Vec<(Uuid, Arc<Mutex<SessionState>>)> = session
-        .lock()
-        .await
-        .channels
-        .values()
-        .map(|channel| (channel.registry_id, channel.session.clone()))
-        .collect();
-    let channel_ids: Vec<Uuid> = channels.iter().map(|(id, _)| *id).collect();
-    crate::rpc::evict_session_state(&session).await;
-    for (_, channel_session) in &channels {
-        crate::rpc::evict_session_state(channel_session).await;
-    }
+    // Eviction takes the channel map with it (a close path
+    // may already have evicted + unregistered them), so the
+    // ids to unregister come from the eviction itself.
+    let channel_ids = crate::rpc::evict_session_state(&session).await;
     {
         let mut conns = registry.lock().await;
         conns.remove(&conn_id);
