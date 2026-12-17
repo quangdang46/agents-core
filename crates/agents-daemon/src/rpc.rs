@@ -6726,9 +6726,8 @@ async fn dispatch_admitted_inner(
             let (Some(agent_id), Some(request_id_value), Some(response)) = (
                 req_str(body, "agentId"),
                 req_str(body, "permissionRequestId"),
-                body.get("response").cloned().and_then(|v| {
-                    serde_json::from_value::<agents_core::AgentPermissionResponse>(v).ok()
-                }),
+                body.get("response")
+                    .and_then(agents_core::parse_permission_response),
             ) else {
                 err(out, request_id, "invalid_request", "agent.permission.respond requires 'agentId', 'permissionRequestId' and 'response' with behavior 'allow'|'deny'");
                 return;

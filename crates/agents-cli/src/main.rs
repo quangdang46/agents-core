@@ -2893,6 +2893,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             selected_action_id,
             message,
         }) => {
+            if behavior == "allow" && message.is_some() {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "--message is a deny message; it cannot accompany --behavior allow".to_string(),
+                ));
+            }
             let mut response = serde_json::json!({ "behavior": behavior });
             if let Some(id) = &selected_action_id {
                 response["selectedActionId"] = serde_json::json!(id);
