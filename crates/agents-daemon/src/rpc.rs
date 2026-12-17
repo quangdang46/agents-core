@@ -96,6 +96,14 @@ pub enum Outbound {
 pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
     agents_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
 
+/// Minimum bytes charged per outbound frame against the queued
+/// budget, whatever the payload: a queued frame costs queue
+/// slots, allocation, and writer work even when empty, so a
+/// flood of empty pongs (peer ping spam) or tiny texts must
+/// trip the budget instead of queueing without bound at
+/// zero charged bytes each.
+pub const MIN_OUTBOUND_FRAME_BYTES: usize = 128;
+
 /// Shared queued-byte budget for one physical socket. The
 /// physical session and every virtual channel admitted on it
 /// reserve against the same counter, so 64 channels cannot each
@@ -128,7 +136,10 @@ impl OutBudget {
 /// when the budget is shared: a virtual channel that trips the
 /// shared budget closes alone, siblings and the physical socket
 /// keep the headroom its drained queue releases. Close frames
-/// always pass.
+/// always pass (never refused for overflow or budget), but
+/// they are still charged like any frame so the writer's /
+/// forwarder's release of `byte_len` matches the reservation
+/// instead of stealing another frame's headroom.
 #[derive(Clone)]
 pub struct Out {
     tx: mpsc::UnboundedSender<Outbound>,
@@ -221,26 +232,25 @@ impl Out {
         if self.state.overflowed.load(Ordering::SeqCst) && !is_close {
             return Err(());
         }
-        if !is_close {
+        let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+        if !is_close && queued.saturating_add(len) > self.state.budget_state.budget {
+            self.state.overflowed.store(true, Ordering::SeqCst);
+            let _ = self.state.overflow_tx.send(true);
+            return Err(());
+        }
+        // Charged even for Close (bypass is refusal-only): the
+        // release after the frame is written/forwarded/drained
+        // subtracts the same `byte_len`.
+        self.state
+            .budget_state
+            .queued
+            .store(queued + len, Ordering::SeqCst);
+        if self.tx.send(outbound).is_err() {
             let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-            if queued.saturating_add(len) > self.state.budget_state.budget {
-                self.state.overflowed.store(true, Ordering::SeqCst);
-                let _ = self.state.overflow_tx.send(true);
-                return Err(());
-            }
             self.state
                 .budget_state
                 .queued
-                .store(queued + len, Ordering::SeqCst);
-        }
-        if self.tx.send(outbound).is_err() {
-            if !is_close {
-                let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-                self.state
-                    .budget_state
-                    .queued
-                    .store(queued.saturating_sub(len), Ordering::SeqCst);
-            }
+                .store(queued.saturating_sub(len), Ordering::SeqCst);
             return Err(());
         }
         Ok(())
@@ -342,12 +352,19 @@ impl Out {
 }
 
 impl Outbound {
+    /// Bytes charged against the outbound budget for this
+    /// frame: payload length with a per-frame minimum (see
+    /// `MIN_OUTBOUND_FRAME_BYTES`), Close included. Every
+    /// reserve path charges this and every release path
+    /// subtracts this, so accounting stays paired.
     pub fn byte_len(&self) -> usize {
-        match self {
+        let payload = match self {
             Outbound::Text(text) => text.len(),
             Outbound::Pong(payload) | Outbound::Ping(payload) => payload.len(),
-            Outbound::Close(..) => 0,
-        }
+            // Close payload on the wire: 2-byte code + reason.
+            Outbound::Close(_, reason) => reason.len() + 2,
+        };
+        payload.max(MIN_OUTBOUND_FRAME_BYTES)
     }
 }
 
@@ -540,6 +557,18 @@ impl SessionState {
     }
 }
 
+/// Spawned long RPCs in flight per session (physical or
+/// virtual channel) before `resource_limit` refusal.
+pub const MAX_LONG_RPCS_PER_SESSION: usize = 16;
+
+/// Spawned long RPCs in flight daemon-wide, across every
+/// session and virtual channel, before `resource_limit`
+/// refusal. The per-session cap alone scales with connection
+/// count (256 sockets x 64 channels x 16), so a flood of
+/// sessions could spawn unbounded provider/process/filesystem
+/// work; this bounds the total the daemon carries at once.
+pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
+
 /// Everything an RPC handler needs besides the core.
 #[derive(Clone)]
 pub struct RpcContext {
@@ -563,6 +592,11 @@ pub struct RpcContext {
     /// concurrent updates must not reload the registry from a
     /// stale read or classify against each other's snapshot.
     pub config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Daemon-wide long-RPC admission (see
+    /// `MAX_GLOBAL_LONG_RPCS`): one semaphore shared by every
+    /// session/channel cloned from this context; the permit
+    /// is held by the spawned task for its whole run.
+    pub global_long_rpc_slots: Arc<tokio::sync::Semaphore>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -3022,6 +3056,38 @@ where
     handle
 }
 
+/// Admit one long RPC under both caps: per-session first
+/// (the existing refusal), then the daemon-wide semaphore
+/// shared across sessions/channels. Try-acquire only — past
+/// either cap the caller answers `resource_limit` instead of
+/// queueing. Both permits move into the spawned task and are
+/// released when it finishes or is aborted.
+async fn try_admit_long_rpc(
+    session: &Arc<Mutex<SessionState>>,
+    global_slots: &Arc<tokio::sync::Semaphore>,
+) -> Result<
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    &'static str,
+> {
+    let session_slots = {
+        let mut s = session.lock().await;
+        s.long_rpc_slots
+            .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_LONG_RPCS_PER_SESSION)))
+            .clone()
+    };
+    let session_permit = session_slots
+        .try_acquire_owned()
+        .map_err(|_| "too many long RPCs in flight on this connection")?;
+    let global_permit = global_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "too many long RPCs in flight on this daemon")?;
+    Ok((session_permit, global_permit))
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -3043,20 +3109,12 @@ async fn dispatch_admitted(
     // controller) but in spawn order, not wire order.
     let long = is_long_rpc(msg_type);
     if long {
-        let slots = {
-            let mut s = session.lock().await;
-            s.long_rpc_slots
-                .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(16)))
-                .clone()
-        };
-        let Ok(permit) = slots.try_acquire_owned() else {
-            err(
-                out,
-                request_id,
-                "resource_limit",
-                "too many long RPCs in flight on this connection",
-            );
-            return;
+        let permits = match try_admit_long_rpc(session, &ctx.global_long_rpc_slots).await {
+            Ok(permits) => permits,
+            Err(message) => {
+                err(out, request_id, "resource_limit", message);
+                return;
+            }
         };
         let (ctx, session, out, msg_type, request_id, body) = (
             ctx.clone(),
@@ -3067,7 +3125,9 @@ async fn dispatch_admitted(
             body.clone(),
         );
         spawn_long_rpc(&session.clone(), async move {
-            let _permit = permit;
+            // Held for the whole spawned run (per-session +
+            // daemon-wide); dropped on finish or abort.
+            let _permits = permits;
             dispatch_admitted_inner(
                 &ctx,
                 &session,
@@ -7746,6 +7806,100 @@ mod bounds_tests {
     }
 
     #[test]
+    fn outbound_byte_len_charges_min_frame_overhead() {
+        // Empty/small frames of every kind charge the minimum,
+        // Close included; larger payloads charge their length.
+        assert_eq!(
+            Outbound::Pong(Vec::new()).byte_len(),
+            MIN_OUTBOUND_FRAME_BYTES
+        );
+        assert_eq!(
+            Outbound::Ping(Vec::new()).byte_len(),
+            MIN_OUTBOUND_FRAME_BYTES
+        );
+        assert_eq!(
+            Outbound::Text(String::new()).byte_len(),
+            MIN_OUTBOUND_FRAME_BYTES
+        );
+        assert_eq!(
+            Outbound::Close(1013, "slow".into()).byte_len(),
+            MIN_OUTBOUND_FRAME_BYTES
+        );
+        assert_eq!(Outbound::Text("x".repeat(200)).byte_len(), 200);
+        assert_eq!(Outbound::Pong(vec![0; 200]).byte_len(), 200);
+        // Close payload is code (2) + reason once past the floor.
+        assert_eq!(Outbound::Close(1013, "x".repeat(200)).byte_len(), 202);
+    }
+
+    #[test]
+    fn empty_pong_flood_trips_outbound_budget() {
+        // Peer ping spam: empty pongs used to charge 0 and
+        // queue without bound behind a slow consumer. Now
+        // each charges the frame minimum and the budget trips.
+        let channel = Out::channel(3 * MIN_OUTBOUND_FRAME_BYTES);
+        let out = channel.out;
+        for _ in 0..3 {
+            assert!(out.send(Outbound::Pong(Vec::new())).is_ok());
+        }
+        assert_eq!(out.queued_bytes(), 3 * MIN_OUTBOUND_FRAME_BYTES);
+        assert!(out.send(Outbound::Pong(Vec::new())).is_err());
+        assert!(out.state.overflowed.load(Ordering::SeqCst));
+        // Writer drains one pong: release subtracts exactly
+        // what the send charged.
+        out.release(Outbound::Pong(Vec::new()).byte_len());
+        assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES);
+        // Overflow latches for data frames, but Close still
+        // passes — charged, so its later release pairs and
+        // does not steal a sibling frame's reservation.
+        assert!(out.send(Outbound::Pong(Vec::new())).is_err());
+        let close = Outbound::Close(1013, "slow".into());
+        let close_len = close.byte_len();
+        assert!(out.send(close).is_ok());
+        assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES + close_len);
+        out.release(close_len);
+        assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn global_long_rpc_cap_refuses_across_sessions() {
+        // The daemon-wide semaphore is shared: sessions that
+        // are each far under the per-session cap still refuse
+        // once the global cap is held, and admission resumes
+        // when a spawned task's permits drop.
+        assert_eq!(MAX_LONG_RPCS_PER_SESSION, 16);
+        assert_eq!(MAX_GLOBAL_LONG_RPCS, 64);
+        let global = Arc::new(tokio::sync::Semaphore::new(2));
+        let session_a = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let session_b = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let session_c = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let permits_a = try_admit_long_rpc(&session_a, &global).await.unwrap();
+        let permits_b = try_admit_long_rpc(&session_b, &global).await.unwrap();
+        // A third session (or a virtual channel's session)
+        // is refused daemon-wide, not per-connection.
+        assert_eq!(
+            try_admit_long_rpc(&session_c, &global).await.err(),
+            Some("too many long RPCs in flight on this daemon")
+        );
+        // Even a session already holding one cannot exceed it.
+        assert_eq!(
+            try_admit_long_rpc(&session_a, &global).await.err(),
+            Some("too many long RPCs in flight on this daemon")
+        );
+        drop(permits_b);
+        let _permits_c = try_admit_long_rpc(&session_c, &global).await.unwrap();
+        drop(permits_a);
+    }
+
+    #[test]
     fn freshness_subscriptions_entry_cap_precedes_parsing() {
         // At the cap: parses, duplicates included.
         let at_cap = json!({
@@ -7871,47 +8025,48 @@ mod hostlink_daemon_tests {
 
     #[test]
     fn virtual_channels_share_physical_outbound_budget() {
-        // One 100-byte budget for the socket: physical + both
+        // One 1000-byte budget for the socket: physical + both
         // channels reserve against the same counter, so channels
         // cannot each buffer a full budget behind one consumer.
-        let physical = Out::channel(100);
+        let physical = Out::channel(1000);
         let channel_a = physical.out.channel_sharing_budget();
         let channel_b = physical.out.channel_sharing_budget();
-        assert!(physical.out.send(Outbound::Text("p".repeat(60))).is_ok());
-        assert!(channel_a.out.send(Outbound::Text("a".repeat(30))).is_ok());
-        // 60 + 30 + 20 > 100: channel B trips the shared budget
-        // and closes alone; A and the physical sender do not.
-        assert!(channel_b.out.send(Outbound::Text("b".repeat(20))).is_err());
+        assert!(physical.out.send(Outbound::Text("p".repeat(600))).is_ok());
+        assert!(channel_a.out.send(Outbound::Text("a".repeat(272))).is_ok());
+        // 600 + 272 + 200 > 1000: channel B trips the shared
+        // budget and closes alone; A and the physical sender do not.
+        assert!(channel_b.out.send(Outbound::Text("b".repeat(200))).is_err());
         assert!(channel_b.out.state.overflowed.load(Ordering::SeqCst));
         assert!(!channel_a.out.state.overflowed.load(Ordering::SeqCst));
         assert!(!physical.out.state.overflowed.load(Ordering::SeqCst));
         assert!(channel_b.out.send(Outbound::Text("b".into())).is_err());
         // Remaining headroom is still usable by the survivors.
-        assert!(channel_a.out.send(Outbound::Text("a".repeat(10))).is_ok());
-        assert_eq!(physical.out.queued_bytes(), 100);
-        assert_eq!(channel_a.out.queued_bytes(), 100);
+        // Exactly the 128-byte frame minimum of headroom left.
+        assert!(channel_a.out.send(Outbound::Text("a".repeat(128))).is_ok());
+        assert_eq!(physical.out.queued_bytes(), 1000);
+        assert_eq!(channel_a.out.queued_bytes(), 1000);
     }
 
     #[test]
     fn send_replacing_releases_reservation_when_physical_overflowed() {
-        let physical = Out::channel(10);
+        let physical = Out::channel(1000);
         let channel = physical.out.channel_sharing_budget();
-        assert!(channel.out.send(Outbound::Text("c".repeat(10))).is_ok());
+        assert!(channel.out.send(Outbound::Text("c".repeat(1000))).is_ok());
         // Physical send trips its own overflow.
         assert!(physical.out.send(Outbound::Text("p".into())).is_err());
         assert!(physical.out.state.overflowed.load(Ordering::SeqCst));
         // Forwarding the channel frame now refuses, but its
-        // 10-byte reservation is released, not leaked.
+        // 1000-byte reservation is released, not leaked.
         assert!(physical
             .out
-            .send_replacing(Outbound::Text("wrapped".into()), 10, &channel.out.state,)
+            .send_replacing(Outbound::Text("wrapped".into()), 1000, &channel.out.state,)
             .is_err());
         assert_eq!(physical.out.queued_bytes(), 0);
     }
 
     #[tokio::test]
     async fn forwarder_overflow_exit_unregisters_channel_and_releases_budget() {
-        let physical = Out::channel(256);
+        let physical = Out::channel(512);
         let physical_out = physical.out.clone();
         let mut physical_rx = physical.rx;
         let physical_session = Arc::new(Mutex::new(SessionState {
@@ -7972,13 +8127,13 @@ mod hostlink_daemon_tests {
             .unwrap();
         let wrapped_len = wrapped.byte_len();
         assert_eq!(physical_out.queued_bytes(), wrapped_len);
-        assert!(wrapped_len > 110 && wrapped_len <= 256);
+        assert!(wrapped_len > 110 && wrapped_len <= 512);
 
         // Next frame trips the shared budget: channel 1 closes,
         // its forwarder exits and unregisters it from both the
         // physical channel map and the session registry, while
         // the sibling channel stays registered.
-        assert!(chan1.send(Outbound::Text("y".repeat(100))).is_err());
+        assert!(chan1.send(Outbound::Text("y".repeat(400))).is_err());
         tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
             .await
             .unwrap()

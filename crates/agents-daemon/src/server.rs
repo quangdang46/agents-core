@@ -28,7 +28,8 @@ use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
 use crate::protocol::{agent_json, plugin_hook_payload, queue_snapshot_json_bounded};
 use crate::rpc::{
     close_admitted_sessions, close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out,
-    Outbound, RpcContext, SessionRegistry, SessionState, MAX_OUTBOUND_QUEUED_BYTES,
+    Outbound, RpcContext, SessionRegistry, SessionState, MAX_GLOBAL_LONG_RPCS,
+    MAX_OUTBOUND_QUEUED_BYTES, MIN_OUTBOUND_FRAME_BYTES,
 };
 use agents_core::events::CoreEvent;
 use agents_core::AgentsCore;
@@ -743,6 +744,7 @@ impl Daemon {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
@@ -1038,7 +1040,7 @@ async fn fanout_loop(
                     for text in &texts {
                         let text = match &queue_fallback {
                             Some(fallback)
-                                if text.len()
+                                if text.len().max(MIN_OUTBOUND_FRAME_BYTES)
                                     > handle
                                         .tx
                                         .budget_bytes()
@@ -1935,14 +1937,19 @@ mod bind_policy_tests {
 
     #[test]
     fn outbound_budget_overflow_signals_and_refuses() {
-        let channel = Out::channel(8);
+        // One minimum-charged frame fills the whole budget.
+        let channel = Out::channel(MIN_OUTBOUND_FRAME_BYTES);
         let out = channel.out;
         assert!(out.send(Outbound::Text("12345678".into())).is_ok());
         assert!(out.send(Outbound::Text("x".into())).is_err());
         assert!(*channel.overflow_rx.borrow());
-        // Close frames still pass after overflow.
+        // Close frames still pass after overflow, charged
+        // like any frame so the writer release pairs with it.
         assert!(out.send(Outbound::Close(1013, "slow".into())).is_ok());
-        assert_eq!(channel.queued.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert_eq!(
+            channel.queued.load(std::sync::atomic::Ordering::SeqCst),
+            2 * MIN_OUTBOUND_FRAME_BYTES
+        );
     }
 }
 
