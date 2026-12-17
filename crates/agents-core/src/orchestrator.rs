@@ -1508,6 +1508,43 @@ fn external_state_fingerprint(home: &std::path::Path) -> u64 {
     hash
 }
 
+/// Map `items` on up to `threads` scoped threads, preserving
+/// input order. Work is split into contiguous chunks; a
+/// panicking chunk propagates (the caller's `spawn_blocking`
+/// fallback covers it). Small inputs run inline.
+fn parallel_map_ordered<T, R, F>(items: Vec<T>, threads: usize, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    let threads = threads.max(1).min(items.len().max(1));
+    if threads == 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    let mut chunks: Vec<Vec<T>> = Vec::new();
+    let mut iter = items.into_iter();
+    loop {
+        let part: Vec<T> = iter.by_ref().take(chunk).collect();
+        if part.is_empty() {
+            break;
+        }
+        chunks.push(part);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|part| scope.spawn(|| part.into_iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        let mut out = Vec::new();
+        for handle in handles {
+            out.extend(handle.join().expect("parallel map chunk panicked"));
+        }
+        out
+    })
+}
+
 /// Headless agent orchestration core.
 ///
 /// Clones share one core. Prefer [`AgentsCore::stop`] for
@@ -8282,28 +8319,31 @@ impl AgentsCore {
             .collect();
         let fallback = plain.clone();
         tokio::task::spawn_blocking(move || {
-            workspaces
-                .iter()
-                .zip(plain)
-                .map(|(workspace, mut descriptor)| {
-                    let waiter = forge_web_republish_waiter(
-                        bus.clone(),
-                        workspace.workspace_id.clone(),
-                        workspace.cwd.clone(),
-                    );
-                    if let Some(forge_web) = crate::forge_web::global()
-                        .forge_web_for_cwd_waiter(&workspace.cwd, Some(waiter))
-                    {
-                        if let Some(object) = descriptor.as_object_mut() {
-                            object.insert(
-                                "forgeWeb".to_string(),
-                                serde_json::to_value(forge_web).unwrap_or(serde_json::Value::Null),
-                            );
-                        }
+            // forgeWeb derivation shells out to git (and
+            // possibly `ssh -G`) per workspace; sequential
+            // derivation made workspace.list latency the sum
+            // of every workspace's subprocesses. Derive in
+            // parallel, bounded, preserving list order.
+            let items: Vec<(Workspace, serde_json::Value)> =
+                workspaces.into_iter().zip(plain).collect();
+            parallel_map_ordered(items, 8, |(workspace, mut descriptor)| {
+                let waiter = forge_web_republish_waiter(
+                    bus.clone(),
+                    workspace.workspace_id.clone(),
+                    workspace.cwd.clone(),
+                );
+                if let Some(forge_web) = crate::forge_web::global()
+                    .forge_web_for_cwd_waiter(&workspace.cwd, Some(waiter))
+                {
+                    if let Some(object) = descriptor.as_object_mut() {
+                        object.insert(
+                            "forgeWeb".to_string(),
+                            serde_json::to_value(forge_web).unwrap_or(serde_json::Value::Null),
+                        );
                     }
-                    descriptor
-                })
-                .collect()
+                }
+                descriptor
+            })
         })
         .await
         .unwrap_or(fallback)
@@ -12899,6 +12939,15 @@ mod start_mode_tests {
         #[cfg(feature = "sqlite")]
         assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
         core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn parallel_map_ordered_preserves_order() {
+        let items: Vec<u64> = (0..100).collect();
+        let out = parallel_map_ordered(items, 8, |i| i * 2);
+        assert_eq!(out, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(parallel_map_ordered(Vec::<u64>::new(), 8, |i| i).is_empty());
+        assert_eq!(parallel_map_ordered(vec![1], 8, |i| i + 1), vec![2]);
     }
 
     #[test]
