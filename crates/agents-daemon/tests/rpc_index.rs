@@ -377,6 +377,9 @@ fn rpc_index_names_every_error_code() {
                     || code.starts_with("invalid_")
                     || code.starts_with("unknown_")
                     || code.starts_with("too_many_")
+                    // *_required codes, minus the auth_required
+                    // config field name (not an emitted code).
+                    || (code.ends_with("_required") && code != "auth_required")
                     || matches!(
                         code,
                         "permission_denied"
@@ -395,10 +398,27 @@ fn rpc_index_names_every_error_code() {
                             | "fork_unsupported"
                             | "rate_limited"
                             | "turn_failed"
+                            | "not_found"
+                            | "password_changed"
                     ))
             {
                 codes.insert(code.to_string());
             }
+        }
+    }
+    // AuthError::code() match arms: every snake literal there
+    // is an emitted code (bare `not_found` slipped the suffix
+    // heuristic before).
+    let auth_rs = read("crates/agents-daemon/src/auth.rs");
+    let code_start = auth_rs.find("pub fn code(&self)").unwrap();
+    let code_end = auth_rs[code_start..].find("\n    }").unwrap() + code_start;
+    for token in auth_rs[code_start..code_end].split('"') {
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            codes.insert(token.to_string());
         }
     }
     // Typed core wire codes.
