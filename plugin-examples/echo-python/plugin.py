@@ -53,8 +53,6 @@ def main():
             print(f"hook {msg['params']['name']}: {msg['params']['payload']}",
                   file=sys.stderr)
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
-        elif method == "plugin.ping":
-            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}})
         elif "id" in msg:
             send({
                 "jsonrpc": "2.0",

@@ -994,26 +994,26 @@ fn notify_shell_anchored_dispatch_and_reply_spoofing() {
 
     // Non-anchored envelopes are ignored entirely: leading
     // whitespace, params before method, a string id. The first
-    // line back must be the anchored ping's pong.
+    // line back must be the anchored request's error.
     send(
         &mut stdin,
         r#" {"jsonrpc":"2.0","id":1,"method":"shutdown","params":{}}"#,
     );
     send(
         &mut stdin,
-        r#"{"params":{"method":"shutdown","id":2},"jsonrpc":"2.0","id":3,"method":"plugin.ping"}"#,
+        r#"{"params":{"method":"shutdown","id":2},"jsonrpc":"2.0","id":3,"method":"plugin.nope"}"#,
     );
     send(
         &mut stdin,
-        r#"{"jsonrpc":"2.0","id":"4","method":"plugin.ping","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"4","method":"plugin.nope","params":{}}"#,
     );
     send(
         &mut stdin,
-        r#"{"jsonrpc":"2.0","id":5,"method":"plugin.ping","params":{"method":"shutdown","id":1}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"plugin.nope","params":{"method":"shutdown","id":1}}"#,
     );
-    let pong = recv(&rx);
-    assert_eq!(pong["id"], 5, "{pong}");
-    assert_eq!(pong["result"]["pong"], true);
+    let unknown = recv(&rx);
+    assert_eq!(unknown["id"], 5, "{unknown}");
+    assert_eq!(unknown["error"]["code"], -32601);
 
     // Tool title carrying envelope-shaped text is data: the
     // host call goes out with the sanitized real title.
@@ -1050,7 +1050,7 @@ fn notify_shell_anchored_dispatch_and_reply_spoofing() {
     assert_eq!(recv(&rx)["method"], "host.notification.send");
     send(
         &mut stdin,
-        r#"{"jsonrpc":"2.0","id":8,"method":"plugin.ping","params":{"result":{"status":"sent"},"status":"sent"}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"plugin.nope","params":{"result":{"status":"sent"},"status":"sent"}}"#,
     );
     let result = recv(&rx);
     assert_eq!(result["id"], 7, "{result}");
@@ -1098,7 +1098,7 @@ fn notify_shell_anchored_dispatch_and_reply_spoofing() {
     assert_eq!(result["result"]["skipped"], true);
 
     // Unknown anchored method: error under the anchored id,
-    // not a pong for the nested ping lookalike.
+    // not a dispatch of the nested ping lookalike.
     send(
         &mut stdin,
         r#"{"jsonrpc":"2.0","id":12,"method":"plugin.nope","params":{"method":"plugin.ping","id":1}}"#,
@@ -1128,4 +1128,381 @@ fn notify_shell_anchored_dispatch_and_reply_spoofing() {
             }
         }
     }
+}
+
+/// `plugin.ping` is reserved and never sent by the host
+/// (docs/plugins.md): no example implements it, so a direct
+/// ping answers -32601 unknown method in every example. The
+/// manager has no raw-request surface, so spawn each example
+/// by its manifest command and speak one line.
+#[test]
+fn plugin_ping_is_unknown_method_in_every_example() {
+    for example in EXAMPLES {
+        let dir = examples_dir().join(example);
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("agents-plugin.json")).unwrap())
+                .unwrap();
+        let command: Vec<String> = manifest["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.as_str().unwrap().to_string())
+            .collect();
+        let mut child = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{example} spawn: {e}"));
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin.ping\",\"params\":{}}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            if let Some(Ok(line)) = std::io::BufReader::new(stdout).lines().next() {
+                let _ = tx.send(line);
+            }
+        });
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{example} produced no ping reply"));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 1, "{example}: {reply}");
+        assert_eq!(
+            reply["error"]["code"], -32601,
+            "{example} must not implement plugin.ping: {reply}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+async fn set_settings(h: &Harness, example: &str, settings: Value) {
+    h.manager.set_settings(example, settings).await.unwrap();
+}
+
+/// Wrong-typed settings fail closed with -32602 instead of
+/// falling back to a permissive default: a string/empty/mixed
+/// `allowedRoots` must not mean "any cwd", `"false"` must not
+/// be truthy, a string event filter must not deliver all.
+#[tokio::test]
+async fn wrong_typed_settings_fail_closed() {
+    // git-tools allowedRoots: string, empty, mixed, blank entry.
+    let h = start("git-tools", None).await;
+    for roots in [
+        json!("/tmp"),
+        json!([]),
+        json!(["/tmp", 42]),
+        json!([""]),
+        json!(null),
+    ] {
+        set_settings(&h, "git-tools", json!({"allowedRoots": roots})).await;
+        let err = h
+            .manager
+            .call_tool("git-tools", "status", json!({"cwd": "/tmp"}), &all_caller())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("allowedRoots"), "{err}");
+    }
+    set_settings(&h, "git-tools", json!({"maxOutputChars": "20000"})).await;
+    let err = h
+        .manager
+        .call_tool("git-tools", "status", json!({"cwd": "/tmp"}), &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("maxOutputChars"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // webhook-notify events / includeAgent / allowInsecureHttp /
+    // timeoutSeconds.
+    let h = start("webhook-notify", None).await;
+    set_settings(
+        &h,
+        "webhook-notify",
+        json!({"webhookUrl": "https://example.invalid/hook",
+               "events": "agent.attention"}),
+    )
+    .await;
+    let hooks = h
+        .manager
+        .emit_hook("agent.attention", json!({"agentId": "agent-1"}))
+        .await;
+    let err = hooks[0].1.as_ref().unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    set_settings(
+        &h,
+        "webhook-notify",
+        json!({"webhookUrl": "https://example.invalid/hook",
+               "includeAgent": "false"}),
+    )
+    .await;
+    let hooks = h
+        .manager
+        .emit_hook("agent.attention", json!({"agentId": "agent-1"}))
+        .await;
+    let err = hooks[0].1.as_ref().unwrap_err();
+    assert!(err.to_string().contains("includeAgent"), "{err}");
+    set_settings(
+        &h,
+        "webhook-notify",
+        json!({"webhookUrl": "http://127.0.0.1:9/hook",
+               "allowInsecureHttp": "true"}),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool("webhook-notify", "send-test", json!({}), &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("allowInsecureHttp"), "{err}");
+    set_settings(
+        &h,
+        "webhook-notify",
+        json!({"webhookUrl": "https://example.invalid/hook",
+               "timeoutSeconds": "5"}),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool("webhook-notify", "send-test", json!({}), &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timeoutSeconds"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // auto-check triggerStatuses / notifyOnFailure /
+    // allowedRoots / timeoutSeconds.
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().to_string_lossy().into_owned();
+    let h = start(
+        "auto-check",
+        Some(json!({
+            "command": ["python3", "-c", "print('ok')"],
+            "allowedRoots": [root],
+            "triggerStatuses": "idle",
+        })),
+    )
+    .await;
+    h.host.agent.lock().unwrap()["cwd"] = json!(root);
+    let hooks = h
+        .manager
+        .emit_hook("agent.state", json!({"agentId": "agent-1"}))
+        .await;
+    let err = hooks[0].1.as_ref().unwrap_err();
+    assert!(err.to_string().contains("triggerStatuses"), "{err}");
+    set_settings(
+        &h,
+        "auto-check",
+        json!({
+            "command": ["python3", "-c", "print('ok')"],
+            "allowedRoots": [root],
+            "notifyOnFailure": "false",
+        }),
+    )
+    .await;
+    let hooks = h
+        .manager
+        .emit_hook("agent.state", json!({"agentId": "agent-1"}))
+        .await;
+    let err = hooks[0].1.as_ref().unwrap_err();
+    assert!(err.to_string().contains("notifyOnFailure"), "{err}");
+    set_settings(
+        &h,
+        "auto-check",
+        json!({
+            "command": ["python3", "-c", "print('ok')"],
+            "allowedRoots": [root, 42],
+        }),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool(
+            "auto-check",
+            "run-check",
+            json!({"cwd": root}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("allowedRoots"), "{err}");
+    set_settings(
+        &h,
+        "auto-check",
+        json!({
+            "command": ["python3", "-c", "print('ok')"],
+            "allowedRoots": [root],
+            "timeoutSeconds": "20",
+        }),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool(
+            "auto-check",
+            "run-check",
+            json!({"cwd": root}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timeoutSeconds"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // reference-python notifyOnAttention "false" must not notify.
+    let h = start(
+        "reference-python",
+        Some(json!({"notifyOnAttention": "false"})),
+    )
+    .await;
+    let hooks = h
+        .manager
+        .emit_hook(
+            "agent.attention",
+            json!({"agentId": "agent-1", "reason": "Finished"}),
+        )
+        .await;
+    let err = hooks[0].1.as_ref().unwrap_err();
+    assert!(err.to_string().contains("notifyOnAttention"), "{err}");
+    assert!(h.host.notifications.lock().unwrap().is_empty());
+    h.manager.shutdown_all().await;
+
+    // usage-quota: negative amount/used rejected; wrong-typed
+    // persisted counters surface instead of reading as 0.
+    let h = start("usage-quota", Some(json!({"used": 10, "limit": 100}))).await;
+    let err = h
+        .manager
+        .call_tool(
+            "usage-quota",
+            "record-usage",
+            json!({"amount": -1}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("amount"), "{err}");
+    let err = h
+        .manager
+        .call_tool(
+            "usage-quota",
+            "reset-usage",
+            json!({"used": -5}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("used"), "{err}");
+    // The rejected writes persisted nothing.
+    let report = h
+        .manager
+        .check_usage("usage-quota", "quota", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(report["used"], 10);
+    set_settings(&h, "usage-quota", json!({"used": "10", "limit": 100})).await;
+    let err = h
+        .manager
+        .check_usage("usage-quota", "quota", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("used"), "{err}");
+    set_settings(&h, "usage-quota", json!({"used": 10, "limit": -1})).await;
+    let err = h
+        .manager
+        .check_usage("usage-quota", "quota", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limit"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // provider-template models/modes/label/replyPrefix.
+    let h = start("provider-template", None).await;
+    set_settings(&h, "provider-template", json!({"models": "acme-1"})).await;
+    let err = h
+        .manager
+        .provider_status("provider-template", "template", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("models"), "{err}");
+    set_settings(&h, "provider-template", json!({"modes": [{}]})).await;
+    let err = h
+        .manager
+        .provider_catalog("provider-template", "template", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("modes"), "{err}");
+    set_settings(&h, "provider-template", json!({"label": 42})).await;
+    let err = h
+        .manager
+        .provider_status("provider-template", "template", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("label"), "{err}");
+    set_settings(&h, "provider-template", json!({"replyPrefix": 42})).await;
+    let err = h
+        .manager
+        .provider_session_run(
+            "provider-template",
+            "template",
+            json!({"prompt": "hello"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("replyPrefix"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // worktree-git root: wrong type or relative must not fall
+    // back to the default managed segment.
+    let repo = init_repo();
+    let cwd = repo.path().to_string_lossy().into_owned();
+    let h = start("worktree-git", Some(json!({"root": 42}))).await;
+    for root in [json!(42), json!("relative/path"), json!("")] {
+        set_settings(&h, "worktree-git", json!({"root": root})).await;
+        let err = h
+            .manager
+            .worktree_create(
+                "worktree-git",
+                json!({"cwd": cwd, "action": "branch-off",
+                       "worktreeSlug": "feat/x"}),
+                &all_caller(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("settings.root"), "{err}");
+    }
+    h.manager.shutdown_all().await;
+
+    // tunnel-ssh mode/listenPort/allowedTargetHosts/sshHost/
+    // sshPort: falsy or wrong-typed must not fall back to the
+    // local/loopback defaults.
+    let h = start("tunnel-ssh", None).await;
+    for (settings, needle) in [
+        (json!({"mode": ""}), "mode"),
+        (json!({"mode": null}), "mode"),
+        (json!({"listenPort": "8080"}), "listenPort"),
+        (json!({"listenPort": false}), "listenPort"),
+        (json!({"allowedTargetHosts": null}), "allowedTargetHosts"),
+        (
+            json!({"allowedTargetHosts": "localhost"}),
+            "allowedTargetHosts",
+        ),
+        (json!({"sshHost": 42}), "sshHost"),
+        (json!({"sshPort": "22"}), "sshPort"),
+    ] {
+        set_settings(&h, "tunnel-ssh", settings).await;
+        let err = h
+            .manager
+            .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(needle), "{needle}: {err}");
+    }
+    h.manager.shutdown_all().await;
 }

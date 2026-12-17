@@ -259,8 +259,6 @@ class GitTools(Plugin):
                 ],
                 "hooks": [],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method == "plugin.tool.call":
             return self.call_tool(params.get("name"),
                                   params.get("arguments") or {})
@@ -327,12 +325,20 @@ class GitTools(Plugin):
         if not os.path.isdir(real):
             raise PluginError(-32602, f"cwd {cwd!r} is not a directory")
         settings = self.refresh_settings()
-        roots = settings.get("allowedRoots")
-        if isinstance(roots, list) and roots:
+        if "allowedRoots" in settings:
+            # Present but wrong-typed must fail closed: a string
+            # or [] here used to mean "any cwd allowed".
+            roots = settings["allowedRoots"]
+            if not isinstance(roots, list) or not roots or not all(
+                    isinstance(root, str) and root.strip()
+                    for root in roots):
+                raise PluginError(
+                    -32602, "settings.allowedRoots must be a "
+                    "non-empty list of non-empty strings")
             allowed = any(
                 real == os.path.realpath(root)
                 or real.startswith(os.path.realpath(root) + os.sep)
-                for root in roots if isinstance(root, str) and root)
+                for root in roots)
             if not allowed:
                 raise PluginError(
                     -32602, f"cwd {cwd!r} is not under allowedRoots")
@@ -353,7 +359,8 @@ class GitTools(Plugin):
         settings = self.settings
         cap = settings.get("maxOutputChars", 20000)
         if not isinstance(cap, int) or isinstance(cap, bool):
-            cap = 20000
+            raise PluginError(
+                -32602, "settings.maxOutputChars must be an integer")
         cap = max(1000, min(cap, 200000))
         try:
             returncode, stdout, stderr, timed_out = run_bounded(

@@ -218,8 +218,6 @@ class WorktreeGit(Plugin):
                     "requiredPermissions": ["workspace.write"],
                 },
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         request = params.get("request") or {}
         if method == "plugin.worktree.create":
             return self.create(request)
@@ -270,15 +268,30 @@ class WorktreeGit(Plugin):
             raise PluginError(-32602, f"invalid branch name {name!r}")
         return name
 
+    @staticmethod
+    def settings_root(settings):
+        """Validated settings.root, or None when unset.
+
+        Present but wrong-typed (or relative) fails closed: it
+        used to fall back to the default managed segment, so a
+        root the operator meant as a restriction silently
+        restricted nothing.
+        """
+        if "root" not in settings:
+            return None
+        root = settings["root"]
+        if not isinstance(root, str) or not root.strip() \
+                or not os.path.isabs(root):
+            raise PluginError(
+                -32602, "settings.root must be an absolute path string")
+        return os.path.realpath(root)
+
     def managed_root(self, repo):
         settings = self.refresh_settings()
-        root = settings.get("root")
+        root = self.settings_root(settings)
         repo_name = os.path.basename(repo)
-        if isinstance(root, str) and root.strip():
-            if not os.path.isabs(root):
-                raise PluginError(-32602,
-                                  "settings.root must be absolute")
-            return os.path.join(os.path.realpath(root), repo_name)
+        if root is not None:
+            return os.path.join(root, repo_name)
         return os.path.join(os.path.dirname(repo), MANAGED_SEGMENT,
                             repo_name)
 
@@ -289,9 +302,8 @@ class WorktreeGit(Plugin):
                               "request requires 'worktreeRoot'")
         real = os.path.realpath(path)
         settings = self.refresh_settings()
-        root = settings.get("root")
-        if isinstance(root, str) and root.strip():
-            base = os.path.realpath(root)
+        base = self.settings_root(settings)
+        if base is not None:
             if real == base or not real.startswith(base + os.sep):
                 raise PluginError(
                     -32602,

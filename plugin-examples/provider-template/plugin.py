@@ -162,8 +162,6 @@ class ProviderTemplate(Plugin):
                     "requiredPermissions": ["daemon.read"],
                 }],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method in ("plugin.provider.status",
                       "plugin.provider.catalog",
                       "plugin.provider.session.run"):
@@ -178,29 +176,44 @@ class ProviderTemplate(Plugin):
             return self.run_session(params.get("request") or {})
         raise PluginError(-32601, f"unknown method {method}")
 
+    @staticmethod
+    def _entries(settings, key, default):
+        # Present but wrong-typed fails closed instead of
+        # silently serving the template defaults.
+        if key not in settings:
+            return default
+        entries = settings[key]
+        if not isinstance(entries, list) or not entries or not all(
+                isinstance(e, dict)
+                and isinstance(e.get("id"), str) and e["id"].strip()
+                and ("label" not in e
+                     or isinstance(e["label"], str))
+                for e in entries):
+            raise PluginError(
+                -32602, f"settings.{key} must be a non-empty list "
+                "of objects with a non-empty string 'id'")
+        return entries
+
     def models(self):
         settings = self.refresh_settings()
-        models = settings.get("models")
-        if isinstance(models, list) and models and all(
-                isinstance(m, dict) and isinstance(m.get("id"), str)
-                for m in models):
-            return models
-        return DEFAULT_MODELS
+        return self._entries(settings, "models", DEFAULT_MODELS)
 
     def status(self):
         settings = self.refresh_settings()
+        label = settings.get("label", "Template provider")
+        if not isinstance(label, str) or not label.strip():
+            raise PluginError(
+                -32602, "settings.label must be a non-empty string")
         return {
             "status": "ready",
-            "label": settings.get("label") or "Template provider",
+            "label": label,
             "models": [m["id"] for m in self.models()],
             "checkedAt": int(time.time()),
         }
 
     def catalog(self):
         settings = self.refresh_settings()
-        modes = settings.get("modes")
-        if not (isinstance(modes, list) and modes):
-            modes = DEFAULT_MODES
+        modes = self._entries(settings, "modes", DEFAULT_MODES)
         # models/modes are provider-owned ids passed through
         # unchanged by the host.
         return {"models": self.models(), "modes": modes}
@@ -214,9 +227,10 @@ class ProviderTemplate(Plugin):
         if model not in [m["id"] for m in self.models()]:
             raise PluginError(-32602, f"unknown model {model!r}")
         settings = self.refresh_settings()
-        prefix = settings.get("replyPrefix")
+        prefix = settings.get("replyPrefix", "template reply: ")
         if not isinstance(prefix, str):
-            prefix = "template reply: "
+            raise PluginError(
+                -32602, "settings.replyPrefix must be a string")
         # TODO(real provider): call your API here. Keep it inside
         # the host's 30s request timeout, return one settled
         # object, and read any API key from a file path named in

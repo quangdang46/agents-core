@@ -248,8 +248,6 @@ class AutoCheck(Plugin):
                 ],
                 "hooks": ["agent.state"],
             }
-        if method == "plugin.ping":
-            return {"pong": True}
         if method == "plugin.tool.call":
             name = params.get("name")
             arguments = params.get("arguments") or {}
@@ -270,6 +268,20 @@ class AutoCheck(Plugin):
         if name != "agent.state":
             return {"ok": True, "skipped": True}
         settings = self.refresh_settings()
+        # Wrong-typed settings fail closed, before any check
+        # runs: triggerStatuses as a string used to substring-
+        # match statuses, notifyOnFailure "false" used to notify.
+        if "triggerStatuses" in settings:
+            triggers = settings["triggerStatuses"]
+            if not isinstance(triggers, list) or not all(
+                    isinstance(status, str) for status in triggers):
+                raise PluginError(
+                    -32602, "settings.triggerStatuses must be a "
+                    "list of strings")
+        if "notifyOnFailure" in settings and not isinstance(
+                settings["notifyOnFailure"], bool):
+            raise PluginError(
+                -32602, "settings.notifyOnFailure must be a boolean")
         agent_id = payload.get("agentId")
         if not agent_id:
             return {"ok": True, "skipped": True}
@@ -281,7 +293,7 @@ class AutoCheck(Plugin):
                     "error": e.message}
         if agent is None:
             return {"ok": True, "skipped": True, "agentId": agent_id}
-        triggers = settings.get("triggerStatuses") or ["idle"]
+        triggers = settings.get("triggerStatuses", ["idle"])
         if agent.get("status") not in triggers:
             return {"ok": True, "skipped": True,
                     "status": agent.get("status")}
@@ -337,23 +349,26 @@ class AutoCheck(Plugin):
                 "settings.command must be a non-empty argv array, "
                 "e.g. [\"cargo\", \"test\"]")
         roots = settings.get("allowedRoots")
-        if not isinstance(roots, list) or not roots:
+        if not isinstance(roots, list) or not roots or not all(
+                isinstance(root, str) and root.strip()
+                for root in roots):
             raise PluginError(
                 -32602,
-                "settings.allowedRoots must list the directories "
-                "the check may run in")
+                "settings.allowedRoots must be a non-empty list "
+                "of the directories the check may run in")
         real_cwd = os.path.realpath(cwd)
         allowed = any(
             real_cwd == os.path.realpath(root)
             or real_cwd.startswith(os.path.realpath(root) + os.sep)
-            for root in roots if isinstance(root, str) and root)
+            for root in roots)
         if not allowed or not os.path.isdir(real_cwd):
             raise PluginError(
                 -32602, f"cwd {cwd!r} is not under allowedRoots")
         timeout = settings.get("timeoutSeconds", 20)
         if not isinstance(timeout, (int, float)) \
                 or isinstance(timeout, bool):
-            timeout = 20
+            raise PluginError(
+                -32602, "settings.timeoutSeconds must be a number")
         # Host hook/tool requests time out after 30s.
         timeout = max(1.0, min(float(timeout), 25.0))
         started = time.time()
