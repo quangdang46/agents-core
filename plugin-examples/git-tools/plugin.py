@@ -302,16 +302,19 @@ class GitTools(Plugin):
             ref = arguments.get("ref")
             if ref is not None:
                 out = self.git(cwd, ["diff", "--stat", self.checked_ref(ref)])
-                untracked = ""
             else:
-                # No ref: unstaged + staged + untracked all count,
-                # otherwise staged-only work reads as clean.
+                # No ref: unstaged + staged all count, otherwise
+                # staged-only work reads as clean.
                 out = self.git(cwd, ["diff", "--stat"])
                 staged = self.git(cwd, ["diff", "--cached", "--stat"])
                 if staged.strip():
                     out += staged
-                untracked = self.git(
-                    cwd, ["ls-files", "--others", "--exclude-standard"])
+            # Untracked files count against every ref (and no
+            # ref): `git diff <ref>` never lists them, so a
+            # tree whose only change is a new file used to read
+            # clean:true against HEAD.
+            untracked = self.git(
+                cwd, ["ls-files", "--others", "--exclude-standard"])
             stat = out.rstrip("\n")
             if untracked.strip():
                 stat += ("\n" if stat else "") + "untracked:\n" + untracked.rstrip("\n")

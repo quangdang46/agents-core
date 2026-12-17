@@ -20,7 +20,6 @@ use agents_providers::registry_with_overrides;
 
 mod daemon_client;
 use clap::{CommandFactory, Parser, Subcommand};
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1449,6 +1448,57 @@ fn display_list<T: std::fmt::Display>(items: &[T]) -> String {
         .join(", ")
 }
 
+/// Write exact text to stdout without `println!`'s panic on a
+/// closed pipe. Child-spawning commands ignore SIGPIPE (so a
+/// dying provider/plugin child is an EPIPE error, not exit
+/// 141), which means their own stdout writes surface EPIPE as
+/// an error instead of dying by signal like the read-only
+/// commands (`agents ls | head`). Convention (docs/cli.md):
+/// a broken stdout pipe exits `141` (128+SIGPIPE, the same
+/// status the read-only path dies with), any other stdout
+/// write failure is `agents: error: ...` on stderr + exit
+/// `1` -- never a panic (101) and never a silent success
+/// with truncated output.
+fn write_stdout(text: &str) {
+    write_stdout_to(&mut std::io::stdout().lock(), text);
+}
+
+fn write_stdout_to<W: std::io::Write>(writer: &mut W, text: &str) {
+    match writer
+        .write_all(text.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => {}
+        Err(e) => {
+            let exit = stdout_error_exit(&e);
+            if exit != 141 {
+                eprintln!("agents: error: writing to stdout: {e}");
+            }
+            std::process::exit(exit);
+        }
+    }
+}
+
+fn stdout_error_exit(error: &std::io::Error) -> i32 {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        141
+    } else {
+        1
+    }
+}
+
+/// Line output through [`write_stdout`]: every human/JSON line
+/// the CLI prints goes through here (or `write_stdout`
+/// directly), so no stdout path can panic on a broken pipe.
+macro_rules! outln {
+    () => {
+        write_stdout("\n")
+    };
+    ($($arg:tt)*) => {
+        write_stdout(&format!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 /// Every `--json` document goes through secret redaction:
 /// stored state printed by ls/inspect/settings commands
 /// (agent config, schedule MCP env, plugin settings, host
@@ -1459,10 +1509,10 @@ fn display_list<T: std::fmt::Display>(items: &[T]) -> String {
 /// operator-requested one-time output and prints explicitly.
 fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
     if json_mode {
-        println!(
-            "{}",
+        write_stdout(&format!(
+            "{}\n",
             serde_json::to_string_pretty(&agents_core::redacted_json(value)).unwrap()
-        );
+        ));
     }
 }
 
@@ -1470,10 +1520,10 @@ fn print_json<T: serde::Serialize>(json_mode: bool, value: &T) {
 /// settings/call results print JSON either way), redacted
 /// the same way.
 fn print_json_always<T: serde::Serialize>(value: &T) {
-    println!(
-        "{}",
+    write_stdout(&format!(
+        "{}\n",
         serde_json::to_string_pretty(&agents_core::redacted_json(value)).unwrap()
-    );
+    ));
 }
 
 /// Exit for a synchronously settled turn riding a switch /
@@ -1566,11 +1616,11 @@ async fn main() {
             // stderr by default).
             match error.kind() {
                 clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                    print!("{}", display_text(&error));
+                    write_stdout(&display_text(&error));
                     return;
                 }
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
-                    print!("{}", display_text(&error.render()));
+                    write_stdout(&display_text(&error.render()));
                     return;
                 }
                 _ => {}
@@ -1579,7 +1629,7 @@ async fn main() {
                 // One JSON document on stdout, exit 2 — the
                 // same error surface as every other `--json`
                 // failure, never clap text on stderr.
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({
                         "error": error.render().to_string().trim(),
@@ -1609,7 +1659,7 @@ async fn main() {
         // `agents` / `agents --home <dir>` with no subcommand:
         // help is the successful outcome, not a usage error.
         let _ = Cli::command().print_help();
-        println!();
+        outln!();
         return;
     }
     let json_mode = cli.json;
@@ -1617,7 +1667,7 @@ async fn main() {
         Ok(home) => home,
         Err(message) => {
             if json_mode {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({ "error": message, "code": agents_core::INVALID_CONFIG_CLI_ALIAS })
                 );
@@ -1630,7 +1680,7 @@ async fn main() {
     if let Err(e) = run(cli, home).await {
         let (code, exit) = error_code_exit(&e);
         if json_mode {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({ "error": e.to_string(), "code": code })
             );
@@ -1703,20 +1753,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     )
                     .await?;
                     if json_mode {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"agentId": agent_id, "detached": true})
                         );
                     } else {
-                        println!(
+                        outln!(
                             "agent {} running in background (daemon)",
                             display_field(&agent_id)
                         );
-                        println!(
+                        outln!(
                             "agents logs {}   # follow the timeline",
                             display_field(&agent_id)
                         );
-                        println!("agents stop {}   # stop it", display_field(&agent_id));
+                        outln!("agents stop {}   # stop it", display_field(&agent_id));
                     }
                     return Ok(());
                 }
@@ -1738,10 +1788,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 } else {
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
-                        println!("{}", display_text(t));
+                        outln!("{}", display_text(t));
                     }
                     if payload["canceled"].as_bool() == Some(true) {
-                        println!("(turn canceled)");
+                        outln!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
                         eprintln!("agents: error: {}", display_text(&e));
@@ -1827,20 +1877,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // Detach: do not wait.
                 drop(child);
                 if json_mode {
-                    println!(
+                    outln!(
                         "{}",
                         serde_json::json!({ "agentId": agent_id, "pid": pid, "detached": true })
                     );
                 } else {
-                    println!(
+                    outln!(
                         "agent {} running in background (pid {pid})",
                         display_field(&agent_id)
                     );
-                    println!(
+                    outln!(
                         "agents logs {}   # follow the timeline",
                         display_field(&agent_id)
                     );
-                    println!("agents stop {}   # stop it", display_field(&agent_id));
+                    outln!("agents stop {}   # stop it", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -1863,8 +1913,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 {
                                     if let TimelineKind::AssistantMessage { text, .. } = &item.kind
                                     {
-                                        print!("{}", display_text(&text));
-                                        let _ = std::io::stdout().flush();
+                                        write_stdout(&display_text(&text));
                                     }
                                 }
                             }
@@ -1883,9 +1932,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             match result {
                 Ok(r) => {
                     if !json_mode {
-                        println!();
+                        outln!();
                         if r.canceled {
-                            println!("(turn canceled)");
+                            outln!("(turn canceled)");
                         }
                         if let Some(e) = &r.error {
                             eprintln!("agents: error: {}", display_text(&e));
@@ -1969,7 +2018,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, agent);
                 } else {
-                    println!(
+                    outln!(
                         "{}  {}  {}",
                         display_field(agent["id"].as_str().unwrap_or_default()),
                         display_field(agent["provider"].as_str().unwrap_or_default()),
@@ -1995,7 +2044,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &record);
             } else {
-                println!(
+                outln!(
                     "{}  {}  {}",
                     display_field(&record.id),
                     display_field(&record.provider),
@@ -2011,12 +2060,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 let rows: Vec<_> = agents.iter().map(|s| &s.record).collect();
                 print_json(true, &rows);
             } else if agents.is_empty() {
-                println!("No agents. Run `agents run \"Fix the failing test\"` to create one.");
+                outln!("No agents. Run `agents run \"Fix the failing test\"` to create one.");
             } else {
                 for snap in agents {
                     let r = &snap.record;
                     let archived = if r.is_archived() { " [archived]" } else { "" };
-                    println!(
+                    outln!(
                         "{:<36}  {:<10}  {:<12}  {}{}",
                         display_field(&r.id),
                         display_field(&r.provider),
@@ -2039,7 +2088,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &rows);
             } else if rows.is_empty() {
-                println!("No timeline rows for {}.", display_field(&agent_id));
+                outln!("No timeline rows for {}.", display_field(&agent_id));
             } else {
                 for row in rows {
                     let text = match &row.kind {
@@ -2064,7 +2113,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             ..
                         } => format!("(switched provider: {from_provider} -> {to_provider})"),
                     };
-                    println!(
+                    outln!(
                         "[{} seq={}] {}",
                         row.timestamp.to_rfc3339(),
                         row.seq,
@@ -2086,14 +2135,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             {
                 let interrupted = payload["interrupted"].as_bool() == Some(true);
                 if json_mode {
-                    println!(
+                    outln!(
                         "{}",
                         serde_json::json!({"agentId": agent_id, "interrupted": interrupted})
                     );
                 } else if interrupted {
-                    println!("interrupted agent {}", display_field(&agent_id));
+                    outln!("interrupted agent {}", display_field(&agent_id));
                 } else {
-                    println!("agent {} is not running", display_field(&agent_id));
+                    outln!("agent {} is not running", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2108,12 +2157,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .and_then(|text| parse_worker_pid(&text));
                 let Some(pid) = pid.filter(|pid| pid_is_worker(*pid, &agent_id)) else {
                     if json_mode {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"agentId": agent_id, "interrupted": false, "stalePidFile": true})
                         );
                     } else {
-                        println!(
+                        outln!(
                             "stale worker pid file for agent {}; not signalling",
                             display_field(&agent_id)
                         );
@@ -2125,17 +2174,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // `kill` resolved through PATH/cwd.
                 let signaled = signal_worker(pid);
                 if json_mode {
-                    println!(
+                    outln!(
                         "{}",
                         serde_json::json!({"agentId": agent_id, "interrupted": signaled, "pid": pid})
                     );
                 } else if signaled {
-                    println!(
+                    outln!(
                         "stopped worker {pid} for agent {}",
                         display_field(&agent_id)
                     );
                 } else {
-                    println!("could not signal worker {pid} (it may already be gone)");
+                    outln!("could not signal worker {pid} (it may already be gone)");
                 }
                 let _ = std::fs::remove_file(&pid_file);
                 if !signaled {
@@ -2147,14 +2196,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::Secondary).await?;
             let stopped = core.interrupt_agent(&agent_id).await?;
             if json_mode {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({"agentId": agent_id, "interrupted": stopped})
                 );
             } else if stopped {
-                println!("interrupted agent {}", display_field(&agent_id));
+                outln!("interrupted agent {}", display_field(&agent_id));
             } else {
-                println!("agent {} is not running", display_field(&agent_id));
+                outln!("agent {} is not running", display_field(&agent_id));
             }
             Ok(())
         }
@@ -2171,7 +2220,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload["agent"]);
                 } else {
-                    println!("archived {}", display_field(&agent_id));
+                    outln!("archived {}", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2180,7 +2229,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &record);
             } else {
-                println!("archived {}", display_field(&record.id));
+                outln!("archived {}", display_field(&record.id));
             }
             Ok(())
         }
@@ -2213,23 +2262,23 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload);
                 } else if payload["queued"].as_bool() == Some(true) {
-                    println!(
+                    outln!(
                         "provider switch to {} queued for agent {} ({})",
                         display_field(&provider),
                         display_field(&agent_id),
                         display_field(payload["messageId"].as_str().unwrap_or_default())
                     );
                 } else {
-                    println!(
+                    outln!(
                         "agent {} switched to {}",
                         display_field(&agent_id),
                         display_field(&provider)
                     );
                     if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty()) {
-                        println!("{}", display_text(t));
+                        outln!("{}", display_text(t));
                     }
                     if payload["canceled"].as_bool() == Some(true) {
-                        println!("(turn canceled)");
+                        outln!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
                         eprintln!("agents: error: {}", display_text(&e));
@@ -2276,24 +2325,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }),
                 );
             } else if receipt.queued {
-                println!(
+                outln!(
                     "provider switch to {} queued for agent {} ({})",
                     display_field(&provider),
                     display_field(&agent_id),
                     display_field(&receipt.message_id)
                 );
             } else {
-                println!(
+                outln!(
                     "agent {} switched to {}",
                     display_field(&agent_id),
                     display_field(&provider)
                 );
                 if let Some(result) = &receipt.result {
                     if !result.final_text.is_empty() {
-                        println!("{}", display_text(&result.final_text));
+                        outln!("{}", display_text(&result.final_text));
                     }
                     if result.canceled {
-                        println!("(turn canceled)");
+                        outln!("(turn canceled)");
                     }
                     if let Some(e) = &result.error {
                         eprintln!("agents: error: {}", display_text(&e));
@@ -2361,7 +2410,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     QueueCommands::List { agent_id, .. } => {
                         let held = payload["held"].as_bool().unwrap_or(false);
                         let messages = payload["messages"].as_array().cloned().unwrap_or_default();
-                        println!(
+                        outln!(
                             "agent {} queue: {} message(s){}",
                             display_field(&agent_id),
                             messages.len(),
@@ -2372,7 +2421,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .as_str()
                                 .map(|target| format!(" switch->{}", display_field(target)))
                                 .unwrap_or_default();
-                            println!(
+                            outln!(
                                 "  #{} {} [{}/{}]{} {}",
                                 message["seq"].as_u64().unwrap_or(0),
                                 display_field(message["messageId"].as_str().unwrap_or_default()),
@@ -2385,34 +2434,34 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 },
                                 switch,
                             );
-                            println!(
+                            outln!(
                                 "      {}",
                                 display_field(message["text"].as_str().unwrap_or_default())
                             );
                         }
                     }
                     QueueCommands::Withdraw { message_id, .. } => {
-                        println!("withdrew queued message {}", display_field(&message_id));
+                        outln!("withdrew queued message {}", display_field(&message_id));
                     }
                     QueueCommands::Promote { message_id, .. } => {
                         if payload["queued"].as_bool() == Some(true) {
-                            println!(
+                            outln!(
                                 "queued message {} still queued ({} could not dispatch now)",
                                 display_field(&message_id),
                                 display_field(payload["behavior"].as_str().unwrap_or_default())
                             );
                         } else {
-                            println!(
+                            outln!(
                                 "promoted queued message {} ({})",
                                 display_field(&message_id),
                                 display_field(payload["behavior"].as_str().unwrap_or_default())
                             );
                             if let Some(t) = payload["finalText"].as_str().filter(|t| !t.is_empty())
                             {
-                                println!("{}", display_text(t));
+                                outln!("{}", display_text(t));
                             }
                             if payload["canceled"].as_bool() == Some(true) {
-                                println!("(turn canceled)");
+                                outln!("(turn canceled)");
                             }
                             if let Some(e) = payload["error"].as_str() {
                                 eprintln!("agents: error: {}", display_text(&e));
@@ -2447,7 +2496,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload);
                 } else {
-                    println!(
+                    outln!(
                         "rewound agent {}: {} timeline rows retired",
                         display_field(&agent_id),
                         payload["retired"].as_u64().unwrap_or(0)
@@ -2463,7 +2512,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &serde_json::json!({ "agentId": agent_id, "retired": retired }),
                 );
             } else {
-                println!(
+                outln!(
                     "rewound agent {}: {retired} timeline rows retired",
                     display_field(&agent_id)
                 );
@@ -2488,7 +2537,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "agent": payload["agent"]}),
                     );
                 } else {
-                    println!(
+                    outln!(
                         "forked agent {} -> {}",
                         display_field(&agent_id),
                         display_field(payload["agentId"].as_str().unwrap_or_default())
@@ -2508,7 +2557,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }),
                 );
             } else {
-                println!(
+                outln!(
                     "forked agent {} -> {}",
                     display_field(&agent_id),
                     display_field(&forked.id)
@@ -2533,7 +2582,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &serde_json::json!({ "agentId": agent_id }));
                 } else {
-                    println!("deleted {}", display_field(&agent_id));
+                    outln!("deleted {}", display_field(&agent_id));
                 }
                 return Ok(());
             }
@@ -2542,7 +2591,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &serde_json::json!({ "agentId": record.id }));
             } else {
-                println!("deleted {}", display_field(&record.id));
+                outln!("deleted {}", display_field(&record.id));
             }
             Ok(())
         }
@@ -2554,28 +2603,28 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         print_json(true, &snap.record);
                     } else {
                         let r = &snap.record;
-                        println!("id:         {}", display_field(&r.id));
-                        println!("provider:   {}", display_field(&r.provider));
-                        println!("cwd:        {}", display_field(&r.cwd));
-                        println!("status:     {}", display_field(&r.last_status));
-                        println!(
+                        outln!("id:         {}", display_field(&r.id));
+                        outln!("provider:   {}", display_field(&r.provider));
+                        outln!("cwd:        {}", display_field(&r.cwd));
+                        outln!("status:     {}", display_field(&r.last_status));
+                        outln!(
                             "title:      {}",
                             display_field(&r.title.clone().unwrap_or_default())
                         );
-                        println!("created:    {}", display_field(&r.created_at));
-                        println!("updated:    {}", display_field(&r.updated_at));
-                        println!(
+                        outln!("created:    {}", display_field(&r.created_at));
+                        outln!("updated:    {}", display_field(&r.updated_at));
+                        outln!(
                             "workspace:  {}",
                             display_field(&r.workspace_id.clone().unwrap_or_default())
                         );
-                        println!(
+                        outln!(
                             "parent:     {}",
                             display_field(r.parent_agent_id().unwrap_or("-"))
                         );
-                        println!("children:   {}", snap.children);
-                        println!("pending permissions: {}", snap.pending_permissions);
+                        outln!("children:   {}", snap.children);
+                        outln!("pending permissions: {}", snap.pending_permissions);
                         if let Some(e) = &r.last_error {
-                            println!("last error: {}", display_text(e));
+                            outln!("last error: {}", display_text(e));
                         }
                     }
                     Ok(())
@@ -2637,7 +2686,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             None
                         };
                         if json_mode {
-                            println!(
+                            outln!(
                                 "{}",
                                 serde_json::json!({
                                     "agentId": agent_id,
@@ -2647,7 +2696,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 })
                             );
                         } else {
-                            println!(
+                            outln!(
                                 "agent {} settled: {}",
                                 display_field(&agent_id),
                                 display_field(&s)
@@ -2686,10 +2735,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &serde_json::json!({ "hosts": hosts }));
                     } else if hosts.is_empty() {
-                        println!("no hosts registered");
+                        outln!("no hosts registered");
                     } else {
                         for host in &hosts {
-                            println!(
+                            outln!(
                                 "{}  {}  {}  {}",
                                 display_field(&host.registration_id),
                                 display_field(&host.source_key),
@@ -2751,7 +2800,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &host);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}  {}",
                             display_field(&host.registration_id),
                             display_field(&host.source_key),
@@ -2809,7 +2858,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &host);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}  {}",
                             display_field(host["registrationId"].as_str().unwrap_or_default()),
                             display_field(host["sourceKey"].as_str().unwrap_or_default()),
@@ -2860,7 +2909,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &payload);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}  {}  multiplexing={}",
                             display_field(payload["registrationId"].as_str().unwrap_or_default()),
                             display_field(payload["serverId"].as_str().unwrap_or_default()),
@@ -2873,12 +2922,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 HostCommands::Remove { registration_id } => {
                     let removed = registry.remove(&registration_id)?;
                     if json_mode {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"registrationId": registration_id, "removed": removed})
                         );
                     } else {
-                        println!("{}", if removed { "removed" } else { "not found" });
+                        outln!("{}", if removed { "removed" } else { "not found" });
                     }
                     if !removed {
                         std::process::exit(3);
@@ -2899,18 +2948,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &report);
                     } else {
-                        println!(
+                        outln!(
                             "ok: {} ({})",
                             display_field(report["id"].as_str().unwrap_or_default()),
                             display_field(report["manifest"].as_str().unwrap_or_default())
                         );
                         for warning in report["warnings"].as_array().into_iter().flatten() {
-                            println!(
+                            outln!(
                                 "warning: {}",
                                 display_field(warning.as_str().unwrap_or_default())
                             );
                         }
-                        println!(
+                        outln!(
                             "enable in $AGENTS_CORE_HOME/config.json:\n{}",
                             serde_json::to_string_pretty(&report["configSnippet"]).unwrap()
                         );
@@ -2926,12 +2975,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &report);
                     } else {
-                        println!(
+                        outln!(
                             "created plugin '{}' in {}",
                             display_field(report["id"].as_str().unwrap_or_default()),
                             display_field(&directory.display())
                         );
-                        println!(
+                        outln!(
                             "next: agents plugin validate {}",
                             display_field(&directory.display())
                         );
@@ -3171,13 +3220,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } else if rpc == "plugin.logs" {
                     if let Some(lines) = payload["lines"].as_array() {
                         for line in lines {
-                            println!("{}", display_field(line.as_str().unwrap_or_default()));
+                            outln!("{}", display_field(line.as_str().unwrap_or_default()));
                         }
                     }
                 } else if rpc == "plugin.list" {
                     let plugins = payload["plugins"].as_array().cloned().unwrap_or_default();
                     if plugins.is_empty() {
-                        println!("no plugins configured");
+                        outln!("no plugins configured");
                     } else {
                         for plugin in &plugins {
                             let tools: Vec<&str> = plugin["tools"]
@@ -3194,7 +3243,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .as_str()
                                 .map(|e| format!("  lastError={}", display_field(e)))
                                 .unwrap_or_default();
-                            println!(
+                            outln!(
                                 "{}  {}  tools=[{}]  hooks=[{}]{}",
                                 display_field(plugin["id"].as_str().unwrap_or_default()),
                                 display_field(plugin["status"].as_str().unwrap_or_default()),
@@ -3212,7 +3261,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     print_json_always(&payload);
                 } else if rpc == "plugin.restart" || rpc == "plugin.stop" || rpc == "plugin.reload"
                 {
-                    println!(
+                    outln!(
                         "{} {} ({})",
                         if rpc == "plugin.stop" {
                             "stopped"
@@ -3330,7 +3379,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &serde_json::json!({ "plugins": plugins }));
                     } else if plugins.is_empty() {
-                        println!("no plugins configured");
+                        outln!("no plugins configured");
                     } else {
                         for plugin in &plugins {
                             let tools: Vec<&str> =
@@ -3340,7 +3389,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .as_deref()
                                 .map(|e| format!("  lastError={}", display_field(e)))
                                 .unwrap_or_default();
-                            println!(
+                            outln!(
                                 "{}  {:?}  tools=[{}]  hooks=[{}]{}",
                                 display_field(&plugin.id),
                                 plugin.status,
@@ -3536,9 +3585,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }),
                 );
             } else {
-                println!("home:      {}", display_field(&home.display()));
-                println!("agents:    {} ({} running)", agents.len(), running);
-                println!("providers: {}", display_list(&providers));
+                outln!("home:      {}", display_field(&home.display()));
+                outln!("agents:    {} ({} running)", agents.len(), running);
+                outln!("providers: {}", display_list(&providers));
             }
             Ok(())
         }
@@ -3670,7 +3719,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
             if json_mode {
                 // The code is the operator-requested output, shown once.
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({
                         "code": created.code,
@@ -3682,13 +3731,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     })
                 );
             } else {
-                println!(
+                outln!(
                     "pairing code (single-use, shown once): {}",
                     display_field(&created.code)
                 );
-                println!("permissions: {}", display_list(&created.permissions));
-                println!("expires at unix time {}", created.expires_at);
-                println!(
+                outln!("permissions: {}", display_list(&created.permissions));
+                outln!("expires at unix time {}", created.expires_at);
+                outln!(
                     "redeem with daemon.auth.pairing.redeem.request, then hello \
                      with the issued credential"
                 );
@@ -3704,7 +3753,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &serde_json::json!({ "principals": principals }));
             } else if principals.is_empty() {
-                println!("No paired principals. Create one with `agents daemon pair`.");
+                outln!("No paired principals. Create one with `agents daemon pair`.");
             } else {
                 for p in &principals {
                     let revoked = if p.revoked_at.is_some() {
@@ -3717,7 +3766,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         .as_deref()
                         .map(|subject| format!(" subject:{}", display_field(subject)))
                         .unwrap_or_default();
-                    println!(
+                    outln!(
                         "{}  [{}]{}  {}{}  permissions: {}",
                         display_field(&p.id),
                         display_field(p.kind.as_str()),
@@ -3732,7 +3781,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         } else {
                             ""
                         };
-                        println!("  credential {}{}", display_field(&c.id), revoked);
+                        outln!("  credential {}{}", display_field(&c.id), revoked);
                     }
                 }
             }
@@ -3764,14 +3813,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
             };
             if json_mode {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({ "revoked": revoked, "kind": kind, "id": id })
                 );
             } else if revoked {
-                println!("revoked {} {}", display_field(&kind), display_field(&id));
+                outln!("revoked {} {}", display_field(&kind), display_field(&id));
             } else {
-                println!(
+                outln!(
                     "{} {} not found or already revoked",
                     display_field(&kind),
                     display_field(&id)
@@ -3822,7 +3871,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     } else {
                         "unavailable (binary not installed)".to_string()
                     };
-                    println!(
+                    outln!(
                         "{:<12}  {}",
                         display_field(row["provider"].as_str().unwrap_or("")),
                         status
@@ -3841,7 +3890,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &entry);
             } else {
-                println!(
+                outln!(
                     "{}  {}",
                     display_field(&entry.provider),
                     if entry.available {
@@ -3851,21 +3900,19 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 );
                 if let Some(label) = &entry.label {
-                    println!("label  {}", display_field(&label));
+                    outln!("label  {}", display_field(&label));
                 }
                 if let Some(description) = &entry.description {
-                    println!("description  {}", display_field(&description));
+                    outln!("description  {}", display_field(&description));
                 }
                 if entry.incomplete == Some(true) {
-                    println!(
-                        "catalog incomplete: synthetic/partial models, not provider-confirmed"
-                    );
+                    outln!("catalog incomplete: synthetic/partial models, not provider-confirmed");
                 }
                 if let Some(error) = &entry.error {
-                    println!("catalog error: {}", display_text(&error));
+                    outln!("catalog error: {}", display_text(&error));
                 }
                 for model in &entry.models {
-                    println!(
+                    outln!(
                         "model  {}{}  {}",
                         display_field(&model.id),
                         if model.is_default == Some(true) {
@@ -3877,7 +3924,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 }
                 for mode in &entry.modes {
-                    println!(
+                    outln!(
                         "mode   {}  {}",
                         display_field(&mode.id),
                         display_field(&mode.label)
@@ -4047,7 +4094,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         .as_array()
                         .map(|names| names.iter().filter_map(|n| n.as_str()).collect())
                         .unwrap_or_default();
-                    println!(
+                    outln!(
                         "{:<14}  {}{}{}",
                         display_field(row["provider"].as_str().unwrap_or("")),
                         display_field(row["status"].as_str().unwrap_or("")),
@@ -4069,7 +4116,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         }
                     );
                 }
-                println!(
+                outln!(
                     "auth: not checked (binary presence/version and envPassThrough delivery only)"
                 );
             }
@@ -4096,7 +4143,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload["workspace"]);
                 } else {
-                    println!("{}  archived", display_field(&workspace_id));
+                    outln!("{}  archived", display_field(&workspace_id));
                 }
                 return Ok(());
             }
@@ -4105,7 +4152,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  archived", display_field(&ws.workspace_id));
+                outln!("{}  archived", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -4122,7 +4169,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, &payload["workspace"]);
                 } else {
-                    println!(
+                    outln!(
                         "{}  restored  {}",
                         display_field(&workspace_id),
                         display_field(payload["workspace"]["cwd"].as_str().unwrap_or_default())
@@ -4135,7 +4182,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!(
+                outln!(
                     "{}  restored  {}",
                     display_field(&ws.workspace_id),
                     display_field(&ws.cwd)
@@ -4155,10 +4202,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &workspaces);
             } else if workspaces.is_empty() {
-                println!("No workspaces.");
+                outln!("No workspaces.");
             } else {
                 for ws in workspaces {
-                    println!(
+                    outln!(
                         "{:<24}  {}  {}",
                         display_field(&ws.workspace_id),
                         display_field(&ws.cwd),
@@ -4214,7 +4261,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, ws);
                 } else {
-                    println!(
+                    outln!(
                         "{}  {}",
                         display_field(
                             ws["id"]
@@ -4274,7 +4321,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!(
+                outln!(
                     "{}  {}",
                     display_field(&ws.workspace_id),
                     display_field(&ws.cwd)
@@ -4288,7 +4335,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  pinned", display_field(&ws.workspace_id));
+                outln!("{}  pinned", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -4298,7 +4345,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &ws);
             } else {
-                println!("{}  unpinned", display_field(&ws.workspace_id));
+                outln!("{}  unpinned", display_field(&ws.workspace_id));
             }
             Ok(())
         }
@@ -4310,10 +4357,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &labels);
                     } else if labels.is_empty() {
-                        println!("No labels.");
+                        outln!("No labels.");
                     } else {
                         for label in labels {
-                            println!(
+                            outln!(
                                 "{:<24}  {}",
                                 display_field(&label.name),
                                 display_field(&label.color)
@@ -4327,7 +4374,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}",
                             display_field(&label.name),
                             display_field(&label.color)
@@ -4346,7 +4393,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}",
                             display_field(&label.name),
                             display_field(&label.color)
@@ -4359,7 +4406,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        println!("{}  deleted", display_field(&label.name));
+                        outln!("{}  deleted", display_field(&label.name));
                     }
                 }
                 LabelCommands::Set {
@@ -4371,7 +4418,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &ws);
                     } else {
-                        println!(
+                        outln!(
                             "{}  {}",
                             display_field(&ws.workspace_id),
                             display_list(ws.labels.as_deref().unwrap_or(&[]))
@@ -4442,7 +4489,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!(
+                outln!(
                     "{}  active  {}",
                     display_field(&s.id),
                     display_field(&s.prompt)
@@ -4491,7 +4538,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!(
+                outln!(
                     "{}  updated  {}",
                     display_field(&s.id),
                     display_field(&s.prompt)
@@ -4505,7 +4552,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  paused", display_field(&s.id));
+                outln!("{}  paused", display_field(&s.id));
             }
             Ok(())
         }
@@ -4515,7 +4562,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                println!("{}  active", display_field(&s.id));
+                outln!("{}  active", display_field(&s.id));
             }
             Ok(())
         }
@@ -4528,7 +4575,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &serde_json::json!({ "scheduleId": id, "deleted": true }),
                 );
             } else {
-                println!("{}  deleted", display_field(&id));
+                outln!("{}  deleted", display_field(&id));
             }
             Ok(())
         }
@@ -4538,7 +4585,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 use clap::CommandFactory;
                 let mut cmd = Cli::command();
                 let _ = cmd.find_subcommand_mut("forge").map(|c| c.print_help());
-                println!();
+                outln!();
                 Ok(())
             }
         },
@@ -4556,18 +4603,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if json_mode {
                     print_json(true, snap);
                 } else {
-                    println!("state:     {}", display_field(&snap.state));
-                    println!("available: {}", display_list(&snap.available));
-                    println!("installed: {}", display_list(&snap.installed));
+                    outln!("state:     {}", display_field(&snap.state));
+                    outln!("available: {}", display_list(&snap.available));
+                    outln!("installed: {}", display_list(&snap.installed));
                     for op in &snap.operations {
-                        println!(
+                        outln!(
                             "plan:      {} {}",
                             display_field(op["type"].as_str().unwrap_or("")),
                             display_field(op["name"].as_str().unwrap_or(""))
                         );
                     }
                     if snap.requires_confirmation {
-                        println!("removals pending: re-run with --confirm");
+                        outln!("removals pending: re-run with --confirm");
                     }
                 }
             };
@@ -4624,7 +4671,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         print_json(true, &serde_json::json!({ "imported": imported }));
                     } else {
-                        println!(
+                        outln!(
                             "{}",
                             if imported {
                                 "imported"
@@ -4643,10 +4690,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &schedules);
             } else if schedules.is_empty() {
-                println!("No schedules.");
+                outln!("No schedules.");
             } else {
                 for s in schedules {
-                    println!(
+                    outln!(
                         "{:<10}  {:<10}  {}",
                         display_field(&s.id),
                         format!("{:?}", s.status).to_lowercase(),
@@ -5122,6 +5169,25 @@ mod cli_taxonomy_tests {
             )),
             ("turn_failed", 1)
         );
+    }
+
+    #[test]
+    fn stdout_broken_pipe_exits_141_not_panic() {
+        // Child-spawning commands ignore SIGPIPE, so a closed
+        // stdout pipe arrives as EPIPE: exit 141 (128+SIGPIPE,
+        // like the read-only signal death), other write
+        // failures exit 1. Neither is println!'s panic (101).
+        assert_eq!(
+            stdout_error_exit(&std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            141
+        );
+        assert_eq!(
+            stdout_error_exit(&std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            1
+        );
+        let mut buf: Vec<u8> = Vec::new();
+        write_stdout_to(&mut buf, "hello\n");
+        assert_eq!(buf, b"hello\n");
     }
 
     #[test]

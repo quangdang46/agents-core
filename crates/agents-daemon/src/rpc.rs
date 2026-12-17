@@ -2820,7 +2820,12 @@ async fn skills_rpc<F>(
                 serde_json::to_value(snapshot).unwrap_or_default(),
             ),
         ),
-        Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
+        Ok(Err(e)) => err(
+            out,
+            request_id,
+            core_error_code(&e, "skills_error"),
+            &e.to_string(),
+        ),
         Err(e) => err(out, request_id, "skills_error", &e.to_string()),
     }
 }
@@ -2867,7 +2872,12 @@ async fn forge_rpc<F>(
     .await
     {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
-        Ok(Err(e)) => err(out, request_id, "forge_error", &e.to_string()),
+        Ok(Err(e)) => err(
+            out,
+            request_id,
+            core_error_code(&e, "forge_error"),
+            &e.to_string(),
+        ),
         Err(e) => err(out, request_id, "forge_error", &e.to_string()),
     }
 }
@@ -2893,7 +2903,12 @@ where
     .await
     {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
-        Ok(Err(e)) => err(out, request_id, "forge_error", &e.to_string()),
+        Ok(Err(e)) => err(
+            out,
+            request_id,
+            core_error_code(&e, "forge_error"),
+            &e.to_string(),
+        ),
         Err(e) => err(out, request_id, "forge_error", &e.to_string()),
     }
 }
@@ -2919,7 +2934,12 @@ where
     .await
     {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
-        Ok(Err(e)) => err(out, request_id, "forge_error", &e.to_string()),
+        Ok(Err(e)) => err(
+            out,
+            request_id,
+            core_error_code(&e, "forge_error"),
+            &e.to_string(),
+        ),
         Err(e) => err(out, request_id, "forge_error", &e.to_string()),
     }
 }
@@ -3293,7 +3313,12 @@ async fn dispatch_admitted_inner(
                         }),
                     ),
                 ),
-                Err(e) => err(out, request_id, "daemon_config_get_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "daemon_config_get_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "daemon.config.update.request" => {
@@ -6016,7 +6041,12 @@ async fn dispatch_admitted_inner(
                     .await;
                     let _ = imported;
                 }
-                Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
+                Ok(Err(e)) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "skills_error"),
+                    &e.to_string(),
+                ),
                 Err(e) => err(out, request_id, "skills_error", &e.to_string()),
             }
         }
@@ -7973,6 +8003,21 @@ mod error_code_tests {
         assert_eq!(
             core_error_code(&E::WorkspaceLabelStorageUncertain, "workspace_label_failed"),
             "workspace_label_storage_uncertain"
+        );
+        // skills/forge/daemon.config.get fallbacks behave the
+        // same: typed errors keep their code, only the generic
+        // bucket keeps the per-operation fallback.
+        assert_eq!(
+            core_error_code(&E::InvalidConfig("x".into()), "skills_error"),
+            "invalid_request"
+        );
+        assert_eq!(
+            core_error_code(&E::PermissionDenied("no".into()), "forge_error"),
+            "permission_denied"
+        );
+        assert_eq!(
+            core_error_code(&E::Other("boom".into()), "daemon_config_get_failed"),
+            "daemon_config_get_failed"
         );
         assert_eq!(
             host_string_error_code("no host registration 'h1'"),

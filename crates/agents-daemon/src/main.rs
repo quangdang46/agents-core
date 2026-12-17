@@ -45,7 +45,7 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() {
     let cli = Cli::parse();
     let home = match CoreConfig::resolve_home_arg(cli.home) {
         Ok(home) => home,
@@ -149,8 +149,29 @@ async fn main() -> std::io::Result<()> {
     // before Primary recovery/dispatch. A refused start must
     // have no provider side effects — no queue dispatch, no
     // schedule firing, no running-record repair.
-    let listener = daemon.bind().await?;
-    let addr = listener.local_addr()?;
+    // Startup/serve failures are prefixed `agents-daemon: ...`
+    // on stderr with a matrix exit code (docs/cli.md), never
+    // the `Error: <Debug>` a `main() -> io::Result` prints:
+    // bind-policy refusals are invalid config (`2`), other
+    // bind/serve I/O failures are generic (`1`).
+    let listener = match daemon.bind().await {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("agents-daemon: {e}");
+            std::process::exit(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                2
+            } else {
+                1
+            });
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("agents-daemon: {e}");
+            std::process::exit(1);
+        }
+    };
     let overrides = daemon_config.agents.providers;
     let registry = registry_with_overrides(&overrides);
     // Config entries that could not register as written are
@@ -169,7 +190,8 @@ async fn main() -> std::io::Result<()> {
         // Bound but never served: do not leave a live local
         // credential / discovery record pointing at a dead port.
         daemon.abort_bound_start();
-        return Err(std::io::Error::other(e.to_string()));
+        eprintln!("agents-daemon: core start failed: {e}");
+        std::process::exit(e.cli_exit_code());
     }
     eprintln!(
         "agents-daemon {} listening on ws://{} (server_id={})",
@@ -192,7 +214,13 @@ async fn main() -> std::io::Result<()> {
         let _ = shutdown_tx.send(());
     });
 
-    daemon.serve(listener, shutdown_rx).await?;
+    if let Err(e) = daemon.serve(listener, shutdown_rx).await {
+        eprintln!("agents-daemon: {e}");
+        std::process::exit(if e.kind() == std::io::ErrorKind::PermissionDenied {
+            2
+        } else {
+            1
+        });
+    }
     eprintln!("agents-daemon: stopped");
-    Ok(())
 }
