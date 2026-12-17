@@ -74,7 +74,9 @@ request lines also share a 128 MiB byte budget (whole-MiB
 weights), so 32 near-cap lines cannot pin gigabytes; the reader
 backpressures until in-flight requests settle.
 
-Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
+Errors follow JSON-RPC: `-32700` parse error, `-32600` invalid
+request envelope (batch/non-object, wrong `jsonrpc`, non-string
+method, null/bool/object id, non-object params), `-32601` unknown
 method, `-32602` invalid params (unknown tool, or arguments that
 fail the tool's schema validation — missing/empty required
 arguments, blank optional strings, blank or over-256-byte

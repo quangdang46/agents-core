@@ -2631,7 +2631,31 @@ impl McpServer {
                 ));
             }
         };
+        // Envelope validation (-32600): a batch array, a
+        // non-object, a wrong/missing jsonrpc version, a
+        // non-string method, a null/bool/object id, or
+        // non-object params is an Invalid Request — previously
+        // batches were silently dropped (client hung) and bad
+        // shapes fell through to method-not-found/defaults.
+        let valid_id =
+            |v: &Value| v.as_str().is_some() || v.as_i64().is_some() || v.as_u64().is_some();
         let id = req.get("id").cloned();
+        let echo_id = id.clone().filter(|v| valid_id(v));
+        let envelope_ok = req.is_object()
+            && req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+            && req
+                .get("method")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| !m.is_empty())
+            && id.as_ref().is_none_or(|v| valid_id(v))
+            && req.get("params").is_none_or(|p| p.is_object());
+        if !envelope_ok {
+            return Some(error_response(
+                echo_id,
+                -32600,
+                "Invalid Request: expected a JSON-RPC 2.0 object with a string method, string/integer id, and object params",
+            ));
+        }
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         // Notifications (no id) never get a response.
         id.as_ref()?;
@@ -3360,6 +3384,34 @@ mod tests {
             .handle_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
         assert!(resp.is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_envelope_is_minus_32600_not_silence() {
+        let server = mock_server();
+        for line in [
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+            r#"{"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":7}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[1]}"#,
+            r#""just a string""#,
+        ] {
+            let resp = server.handle_request(line).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["error"]["code"], -32600, "{line}");
+        }
+        // Valid request + notification still behave.
+        let resp = server
+            .handle_request(r#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["id"], "x");
+        assert!(v.get("result").is_some());
     }
 
     #[tokio::test]

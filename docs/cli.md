@@ -294,8 +294,9 @@ The matrix in detail:
   requests, routed or local), unparseable `create`/`run`
   `--provider-options`/`--feature-values`/`--mcp-servers` JSON
   or a blank `--workspace-id` (validated before routing, no
-  agent created), `daemon pair` permission/kind/ttl
-  validation, forge repo/host/number trust-gate refusals,
+  agent created), `daemon pair` permission/kind/ttl/label/external-subject
+  validation, `plugin validate`/`init` manifest/id errors and
+  plugins-disabled, forge repo/host/number trust-gate refusals,
   `host add --credential-env` naming an unset/empty variable,
   `workspace create --action` without `--kind worktree` and
   `--slug` (local and routed; the daemon rejects a bare
