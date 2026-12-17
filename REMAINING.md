@@ -1,13 +1,47 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 44 stacked on main `1513fed`
-(14 units + docs, see Current state). Loop 43 is merged to
-main (`1513fed`, PR through #578).
+Resumed 2026-12-17; loop 45 stacked on main `dd7b054`
+(11 units + docs, see Current state). Loop 44 is merged to
+main (`dd7b054`, PR through #593).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 45 (2026-12-17, stacked on main `dd7b054`, 11 units
+  + docs): loop-44 sync-IO backlog done — config/host,
+  schedule, workspace-registry, and agent-registry file IO
+  (flock waits, fsync writes, full rescans) run on the
+  blocking pool under the existing serialization guards,
+  schedule create no longer holds the map lock across the
+  flock, startup store open/JSONL migration and async
+  snapshot reads are off the executor; JSONL migration
+  copies eliminated (consume-by-value, into_rows; true
+  streaming staging remains backlog). New audit units:
+  undo cancels every queued workspace archive (no
+  worktree removal after undo); unanswered pending
+  permissions cleared at turn settle with deny
+  PermissionResolved (idle veto/leak fixed);
+  catalogRefreshTimeoutMs clamped/rejected over 1h (no
+  deadline-overflow panic); core-home 0700 race/symlink
+  tightening + creation paths routed through ensure,
+  skills copy temps 0600; FIFO state files refused
+  (regular-file opens) and JSONL append per-agent locked
+  on the blocking pool, not the global projections lock;
+  startup recovery capped at 4 concurrent, delete_agent
+  clears its receipts/intent/map residue; routed daemon
+  error codes preserved with local exit parity, local
+  plugin/forge codes match routed, MCP routed
+  create_agent forwards notifyOnFinish. Tests 1447
+  passed / 0 failed / 2 ignored measured workspace stack
+  head (loop 44 baseline 1415). Real 4-provider dogfood
+  NOT claimed in coordinator env (key/binaries absent;
+  mock/smoke/error paths PASS) — parent re-runs the real
+  Claude/Codex/OpenCode/Pi gate (model `xxx`, outside
+  `.dogfood`) before shipping. Owner/design/external list
+  unchanged; streaming JSONL migration staging, receipt
+  retention TTL, home subdir modes, and rewind-intent
+  journal write placement remain audit backlog.
 - Loop 44 (2026-12-17, stacked on main `1513fed`, 14 units
   + docs): loop-43 leftovers done — every SQLite operation
   runs on the blocking pool under the existing global
