@@ -375,6 +375,157 @@ fn run_turn_error_exits_nonzero_secondary_and_routed() {
     );
 }
 
+/// Regression (dogfood loop 33): a bad-model/bad-provider run
+/// whose session never opens left the agent `initializing`
+/// forever, and the routed `--json` error flattened to
+/// `code: "error"` instead of the local settled `turn_failed`.
+/// Local and routed must both settle in `error`, exit 1, and
+/// carry `agentId` + `code: "turn_failed"`; a good mock routed
+/// run still passes.
+#[test]
+fn run_session_open_failure_settles_turn_failed_local_and_routed() {
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({"agents": {"providers": {"badcmd": {
+            "extends": "claude",
+            "command": ["/nonexistent/claude-xyz"],
+            "models": ["xxx"],
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let bad_args = [
+        "--json",
+        "run",
+        "hi",
+        "--provider",
+        "badcmd",
+        "--model",
+        "bogus-model",
+        "--cwd",
+        &cwd,
+    ];
+
+    // Local (no daemon).
+    let out = agents(home.path(), &bad_args);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "turn_failed", "{doc}");
+    assert!(doc["agentId"].as_str().is_some(), "{doc}");
+    assert!(
+        doc["error"].as_str().unwrap().contains("not found"),
+        "{doc}"
+    );
+    let local_id = doc["agentId"].as_str().unwrap().to_string();
+    // Settled, not stuck initializing: wait returns the failure.
+    let out = agents(
+        home.path(),
+        &["--json", "wait", &local_id, "--timeout-secs", "5"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["status"], "error", "{doc}");
+    assert_eq!(doc["code"], "turn_failed", "{doc}");
+
+    // Routed (daemon holds the home).
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["daemon", "start", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{port}");
+    let routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut bad = None;
+    let mut good = None;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            bad = Some(routed(&bad_args));
+            good = Some(routed(&[
+                "--json",
+                "run",
+                "hi",
+                "--provider",
+                "mock",
+                "--cwd",
+                &cwd,
+            ]));
+            break;
+        }
+    }
+    let out = bad.expect("daemon came up");
+    // The routed agent settled in error too (wait reads the
+    // record the daemon persisted). Collect before killing the
+    // daemon so a failed assert cannot leak it.
+    let routed_id = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|doc| doc["agentId"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let wait_out = routed(&["--json", "wait", &routed_id, "--timeout-secs", "5"]);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "turn_failed", "{doc}");
+    assert!(doc["agentId"].as_str().is_some(), "{doc}");
+    assert!(
+        doc["error"].as_str().unwrap().contains("not found"),
+        "{doc}"
+    );
+    let out = wait_out;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["status"], "error", "{doc}");
+    assert_eq!(doc["code"], "turn_failed", "{doc}");
+    // Good mock routed run still passes.
+    let out = good.expect("daemon came up");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["error"], serde_json::Value::Null, "{doc}");
+    assert!(
+        doc["finalText"].as_str().unwrap().contains("Mock reply"),
+        "{doc}"
+    );
+}
+
 /// Loop-27 matrix: schedule pause/resume/delete honor --json,
 /// doctor single-bad is one document + exit 1, revoke not-found
 /// is exit 3, and CLI validation failures are exit 2.

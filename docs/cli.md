@@ -189,7 +189,10 @@ The matrix in detail:
   results carry `error` plus a machine `code` such as
   `permission_blocked` or `turn_failed` (the daemon switch/promote
   payloads carry `error`/`code`/`canceled` too). A switch/promote
-  that is still queued is accepted success (`0`).
+  that is still queued is accepted success (`0`). A session that
+  never opens (bad model, missing provider binary) settles the
+  same way: the agent lands in `error` with `code: "turn_failed"`,
+  never stranded in `initializing`.
 - `wait` settling in `error`/`closed` is `1`; its `--json` result
   is `{agentId, status, error, code}` (error/code null when idle).
   `wait` past `--timeout-secs` is `124`.

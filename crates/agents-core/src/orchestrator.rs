@@ -4193,6 +4193,38 @@ impl AgentsCore {
             .await
     }
 
+    /// Settle a failed session open as a turn failure: machine
+    /// and record move to `error` (never stranded `initializing`),
+    /// `last_error`/`last_error_code` record the failure with the
+    /// same `turn_failed` code a turn-stage failure carries, so
+    /// `wait`/`ls` and routed callers report the settled outcome.
+    /// Best-effort persistence, like the turn-failure path: the
+    /// original error propagates either way.
+    async fn settle_session_open_failure(&self, id: &str, error: &AgentsError) {
+        {
+            let mut machines = self.inner.machines.lock().await;
+            let machine = machines
+                .entry(id.to_string())
+                .or_insert_with(|| ManagedAgent::new(id.to_string()));
+            // `closed -> error` is not a direct transition; a
+            // closed agent was reopening when the open failed.
+            if machine.status == AgentStatus::Closed {
+                let _ = machine.transition_to(AgentStatus::Initializing);
+            }
+            let _ = machine.transition_to(AgentStatus::Error);
+        }
+        let _ = self
+            .set_status(id, AgentStatus::Error, Some(AttentionReason::Error))
+            .await;
+        let mut registry = self.inner.registry.write().await;
+        if let Some(record) = registry.get_mut(id) {
+            record.last_error = Some(error.to_string());
+            record.last_error_code = Some("turn_failed".into());
+            let snapshot = record.clone();
+            let _ = registry.save(&snapshot);
+        }
+    }
+
     /// Execute a single turn where the provider receives `prompt`
     /// but the timeline user row records `record_text` (provider
     /// switch: the provider gets the handoff-prepended prompt, the
@@ -4211,8 +4243,22 @@ impl AgentsCore {
         // no turn, whatever admitted the prompt before archive.
         self.require_agent_not_archived(id).await?;
         // A failed session open lands the agent in `error` with the
-        // failure recorded, mirroring the TS manager.
-        let session = self.ensure_session(id, generation).await?;
+        // failure recorded, mirroring the TS manager. The error
+        // still propagates (queue batches return to a held queue,
+        // schedules record a failed run), but the agent must not
+        // sit in `initializing` forever: a bad model / missing
+        // provider binary otherwise left `wait` polling a status
+        // that never settles (dogfood loop 33, routed run).
+        // `NotStarted` (stop landed mid-open) and `AgentNotFound`
+        // (record deleted under us) settle nothing.
+        let session = match self.ensure_session(id, generation).await {
+            Ok(session) => session,
+            Err(e @ (AgentsError::NotStarted | AgentsError::AgentNotFound(_))) => return Err(e),
+            Err(e) => {
+                self.settle_session_open_failure(id, &e).await;
+                return Err(e);
+            }
+        };
         self.require_generation(generation)?;
         // Open the turn in the state machine.
         let turn_generation = {
@@ -11225,6 +11271,68 @@ mod start_mode_tests {
         let err = core.run_agent(&record.id, "again").await.unwrap_err();
         assert!(err.to_string().contains("unauthorized"), "{err}");
         assert_eq!(sessions.load(Ordering::SeqCst), 1, "no fallback session");
+        core.stop().await.unwrap();
+    }
+
+    /// Regression (dogfood loop 33): a session-open failure on a
+    /// fresh agent (bad model / provider binary) propagated
+    /// without settling, leaving the agent in `initializing`
+    /// forever so `wait` never returned. The error still
+    /// propagates, but status/last-error settle as a turn
+    /// failure with code `turn_failed`.
+    #[tokio::test]
+    async fn session_open_failure_settles_error_not_initializing() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            sessions: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started: Arc::new(AtomicBool::new(false)),
+            shutdown_release: Arc::new(AtomicBool::new(true)),
+            // Auth/config resume failure at session open.
+            resume_failure: Arc::new(AtomicUsize::new(2)),
+            closes: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicBool::new(false)),
+        }))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                model: Some("bogus-model".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let mut registry = core.inner.registry.write().await;
+            registry.get_mut(&record.id).unwrap().persistence = Some(crate::PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "old".into(),
+                native_handle: None,
+                metadata: None,
+            });
+        }
+        assert_eq!(
+            core.snapshot(&record.id).unwrap().record.last_status,
+            AgentStatus::Initializing
+        );
+        let err = core.run_agent(&record.id, "hi").await.unwrap_err();
+        assert!(err.to_string().contains("unauthorized"), "{err}");
+        let snap = core.snapshot(&record.id).unwrap();
+        assert_eq!(snap.record.last_status, AgentStatus::Error);
+        assert!(
+            snap.record
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unauthorized")),
+            "{:?}",
+            snap.record.last_error
+        );
+        assert_eq!(snap.record.last_error_code.as_deref(), Some("turn_failed"));
         core.stop().await.unwrap();
     }
 
