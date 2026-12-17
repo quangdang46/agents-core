@@ -663,6 +663,56 @@ pub const TURN_EVENT_QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// deny answer) instead of growing the pending list without bound;
 /// 64 concurrent approvals is far past any real parallel-tool turn.
 pub const MAX_PENDING_PERMISSIONS: usize = 64;
+/// Byte bound for one permission request's text fields
+/// (name/kind/title/description) and its structured
+/// input/detail payload. The count cap alone let 64 requests
+/// pin 64 x ~100 MiB of provider-controlled text in the
+/// pending map, event ring, and outbound replies. The id is
+/// never truncated (respond must match it); providers
+/// auto-deny overlong ids at admission instead.
+pub const MAX_PERMISSION_FIELD_BYTES: usize = 4096;
+pub const MAX_PERMISSION_PAYLOAD_BYTES: usize = 64 * 1024;
+
+pub fn bound_permission_field(value: &str) -> String {
+    if value.len() <= MAX_PERMISSION_FIELD_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_PERMISSION_FIELD_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated, {} bytes total]", &value[..end], value.len())
+}
+
+/// Bound a permission request in place before it is stored or
+/// published (core defense-in-depth; providers also bound at
+/// admission).
+pub fn bound_permission_request(request: &mut AgentPermissionRequest) {
+    request.name = bound_permission_field(&request.name);
+    request.kind = bound_permission_field(&request.kind);
+    if let Some(title) = &request.title {
+        request.title = Some(bound_permission_field(title));
+    }
+    if let Some(description) = &request.description {
+        request.description = Some(bound_permission_field(description));
+    }
+    if let Some(input) = &request.input {
+        let size = serde_json::to_vec(input)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size > MAX_PERMISSION_PAYLOAD_BYTES {
+            request.input = None;
+        }
+    }
+    if let Some(detail) = &request.detail {
+        let size = serde_json::to_vec(detail)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size > MAX_PERMISSION_PAYLOAD_BYTES {
+            request.detail = None;
+        }
+    }
+}
 /// Cap on the accumulated `final_text` of one turn. The timeline
 /// retains the full assistant text durably; `final_text` is the
 /// convenience copy returned/echoed to callers, and a provider

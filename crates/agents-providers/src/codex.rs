@@ -1243,11 +1243,11 @@ impl AgentSession for CodexSession {
                             .get("command")
                             .and_then(|v| v.as_str())
                             .or_else(|| params.get("reason").and_then(|v| v.as_str()))
-                            .map(str::to_string);
+                            .map(crate::common::bound_permission_field);
                         let request = AgentPermissionRequest {
                             id: request_id.clone(),
                             provider: self.provider_id.clone(),
-                            name: method.clone(),
+                            name: crate::common::bound_permission_field(&method),
                             kind: "tool".into(),
                             title,
                             description: None,

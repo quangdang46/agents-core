@@ -418,3 +418,7 @@ mod turn_claim_tests {
         assert!(!resume_rpc_error("codex", &transport).is_stale_session_handle());
     }
 }
+
+pub(crate) fn bound_permission_field(value: &str) -> String {
+    agents_core::bound_permission_field(value)
+}

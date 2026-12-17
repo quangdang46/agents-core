@@ -5529,6 +5529,9 @@ impl AgentsCore {
                 *usage = Some(u.clone());
             }
             AgentStreamEvent::PermissionRequested { request, .. } => {
+                let mut bounded = request.clone();
+                crate::provider::bound_permission_request(&mut bounded);
+                let request = &bounded;
                 let mut pending = self.inner.pending_permissions.lock().await;
                 let list = pending.entry(agent_id.to_string()).or_default();
                 if list.iter().any(|r| r.id == request.id) {
@@ -5584,6 +5587,9 @@ impl AgentsCore {
         let mut event = event.clone();
         if let AgentStreamEvent::Timeline { item, .. } = &mut event {
             *item = crate::timeline::limit_timeline_item(item.clone());
+        }
+        if let AgentStreamEvent::PermissionRequested { request, .. } = &mut event {
+            crate::provider::bound_permission_request(request);
         }
         self.inner.bus.publish(CoreEvent::AgentStream {
             agent_id: agent_id.to_string(),
