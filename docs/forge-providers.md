@@ -67,8 +67,12 @@ queued. The CLI runs forge operations in-process with no such cap
 (one operation per CLI process). Both gates cap caller text
 before it reaches forge CLI argv: `repo` at most 512 bytes,
 issue `title` at most 1024 bytes, issue `body` and close
-`comment` at most 64 KiB; gate errors name the field and cap
-and never echo the repo or text. Non-checkout operations run the
+`comment` at most 64 KiB, `host` at most 253 bytes, and
+`state`/`method` enum values at most 32 bytes, all with control
+characters refused; gate errors name the field and cap and never
+echo the repo, text, host, state, or method. An unknown GitLab
+merge-request state is refused the same way instead of silently
+meaning open. Non-checkout operations run the
 forge CLI in a neutral directory (`std::env::temp_dir`), never the
 daemon/CLI process cwd — every operation names its repository
 explicitly, so the checkout the operator happens to sit in must

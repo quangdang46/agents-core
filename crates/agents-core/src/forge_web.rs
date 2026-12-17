@@ -502,10 +502,10 @@ pub fn reference_repository_lookup(
         Some("github") => ("github", github_reference(runners, host, repo)?),
         Some("gitlab") => ("gitlab", gitlab_reference(runners, host, repo)?),
         Some(forge @ ("gitea" | "codeberg")) => (forge, gitea_reference(runners, host, repo)?),
-        Some(other) => {
-            return Err(crate::AgentsError::Other(format!(
-                "no reference-repository lookup for forge '{other}'"
-            )))
+        Some(_other) => {
+            return Err(crate::AgentsError::Other(
+                "no reference-repository lookup for this forge".to_string(),
+            ))
         }
         None => {
             // Self-hosted: the authenticated CLI decides the forge.
@@ -520,9 +520,9 @@ pub fn reference_repository_lookup(
             {
                 ("gitea", gitea_reference(runners, host, repo)?)
             } else {
-                return Err(crate::AgentsError::Other(format!(
-                    "no forge CLI is authenticated to '{host}'"
-                )));
+                return Err(crate::AgentsError::Other(
+                    "no forge CLI is authenticated to this host".to_string(),
+                ));
             }
         }
     };

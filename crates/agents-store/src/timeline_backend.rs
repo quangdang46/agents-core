@@ -201,6 +201,18 @@ impl From<rusqlite::Error> for TimelineError {
 
 type Result<T> = std::result::Result<T, TimelineError>;
 
+/// Checked seq/counter advance: a stored counter at `i64::MAX`
+/// (corrupt or hostile DB) must fail the transaction closed
+/// instead of wrapping to a negative seq that reuses old
+/// positions or panicking in debug builds.
+fn checked_inc(what: &str, value: i64) -> Result<i64> {
+    value.checked_add(1).ok_or_else(|| {
+        TimelineError::Message(format!(
+            "timeline {what} exhausted (stored counter at i64::MAX); refusing to wrap"
+        ))
+    })
+}
+
 #[derive(Clone, Debug)]
 struct ScopeRecord {
     id: i64,
@@ -412,7 +424,7 @@ impl SqliteTimelineBackend {
                 .get("seq")
                 .and_then(Value::as_i64)
                 .unwrap_or(record.next_seq);
-            record.next_seq = seq + 1;
+            record.next_seq = checked_inc("next_seq", seq)?;
             if record.min_seq == 0 {
                 record.min_seq = seq;
             }
@@ -503,7 +515,7 @@ impl SqliteTimelineBackend {
             .get("seq")
             .and_then(Value::as_i64)
             .unwrap_or(record.next_seq);
-        record.next_seq = seq + 1;
+        record.next_seq = checked_inc("next_seq", seq)?;
         if record.min_seq == 0 {
             record.min_seq = seq;
         }
@@ -576,12 +588,20 @@ impl SqliteTimelineBackend {
                 params![scope.agent_id, subagent_id],
             )?;
         }
-        record.next_seq += 1;
+        let retirement_seq = record.next_seq;
+        record.next_seq = checked_inc("next_seq", record.next_seq)?;
         if record.min_seq == 0 {
-            record.min_seq = record.next_seq - 1;
+            record.min_seq = retirement_seq;
         }
-        record.retirement_count += 1;
-        record.active_count -= retired_rows.len() as i64;
+        record.retirement_count = checked_inc("retirement_count", record.retirement_count)?;
+        record.active_count = record
+            .active_count
+            .checked_sub(retired_rows.len() as i64)
+            .ok_or_else(|| {
+                TimelineError::Message(
+                    "timeline active_count underflow; refusing to wrap".to_string(),
+                )
+            })?;
         record.active_max_seq_end = active_max_seq_end(&tx, record.id)?;
         record.rewind = None;
         save_scope_counters(&tx, &record)?;
@@ -699,7 +719,7 @@ impl SqliteTimelineBackend {
             .to_string();
         let cursor = options.get("cursor");
         let has_rows = record.min_seq != 0;
-        let max_seq = record.next_seq - 1;
+        let max_seq = record.next_seq.saturating_sub(1);
         let stale_cursor = match cursor {
             Some(cursor) => {
                 let epoch_mismatch =
@@ -786,7 +806,7 @@ impl SqliteTimelineBackend {
         let Some(last) = last_source_range(&self.conn, record.id)? else {
             return Ok(None);
         };
-        if last.end_seq != record.next_seq - 1 {
+        if last.end_seq != record.next_seq.saturating_sub(1) {
             return Ok(None);
         }
         let Some(row_seq_start) = last.row_seq_start else {
@@ -862,7 +882,7 @@ fn parse_json(text: &str) -> Value {
 fn describe(record: &ScopeRecord) -> TimelineHead {
     TimelineHead {
         epoch: record.epoch.clone(),
-        seq: record.next_seq - 1,
+        seq: record.next_seq.saturating_sub(1),
         min_seq: record.min_seq,
         next_seq: record.next_seq,
         size: record.active_count,
@@ -1194,7 +1214,7 @@ fn cover_source_seq(sql: &Connection, rec: &mut ScopeRecord, seq: i64, row: &Val
         .max(seq_of(row, "seqEnd").unwrap_or(0));
     let rss = seq_of(row, "seqStart").unwrap_or(0);
     if let Some(last) = last_source_range(sql, rec.id)? {
-        if last.row_seq_start == Some(rss) && last.end_seq + 1 == seq {
+        if last.row_seq_start == Some(rss) && last.end_seq.checked_add(1) == Some(seq) {
             sql.execute(
                 "UPDATE timeline_source_ranges SET end_seq=?1 WHERE scope_id=?2 AND start_seq=?3",
                 params![seq, rec.id, last.start_seq],
@@ -1221,21 +1241,22 @@ fn create_scope(
     let source_rows: Vec<Value> = if !seed.rows.is_empty() {
         seed.rows.clone()
     } else {
-        seed.entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                agents_timeline::source_row::build_source_row_json(
-                    entry,
-                    start_seq + index as i64,
-                    &timestamp,
-                )
-            })
-            .collect()
+        let mut rows = Vec::with_capacity(seed.entries.len());
+        for (index, entry) in seed.entries.iter().enumerate() {
+            let seq = start_seq.checked_add(index as i64).ok_or_else(|| {
+                TimelineError::Message("timeline seed seq exhausted; refusing to wrap".to_string())
+            })?;
+            rows.push(agents_timeline::source_row::build_source_row_json(
+                entry, seq, &timestamp,
+            ));
+        }
+        rows
     };
-    let next_seq = source_rows.iter().fold(start_seq, |next, row| {
-        next.max(seq_of(row, "seq").unwrap_or(0) + 1)
-    });
+    let mut next_seq = start_seq;
+    for row in &source_rows {
+        let candidate = checked_inc("next_seq", seq_of(row, "seq").unwrap_or(0))?;
+        next_seq = next_seq.max(candidate);
+    }
     let projection = TimelineProjection::new(&source_rows);
     let rows = projection.get_rows();
     let active_segment_start_seq = projection.get_active_segment_start_seq();
@@ -1395,7 +1416,7 @@ fn find_steered_assistant_row(
     let Some(max_end) = max_end else {
         return Ok(None);
     };
-    if max_end + 1 != seq_of(entry, "seqStart").unwrap_or(0) {
+    if max_end.checked_add(1) != Some(seq_of(entry, "seqStart").unwrap_or(0)) {
         return Ok(None);
     }
     let previous = parse_json(&candidate_row_json);
@@ -1514,7 +1535,7 @@ fn fold_source_row(sql: &Connection, record: &mut ScopeRecord, row: &Value) -> R
             &folded_row,
         )?;
     }
-    record.active_count += 1;
+    record.active_count = checked_inc("active_count", record.active_count)?;
     cover_source_seq(sql, record, seq_of(row, "seq").unwrap_or(0), &folded_row)
 }
 

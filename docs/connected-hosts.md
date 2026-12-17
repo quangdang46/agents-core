@@ -202,7 +202,14 @@ unknown.
 
 Text session envelopes carry a channel identifier. There is no binary routing: the daemon
 ignores binary frames (no terminal or file-transfer surface in this core), and forwarded calls
-are text JSON under the 100 MiB message limit.
+are text JSON under the 100 MiB message limit. That limit applies
+after admission: an unauthenticated socket is accepted with a
+64 KiB frame/message framing cap, so a declared oversized frame is
+rejected on its header before any credential is presented, and
+admission raises the cap to 100 MiB (losing admission lowers it
+again). Destination-supplied strings are likewise bounded before
+use: at most 64 permissions of 128 bytes each, a 256-byte
+`serverId`, and capped error code/message/reason strings.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
 and queued outbound frames/bytes. On the destination, virtual channels reserve against the

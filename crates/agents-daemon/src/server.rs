@@ -86,6 +86,345 @@ pub fn websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
 }
 
+/// Pre-admission frame/message cap. The app layer already rejects
+/// pre-auth frames over 64 KiB, but that check runs after
+/// tungstenite has read the frame header and reserved/buffered by
+/// its declared length: an unauthenticated peer could declare a
+/// 100 MiB frame and make the daemon allocate for it before any
+/// credential is presented. Accepting with this small config makes
+/// the framing layer itself reject the declared length; admission
+/// raises the config to the settled 100 MiB contract (see
+/// `AsyncWs::set_limits`, driven from the reader loop, and lowered
+/// again if the session loses admission).
+pub const MAX_PRE_AUTH_WEBSOCKET_BYTES: usize = 64 * 1024;
+
+pub fn pre_auth_websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_PRE_AUTH_WEBSOCKET_BYTES))
+        .max_frame_size(Some(MAX_PRE_AUTH_WEBSOCKET_BYTES))
+}
+
+// --- Async tungstenite adapter with mutable limits ---
+//
+// `tokio_tungstenite::WebSocketStream` exposes `get_config` but no
+// `set_config`, and rebuilding it from the raw socket after hello
+// would drop bytes tungstenite already buffered from a pipelined
+// next frame. So the daemon drives tungstenite's core `WebSocket`
+// directly over an `AllowStd` shim (the same waker-proxy design
+// tokio-tungstenite uses internally) and keeps the socket unsplit:
+// reader, writer, and the limits handle are clones sharing one
+// mutex that is only ever held for a single non-blocking poll.
+
+use futures_util::task::{waker_ref, ArcWake, AtomicWaker};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response, ServerHandshake,
+};
+use tokio_tungstenite::tungstenite::handshake::{HandshakeError, MidHandshake};
+use tokio_tungstenite::tungstenite::{Error as WsError, WebSocket};
+
+#[derive(Debug, Default)]
+struct WakerProxy {
+    read_waker: AtomicWaker,
+    write_waker: AtomicWaker,
+}
+
+impl ArcWake for WakerProxy {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.read_waker.wake();
+        arc_self.write_waker.wake();
+    }
+}
+
+/// `std::io` view of a tokio `TcpStream`. Read and write readiness
+/// each register a proxy waker so a wakeup reaches both the reader
+/// and writer tasks (either can trigger writes: pongs flush from
+/// the read path).
+struct AllowStd {
+    inner: TcpStream,
+    read_proxy: Arc<WakerProxy>,
+    write_proxy: Arc<WakerProxy>,
+}
+
+impl AllowStd {
+    fn new(inner: TcpStream, waker: &Waker) -> Self {
+        let this = AllowStd {
+            inner,
+            read_proxy: Arc::default(),
+            write_proxy: Arc::default(),
+        };
+        this.set_read_waker(waker);
+        this
+    }
+
+    fn set_read_waker(&self, waker: &Waker) {
+        self.read_proxy.read_waker.register(waker);
+        self.write_proxy.read_waker.register(waker);
+    }
+
+    fn set_write_waker(&self, waker: &Waker) {
+        self.read_proxy.write_waker.register(waker);
+        self.write_proxy.write_waker.register(waker);
+    }
+}
+
+impl std::io::Read for AllowStd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let waker = waker_ref(&self.read_proxy);
+        let mut cx = Context::from_waker(&waker);
+        let mut read_buf = ReadBuf::new(buf);
+        match Pin::new(&mut self.inner).poll_read(&mut cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
+            Poll::Ready(Err(err)) => Err(err),
+            Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl std::io::Write for AllowStd {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let waker = waker_ref(&self.write_proxy);
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut self.inner).poll_write(&mut cx, buf) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let waker = waker_ref(&self.write_proxy);
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut self.inner).poll_flush(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+struct WsShared {
+    inner: WebSocket<AllowStd>,
+    ready: bool,
+    closing: bool,
+    ended: bool,
+}
+
+/// Cloneable handle to one WebSocket: `Stream` for the reader task,
+/// `Sink` for the writer task, `set_limits` for admission changes.
+#[derive(Clone)]
+struct AsyncWs {
+    shared: Arc<std::sync::Mutex<WsShared>>,
+}
+
+impl AsyncWs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WsShared> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Raise to the admitted 100 MiB config, or lower back to the
+    /// pre-auth cap when admission is lost. Bytes already buffered
+    /// from a pipelined frame are judged by the new config on the
+    /// next read, which is exactly the admission boundary.
+    fn set_limits(&self, admitted: bool) {
+        let config = if admitted {
+            websocket_config()
+        } else {
+            pre_auth_websocket_config()
+        };
+        self.lock().inner.set_config(|current| *current = config);
+    }
+}
+
+fn cvt<T>(result: Result<T, WsError>) -> Poll<Result<T, WsError>> {
+    match result {
+        Ok(value) => Poll::Ready(Ok(value)),
+        Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
+        Err(err) => Poll::Ready(Err(err)),
+    }
+}
+
+impl futures_util::Stream for AsyncWs {
+    type Item = Result<Message, WsError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut shared = self.lock();
+        if shared.ended {
+            return Poll::Ready(None);
+        }
+        shared.inner.get_mut().set_read_waker(cx.waker());
+        match cvt(shared.inner.read()) {
+            Poll::Ready(Ok(message)) => Poll::Ready(Some(Ok(message))),
+            Poll::Ready(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => {
+                shared.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Err(err)) => {
+                shared.ended = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl futures_util::Sink<Message> for AsyncWs {
+    type Error = WsError;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        let mut shared = self.lock();
+        if shared.ready {
+            return Poll::Ready(Ok(()));
+        }
+        shared.inner.get_mut().set_write_waker(cx.waker());
+        match cvt(shared.inner.flush()) {
+            Poll::Ready(result) => {
+                shared.ready = true;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), WsError> {
+        let mut shared = self.lock();
+        match shared.inner.write(item) {
+            Ok(()) => {
+                shared.ready = true;
+                Ok(())
+            }
+            // Accepted and queued by tungstenite; `poll_ready`
+            // flushes the blockage.
+            Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                shared.ready = false;
+                Ok(())
+            }
+            Err(err) => {
+                shared.ready = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        let mut shared = self.lock();
+        shared.inner.get_mut().set_write_waker(cx.waker());
+        match cvt(shared.inner.flush()) {
+            Poll::Ready(result) => {
+                shared.ready = true;
+                // Flushing a just-closed connection is completion.
+                Poll::Ready(match result {
+                    Err(WsError::ConnectionClosed) => Ok(()),
+                    other => other,
+                })
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        let mut shared = self.lock();
+        shared.ready = true;
+        shared.inner.get_mut().set_write_waker(cx.waker());
+        let result = if shared.closing {
+            shared.inner.flush()
+        } else {
+            shared.inner.close(None)
+        };
+        match result {
+            Ok(()) | Err(WsError::ConnectionClosed) => Poll::Ready(Ok(())),
+            Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                shared.closing = true;
+                Poll::Pending
+            }
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+/// Server handshake future over `AllowStd`, mirroring
+/// tokio-tungstenite's: an interrupted (would-block) handshake is
+/// resumed on the next poll with the new waker registered.
+struct AcceptWs<F>
+where
+    F: Callback,
+{
+    state: AcceptState<F>,
+}
+
+enum AcceptState<F>
+where
+    F: Callback,
+{
+    Start(Option<(TcpStream, F, WebSocketConfig)>),
+    Mid(Option<MidHandshake<ServerHandshake<AllowStd, F>>>),
+    Done,
+}
+
+fn accept_ws_with_config<F>(stream: TcpStream, callback: F, config: WebSocketConfig) -> AcceptWs<F>
+where
+    F: FnOnce(&Request, Response) -> Result<Response, ErrorResponse>,
+{
+    AcceptWs {
+        state: AcceptState::Start(Some((stream, callback, config))),
+    }
+}
+
+// No self-referential state: the handshake machine owns its stream.
+impl<F> Unpin for AcceptWs<F> where F: Callback {}
+
+impl<F> Future for AcceptWs<F>
+where
+    F: Callback,
+{
+    type Output = Result<AsyncWs, WsError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        let result = match &mut this.state {
+            AcceptState::Start(start) => {
+                let (stream, callback, config) = start.take().expect("polled after completion");
+                let allow = AllowStd::new(stream, cx.waker());
+                tokio_tungstenite::tungstenite::accept_hdr_with_config(
+                    allow,
+                    callback,
+                    Some(config),
+                )
+            }
+            AcceptState::Mid(mid) => {
+                let mut mid = mid.take().expect("polled after completion");
+                mid.get_mut().get_mut().set_read_waker(cx.waker());
+                mid.handshake()
+            }
+            AcceptState::Done => panic!("polled after completion"),
+        };
+        match result {
+            Ok(inner) => {
+                this.state = AcceptState::Done;
+                Poll::Ready(Ok(AsyncWs {
+                    shared: Arc::new(std::sync::Mutex::new(WsShared {
+                        inner,
+                        ready: true,
+                        closing: false,
+                        ended: false,
+                    })),
+                }))
+            }
+            Err(HandshakeError::Interrupted(mid)) => {
+                this.state = AcceptState::Mid(Some(mid));
+                Poll::Pending
+            }
+            Err(HandshakeError::Failure(err)) => {
+                this.state = AcceptState::Done;
+                Poll::Ready(Err(err))
+            }
+        }
+    }
+}
+
 /// Daemon configuration (CLI flags / env).
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -495,6 +834,10 @@ fn hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string())
 }
 
+/// Max core events drained into one fan-out batch (see
+/// `fanout_loop`); the rest of a burst is handled next iteration.
+const MAX_FANOUT_BATCH: usize = 128;
+
 /// Forward core events to admitted, subscribed connections. Every event
 /// type is gated the same way (authenticated + `workspace.read` or
 /// `hub.execute` + subscription match); unauthenticated sockets receive
@@ -528,7 +871,12 @@ async fn fanout_loop(
         // own position.
         let mut batch = vec![first];
         let mut lagged = None;
-        loop {
+        // Cap one drained batch: a full 1024-event ring processed
+        // as a single batch head-of-line blocks the next recv (and
+        // lag handling) behind per-event snapshot/serialization
+        // work for every socket. The remainder stays in the ring
+        // for the next iteration, order unchanged.
+        while batch.len() < MAX_FANOUT_BATCH {
             match rx.try_recv() {
                 Ok(ev) => batch.push(ev),
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
@@ -815,7 +1163,7 @@ async fn serve_connection(
     let mut bearer: Option<String> = None;
     let ws = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_hdr_async_with_config(
+        accept_ws_with_config(
             stream,
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
          mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
@@ -872,7 +1220,14 @@ async fn serve_connection(
             }
             Ok(response)
             },
-            Some(websocket_config()),
+            // Auth-required sockets start at the pre-auth cap;
+            // admission raises it (reader loop). The unsafe
+            // no-auth mode starts admitted, so it starts raised.
+            if ctx.auth_required {
+                pre_auth_websocket_config()
+            } else {
+                websocket_config()
+            },
         ),
     )
     .await
@@ -880,7 +1235,10 @@ async fn serve_connection(
         std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket handshake timeout")
     })?
     .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let (mut sink, mut source) = ws.split();
+    let mut sink = ws.clone();
+    let mut source = ws.clone();
+    let limits = ws;
+    let mut limits_raised = !ctx.auth_required;
     let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
     let tx = channel.out;
     let mut rx = channel.rx;
@@ -973,6 +1331,13 @@ async fn serve_connection(
     );
     loop {
         let admitted = session.lock().await.authenticated;
+        if admitted != limits_raised {
+            // Admission boundary: raise before the next frame is
+            // read (pipelined bytes are judged by the new config),
+            // lower again if admission was revoked.
+            limits.set_limits(admitted);
+            limits_raised = admitted;
+        }
         let msg = tokio::select! {
             _ = overflow_rx.changed() => {
                 if *overflow_rx.borrow() {
@@ -1533,6 +1898,13 @@ mod bind_policy_tests {
     }
 
     #[test]
+    fn pre_auth_websocket_config_is_small() {
+        let config = pre_auth_websocket_config();
+        assert_eq!(config.max_message_size, Some(64 * 1024));
+        assert_eq!(config.max_frame_size, Some(64 * 1024));
+    }
+
+    #[test]
     fn websocket_config_matches_settled_message_limit() {
         let config = websocket_config();
         assert_eq!(config.max_message_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
@@ -1551,6 +1923,7 @@ mod bind_policy_tests {
             start + Duration::from_secs(600)
         ));
         assert_eq!(MAX_CONNECTIONS, 256);
+        assert_eq!(MAX_FANOUT_BATCH, 128);
     }
 
     #[test]

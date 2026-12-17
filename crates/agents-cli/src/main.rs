@@ -1725,7 +1725,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // error here instead of a silent no-op worker.
                 if let Some(pid_file) = worker_pid_file(&home, &agent_id) {
                     for _ in 0..100 {
-                        let claimed = std::fs::read_to_string(&pid_file)
+                        let claimed = agents_core::read_to_string_capped(&pid_file, 4096)
                             .ok()
                             .and_then(|text| parse_worker_pid(&text))
                             == Some(pid);
@@ -4653,7 +4653,15 @@ fn parse_worker_pid(text: &str) -> Option<u32> {
 /// unrelated process). Where `/proc` is unavailable the parsed
 /// pid is trusted, matching the previous behavior.
 fn pid_is_worker(pid: u32, agent_id: &str) -> bool {
-    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+    // Capped read: another process's argv can be megabytes; the
+    // `--worker <id>` pair sits in our own worker's first args.
+    let cmdline = std::fs::File::open(format!("/proc/{pid}/cmdline")).and_then(|file| {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+    match cmdline {
         Ok(cmdline) => {
             let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
             args.windows(2)
@@ -4676,7 +4684,7 @@ fn claim_worker_pid_file(
     let pid_file = worker_pid_file(home, agent_id).ok_or_else(|| {
         agents_core::AgentsError::Other(format!("invalid agent id for worker: {agent_id}"))
     })?;
-    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+    if let Ok(text) = agents_core::read_to_string_capped(&pid_file, 4096) {
         if let Some(pid) = parse_worker_pid(&text) {
             if pid != std::process::id() && pid_is_worker(pid, agent_id) {
                 return Err(agents_core::AgentsError::Other(format!(
@@ -4697,7 +4705,7 @@ fn claim_worker_pid_file(
 /// Remove the pid file only when it still names this process:
 /// a successor's claim must survive our exit.
 fn release_worker_pid_file(pid_file: &std::path::Path) {
-    let ours = std::fs::read_to_string(pid_file)
+    let ours = agents_core::read_to_string_capped(pid_file, 4096)
         .ok()
         .and_then(|text| parse_worker_pid(&text))
         == Some(std::process::id());

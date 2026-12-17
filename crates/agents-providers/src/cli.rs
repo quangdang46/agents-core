@@ -854,8 +854,8 @@ impl AgentSession for CliSession {
                 } else {
                     line
                 };
-                text.push_str(&line);
-                text.push('\n');
+                agents_core::push_bounded_final_text(&mut text, &line);
+                agents_core::push_bounded_final_text(&mut text, "\n");
                 let _ = events2.send(AgentStreamEvent::Timeline {
                     item: agents_core::TimelineItem::new(
                         Some(turn_id2.clone()),
@@ -886,7 +886,7 @@ impl AgentSession for CliSession {
             }
             return Ok(AgentRunResult {
                 session_id,
-                final_text: text.trim_end().to_string(),
+                final_text: agents_core::bounded_final_text(text.trim_end().to_string()),
                 usage: None,
                 timeline: Vec::new(),
                 canceled: true,
@@ -908,7 +908,7 @@ impl AgentSession for CliSession {
                 }
                 Ok(AgentRunResult {
                     session_id,
-                    final_text: text.trim_end().to_string(),
+                    final_text: agents_core::bounded_final_text(text.trim_end().to_string()),
                     usage: None,
                     timeline: Vec::new(),
                     canceled: false,

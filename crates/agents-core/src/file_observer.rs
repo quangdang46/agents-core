@@ -48,6 +48,16 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(2);
 const POLL_MIN: Duration = Duration::from_secs(5);
 const POLL_MAX: Duration = Duration::from_secs(60);
+/// Native watcher setup failure backoff: setup walks the tree
+/// (up to the watch cap), so retrying it on every poll of a
+/// changing workspace repeats that walk every few seconds.
+/// Failures double the retry delay to this cap; success resets.
+const NATIVE_RETRY_MIN: Duration = Duration::from_secs(5);
+const NATIVE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn next_native_backoff(current: Duration) -> Duration {
+    (current * 2).min(NATIVE_RETRY_MAX)
+}
 #[cfg(target_os = "linux")]
 const MAX_WATCHES: usize = 8192;
 
@@ -284,6 +294,14 @@ async fn observe_loop(
     let mut polling = watcher.is_none();
     health.set_mode(polling);
     let mut poll_gap = POLL_MIN;
+    let mut native_backoff = NATIVE_RETRY_MIN;
+    let mut native_retry_at: Option<tokio::time::Instant> = if polling && is_git {
+        let at = tokio::time::Instant::now() + native_backoff;
+        native_backoff = next_native_backoff(native_backoff);
+        Some(at)
+    } else {
+        None
+    };
 
     // Setup race: the baseline was read before the watcher existed,
     // so a change landing during watcher setup produced no event
@@ -352,10 +370,18 @@ async fn observe_loop(
                 stop.clone(),
             );
             // Root not recreated yet (or cap/error): bounded polling
-            // retries native once a poll sees a git repository.
+            // retries native once a poll sees a git repository,
+            // after the setup-failure backoff.
             polling = watcher.is_none();
             health.set_mode(polling);
             poll_gap = POLL_MIN;
+            if polling {
+                native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
+                native_backoff = next_native_backoff(native_backoff);
+            } else {
+                native_backoff = NATIVE_RETRY_MIN;
+                native_retry_at = None;
+            }
         }
         // Refresh git-ignore exclusions on wakeup (ignore-file edits
         // and new directories both land here); a changed set restarts
@@ -383,11 +409,16 @@ async fn observe_loop(
                     // Restart failed (cap/error): degrade to bounded
                     // polling rather than retaining a half-pruned
                     // watcher; the polling path retries native once
-                    // a poll sees a git repository.
+                    // a poll sees a git repository, after backoff.
                     polling = true;
                     health.set_mode(polling);
                     poll_gap = POLL_MIN;
+                    native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
+                    native_backoff = next_native_backoff(native_backoff);
                     while notify_rx.try_recv().is_ok() {}
+                } else {
+                    native_backoff = NATIVE_RETRY_MIN;
+                    native_retry_at = None;
                 }
             }
         }
@@ -406,7 +437,11 @@ async fn observe_loop(
         // failed) gets a native watcher once a poll sees a git
         // repository, instead of polling for the whole
         // subscription. A failed retry stays on polling cadence.
-        if !restarted && polling && status.is_git_repository {
+        if !restarted
+            && polling
+            && status.is_git_repository
+            && native_retry_at.is_none_or(|at| tokio::time::Instant::now() >= at)
+        {
             exclusions = ignored_roots(&cwd).await;
             stop = Arc::new(AtomicBool::new(false));
             watcher = start_native_watcher(
@@ -418,6 +453,13 @@ async fn observe_loop(
             );
             polling = watcher.is_none();
             health.set_mode(polling);
+            if polling {
+                native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
+                native_backoff = next_native_backoff(native_backoff);
+            } else {
+                native_backoff = NATIVE_RETRY_MIN;
+                native_retry_at = None;
+            }
         }
         if !note_snapshot(&mut last, &status) {
             if polling {
@@ -523,6 +565,10 @@ mod linux {
         fd: i32,
         /// watch descriptor -> directory path
         dirs: HashMap<i32, PathBuf>,
+        /// directory path -> watch descriptor index, so
+        /// `add_watch` membership is O(1) instead of scanning
+        /// every watched dir per add (O(n^2) setup at the cap).
+        dir_index: HashMap<PathBuf, i32>,
         /// Watch descriptors of the workspace root and git roots:
         /// losing one breaks the topology, not just a subtree.
         top_wds: HashSet<i32>,
@@ -538,17 +584,28 @@ mod linux {
         /// submodules keep HEAD/index/refs here, not under `root`.
         git_roots: Vec<(PathBuf, Scope)>,
         /// Fully git-ignored directory roots: never watched, events
-        /// below them never relevant.
-        exclusions: Vec<PathBuf>,
+        /// below them never relevant. A set: membership is checked
+        /// per ancestor of a path, not per exclusion root.
+        exclusions: HashSet<PathBuf>,
     }
 
     impl Watcher {
         fn excluded(&self, path: &Path) -> bool {
-            self.exclusions.iter().any(|root| path.starts_with(root))
+            path.ancestors()
+                .any(|ancestor| self.exclusions.contains(ancestor))
+        }
+
+        /// Drop one wd mapping and its index entry.
+        fn forget_dir(&mut self, wd: i32) {
+            if let Some(dir) = self.dirs.remove(&wd) {
+                if self.dir_index.get(&dir) == Some(&wd) {
+                    self.dir_index.remove(&dir);
+                }
+            }
         }
 
         fn add_watch(&mut self, dir: &Path) -> Result<i32, AddError> {
-            let already = self.dirs.values().any(|path| path == dir);
+            let already = self.dir_index.contains_key(dir);
             if !already && self.dirs.len() >= self.max_watches {
                 return Err(AddError::Cap);
             }
@@ -561,7 +618,12 @@ mod linux {
                     _ => AddError::Fatal,
                 });
             }
-            self.dirs.insert(wd, dir.to_path_buf());
+            if let Some(old) = self.dirs.insert(wd, dir.to_path_buf()) {
+                if old.as_path() != dir && self.dir_index.get(&old) == Some(&wd) {
+                    self.dir_index.remove(&old);
+                }
+            }
+            self.dir_index.insert(dir.to_path_buf(), wd);
             Ok(wd)
         }
 
@@ -608,7 +670,7 @@ mod linux {
                 .map(|(wd, _)| *wd)
                 .collect();
             for wd in wds {
-                self.dirs.remove(&wd);
+                self.forget_dir(wd);
                 self.top_wds.remove(&wd);
                 // The kernel queues IN_IGNORED for a removed watch
                 // whether rm_watch succeeds or the watch was
@@ -647,7 +709,7 @@ mod linux {
                         return Action::None;
                     }
                 }
-                self.dirs.remove(&wd);
+                self.forget_dir(wd);
                 if self.top_wds.remove(&wd) {
                     return Action::Restart;
                 }
@@ -826,12 +888,13 @@ mod linux {
         let mut watcher = Watcher {
             fd,
             dirs: HashMap::new(),
+            dir_index: HashMap::new(),
             top_wds: HashSet::new(),
             tombstones: HashMap::new(),
             max_watches: MAX_WATCHES,
             root: root.clone(),
             git_roots,
-            exclusions,
+            exclusions: exclusions.into_iter().collect(),
         };
         let mut ok = match watcher.add_tree(&root, None) {
             Ok(top_wd) => {
@@ -961,12 +1024,13 @@ mod linux {
             Watcher {
                 fd,
                 dirs: HashMap::new(),
+                dir_index: HashMap::new(),
                 top_wds: HashSet::new(),
                 tombstones: HashMap::new(),
                 max_watches,
                 root: root.to_path_buf(),
                 git_roots: Vec::new(),
-                exclusions: Vec::new(),
+                exclusions: HashSet::new(),
             }
         }
 
@@ -992,6 +1056,10 @@ mod linux {
             let sub_wd = wd_of(&watcher, &sub);
             watcher.remove_subtree(&sub);
             assert_eq!(watcher.dirs.len(), 1);
+            // Index stays in sync with the wd map.
+            assert_eq!(watcher.dir_index.len(), 1);
+            assert!(watcher.dir_index.contains_key(dir.path()));
+            assert!(!watcher.dir_index.contains_key(&sub));
 
             // A newer mapping reusing the descriptor survives the
             // queued IN_IGNORED from the removal; the next one (the
@@ -1007,6 +1075,18 @@ mod linux {
                 Action::None
             );
             assert!(!watcher.dirs.contains_key(&sub_wd));
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn excluded_matches_ancestors_via_set() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut watcher = watcher(dir.path(), MAX_WATCHES);
+            watcher.exclusions.insert(dir.path().join("ignored"));
+            assert!(watcher.excluded(&dir.path().join("ignored")));
+            assert!(watcher.excluded(&dir.path().join("ignored/deep/file")));
+            assert!(!watcher.excluded(&dir.path().join("ignored2/file")));
+            assert!(!watcher.excluded(dir.path()));
             unsafe { libc::close(watcher.fd) };
         }
 
@@ -1075,6 +1155,27 @@ mod linux {
 mod tests {
     use super::*;
     use crate::events::EventBus;
+
+    #[test]
+    fn native_setup_backoff_doubles_to_cap() {
+        let mut backoff = NATIVE_RETRY_MIN;
+        let mut seen = vec![backoff];
+        for _ in 0..5 {
+            backoff = next_native_backoff(backoff);
+            seen.push(backoff);
+        }
+        assert_eq!(
+            seen,
+            [
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+                Duration::from_secs(40),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ]
+        );
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")

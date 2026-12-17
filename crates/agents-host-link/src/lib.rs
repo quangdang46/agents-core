@@ -79,6 +79,66 @@ const MAX_QUEUED_FRAMES: usize = 64;
 const MAX_PENDING_CALLS: usize = 256;
 /// Writer deadline for one frame to a stalled destination.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Caps on destination-reported strings retained or echoed in
+/// errors: `server_info` and rpc_error frames are destination
+/// input under the 100 MiB frame limit, so an unbounded
+/// permissions list / error message would be retained on the
+/// link and cloned into every probe/error for its lifetime.
+const MAX_DESTINATION_PERMISSIONS: usize = 64;
+const MAX_DESTINATION_PERMISSION_BYTES: usize = 128;
+const MAX_DESTINATION_SERVER_ID_BYTES: usize = 256;
+const MAX_DESTINATION_ERROR_CODE_BYTES: usize = 128;
+const MAX_DESTINATION_ERROR_MESSAGE_BYTES: usize = 2048;
+
+/// Bound one destination-reported string for retention/echo:
+/// control characters become spaces (log safety) and the result
+/// is truncated on a char boundary with a marker.
+fn bounded_destination_string(value: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "[truncated]";
+    let mut out = String::with_capacity(value.len().min(max_bytes));
+    for ch in value.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if out.len() + ch.len_utf8() > max_bytes {
+            let keep = max_bytes.saturating_sub(MARKER.len());
+            while out.len() > keep {
+                out.pop();
+            }
+            out.push_str(MARKER);
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Destination link grants from `server_info.permissions`,
+/// bounded and deduped. Unknown (future) permission names are
+/// kept within the caps; they simply never intersect a caller
+/// grant this build knows.
+fn bounded_destination_permissions(info: &Value) -> Vec<String> {
+    let mut permissions: Vec<String> = Vec::new();
+    if let Some(items) = info["permissions"].as_array() {
+        // Scan a bounded prefix: entries past it cannot be
+        // retained anyway.
+        for item in items.iter().take(MAX_DESTINATION_PERMISSIONS * 16) {
+            let Some(permission) = item.as_str() else {
+                continue;
+            };
+            if permission.is_empty()
+                || permission.len() > MAX_DESTINATION_PERMISSION_BYTES
+                || permission.chars().any(|c| c.is_control())
+                || permissions.iter().any(|p| p == permission)
+            {
+                continue;
+            }
+            permissions.push(permission.to_string());
+            if permissions.len() >= MAX_DESTINATION_PERMISSIONS {
+                break;
+            }
+        }
+    }
+    permissions
+}
 
 /// Same explicit limits as the daemon side: the settled 100 MiB
 /// message contract instead of tungstenite's 64/16 MiB defaults,
@@ -572,16 +632,28 @@ impl HostLinkManager {
                         if value["type"] == "hello.rejected" {
                             return Err(ConnectError::Fatal(format!(
                                 "host rejected hello: {}",
-                                value["reason"]
-                                    .as_str()
-                                    .or_else(|| value["payload"]["reason"].as_str())
-                                    .unwrap_or("unknown")
+                                bounded_destination_string(
+                                    value["reason"]
+                                        .as_str()
+                                        .or_else(|| value["payload"]["reason"].as_str())
+                                        .unwrap_or("unknown"),
+                                    MAX_DESTINATION_ERROR_MESSAGE_BYTES,
+                                )
                             )));
                         }
                     }
                     Ok(Message::Close(frame)) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| {
+                                bounded_destination_string(
+                                    &f.reason,
+                                    MAX_DESTINATION_ERROR_MESSAGE_BYTES,
+                                )
+                            })
+                            .unwrap_or_default();
                         return Err(ConnectError::Retryable(format!(
-                            "host closed during hello: {frame:?}"
+                            "host closed during hello: {reason}"
                         )));
                     }
                     Ok(_) => continue,
@@ -598,7 +670,14 @@ impl HostLinkManager {
         .map_err(|_| ConnectError::Retryable("host hello timed out".to_string()))??;
         let server_id = info["serverId"]
             .as_str()
-            .ok_or_else(|| ConnectError::Fatal("host server_info has no serverId".to_string()))?
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= MAX_DESTINATION_SERVER_ID_BYTES
+                    && !id.chars().any(|c| c.is_control())
+            })
+            .ok_or_else(|| {
+                ConnectError::Fatal("host server_info has no usable serverId".to_string())
+            })?
             .to_string();
         if server_id == self.self_server_id {
             return Err(ConnectError::Fatal(
@@ -622,15 +701,7 @@ impl HostLinkManager {
                 &registration.target,
             )
             .map_err(|e| ConnectError::Fatal(e.to_string()))?;
-        let permissions: Vec<String> = info["permissions"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let permissions = bounded_destination_permissions(&info);
         let multiplexing = info["features"]["hostMultiplexing"] == true;
         let (tx, mut rx) = mpsc::channel::<QueuedFrame>(MAX_QUEUED_FRAMES);
         let budget = Arc::new(Mutex::new(
@@ -727,22 +798,33 @@ impl HostLinkManager {
                         };
                         // Virtual-session channel envelope: the
                         // correlated reply is the inner message.
+                        // Borrow it and check the pending map
+                        // before cloning anything: an unsolicited
+                        // or duplicate destination frame (up to
+                        // the 100 MiB frame limit) must not make
+                        // the reader clone a payload nobody waits
+                        // for.
                         let value = if value["type"] == "session" && value.get("message").is_some()
                         {
-                            value["message"].clone()
+                            &value["message"]
                         } else {
-                            value
+                            &value
                         };
-                        let Some(request_id) = value["requestId"].as_str().map(str::to_string)
-                        else {
+                        let Some(request_id) = value["requestId"].as_str() else {
                             continue;
                         };
-                        if let Some(tx) = reader_link.pending.lock().await.remove(&request_id) {
+                        if let Some(tx) = reader_link.pending.lock().await.remove(request_id) {
                             if value["type"] == "rpc_error" {
                                 let _ = tx.send(Err(format!(
                                     "{}: {}",
-                                    value["error"]["code"].as_str().unwrap_or("rpc_error"),
-                                    value["error"]["message"].as_str().unwrap_or("")
+                                    bounded_destination_string(
+                                        value["error"]["code"].as_str().unwrap_or("rpc_error"),
+                                        MAX_DESTINATION_ERROR_CODE_BYTES,
+                                    ),
+                                    bounded_destination_string(
+                                        value["error"]["message"].as_str().unwrap_or(""),
+                                        MAX_DESTINATION_ERROR_MESSAGE_BYTES,
+                                    )
                                 )));
                             } else {
                                 let _ = tx.send(Ok(value["payload"].clone()));
@@ -778,15 +860,21 @@ impl HostLinkManager {
     /// remove/update/disable): mark it dead, close the socket,
     /// kill any SSH transport, and fail pending calls. The next
     /// call reconnects from the saved registration — or fails if
-    /// it is gone/disabled. Also drops the connect gate when no
-    /// connect is in flight.
+    /// it is gone/disabled. Also drops the connect gate when the
+    /// map holds its sole strong reference.
     pub async fn invalidate(&self, registration_id: &str) {
         if let Some(link) = self.links.lock().await.remove(registration_id) {
             Self::close_link(&link, "host registration changed (outcome unknown)").await;
         }
         let mut gates = self.connect_gates.lock().await;
         if let Some(gate) = gates.get(registration_id) {
-            if gate.try_lock().is_ok() {
+            // Prune only when the map holds the sole strong ref.
+            // `try_lock` succeeding is not enough: a caller may
+            // have cloned the gate and be about to lock it, and
+            // removing the entry then lets the next caller mint a
+            // second gate — two concurrent connects for one
+            // registration.
+            if Arc::strong_count(gate) == 1 {
                 gates.remove(registration_id);
             }
         }
@@ -850,7 +938,7 @@ impl HostLinkManager {
                     .list()
                     .map(|hosts| hosts.into_iter().map(|h| h.registration_id).collect())
                     .unwrap_or_default();
-                gates.retain(|id, gate| existing.contains(id) || gate.try_lock().is_err());
+                gates.retain(|id, gate| existing.contains(id) || Arc::strong_count(gate) > 1);
                 if gates.len() >= agents_core::MAX_HOST_REGISTRATIONS {
                     return Err("too many host connect gates".to_string());
                 }
@@ -1546,6 +1634,39 @@ mod tests {
             "unknown ids must not create gates"
         );
         assert!(links.links.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidate_prunes_gate_only_at_sole_strong_ref() {
+        let home = tempfile::tempdir().unwrap();
+        let links = manager(home.path());
+        let gate = Arc::new(Mutex::new(()));
+        links
+            .connect_gates
+            .lock()
+            .await
+            .insert("reg".to_string(), gate.clone());
+        // A caller holds a clone (about to lock): pruning now
+        // would let the next caller mint a second gate.
+        links.invalidate("reg").await;
+        assert!(links.connect_gates.lock().await.contains_key("reg"));
+        drop(gate);
+        links.invalidate("reg").await;
+        assert!(!links.connect_gates.lock().await.contains_key("reg"));
+    }
+
+    #[test]
+    fn destination_permissions_and_error_strings_are_capped() {
+        let mut items: Vec<Value> = (0..200).map(|i| json!(format!("perm.{i}"))).collect();
+        items.push(json!("x".repeat(MAX_DESTINATION_PERMISSION_BYTES + 1)));
+        items.push(json!("bad\nperm"));
+        items.push(json!("perm.0"));
+        let permissions = bounded_destination_permissions(&json!({ "permissions": items }));
+        assert_eq!(permissions.len(), MAX_DESTINATION_PERMISSIONS);
+        assert!(permissions.iter().all(|p| p.len() <= 128));
+        let capped = bounded_destination_string(&"y".repeat(5000), 128);
+        assert!(capped.len() <= 128 && capped.ends_with("[truncated]"));
+        assert_eq!(bounded_destination_string("a\nb", 128), "a b");
     }
 
     #[tokio::test]

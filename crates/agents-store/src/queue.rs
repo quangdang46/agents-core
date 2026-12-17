@@ -269,6 +269,23 @@ mod tests {
     }
 
     #[test]
+    fn queue_seq_counter_at_max_fails_closed_without_wrapping() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.enqueue(input("m1", "a", "one")).unwrap();
+        store
+            .queue_store()
+            .connection()
+            .execute(
+                "UPDATE agent_message_queue_recipients SET next_seq = ?1 WHERE recipient_id = 'a'",
+                rusqlite::params![i64::MAX],
+            )
+            .unwrap();
+        let err = store.enqueue(input("m2", "a", "two")).unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(store.list_by_recipient("a").unwrap().len(), 1);
+    }
+
+    #[test]
     fn enqueue_caps_at_100() {
         let store = SqliteStore::open_in_memory().unwrap();
         for i in 0..100 {

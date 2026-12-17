@@ -589,7 +589,7 @@ impl ClaudeLineMapper {
                 }
                 ClaudeStreamEvent::AssistantText { text }
                 | ClaudeStreamEvent::PartialAssistantText { text } => {
-                    self.final_text.push_str(&text);
+                    agents_core::push_bounded_final_text(&mut self.final_text, &text);
                     out.push(timeline_event(
                         provider,
                         turn_id,
@@ -663,7 +663,7 @@ impl ClaudeLineMapper {
                     // The result event carries the complete final answer;
                     // it supersedes the accumulated deltas.
                     if let Some(text) = text {
-                        self.final_text = text;
+                        self.final_text = agents_core::bounded_final_text(text);
                     }
                 }
             }
@@ -1528,7 +1528,13 @@ impl AgentSession for ClaudeSession {
                                 continue;
                             }
                             backlog_segment_open = false;
-                            segments.push(mapper.final_text().to_string());
+                            // Bound retained segments in
+                            // aggregate, not just per segment.
+                            if segments.iter().map(|s| s.len()).sum::<usize>()
+                                < agents_core::MAX_FINAL_TEXT_BYTES
+                            {
+                                segments.push(mapper.final_text().to_string());
+                            }
                             if self.cancelled.load(Ordering::SeqCst) {
                                 // Interrupt result is is_error; a
                                 // success result means the turn beat
@@ -1632,12 +1638,14 @@ impl AgentSession for ClaudeSession {
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
         }
-        let final_text = segments
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let final_text = agents_core::bounded_final_text(
+            segments
+                .iter()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
             // Steers queued into the interrupted turn are stale.
