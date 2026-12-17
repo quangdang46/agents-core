@@ -1733,6 +1733,22 @@ fn print_workspace_status(
 }
 
 /// One single-line human field (id, title, label, cwd, …).
+/// Terminal `extends` base for a provider id (custom chain
+/// resolved through config overrides, cycle-bounded).
+fn provider_base(
+    overrides: &std::collections::HashMap<String, agents_core::ProviderOverride>,
+    id: &str,
+) -> String {
+    let mut current = id.to_string();
+    for _ in 0..16 {
+        match overrides.get(&current).and_then(|o| o.extends.clone()) {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    current
+}
+
 fn display_field<T: std::fmt::Display + ?Sized>(value: &T) -> String {
     sanitize_display(&value.to_string(), false)
 }
@@ -2085,7 +2101,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     if json_mode {
                         outln!(
                             "{}",
-                            serde_json::json!({"agentId": agent_id, "detached": true})
+                            serde_json::json!({"agentId": agent_id, "pid": null, "detached": true})
                         );
                     } else {
                         outln!(
@@ -4393,8 +4409,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &rows);
             } else {
                 for row in rows {
+                    let base = provider_base(&overrides, row["provider"].as_str().unwrap_or(""));
                     let status = if let Some(error) = row["error"].as_str() {
                         format!("error: {}", display_field(error))
+                    } else if base == "muse" {
+                        // Binary may be present, but run is
+                        // catalog-only (doctor says the same).
+                        "catalog-only".to_string()
                     } else if row["available"].as_bool().unwrap_or(false) {
                         "available".to_string()
                     } else {
@@ -4411,6 +4432,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Provider(ProviderCommands::Catalog { id }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
+            let overrides = core.load_daemon_config()?.agents.providers;
             let entries = core.provider_catalogs(Some(&id)).await?;
             let entry = entries
                 .into_iter()
@@ -4422,7 +4444,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 outln!(
                     "{}  {}",
                     display_field(&entry.provider),
-                    if entry.available {
+                    if entry.error.is_some() {
+                        // Diagnostic entry: binary presence was
+                        // never checked; the error line below
+                        // carries the reason.
+                        "unavailable"
+                    } else if provider_base(&overrides, &entry.provider) == "muse" {
+                        "catalog-only"
+                    } else if entry.available {
                         "available"
                     } else {
                         "unavailable (binary not installed)"
@@ -4535,16 +4564,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // Terminal extends base: custom mock/muse and
                 // disabled/unregistered ids must not probe a
                 // binary and report ok/unknown-binary.
-                let base = {
-                    let mut current = pid.clone();
-                    for _ in 0..16 {
-                        match overrides.get(&current).and_then(|o| o.extends.clone()) {
-                            Some(next) if next != current => current = next,
-                            _ => break,
-                        }
-                    }
-                    current
-                };
+                let base = provider_base(&overrides, pid);
                 let disabled = overrides.get(pid).and_then(|o| o.enabled) == Some(false);
                 let (mut status, version) = if disabled {
                     any_bad = true;
@@ -4552,6 +4572,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 } else if registry.get(pid).is_none() && diagnostic.is_none() {
                     any_bad = true;
                     ("not-registered".to_string(), None)
+                } else if diagnostic.is_some() {
+                    // Before the mock/muse shortcuts: a typo'd
+                    // custom-mock/muse config that failed to
+                    // register is broken, not ok/catalog-only.
+                    any_bad = true;
+                    ("broken-config".to_string(), None)
                 } else if base == "mock" {
                     ("ok".to_string(), None)
                 } else if base == "muse" {
@@ -4559,9 +4585,6 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     // fails ProviderUnavailable (README).
                     any_bad = true;
                     ("catalog-only".to_string(), None)
-                } else if diagnostic.is_some() {
-                    any_bad = true;
-                    ("broken-config".to_string(), None)
                 } else {
                     match binary_name.as_deref() {
                         None => {
