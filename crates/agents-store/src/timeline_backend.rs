@@ -1278,13 +1278,24 @@ fn create_scope(
             params![existing.id],
         )?;
     }
-    let timestamp = seed.timestamp.clone().unwrap_or_else(now_iso);
-    let start_seq = seed.next_seq.unwrap_or(1);
-    let source_rows: Vec<Value> = if !seed.rows.is_empty() {
-        seed.rows.clone()
+    // Destructure the seed by value: `seed.rows` moves into
+    // the projection instead of cloning the whole source
+    // history beside it (the JSONL migration path), and the
+    // projected rows move back out via `into_rows`.
+    let TimelineSeed {
+        entries,
+        rows: seed_rows,
+        next_seq: seed_next_seq,
+        epoch: seed_epoch,
+        timestamp: seed_timestamp,
+    } = seed;
+    let timestamp = seed_timestamp.unwrap_or_else(now_iso);
+    let start_seq = seed_next_seq.unwrap_or(1);
+    let source_rows: Vec<Value> = if !seed_rows.is_empty() {
+        seed_rows
     } else {
-        let mut rows = Vec::with_capacity(seed.entries.len());
-        for (index, entry) in seed.entries.iter().enumerate() {
+        let mut rows = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
             let seq = start_seq.checked_add(index as i64).ok_or_else(|| {
                 TimelineError::Message("timeline seed seq exhausted; refusing to wrap".to_string())
             })?;
@@ -1299,12 +1310,12 @@ fn create_scope(
         let candidate = checked_inc("next_seq", seq_of(row, "seq").unwrap_or(0))?;
         next_seq = next_seq.max(candidate);
     }
-    let projection = TimelineProjection::new(&source_rows);
-    let rows = projection.get_rows();
+    let projection = TimelineProjection::from_owned_rows(source_rows);
     let active_segment_start_seq = projection.get_active_segment_start_seq();
+    let rows = projection.into_rows();
     let mut record = ScopeRecord {
         id: 0,
-        epoch: seed.epoch.clone().unwrap_or_else(default_uuid),
+        epoch: seed_epoch.unwrap_or_else(default_uuid),
         next_seq,
         min_seq: rows
             .first()

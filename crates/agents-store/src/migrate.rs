@@ -22,7 +22,7 @@ use crate::error::StoreError;
 use crate::timeline::TimelineStore as _;
 use crate::{SqliteStore, TimelineSeed};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +41,21 @@ pub struct MigrationReport {
     pub next_seq: i64,
 }
 
+/// Add the camelCase identity alias for `item_obj`'s type
+/// (`clientMessageId` / `messageId` / `callId`), cloning only
+/// the id value itself.
+fn add_identity_alias(item_obj: &mut Map<String, Value>) {
+    let (source, alias) = match item_obj.get("type").and_then(Value::as_str) {
+        Some("user_message") => ("message_id", "clientMessageId"),
+        Some("assistant_message") => ("message_id", "messageId"),
+        Some("tool_call") | Some("tool_result") => ("call_id", "callId"),
+        _ => return,
+    };
+    if let Some(id) = item_obj.get(source).cloned() {
+        item_obj.insert(alias.into(), id);
+    }
+}
+
 /// Translate a flattened `agents-core` `TimelineItem` JSON object into the
 /// kernel item object: the same object plus the camelCase aliases the
 /// kernel's fold/identity logic reads — `clientMessageId` for
@@ -48,53 +63,56 @@ pub struct MigrationReport {
 /// `tool_call`/`tool_result`. The snake_case originals are kept: the item
 /// JSON is opaque to the kernel apart from those keys, and `agents-core`
 /// deserializes it back ignoring the aliases.
-pub fn agents_core_item_to_kernel_item(item: &Value) -> Value {
-    let Some(obj) = item.as_object() else {
-        return item.clone();
+///
+/// Consumes the item: field values move into the kernel object
+/// instead of deep-cloning every value (migration owns each
+/// parsed line, so the clone was a full extra copy per row).
+pub fn agents_core_item_to_kernel_item(item: Value) -> Value {
+    let Value::Object(obj) = item else {
+        return item;
     };
     let mut item_obj = Map::new();
     for (key, value) in obj {
         if matches!(key.as_str(), "seq" | "timestamp" | "turnId") {
             continue;
         }
-        item_obj.insert(key.clone(), value.clone());
+        item_obj.insert(key, value);
     }
-    match item_obj.get("type").and_then(Value::as_str) {
-        Some("user_message") => {
-            if let Some(id) = item_obj.get("message_id").cloned() {
-                item_obj.insert("clientMessageId".into(), id);
-            }
-        }
-        Some("assistant_message") => {
-            if let Some(id) = item_obj.get("message_id").cloned() {
-                item_obj.insert("messageId".into(), id);
-            }
-        }
-        Some("tool_call") | Some("tool_result") => {
-            if let Some(id) = item_obj.get("call_id").cloned() {
-                item_obj.insert("callId".into(), id);
-            }
-        }
-        _ => {}
-    }
+    add_identity_alias(&mut item_obj);
     Value::Object(item_obj)
 }
 
 /// Translate one `agents-core` `TimelineItem` JSON object into a kernel
-/// source row (`{"seq", "timestamp", "turnId"?, "item"}`).
+/// source row (`{"seq", "timestamp", "turnId"?, "item"}`), consuming
+/// the item (values move; see [`agents_core_item_to_kernel_item`]).
 /// Returns `None` when the line has no integer `seq`.
-pub fn jsonl_item_to_kernel_row(item: &Value) -> Option<Value> {
-    let seq = item.get("seq")?.as_i64()?;
-    let obj = item.as_object()?;
+pub fn jsonl_item_to_kernel_row(item: Value) -> Option<Value> {
+    let Value::Object(obj) = item else {
+        return None;
+    };
+    let (mut seq, mut timestamp, mut turn_id) = (None, None, None);
+    let mut item_obj = Map::new();
+    for (key, value) in obj {
+        match key.as_str() {
+            "seq" => seq = Some(value),
+            "timestamp" => timestamp = Some(value),
+            "turnId" => turn_id = Some(value),
+            _ => {
+                item_obj.insert(key, value);
+            }
+        }
+    }
+    let seq = seq?.as_i64()?;
+    add_identity_alias(&mut item_obj);
     let mut row = Map::new();
     row.insert("seq".into(), Value::from(seq));
-    if let Some(ts) = obj.get("timestamp") {
-        row.insert("timestamp".into(), ts.clone());
+    if let Some(ts) = timestamp {
+        row.insert("timestamp".into(), ts);
     }
-    if let Some(turn) = obj.get("turnId") {
-        row.insert("turnId".into(), turn.clone());
+    if let Some(turn) = turn_id {
+        row.insert("turnId".into(), turn);
     }
-    row.insert("item".into(), agents_core_item_to_kernel_item(item));
+    row.insert("item".into(), Value::Object(item_obj));
     Some(Value::Object(row))
 }
 
@@ -103,18 +121,25 @@ pub fn jsonl_item_to_kernel_row(item: &Value) -> Option<Value> {
 /// same `seq` winning, rows sorted by ascending `seq`. Returns the rows
 /// plus the number of non-blank lines read (before same-`seq` folding).
 pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
-    // Stream line by line with a seq index: timelines are legitimately
-    // large, so neither whole-file RAM nor O(n^2) same-seq scans.
-    let file = std::fs::File::open(path)?;
+    // Stream line by line into a seq-keyed map: timelines are
+    // legitimately large, so neither whole-file RAM nor O(n^2)
+    // same-seq scans. The map is the index and the sorted
+    // output in one — no separate hash index beside a row vec,
+    // and a later line with the same seq replaces the earlier
+    // row in place.
+    // Regular-file open: a FIFO at the timeline path errors
+    // fast instead of hanging startup migration forever.
+    let file = agents_fs::regular_file::open_regular_file(path)?;
     let mut reader = std::io::BufReader::new(file);
-    let mut by_seq: Vec<(i64, usize, Value)> = Vec::new();
-    let mut index_by_seq: HashMap<i64, usize> = HashMap::new();
+    let mut by_seq: BTreeMap<i64, Value> = BTreeMap::new();
     let mut lines_read = 0;
     let mut index = 0usize;
+    let mut line = String::new();
     loop {
         // Capped line read: one hostile line must not OOM
-        // startup migration (loader parity).
-        let mut line = String::new();
+        // startup migration (loader parity). The buffer is
+        // reused across lines.
+        line.clear();
         let read = reader
             .by_ref()
             .take(MAX_JSONL_LINE_BYTES as u64 + 1)
@@ -142,7 +167,7 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
                 path.display()
             ))
         })?;
-        let Some(row) = jsonl_item_to_kernel_row(&item) else {
+        let Some(row) = jsonl_item_to_kernel_row(item) else {
             return Err(StoreError::Message(format!(
                 "line {} of {} has no integer seq",
                 index,
@@ -161,19 +186,9 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
                 path.display()
             )));
         }
-        match index_by_seq.get(&seq) {
-            Some(&pos) => by_seq[pos] = (seq, index, row),
-            None => {
-                index_by_seq.insert(seq, by_seq.len());
-                by_seq.push((seq, index, row));
-            }
-        }
+        by_seq.insert(seq, row);
     }
-    by_seq.sort_by_key(|(seq, _, _)| *seq);
-    Ok((
-        by_seq.into_iter().map(|(_, _, row)| row).collect(),
-        lines_read,
-    ))
+    Ok((by_seq.into_values().collect(), lines_read))
 }
 
 /// Migrate one JSONL file into the store, replacing the agent's SQLite
@@ -185,10 +200,11 @@ pub fn migrate_jsonl_file(
 ) -> Result<MigrationReport, StoreError> {
     let (rows, lines_read) = read_jsonl_rows(path)?;
     let rows_imported = rows.len();
+    // `read_jsonl_rows` returns rows ascending by seq, so the
+    // max is the tail — no full scan to find it.
     let max_seq = rows
-        .iter()
-        .filter_map(|r| r.get("seq").and_then(Value::as_i64))
-        .max()
+        .last()
+        .and_then(|r| r.get("seq").and_then(Value::as_i64))
         .unwrap_or(0);
     let next_seq = max_seq.checked_add(1).ok_or_else(|| {
         StoreError::Message(format!(
@@ -376,6 +392,87 @@ mod tests {
         assert_eq!(reports[0].next_seq, 6);
         assert_eq!(reports[1].agent_id, "b-agent");
         assert_eq!(store.head("a-agent").unwrap().unwrap().seq, 5);
+    }
+
+    #[test]
+    fn migration_out_of_order_duplicate_continuation_and_identity() {
+        // Equivalence pin for the by-value/BTreeMap read path:
+        // out-of-order seqs import ascending, a later duplicate
+        // seq wins, assistant chunks with one message id fold
+        // into a single row spanning both seqs, a tool-call
+        // identity update folds in place, and appends continue
+        // after the true max.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let path = write_jsonl(
+            &timeline_dir,
+            "agent-1",
+            &[
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:02.000Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"running"}"#,
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"Hel"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:01.000Z","turnId":"t1","type":"assistant_message","message_id":"a1","text":"lo"}"#,
+                r#"{"seq":4,"timestamp":"2026-12-11T10:00:03.000Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"completed"}"#,
+                // Duplicate seq 3, later line wins over the
+                // running tool call above.
+                r#"{"seq":3,"timestamp":"2026-12-11T10:00:02.500Z","turnId":"t1","type":"tool_call","call_id":"c1","name":"shell","status":"running","input":{"cmd":"ls"}}"#,
+            ],
+        );
+        let store = SqliteStore::open_in_memory().unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, 5);
+        assert_eq!(report.rows_imported, 4);
+        assert_eq!((report.max_seq, report.next_seq), (4, 5));
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["seqStart"], 1);
+        assert_eq!(rows[0]["seqEnd"], 2);
+        assert_eq!(rows[0]["item"]["text"], "Hello");
+        assert_eq!(rows[0]["item"]["messageId"], "a1");
+        assert_eq!(rows[1]["seqStart"], 3);
+        assert_eq!(rows[1]["seqEnd"], 4);
+        assert_eq!(rows[1]["item"]["callId"], "c1");
+        assert_eq!(rows[1]["item"]["status"], "completed");
+        // The duplicate-seq winner's input survived the fold.
+        assert_eq!(rows[1]["item"]["input"]["cmd"], "ls");
+        let appended = store
+            .append(
+                "agent-1",
+                &[crate::TimelineEntry::with_turn(
+                    serde_json::json!({"type":"user_message","text":"again","messageId":"m2","clientMessageId":"m2"}),
+                    "t2",
+                    "2026-12-11T10:00:04.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!(appended.head.seq, 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_jsonl_or_db_path_errors_instead_of_hanging() {
+        // Migration read and DB open would each block forever
+        // on a plain open of the FIFO; timeout-guard the
+        // thread so a regression fails instead of wedging.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        for path in [timeline_dir.join("a.jsonl"), home.join("paseo.db")] {
+            let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = read_jsonl_rows(&timeline_dir.join("a.jsonl"));
+            let db = SqliteStore::open(&home.join("paseo.db"));
+            let _ = tx.send((read.is_err(), db.is_err()));
+        });
+        let (read_err, db_err) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("FIFO migration/db opens must error, not hang");
+        assert!(read_err && db_err);
     }
 
     #[test]

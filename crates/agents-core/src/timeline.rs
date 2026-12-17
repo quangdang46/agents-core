@@ -582,15 +582,10 @@ impl TimelineStore {
         let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
         line.push('\n');
         use std::io::Write as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         Self::repair_torn_tail(&path, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
-        let mut file = options.open(path)?;
+        // Regular-file append: a FIFO planted at the timeline
+        // path must error, not block the append forever.
+        let mut file = agents_fs::regular_file::open_private_regular_file_append(&path)?;
         file.write_all(line.as_bytes())?;
         file.sync_data()
     }
@@ -606,9 +601,17 @@ impl TimelineStore {
     /// torn by definition and truncated unread.
     fn repair_torn_tail(path: &std::path::Path, cap: u64) -> std::io::Result<()> {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-        let Ok(meta) = std::fs::metadata(path) else {
-            return Ok(());
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
         if meta.len() == 0 {
             return Ok(());
         }
@@ -674,7 +677,9 @@ impl TimelineStore {
         // Stream line by line with a per-line cap: the JSONL file
         // is append-only and legitimately large, but one hostile
         // line must not be slurped whole.
-        let file = match std::fs::File::open(&path) {
+        // Regular-file open: a FIFO at the timeline path errors
+        // fast instead of blocking the load forever.
+        let mut file = match crate::open_regular_file(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(WindowedRows {
@@ -687,16 +692,17 @@ impl TimelineStore {
         };
         // A final line without a trailing newline may be a torn
         // append from a crash; only that line may be skipped.
+        // Probe the last byte on the same handle, then rewind
+        // for the reader.
         let torn_tail_possible = {
             use std::io::{Read as _, Seek as _, SeekFrom};
-            // Separate open: try_clone would share the file offset and
-            // move the reader's start position.
-            let mut probe = std::fs::File::open(&path)?;
-            let len = probe.metadata()?.len();
-            len > 0 && probe.seek(SeekFrom::End(-1)).is_ok() && {
+            let len = file.metadata()?.len();
+            let torn = len > 0 && file.seek(SeekFrom::End(-1)).is_ok() && {
                 let mut byte = [0u8; 1];
-                probe.read_exact(&mut byte).is_ok() && byte[0] != b'\n'
-            }
+                file.read_exact(&mut byte).is_ok() && byte[0] != b'\n'
+            };
+            file.seek(SeekFrom::Start(0))?;
+            torn
         };
         let mut reader = std::io::BufReader::new(file);
         // The store is append-only, but the projection folds continuations
@@ -802,7 +808,7 @@ impl TimelineStore {
     /// projection under a taken seq.
     pub fn max_seq(&self, agent_id: &str) -> std::io::Result<u64> {
         let path = self.path_for(agent_id);
-        let file = match std::fs::File::open(&path) {
+        let file = match crate::open_regular_file(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
@@ -1362,6 +1368,36 @@ mod tests {
         let mut projection = TimelineProjection::with_next_seq(u64::MAX);
         let row = projection.append(assistant("m2", "hi", "t1")).clone();
         assert_eq!(row.seq, MAX_TIMELINE_SEQ, "no wrap to 0/1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_timeline_path_errors_instead_of_hanging() {
+        // Load, seed scan, and append would each block forever
+        // on a plain open of the FIFO; timeout-guard the thread
+        // so a regression fails instead of wedging the suite.
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        std::fs::create_dir_all(store.path_for("a1").parent().unwrap()).unwrap();
+        let path = store.path_for("a1");
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut item = assistant("m1", "hello", "t1");
+            item.seq = 1;
+            let results = (
+                store.load("a1").is_err(),
+                store.max_seq("a1").is_err(),
+                store.append("a1", &item).is_err(),
+            );
+            let _ = tx.send(results);
+        });
+        let (load_err, seed_err, append_err) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("FIFO timeline opens must error, not hang");
+        assert!(load_err && seed_err && append_err);
+        assert!(!std::fs::metadata(&path).unwrap().is_file());
     }
 
     #[test]

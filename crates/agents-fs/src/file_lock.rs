@@ -64,12 +64,17 @@ impl FileLock {
                 fs::create_dir_all(parent)?;
             }
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A planted FIFO at the lock path must refuse fast,
+            // not block the open (or flock a pipe).
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        crate::regular_file::ensure_regular_file(&file, path)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -151,7 +156,10 @@ pub fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
-    let file = File::open(path)?;
+    // Regular-file open: this read runs while holding the
+    // flock, so a FIFO at the store path would wedge the
+    // mutation — and every later one queued on the lock.
+    let file = crate::regular_file::open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
@@ -172,7 +180,7 @@ pub fn is_exclusively_locked(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let file = match OpenOptions::new().read(true).open(path) {
+        let file = match crate::regular_file::open_regular_file(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
@@ -417,6 +425,45 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("state cap"), "{err}");
         assert!(!path.exists(), "oversize document must not be written");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_store_or_lock_path_errors_instead_of_hanging() {
+        // Every open here would block forever on a plain
+        // `File::open` of the FIFO; run on a thread with a
+        // timeout so a regression fails instead of wedging CI.
+        let dir = temp_dir("fifo");
+        let store = dir.join("store.json");
+        let fifo = dir.join("pipe");
+        for path in [&store, &fifo] {
+            let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_owned = store.clone();
+        let fifo_owned = fifo.clone();
+        std::thread::spawn(move || {
+            // Locked update reading a FIFO store (under flock).
+            let update = update_json_atomic::<Store, (), io::Error, _>(
+                &store_owned,
+                1 << 20,
+                Duration::from_secs(5),
+                Store::default(),
+                |_store| Ok(((), true)),
+            );
+            // Lock acquisition and probe on a FIFO lock path.
+            let lock = FileLock::try_acquire(&fifo_owned);
+            let probe = is_exclusively_locked(&fifo_owned);
+            let _ = tx.send((update.is_err(), lock.is_err(), probe.is_err()));
+        });
+        let (update_err, lock_err, probe_err) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("FIFO opens must error, not hang");
+        assert!(update_err && lock_err && probe_err);
+        // The FIFO was not replaced or written through.
+        assert!(!fs::metadata(&store).unwrap().is_file());
         let _ = fs::remove_dir_all(dir);
     }
 

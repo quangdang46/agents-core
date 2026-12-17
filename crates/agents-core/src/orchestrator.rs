@@ -1443,6 +1443,20 @@ struct Inner {
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
+    /// Per-agent timeline-append lock: serializes one agent's
+    /// durable append + mirror fold (seq assignment, JSONL
+    /// seed scan, write+sync) without holding the global
+    /// `projections` mutex across blocking IO, so one agent's
+    /// slow disk no longer stalls every other agent's appends
+    /// and snapshots. Weak entries pruned on access, like
+    /// `op_locks`. Delete/discard/retire take the same lock
+    /// around their mirror+durable teardown/rebuild, so an
+    /// in-flight append cannot resurrect a removed timeline
+    /// or overwrite a rewound mirror. Lock order is always
+    /// `op_locks` (when held by the caller) → this → the
+    /// brief `projections` lock; nothing acquires an op lock
+    /// while holding this one.
+    timeline_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     /// Client instance that created each live session, by
@@ -1791,6 +1805,7 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
+                timeline_locks: Mutex::new(HashMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 session_clients: Mutex::new(HashMap::new()),
@@ -2488,6 +2503,18 @@ impl AgentsCore {
     /// holds only locks some caller currently holds or waits on.
     async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.inner.op_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// The per-agent timeline lock (see `Inner::timeline_locks`).
+    async fn timeline_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.inner.timeline_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
             return lock;
@@ -6435,6 +6462,8 @@ impl AgentsCore {
     /// Best-effort removal of an unpublished agent's timeline
     /// (failed fork copy): durable scope, JSONL file, mirror.
     async fn discard_timeline(&self, agent_id: &str) {
+        let timeline_lock = self.timeline_lock(agent_id).await;
+        let _timeline_guard = timeline_lock.lock().await;
         #[cfg(feature = "sqlite")]
         {
             let agent_owned = agent_id.to_string();
@@ -6479,6 +6508,12 @@ impl AgentsCore {
         // stays one bounded WebSocket message. The live publish
         // path applies the same limiter to the stream copy.
         let item = crate::timeline::limit_timeline_item(item);
+        // One agent's appends serialize here (seq order =
+        // durable order = mirror fold order); other agents
+        // proceed in parallel, and the global projections
+        // mutex is only ever held for in-memory mirror access.
+        let timeline_lock = self.timeline_lock(agent_id).await;
+        let _timeline_guard = timeline_lock.lock().await;
         #[cfg(feature = "sqlite")]
         {
             let (agent_owned, item_owned) = (agent_id.to_string(), item.clone());
@@ -6515,39 +6550,57 @@ impl AgentsCore {
             // No SQLite handle for this process: JSONL fallback below.
         }
         {
-            let mut projections = self.inner.projections.lock().await;
-            if !projections.contains_key(agent_id) {
-                // Seed the sequence from the durable JSONL rows so a
-                // restart does not re-assign seqs 1.. over existing
-                // rows. A corrupt seq (out of range, or no successor
-                // left) fails the append loudly: seeding from 0 on
-                // error would re-assign seqs over durable rows.
-                let seed = self.inner.timelines.max_seq(agent_id)?;
-                if seed >= crate::timeline::MAX_TIMELINE_SEQ {
-                    return Err(AgentsError::storage(format!(
-                        "JSONL timeline for agent {agent_id} has seq {seed} with no successor; refusing to append"
-                    )));
+            // Fold on a clone of the mirror and install it only
+            // after the durable append lands: readers keep
+            // seeing the pre-append mirror during the write
+            // (never a ghost row a failed write rolls back),
+            // and a failed append leaves mirror and seq
+            // untouched — the same outcome the old
+            // snapshot-and-restore under the global lock had,
+            // without holding that lock (or the executor)
+            // across the seed scan and write+sync.
+            let existing = {
+                let projections = self.inner.projections.lock().await;
+                projections.get(agent_id).cloned()
+            };
+            let mut projection = match existing {
+                Some(projection) => projection,
+                None => {
+                    // Seed the sequence from the durable JSONL
+                    // rows so a restart does not re-assign seqs
+                    // 1.. over existing rows. A corrupt seq (out
+                    // of range, or no successor left) fails the
+                    // append loudly: seeding from 0 on error
+                    // would re-assign seqs over durable rows.
+                    // The full-file scan runs on the blocking
+                    // pool; the per-agent lock makes concurrent
+                    // first appends seed exactly once.
+                    let store = self.inner.timelines.clone();
+                    let agent_owned = agent_id.to_string();
+                    let seed = tokio::task::spawn_blocking(move || store.max_seq(&agent_owned))
+                        .await
+                        .expect("jsonl seed task panicked")?;
+                    if seed >= crate::timeline::MAX_TIMELINE_SEQ {
+                        return Err(AgentsError::storage(format!(
+                            "JSONL timeline for agent {agent_id} has seq {seed} with no successor; refusing to append"
+                        )));
+                    }
+                    TimelineProjection::with_next_seq(seed)
                 }
-                projections.insert(
-                    agent_id.to_string(),
-                    TimelineProjection::with_next_seq(seed),
-                );
-            }
-            // Durable append while holding the projection lock,
-            // rolling the mirror back on failure: advancing the
-            // mirror/seq before the JSONL write left a ghost row
-            // and a seq gap when the write failed (the SQLite
-            // path already refuses to advance on commit error).
-            let snapshot = projections.get(agent_id).unwrap().clone();
-            let projection = projections.get_mut(agent_id).unwrap();
+            };
             let stored = projection.append(item).clone();
-            match self.inner.timelines.append(agent_id, &stored) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    *projections.get_mut(agent_id).unwrap() = snapshot;
-                    Err(AgentsError::from(e))
-                }
-            }
+            let store = self.inner.timelines.clone();
+            let agent_owned = agent_id.to_string();
+            tokio::task::spawn_blocking(move || store.append(&agent_owned, &stored))
+                .await
+                .expect("jsonl append task panicked")
+                .map_err(AgentsError::from)?;
+            self.inner
+                .projections
+                .lock()
+                .await
+                .insert(agent_id.to_string(), projection);
+            Ok(())
         }
     }
 
@@ -8486,6 +8539,13 @@ impl AgentsCore {
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
+        // Timeline teardown under the per-agent timeline lock:
+        // an append in flight either lands before the remove
+        // (and is cleared with the rest) or waits and appends
+        // to the gone agent afterwards, exactly as a fresh
+        // append after delete always could.
+        let timeline_lock = self.timeline_lock(id).await;
+        let timeline_guard = timeline_lock.lock().await;
         self.inner.projections.lock().await.remove(id);
         #[cfg(feature = "sqlite")]
         {
@@ -8495,6 +8555,7 @@ impl AgentsCore {
                 .await;
         }
         let _ = self.inner.timelines.clear(id);
+        drop(timeline_guard);
         self.inner.bus.publish(CoreEvent::AgentRemoved {
             agent_id: id.to_string(),
         });
@@ -9108,6 +9169,11 @@ impl AgentsCore {
         cut_seq: u64,
         child_ids: &[String],
     ) -> Result<Option<u64>> {
+        // Serialize against in-flight appends for this agent:
+        // the mirror rebuild below must not be overwritten by
+        // an append that folded from the pre-retire mirror.
+        let timeline_lock = self.timeline_lock(id).await;
+        let _timeline_guard = timeline_lock.lock().await;
         #[cfg(feature = "sqlite")]
         {
             let (id_owned, child_owned) = (id.to_string(), child_ids.to_vec());
@@ -12705,6 +12771,98 @@ mod idle_collection_tests {
         assert_eq!(wire_seqs, vec![1, 2, 3], "wire fallback merges too");
         assert_eq!(wire["window"]["minSeq"], 1);
         assert_eq!(wire["window"]["maxSeq"], 3);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jsonl_fallback_concurrent_appends_keep_unique_ordered_seqs() {
+        // JSONL fallback with pre-existing durable rows: many
+        // concurrent first appends for one agent must seed
+        // exactly once and land with unique seqs in file order
+        // (per-agent lock), while another agent appends in
+        // parallel on its own sequence. Folded updates (same
+        // tool call_id) stay one row under concurrency.
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior).await;
+        #[cfg(feature = "sqlite")]
+        {
+            *core.inner.sqlite_timeline.lock().await = None;
+        }
+        core.inner.projections.lock().await.remove(&id);
+        for seq in 1..=5u64 {
+            let mut item = TimelineItem::new(
+                Some("t0".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: format!("old-{seq}"),
+                    text: format!("old {seq}"),
+                },
+            );
+            item.seq = seq;
+            core.inner.timelines.append(&id, &item).unwrap();
+        }
+        let core = Arc::new(core);
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let core = core.clone();
+            let id = id.clone();
+            tasks.push(tokio::spawn(async move {
+                core.append_timeline_item(
+                    &id,
+                    TimelineItem::new(
+                        Some("t1".into()),
+                        TimelineKind::AssistantMessage {
+                            message_id: format!("new-{i}"),
+                            text: format!("new {i}"),
+                        },
+                    ),
+                )
+                .await;
+            }));
+        }
+        for i in 0..4 {
+            let core = core.clone();
+            tasks.push(tokio::spawn(async move {
+                core.append_timeline_item(
+                    "other-agent",
+                    TimelineItem::new(
+                        Some("t1".into()),
+                        TimelineKind::ToolCall {
+                            call_id: "call-1".into(),
+                            name: "shell".into(),
+                            input: None,
+                            status: Some(if i == 3 { "completed" } else { "running" }.into()),
+                            error: None,
+                        },
+                    ),
+                )
+                .await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        // File order is seq order, seqs unique and gapless
+        // after the seed.
+        let raw = std::fs::read_to_string(core.inner.timelines.path_for(&id)).unwrap();
+        let file_seqs: Vec<u64> = raw
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(file_seqs, (1..=21).collect::<Vec<_>>());
+        let mirror = core.timeline_snapshot(&id).await;
+        let mut mirror_seqs: Vec<u64> = mirror.iter().map(|r| r.seq).collect();
+        mirror_seqs.sort_unstable();
+        assert_eq!(mirror_seqs, (6..=21).collect::<Vec<_>>());
+        // The other agent's four tool-call updates folded into
+        // one mirror row on its own sequence.
+        let other = core.timeline_snapshot("other-agent").await;
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert_eq!(other[0].seq, 1);
+        assert_eq!(core.inner.timelines.max_seq("other-agent").unwrap(), 1);
         core.stop().await.unwrap();
     }
 
