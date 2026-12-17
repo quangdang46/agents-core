@@ -8317,7 +8317,16 @@ impl AgentsCore {
     fn read_schedule_file(&self, id: &str) -> Result<Option<Schedule>> {
         validate_schedule_id(id)?;
         match crate::read_to_string_capped(&self.schedule_file(id), crate::MAX_STATE_FILE_BYTES) {
-            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Ok(text) => {
+                let schedule: Schedule = serde_json::from_str(&text)?;
+                if schedule.id != id {
+                    return Err(AgentsError::Other(format!(
+                        "schedule file {id}.json holds record '{}'; refusing to use or overwrite it",
+                        schedule.id
+                    )));
+                }
+                Ok(Some(schedule))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -8367,6 +8376,46 @@ impl AgentsCore {
                 };
                 match serde_json::from_str::<Schedule>(&text) {
                     Ok(mut schedule) => {
+                        // Identity + cadence/target validation on
+                        // load: a mismatched stem, a duplicate id,
+                        // a legacy non-UTC timezone, everyMs=0, or
+                        // an invalid cron must quarantine (warn +
+                        // skip, file left in place), never fire at
+                        // the wrong time, spin due-immediately, or
+                        // silently never fire.
+                        let stem = entry
+                            .path()
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if stem != schedule.id {
+                            eprintln!(
+                                "warning: skipping schedule file {}: record id '{}' does not match file name",
+                                entry.path().display(),
+                                schedule.id
+                            );
+                            continue;
+                        }
+                        if map.contains_key(&schedule.id) {
+                            eprintln!(
+                                "warning: skipping duplicate schedule file {} for id '{}'",
+                                entry.path().display(),
+                                schedule.id
+                            );
+                            continue;
+                        }
+                        if let Err(e) = schedule
+                            .cadence
+                            .validate()
+                            .and_then(|()| schedule.target.validate())
+                        {
+                            eprintln!(
+                                "warning: skipping invalid schedule file {}: {e}",
+                                entry.path().display()
+                            );
+                            continue;
+                        }
                         // Settle in memory: seed the durable run
                         // counter from the retained history for
                         // records written before it existed, mark
@@ -8451,6 +8500,7 @@ impl AgentsCore {
         // firing, otherwise nextRunAt is computed from creation.
         let created_at = schedule.created_at;
         schedule.refresh_completion(created_at);
+        crate::schedule::validate_schedule_admission(&schedule)?;
         let _io = self.inner.schedules_io.lock().await;
         let _lock = self.schedule_file_lock(&schedule.id)?;
         if self.schedule_file(&schedule.id).exists() {
@@ -8542,6 +8592,7 @@ impl AgentsCore {
             // reactivates), resets the baseline on a cadence
             // change, and recomputes nextRunAt.
             s.apply_update(update, Utc::now());
+            crate::schedule::validate_schedule_admission(s)?;
             Ok(())
         })
         .await
