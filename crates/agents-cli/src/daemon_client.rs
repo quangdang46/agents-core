@@ -205,7 +205,10 @@ pub async fn call_daemon_gated_with_updates(
             strip_request_id(&mut update);
             // Bound accumulation: a flooding daemon must not OOM
             // the CLI over a long response timeout.
-            update_bytes = update_bytes.saturating_add(update.to_string().len());
+            update_bytes = update_bytes.saturating_add(agents_core::serialized_len_capped(
+                &update,
+                64 * 1024 * 1024,
+            ));
             if updates.len() >= 10_000 || update_bytes > 64 * 1024 * 1024 {
                 return Err(err("daemon sent too many update frames"));
             }

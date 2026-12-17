@@ -2381,7 +2381,11 @@ impl AgentSession for OpenCodeSession {
                     Ok(Some(event)) => {
                         // Charged on the serialized payload: that
                         // is what the queued event pins.
-                        let bytes = event.event_type.len() + event.properties.to_string().len();
+                        let bytes = event.event_type.len()
+                            + agents_core::serialized_len_capped(
+                                &event.properties,
+                                crate::TRANSPORT_INCOMING_BYTES_BUDGET,
+                            );
                         if event_tx.send(Ok(Some(event)), bytes).await.is_err() {
                             break;
                         }
