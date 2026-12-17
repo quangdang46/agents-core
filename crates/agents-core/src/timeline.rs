@@ -277,10 +277,43 @@ pub fn merge_tool_call_items(previous: &TimelineItem, incoming: &TimelineItem) -
 /// Port of the stateful `TimelineProjection` scan layer; the merge helpers
 /// above are the pure leaves (`mergeAssistantEntries` /
 /// `mergeToolCallItems`).
+/// In-memory mirror caps per agent. The durable store
+/// (SQLite, or JSONL on fallback) is authoritative for
+/// history; the mirror only folds live appends and serves
+/// this process's tail, so trimming its oldest rows loses
+/// nothing durable — fetch/rewind merge or read the store.
+/// Without a cap a long-lived daemon pinned every row of
+/// every agent it ever ran (each row up to 256 KiB).
+pub const MAX_MIRROR_ROWS: usize = 4096;
+pub const MAX_MIRROR_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cheap approximate in-memory size of one row: text payloads
+/// plus serialized tool input/output. Exactness does not
+/// matter, only that the mirror total stays bounded.
+fn approx_item_bytes(item: &TimelineItem) -> usize {
+    let payload = match &item.kind {
+        TimelineKind::UserMessage { text, .. }
+        | TimelineKind::AssistantMessage { text, .. }
+        | TimelineKind::Reasoning { text }
+        | TimelineKind::System { text }
+        | TimelineKind::Error { text } => text.len(),
+        TimelineKind::ToolCall { input, error, .. } => {
+            input.as_ref().map_or(0, |v| v.to_string().len())
+                + error.as_ref().map_or(0, String::len)
+        }
+        TimelineKind::ToolResult { output, .. } => {
+            output.as_ref().map_or(0, |v| v.to_string().len())
+        }
+        _ => 0,
+    };
+    payload + 256
+}
+
 #[derive(Debug, Default)]
 pub struct TimelineProjection {
     rows: Vec<TimelineItem>,
     next_seq: u64,
+    mirror_bytes: usize,
 }
 
 impl TimelineProjection {
@@ -295,6 +328,7 @@ impl TimelineProjection {
         TimelineProjection {
             rows: Vec::new(),
             next_seq,
+            mirror_bytes: 0,
         }
     }
 
@@ -306,7 +340,45 @@ impl TimelineProjection {
     /// which advances the counter to the real stored sequence.
     pub fn from_stored_rows(rows: Vec<TimelineItem>) -> Self {
         let next_seq = rows.iter().map(|r| r.seq).max().unwrap_or(0);
-        TimelineProjection { rows, next_seq }
+        let mut projection = TimelineProjection {
+            mirror_bytes: rows.iter().map(approx_item_bytes).sum(),
+            rows,
+            next_seq,
+        };
+        projection.trim_mirror();
+        projection
+    }
+
+    /// Drop oldest rows until both mirror caps hold. The
+    /// newest row always stays (a single row is already
+    /// content-bounded well under the byte cap), so assistant
+    /// continuation folding into the last row keeps working.
+    fn trim_mirror(&mut self) {
+        self.trim_mirror_protect(None);
+    }
+
+    /// Trim oldest rows, never dropping `protect` (the row a
+    /// fold just merged into, whose reference the caller
+    /// returns) or the newest row. Returns the protected
+    /// row's new index. If caps still do not hold because
+    /// protected/newer rows alone exceed them, the next
+    /// append trims further — overshoot is bounded by one
+    /// fold's growth.
+    fn trim_mirror_protect(&mut self, protect: Option<usize>) -> usize {
+        let mut drop = 0;
+        while self.rows.len() - drop > 1
+            && protect.is_none_or(|pos| drop < pos)
+            && (self.rows.len() - drop > MAX_MIRROR_ROWS || self.mirror_bytes > MAX_MIRROR_BYTES)
+        {
+            self.mirror_bytes = self
+                .mirror_bytes
+                .saturating_sub(approx_item_bytes(&self.rows[drop]));
+            drop += 1;
+        }
+        if drop > 0 {
+            self.rows.drain(..drop);
+        }
+        protect.map_or(0, |pos| pos - drop)
     }
 
     pub fn rows(&self) -> &[TimelineItem] {
@@ -358,7 +430,12 @@ impl TimelineProjection {
                 .map(|pos| pos + segment_start)
             {
                 let merged = merge_tool_call_items(&self.rows[pos], &item);
+                self.mirror_bytes = self
+                    .mirror_bytes
+                    .saturating_sub(approx_item_bytes(&self.rows[pos]))
+                    .saturating_add(approx_item_bytes(&merged));
                 self.rows[pos] = merged;
+                let pos = self.trim_mirror_protect(Some(pos));
                 return &self.rows[pos];
             }
         }
@@ -367,13 +444,33 @@ impl TimelineProjection {
             if item.continues_assistant(last) {
                 let prev_text = last.assistant_text().unwrap_or("").to_string();
                 let new_text = item.assistant_text().unwrap_or("").to_string();
+                let before = approx_item_bytes(self.rows.last().unwrap());
                 if let TimelineKind::AssistantMessage { text, .. } =
                     &mut self.rows.last_mut().unwrap().kind
                 {
                     *text = format!("{prev_text}{new_text}");
+                    // The durable row is content-bounded to
+                    // 256 KiB; an unbounded fold concatenation
+                    // would pin the mirror past every cap.
+                    // Keep the tail (most recent text) on a
+                    // char boundary.
+                    const MAX_FOLDED_TEXT: usize = 256 * 1024;
+                    if text.len() > MAX_FOLDED_TEXT {
+                        let mut start = text.len() - MAX_FOLDED_TEXT;
+                        while !text.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        text.drain(..start);
+                    }
                 }
                 self.rows.last_mut().unwrap().timestamp = item.timestamp;
-                return self.rows.last().unwrap();
+                self.mirror_bytes = self
+                    .mirror_bytes
+                    .saturating_sub(before)
+                    .saturating_add(approx_item_bytes(self.rows.last().unwrap()));
+                let pos = self.rows.len() - 1;
+                let pos = self.trim_mirror_protect(Some(pos));
+                return &self.rows[pos];
             }
         }
         let seq = match stored_seq {
@@ -394,8 +491,11 @@ impl TimelineProjection {
             }
         };
         item.seq = seq;
+        self.mirror_bytes = self.mirror_bytes.saturating_add(approx_item_bytes(&item));
         self.rows.push(item);
-        self.rows.last().unwrap()
+        let pos = self.rows.len() - 1;
+        let pos = self.trim_mirror_protect(Some(pos));
+        &self.rows[pos]
     }
 
     /// Fetch a page of rows (authoritative catch-up): `after_seq` is
@@ -677,6 +777,36 @@ mod tests {
         p.append(assistant("m2", "New", "t1"));
         assert_eq!(p.rows().len(), 2);
         assert_eq!(p.rows()[1].seq, 2);
+    }
+
+    #[test]
+    fn mirror_caps_rows_and_folded_text() {
+        let mut p = TimelineProjection::new();
+        for i in 0..(MAX_MIRROR_ROWS + 100) {
+            p.append(assistant(&format!("m{i}"), "x", "t1"));
+        }
+        assert_eq!(p.rows().len(), MAX_MIRROR_ROWS);
+        // Oldest trimmed, newest kept, seqs still monotonic.
+        assert_eq!(p.rows()[0].seq, 101);
+        assert_eq!(p.rows().last().unwrap().seq, (MAX_MIRROR_ROWS + 100) as u64);
+        // Folded assistant text is bounded to the stored budget.
+        let mut p = TimelineProjection::new();
+        for _ in 0..4 {
+            p.append(assistant("big", &"y".repeat(200 * 1024), "t1"));
+        }
+        assert_eq!(p.rows().len(), 1);
+        assert!(p.rows()[0].assistant_text().unwrap().len() <= 256 * 1024);
+        // from_stored_rows trims too (rewind rebuild path).
+        let rows: Vec<TimelineItem> = (1..=(MAX_MIRROR_ROWS as u64 + 10))
+            .map(|seq| {
+                let mut item = assistant(&format!("s{seq}"), "x", "t1");
+                item.seq = seq;
+                item
+            })
+            .collect();
+        let p = TimelineProjection::from_stored_rows(rows);
+        assert_eq!(p.rows().len(), MAX_MIRROR_ROWS);
+        assert_eq!(p.rows().last().unwrap().seq, MAX_MIRROR_ROWS as u64 + 10);
     }
 
     #[test]
