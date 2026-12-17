@@ -823,6 +823,9 @@ pub struct HostLinkManager {
     /// Prompt-RPC response deadline; injectable for tests.
     /// Long RPCs ignore it (see `call_timeout`).
     call_timeout: Duration,
+    /// Bumped by `disconnect_all`: a connect in flight across
+    /// it must not insert a live link after shutdown.
+    disconnect_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl HostLinkManager {
@@ -845,6 +848,7 @@ impl HostLinkManager {
             transport_budget_limit:
                 agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
             call_timeout: CALL_TIMEOUT,
+            disconnect_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1079,9 +1083,17 @@ impl HostLinkManager {
             let mut pre_hello_frames: u32 = 0;
             let mut pre_hello_bytes: usize = 0;
             while let Some(frame) = read.next().await {
-                if let Ok(Message::Text(text)) = &frame {
+                {
+                    // Every frame kind counts pre-hello: binary/
+                    // ping/pong floods bypassed the text-only cap.
+                    let frame_bytes = match &frame {
+                        Ok(Message::Text(text)) => text.len(),
+                        Ok(Message::Binary(data)) => data.len(),
+                        Ok(Message::Ping(data) | Message::Pong(data)) => data.len() + 64,
+                        _ => 64,
+                    };
                     pre_hello_frames += 1;
-                    pre_hello_bytes = pre_hello_bytes.saturating_add(text.len());
+                    pre_hello_bytes = pre_hello_bytes.saturating_add(frame_bytes);
                     if pre_hello_frames > MAX_PRE_HELLO_FRAMES
                         || pre_hello_bytes > MAX_PRE_HELLO_BYTES
                     {
@@ -1285,6 +1297,9 @@ impl HostLinkManager {
                         // physical link and sibling channels stay
                         // up. A malformed channelId closes nothing.
                         if value["type"] == "session" && value["closed"] == true {
+                            if !unsolicited.charge(text_len, std::time::Instant::now()) {
+                                break;
+                            }
                             if let Some(channel_id) = value["channelId"].as_str().filter(|id| {
                                 !id.is_empty()
                                     && id.len() <= 8192
@@ -1359,6 +1374,9 @@ impl HostLinkManager {
                     // tungstenite's auto-pong only flushes on the next
                     // outbound write, which an idle link may not have.
                     Message::Ping(payload) => {
+                        if !unsolicited.charge(payload.len() + 64, std::time::Instant::now()) {
+                            break;
+                        }
                         if reader_link
                             .tx
                             .try_send(QueuedFrame::control(Message::Pong(payload)))
@@ -1368,6 +1386,16 @@ impl HostLinkManager {
                         }
                     }
                     Message::Close(_) => break,
+                    Message::Binary(data) => {
+                        if !unsolicited.charge(data.len(), std::time::Instant::now()) {
+                            break;
+                        }
+                    }
+                    Message::Pong(data) => {
+                        if !unsolicited.charge(data.len() + 64, std::time::Instant::now()) {
+                            break;
+                        }
+                    }
                     _ => continue,
                 }
             }
@@ -1444,6 +1472,9 @@ impl HostLinkManager {
     }
 
     async fn link_for(&self, registration_id: &str) -> Result<Arc<Link>, String> {
+        let epoch = self
+            .disconnect_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         if let Some(link) = self.cached_link(registration_id).await {
             return Ok(link);
         }
@@ -1508,7 +1539,14 @@ impl HostLinkManager {
                     // not cache a link for a registration that no
                     // longer matches it.
                     match self.registry.get_internal(registration_id) {
-                        Ok(Some(current)) if current.enabled && current.target == link.target => {
+                        Ok(Some(current))
+                            if current.enabled
+                                && current.target == link.target
+                                && self
+                                    .disconnect_epoch
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == epoch =>
+                        {
                             self.links
                                 .lock()
                                 .await
@@ -1713,6 +1751,13 @@ impl HostLinkManager {
                 }
             }
         };
+        // Channel may have closed while awaiting the budget
+        // lock: never queue an envelope for a failed call.
+        if !link.pending_contains(&request_id) {
+            link.budget.lock().await.release(reservation);
+            link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
+            return Err("host channel closed (outcome unknown)".to_string());
+        }
         match link.tx.try_send(QueuedFrame {
             message: Message::Text(frame_text.into()),
             reservation: Some(reservation),
@@ -1764,6 +1809,8 @@ impl HostLinkManager {
     }
 
     pub async fn disconnect_all(&self) {
+        self.disconnect_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let links: Vec<Arc<Link>> = self.links.lock().await.drain().map(|(_, l)| l).collect();
         for link in links {
             Self::close_link(&link, "host link disconnected (outcome unknown)").await;
