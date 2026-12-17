@@ -163,8 +163,10 @@ Revocation takes effect on in-flight work too: evicting a session
 and its mutating inline RPCs (awaited on the reader, abort-registered
 the same way) and bumps its admission generation, so work dispatched
 before eviction cannot complete a mutation after it. Auth-store
-commits additionally recheck the caller's authority at the commit
-point, since abort cannot recall a started blocking write.
+commits additionally recheck the caller's authority under the store
+flock immediately before writing, since abort cannot recall a
+started blocking write and the flock wait itself is part of the
+window a revocation can land in.
 
 ## Resources
 

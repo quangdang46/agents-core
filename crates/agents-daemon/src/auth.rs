@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -163,6 +163,12 @@ pub enum AuthError {
     /// The stored password changed between proof and write
     /// (rotation race): the caller's proof is stale.
     PasswordChanged,
+    /// The issuing session's authority ended (evicted,
+    /// attenuated, or its principal/credential revoked)
+    /// between the RPC gate and the store commit: the
+    /// mutation was refused under the store flock and
+    /// nothing was written.
+    AuthorityChanged,
     NotFound,
     Io(std::io::Error),
 }
@@ -183,6 +189,7 @@ impl AuthError {
             AuthError::ManagedByEnv => "managed_by_env",
             AuthError::InvalidPassword => "invalid_password",
             AuthError::PasswordChanged => "password_changed",
+            AuthError::AuthorityChanged => "permission_denied",
             AuthError::NotFound => "not_found",
             AuthError::Io(_) => "auth_store_error",
         }
@@ -221,6 +228,9 @@ impl std::fmt::Display for AuthError {
             AuthError::PasswordChanged => {
                 "daemon password changed while this request was in flight; retry"
             }
+            AuthError::AuthorityChanged => {
+                "session authority changed before the mutation committed"
+            }
             AuthError::NotFound => "not found",
             AuthError::Io(e) => return write!(f, "auth store error: {e}"),
         };
@@ -237,6 +247,85 @@ impl From<std::io::Error> for AuthError {
 }
 
 pub type AuthResult<T> = Result<T, AuthError>;
+
+/// Authority snapshot captured when an auth-mutation RPC
+/// passes its gate, rechecked at commit time inside
+/// `with_store` — under the store flock, against the
+/// freshly reloaded store, immediately before the mutation
+/// runs. The gate-to-commit window includes the flock wait
+/// (up to 10s behind an external writer) on a blocking
+/// thread that abort cannot recall, so a revocation landing
+/// in that window must refuse the commit, not just future
+/// RPCs. Two signals, either one refuses:
+///
+/// - the session epoch moved: eviction, attenuation, or
+///   re-admission bumps the shared counter the RPC layer
+///   captured here (covers owner sessions, which have no
+///   principal/credential row to revalidate);
+/// - the store no longer shows the issuing principal live
+///   with every required grant, or the issuing credential
+///   live on it (covers an external CLI revoke whose
+///   session eviction has not landed yet).
+#[derive(Debug, Clone)]
+pub struct CommitAuthority {
+    principal_id: Option<String>,
+    credential_id: Option<String>,
+    required_permissions: Vec<String>,
+    session_epoch: Arc<AtomicU64>,
+    captured_epoch: u64,
+}
+
+impl CommitAuthority {
+    pub fn new(
+        principal_id: Option<String>,
+        credential_id: Option<String>,
+        required_permissions: Vec<String>,
+        session_epoch: Arc<AtomicU64>,
+        captured_epoch: u64,
+    ) -> Self {
+        Self {
+            principal_id,
+            credential_id,
+            required_permissions,
+            session_epoch,
+            captured_epoch,
+        }
+    }
+
+    fn check(&self, store: &AuthStore) -> AuthResult<()> {
+        if self.session_epoch.load(Ordering::SeqCst) != self.captured_epoch {
+            return Err(AuthError::AuthorityChanged);
+        }
+        if let Some(principal_id) = &self.principal_id {
+            let principal = store
+                .principals
+                .iter()
+                .find(|p| &p.id == principal_id && p.revoked_at.is_none())
+                .ok_or(AuthError::AuthorityChanged)?;
+            if !self
+                .required_permissions
+                .iter()
+                .all(|perm| principal.permissions.contains(perm))
+            {
+                return Err(AuthError::AuthorityChanged);
+            }
+        }
+        if let Some(credential_id) = &self.credential_id {
+            let live = store.credentials.iter().any(|c| {
+                &c.id == credential_id
+                    && c.revoked_at.is_none()
+                    && self
+                        .principal_id
+                        .as_ref()
+                        .is_none_or(|principal_id| &c.principal_id == principal_id)
+            });
+            if !live {
+                return Err(AuthError::AuthorityChanged);
+            }
+        }
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Crypto helpers
@@ -1170,6 +1259,21 @@ impl AuthManager {
         &self,
         f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
     ) -> AuthResult<T> {
+        self.with_store_guarded(None, f)
+    }
+
+    /// `with_store` with a commit-time authority recheck:
+    /// the guard runs after the flock is held and the store
+    /// reloaded, immediately before the mutation, so a
+    /// revocation that landed while this call waited on the
+    /// flock refuses the commit instead of being overrun by
+    /// it. `None` is the unguarded local/CLI path
+    /// (filesystem trust, no issuing session).
+    fn with_store_guarded<T>(
+        &self,
+        authority: Option<&CommitAuthority>,
+        f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
+    ) -> AuthResult<T> {
         let _guard = self.store_lock.lock().expect("store lock");
         agents_fs::file_lock::update_json_atomic(
             &self.store_path(),
@@ -1183,6 +1287,9 @@ impl AuthManager {
                 check_store_version(store, &self.store_path())?;
                 check_store_unique_ids(store, &self.store_path())?;
                 check_store_caps(store, &self.store_path())?;
+                if let Some(authority) = authority {
+                    authority.check(store)?;
+                }
                 let result = f(store)?;
                 // A mutation must not persist a duplicate id
                 // either: check again before the rename.
@@ -1343,6 +1450,18 @@ impl AuthManager {
         expected: &Option<String>,
         hash: Option<String>,
     ) -> AuthResult<()> {
+        self.set_password_hash_cas_guarded(expected, hash, None)
+    }
+
+    /// `set_password_hash_cas` with the issuing session's
+    /// authority rechecked at commit (see
+    /// [`CommitAuthority`]).
+    pub fn set_password_hash_cas_guarded(
+        &self,
+        expected: &Option<String>,
+        hash: Option<String>,
+        authority: Option<&CommitAuthority>,
+    ) -> AuthResult<()> {
         if self.password_managed_by_env() {
             return Err(AuthError::ManagedByEnv);
         }
@@ -1359,7 +1478,7 @@ impl AuthManager {
             .and_then(|e| e.strip_prefix("store:"))
             .map(str::to_string);
         let expect_no_store = expected_store.is_none();
-        self.with_store(|store| {
+        self.with_store_guarded(authority, |store| {
             let current_ok = if expect_no_store {
                 store.password_hash.is_none()
             } else {
@@ -1544,6 +1663,34 @@ impl AuthManager {
         kind: PrincipalKind,
         external_subject: Option<String>,
     ) -> AuthResult<CreatedInvitation> {
+        self.create_invitation_from_issuer_guarded(
+            issuer_principal_id,
+            issuer_permissions,
+            requested,
+            ttl_secs,
+            label,
+            kind,
+            external_subject,
+            None,
+        )
+    }
+
+    /// `create_invitation_from_issuer` with the issuing
+    /// session's authority rechecked at commit (see
+    /// [`CommitAuthority`]): an issuer revoked while the
+    /// mint waited on the store flock mints nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_invitation_from_issuer_guarded(
+        &self,
+        issuer_principal_id: Option<String>,
+        issuer_permissions: &[String],
+        requested: Option<Vec<String>>,
+        ttl_secs: i64,
+        label: Option<String>,
+        kind: PrincipalKind,
+        external_subject: Option<String>,
+        authority: Option<&CommitAuthority>,
+    ) -> AuthResult<CreatedInvitation> {
         let external_subject = external_subject
             .as_deref()
             .map(validate_external_subject)
@@ -1569,7 +1716,7 @@ impl AuthManager {
         let expires_at = now + ttl;
         // The id is minted inside the store lock against the
         // current rows, regenerating on collision.
-        let id = self.with_store(|store| {
+        let id = self.with_store_guarded(authority, |store| {
             prune_invitations(store, now);
             let live = store
                 .invitations
@@ -1712,8 +1859,19 @@ impl AuthManager {
 
     /// Revoke one credential. Returns false when unknown/already revoked.
     pub fn revoke_credential(&self, credential_id: &str) -> AuthResult<bool> {
+        self.revoke_credential_guarded(credential_id, None)
+    }
+
+    /// `revoke_credential` with the issuing session's
+    /// authority rechecked at commit (see
+    /// [`CommitAuthority`]).
+    pub fn revoke_credential_guarded(
+        &self,
+        credential_id: &str,
+        authority: Option<&CommitAuthority>,
+    ) -> AuthResult<bool> {
         let now = now_secs();
-        self.with_store(|store| {
+        self.with_store_guarded(authority, |store| {
             match store
                 .credentials
                 .iter_mut()
@@ -1730,8 +1888,19 @@ impl AuthManager {
 
     /// Revoke a principal and all its credentials.
     pub fn revoke_principal(&self, principal_id: &str) -> AuthResult<bool> {
+        self.revoke_principal_guarded(principal_id, None)
+    }
+
+    /// `revoke_principal` with the issuing session's
+    /// authority rechecked at commit (see
+    /// [`CommitAuthority`]).
+    pub fn revoke_principal_guarded(
+        &self,
+        principal_id: &str,
+        authority: Option<&CommitAuthority>,
+    ) -> AuthResult<bool> {
         let now = now_secs();
-        self.with_store(|store| {
+        self.with_store_guarded(authority, |store| {
             let found = match store
                 .principals
                 .iter_mut()
@@ -2283,6 +2452,138 @@ mod tests {
             auth.redeem_invitation(&orphan.code),
             Err(AuthError::InvalidCredential)
         ));
+    }
+
+    #[test]
+    fn guarded_mutation_refused_when_revoked_during_flock_wait() {
+        // The gate-to-commit window includes waiting on the
+        // store flock behind an external writer. A revocation
+        // landing in that wait (store rows revoked + session
+        // epoch bumped by eviction) must refuse the commit
+        // under the flock, not be overrun by it.
+        let (auth, home) = manager();
+        let auth = Arc::new(auth);
+        let owner = owner_permissions();
+        let issuer_invite = auth
+            .create_invitation(&owner, Some(owner.clone()), 600, None)
+            .unwrap();
+        let issuer = auth.redeem_invitation(&issuer_invite.code).unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let authority = CommitAuthority::new(
+            Some(issuer.principal_id.clone()),
+            Some(issuer.credential_id.clone()),
+            vec![PERM_ACCESS_MANAGE.to_string()],
+            epoch.clone(),
+            0,
+        );
+        // Positive control: live authority commits.
+        auth.create_invitation_from_issuer_guarded(
+            Some(issuer.principal_id.clone()),
+            &owner,
+            None,
+            600,
+            None,
+            PrincipalKind::Device,
+            None,
+            Some(&authority),
+        )
+        .unwrap();
+        let invitations_before = auth.read_store(|s| s.invitations.len()).unwrap();
+
+        // Hold the store flock as the external writer; the
+        // guarded mint queues behind it.
+        let lock =
+            agents_fs::file_lock::FileLock::try_acquire(&home.path().join("daemon-auth.json.lock"))
+                .unwrap()
+                .expect("flock free");
+        let mint = {
+            let auth = auth.clone();
+            let owner = owner.clone();
+            let principal_id = issuer.principal_id.clone();
+            std::thread::spawn(move || {
+                auth.create_invitation_from_issuer_guarded(
+                    Some(principal_id),
+                    &owner,
+                    None,
+                    600,
+                    None,
+                    PrincipalKind::Device,
+                    None,
+                    Some(&authority),
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        // The revoker wins the flock first: principal and
+        // credential rows revoked in the store, session
+        // evicted (epoch bump).
+        let mut store: AuthStore = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("daemon-auth.json")).unwrap(),
+        )
+        .unwrap();
+        for principal in &mut store.principals {
+            principal.revoked_at = Some(now_secs());
+        }
+        for credential in &mut store.credentials {
+            credential.revoked_at = Some(now_secs());
+        }
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(lock);
+
+        assert!(matches!(
+            mint.join().unwrap(),
+            Err(AuthError::AuthorityChanged)
+        ));
+        assert_eq!(
+            auth.read_store(|s| s.invitations.len()).unwrap(),
+            invitations_before,
+            "refused mint must not persist an invitation"
+        );
+
+        // Epoch alone refuses an owner-shaped commit (no
+        // principal/credential row to revalidate): eviction
+        // during the flock wait stops a password set.
+        let owner_epoch = Arc::new(AtomicU64::new(0));
+        let owner_authority = CommitAuthority::new(
+            None,
+            None,
+            vec![
+                PERM_DAEMON_MANAGE.to_string(),
+                PERM_ACCESS_MANAGE.to_string(),
+            ],
+            owner_epoch.clone(),
+            0,
+        );
+        let lock =
+            agents_fs::file_lock::FileLock::try_acquire(&home.path().join("daemon-auth.json.lock"))
+                .unwrap()
+                .expect("flock free");
+        let set_password = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                auth.set_password_hash_cas_guarded(
+                    &None,
+                    Some("hash".to_string()),
+                    Some(&owner_authority),
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        owner_epoch.fetch_add(1, Ordering::SeqCst);
+        drop(lock);
+        assert!(matches!(
+            set_password.join().unwrap(),
+            Err(AuthError::AuthorityChanged)
+        ));
+        assert!(auth
+            .read_store(|s| s.password_hash.clone())
+            .unwrap()
+            .is_none());
     }
 
     #[test]
