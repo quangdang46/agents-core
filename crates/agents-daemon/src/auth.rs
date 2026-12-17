@@ -258,6 +258,30 @@ fn generate_id(prefix: &str) -> std::io::Result<String> {
     Ok(format!("{prefix}_{}", base64url_encode(&random_bytes(9)?)))
 }
 
+/// Generate an id that does not collide with an existing one,
+/// regenerating on collision (bounded). Ids are lookup keys:
+/// minting a duplicate would make authentication/revocation
+/// hit whichever row the lookup finds first.
+fn generate_unique_id(prefix: &str, exists: impl Fn(&str) -> bool) -> std::io::Result<String> {
+    generate_unique_id_with(|| generate_id(prefix), exists)
+}
+
+fn generate_unique_id_with(
+    mut generate: impl FnMut() -> std::io::Result<String>,
+    exists: impl Fn(&str) -> bool,
+) -> std::io::Result<String> {
+    for _ in 0..100 {
+        let id = generate()?;
+        if !exists(&id) {
+            return Ok(id);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not generate a unique auth id after 100 attempts",
+    ))
+}
+
 /// SHA-256 of a secret, base64url — the only form stored at rest.
 fn hash_secret(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
@@ -344,6 +368,44 @@ fn check_store_version(store: &AuthStore, path: &Path) -> AuthResult<()> {
 
 fn default_store_version() -> u32 {
     1
+}
+
+/// Duplicate principal/credential/invitation ids fail closed:
+/// lookups find the first matching row, so a duplicated id
+/// (hand-edited or torn store) could authenticate or revoke
+/// the wrong principal. Refuse to read or overwrite such a
+/// store instead of guessing which row is real.
+fn check_store_unique_ids(store: &AuthStore, path: &Path) -> AuthResult<()> {
+    fn check<'a>(kind: &str, ids: impl Iterator<Item = &'a str>, path: &Path) -> AuthResult<()> {
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(AuthError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} contains duplicate {kind} id '{id}'; refusing to read or overwrite it",
+                        path.display()
+                    ),
+                )));
+            }
+        }
+        Ok(())
+    }
+    check(
+        "principal",
+        store.principals.iter().map(|p| p.id.as_str()),
+        path,
+    )?;
+    check(
+        "credential",
+        store.credentials.iter().map(|c| c.id.as_str()),
+        path,
+    )?;
+    check(
+        "invitation",
+        store.invitations.iter().map(|i| i.id.as_str()),
+        path,
+    )
 }
 
 /// Whether a principal is a person's device or a service acting for
@@ -833,6 +895,7 @@ impl AuthManager {
                     ))
                 })?;
                 check_store_version(&store, &self.store_path())?;
+                check_store_unique_ids(&store, &self.store_path())?;
                 Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthStore {
@@ -864,7 +927,12 @@ impl AuthManager {
             },
             |store| {
                 check_store_version(store, &self.store_path())?;
-                f(store)
+                check_store_unique_ids(store, &self.store_path())?;
+                let result = f(store)?;
+                // A mutation must not persist a duplicate id
+                // either: check again before the rename.
+                check_store_unique_ids(store, &self.store_path())?;
+                Ok(result)
             },
         )
     }
@@ -1141,24 +1209,12 @@ impl AuthManager {
             return Err(AuthError::PermissionDenied(missing));
         }
         let ttl = ttl_secs.min(MAX_INVITATION_TTL_SECS);
-        let id = generate_id("pair")?;
         let secret = generate_token()?;
         let now = now_secs();
-        let invitation = Invitation {
-            id: id.clone(),
-            kind,
-            external_subject,
-            code_hash: hash_secret(&secret),
-            permissions: permissions.clone(),
-            label,
-            created_at: now,
-            expires_at: now + ttl,
-            used_at: None,
-            used_by_principal_id: None,
-            extra: Default::default(),
-        };
-        let expires_at = invitation.expires_at;
-        self.with_store(|store| {
+        let expires_at = now + ttl;
+        // The id is minted inside the store lock against the
+        // current rows, regenerating on collision.
+        let id = self.with_store(|store| {
             prune_invitations(store, now);
             let live = store
                 .invitations
@@ -1168,8 +1224,23 @@ impl AuthManager {
             if live >= MAX_LIVE_INVITATIONS {
                 return Err(AuthError::TooManyInvitations);
             }
-            store.invitations.push(invitation);
-            Ok(((), true))
+            let id = generate_unique_id("pair", |candidate| {
+                store.invitations.iter().any(|i| i.id == candidate)
+            })?;
+            store.invitations.push(Invitation {
+                id: id.clone(),
+                kind,
+                external_subject,
+                code_hash: hash_secret(&secret),
+                permissions: permissions.clone(),
+                label,
+                created_at: now,
+                expires_at,
+                used_at: None,
+                used_by_principal_id: None,
+                extra: Default::default(),
+            });
+            Ok((id, true))
         })?;
         Ok(CreatedInvitation {
             code: format!("{id}.{secret}"),
@@ -1213,8 +1284,12 @@ impl AuthManager {
             let label = validate_label(invitation.label.clone()).unwrap_or(None);
             let kind = invitation.kind;
             let external_subject = invitation.external_subject.clone();
-            let principal_id = generate_id("prin")?;
-            let credential_id = generate_id("cred")?;
+            let principal_id = generate_unique_id("prin", |candidate| {
+                store.principals.iter().any(|p| p.id == candidate)
+            })?;
+            let credential_id = generate_unique_id("cred", |candidate| {
+                store.credentials.iter().any(|c| c.id == candidate)
+            })?;
             let token_secret = generate_token()?;
             store.principals.push(Principal {
                 id: principal_id.clone(),
@@ -1381,6 +1456,37 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             r#"{"version":2,"principals":[]}"#
         );
+    }
+
+    #[test]
+    fn duplicate_auth_ids_fail_closed_and_generation_regenerates() {
+        let (auth, home) = manager();
+        let path = home.path().join("daemon-auth.json");
+        // Each duplicated id kind refuses load and with_store,
+        // leaving the file intact.
+        for store in [
+            r#"{"version":1,"principals":[{"id":"p1","permissions":[],"createdAt":0},{"id":"p1","permissions":[],"createdAt":0}]}"#,
+            r#"{"version":1,"credentials":[{"id":"c1","principalId":"p1","tokenHash":"h","createdAt":0},{"id":"c1","principalId":"p2","tokenHash":"h","createdAt":0}]}"#,
+            r#"{"version":1,"invitations":[{"id":"i1","codeHash":"h","permissions":[],"createdAt":0,"expiresAt":1},{"id":"i1","codeHash":"h","permissions":[],"createdAt":0,"expiresAt":1}]}"#,
+        ] {
+            std::fs::write(&path, store).unwrap();
+            assert!(auth.load_store().is_err(), "{store}");
+            assert!(auth.with_store(|_store| Ok(((), true))).is_err(), "{store}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), store);
+        }
+        // Generation regenerates past collisions, bounded.
+        let mut candidates = ["pair_dup", "pair_dup", "pair_fresh"].into_iter();
+        let id = generate_unique_id_with(
+            || Ok(candidates.next().unwrap().to_string()),
+            |candidate| candidate == "pair_dup",
+        )
+        .unwrap();
+        assert_eq!(id, "pair_fresh");
+        assert!(generate_unique_id_with(
+            || Ok("pair_dup".to_string()),
+            |candidate| candidate == "pair_dup",
+        )
+        .is_err());
     }
 
     #[tokio::test]

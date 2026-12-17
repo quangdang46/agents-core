@@ -6321,6 +6321,7 @@ async fn dispatch_admitted_inner(
                 url,
                 credential,
                 auth_kind,
+                extra: Default::default(),
             };
             match ctx.hosts.add(&producer, &source_key, label, target, update) {
                 Ok(host) => {

@@ -49,17 +49,21 @@ pub struct FinishSubscription {
     /// records without the field read as accepted (their
     /// observer spawned unguarded).
     pub accepted: bool,
+    /// Unknown fields from a newer build, preserved across
+    /// load/save so this build never strips state it does not
+    /// model.
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl FinishSubscription {
     fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "callerAgentId": self.caller_agent_id,
-            "childAgentId": self.child_agent_id,
-            "serverId": self.server_id,
-            "accepted": self.accepted,
-        })
+        let mut object = self.extra.clone();
+        object.insert("id".into(), json!(self.id));
+        object.insert("callerAgentId".into(), json!(self.caller_agent_id));
+        object.insert("childAgentId".into(), json!(self.child_agent_id));
+        object.insert("serverId".into(), json!(self.server_id));
+        object.insert("accepted".into(), json!(self.accepted));
+        Value::Object(object)
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -72,6 +76,21 @@ impl FinishSubscription {
                 .get("accepted")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            extra: value
+                .as_object()
+                .map(|object| {
+                    object
+                        .iter()
+                        .filter(|(key, _)| {
+                            !matches!(
+                                key.as_str(),
+                                "id" | "callerAgentId" | "childAgentId" | "serverId" | "accepted"
+                            )
+                        })
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -108,6 +127,16 @@ fn save(home: &Path, subscriptions: &[FinishSubscription]) -> Result<(), String>
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let path = store_path(home);
     let body = Value::Array(subscriptions.iter().map(|s| s.to_json()).collect()).to_string();
+    // Never write a store the capped loader would refuse:
+    // refuse before touching the file so the previous store
+    // (with its outstanding intents) survives intact.
+    if body.len() as u64 > agents_core::MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "write {}: finish-subscriptions store would exceed the {}-byte state cap",
+            path.display(),
+            agents_core::MAX_STATE_FILE_BYTES
+        ));
+    }
     agents_fs::atomic_file::write_file_atomic_private(&path, body.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
@@ -176,6 +205,19 @@ fn register_inner(
     server_id: &str,
     accepted: bool,
 ) -> Result<(FinishSubscription, bool), String> {
+    // Ids are persisted and echoed in notices; bound them at
+    // registration (1..=256 bytes, the id cap used elsewhere)
+    // instead of letting one registration bloat the store
+    // toward the state cap.
+    for (field, value) in [
+        ("callerAgentId", caller_agent_id),
+        ("childAgentId", child_agent_id),
+        ("serverId", server_id),
+    ] {
+        if value.is_empty() || value.len() > 256 {
+            return Err(format!("{field} must be 1..=256 bytes"));
+        }
+    }
     let _lock = store_lock(home)?;
     let mut subscriptions = load(home)?;
     if let Some(existing) = subscriptions.iter_mut().find(|s| {
@@ -213,6 +255,7 @@ fn register_inner(
         child_agent_id: child_agent_id.to_string(),
         server_id: server_id.to_string(),
         accepted,
+        extra: Default::default(),
     };
     subscriptions.push(subscription.clone());
     save(home, &subscriptions)?;
@@ -615,6 +658,54 @@ mod tests {
             "exactly one notice dispatched: {timeline}"
         );
         core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn unknown_fields_preserved_and_oversize_save_refused() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            store_path(home.path()),
+            r#"[{"id":"fin-1","callerAgentId":"p","childAgentId":"c","serverId":"d","accepted":true,"futureField":{"x":1}}]"#,
+        )
+        .unwrap();
+        // A save triggered by another registration keeps the
+        // unknown field on the pre-existing record.
+        register(home.path(), "p2", "c2", "d").unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(store_path(home.path())).unwrap())
+                .unwrap();
+        assert_eq!(saved[0]["futureField"], json!({"x": 1}));
+
+        // A save past the state cap refuses and preserves the
+        // previous file byte for byte.
+        let before = std::fs::read(store_path(home.path())).unwrap();
+        let mut bloated = load(home.path()).unwrap();
+        bloated[0].extra.insert(
+            "blob".into(),
+            Value::String("x".repeat(agents_core::MAX_STATE_FILE_BYTES as usize)),
+        );
+        assert!(save(home.path(), &bloated).is_err());
+        assert_eq!(std::fs::read(store_path(home.path())).unwrap(), before);
+    }
+
+    #[test]
+    fn register_validates_id_lengths() {
+        let home = tempfile::tempdir().unwrap();
+        let long = "x".repeat(257);
+        for (caller, child, server) in [
+            (long.as_str(), "c", "d"),
+            ("p", long.as_str(), "d"),
+            ("p", "c", long.as_str()),
+            ("", "c", "d"),
+            ("p", "", "d"),
+            ("p", "c", ""),
+        ] {
+            assert!(register(home.path(), caller, child, server).is_err());
+            assert!(register_pending(home.path(), caller, child, server).is_err());
+        }
+        assert!(!store_path(home.path()).exists());
+        // 256 bytes is still accepted.
+        register(home.path(), &"x".repeat(256), "c", "d").unwrap();
     }
 
     #[test]

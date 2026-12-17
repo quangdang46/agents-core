@@ -151,6 +151,41 @@ fn temp_path_for(file_path: &Path) -> PathBuf {
     directory.join(format!(".{file_name}.{unique}.tmp"))
 }
 
+/// Create the temp file with `create_new` on both the private
+/// and plain paths: a colliding name (another writer's temp,
+/// or a pre-planted file/symlink at a guessed name) is never
+/// truncated or followed — a fresh name is tried instead,
+/// bounded so a hostile directory cannot loop the writer.
+/// Only a temp this call created is ever returned (and thus
+/// ever cleaned up by the caller).
+fn create_temp_file_with(
+    private: bool,
+    mut next_path: impl FnMut() -> PathBuf,
+) -> io::Result<(PathBuf, fs::File)> {
+    let mut last_error = None;
+    for _ in 0..16 {
+        let temp_path = next_path();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only before any secret bytes land in it.
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "temp file name collision")
+    }))
+}
+
 fn write_file_atomic_inner(
     file_path: &Path,
     data: &[u8],
@@ -162,35 +197,20 @@ fn write_file_atomic_inner(
             fs::create_dir_all(parent)?;
         }
     }
-    let temp_path = temp_path_for(file_path);
+    // Creation failure (including exhausted collision retries)
+    // created nothing of ours: no cleanup, and a colliding
+    // pre-existing file is left exactly as found.
+    let (temp_path, mut file) = create_temp_file_with(private, || temp_path_for(file_path))?;
     let result = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        // Fsync before rename so a crash cannot expose a
+        // truncated file as the new contents.
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
         if private {
-            // Create the temp file owner-only before any secret bytes land
-            // in it, then fsync before rename so a crash cannot expose a
-            // truncated credential store as the new contents.
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp_path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
-            }
-        } else {
-            // Sync before rename like the private path: rename alone
-            // does not make the new contents durable.
-            let mut file = fs::File::create(&temp_path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
         }
         replace_file(&temp_path, file_path, runtime)?;
         // Sync the parent directory so the rename itself survives
@@ -200,6 +220,8 @@ fn write_file_atomic_inner(
         Ok(())
     })();
     if result.is_err() {
+        // Only our own temp: `temp_path` is the file this call
+        // created with `create_new` above.
         let _ = fs::remove_file(&temp_path);
     }
     result
@@ -330,6 +352,47 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_creation_never_truncates_a_colliding_file() {
+        // Both paths create_new: a pre-existing file at the
+        // first candidate name (another writer's temp, or a
+        // planted file) keeps its contents, and creation
+        // retries with a fresh name. Exhausted retries error
+        // without touching the colliding file.
+        for private in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "agents-fs-collide-{}-{}-{private}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let planted = dir.join(".target.tmp");
+            fs::write(&planted, b"sentinel").unwrap();
+            let fresh = dir.join(".target.fresh.tmp");
+            let mut candidates = [planted.clone(), fresh.clone()].into_iter();
+            let (created, file) =
+                create_temp_file_with(private, || candidates.next().unwrap()).unwrap();
+            assert_eq!(created, fresh);
+            drop(file);
+            assert_eq!(fs::read(&planted).unwrap(), b"sentinel");
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            let err = create_temp_file_with(private, || planted.clone()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&planted).unwrap(), b"sentinel");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn write_private(path: &Path, text: &str) -> crate::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTarget {
     /// `direct` (WebSocket URL) or `ssh` (`ssh://` transport URI,
@@ -127,6 +127,24 @@ pub struct HostTarget {
     /// `credential` (default) | `password` | `localCredential`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_kind: Option<String>,
+    /// Unknown fields from a newer build, preserved across
+    /// load/save so this build never strips state it does
+    /// not model.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl HostTarget {
+    /// Equality of the modeled fields only: an incoming target
+    /// built by this build carries no `extra`, so comparing it
+    /// against a stored target with unknown fields must not
+    /// read as a changed registration.
+    fn same_modeled(&self, other: &HostTarget) -> bool {
+        self.kind == other.kind
+            && self.url == other.url
+            && self.credential == other.credential
+            && self.auth_kind == other.auth_kind
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +162,10 @@ pub struct HostRegistration {
     /// Pinned destination identity, learned on first connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_id: Option<String>,
+    /// Unknown fields from a newer build, preserved across
+    /// load/save (see [`HostTarget::extra`]).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -195,10 +217,48 @@ impl From<&HostRegistration> for HostView {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct HostsFile {
+    /// Store version; files written before versioning load
+    /// as 1. A newer version fails closed (see
+    /// [`check_hosts_version`]).
+    #[serde(default = "default_hosts_version")]
+    version: u32,
     #[serde(default)]
     registrations: Vec<HostRegistration>,
+    /// Unknown top-level fields/sections from a newer build,
+    /// preserved across load/save.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for HostsFile {
+    fn default() -> Self {
+        HostsFile {
+            version: default_hosts_version(),
+            registrations: Vec::new(),
+            extra: Default::default(),
+        }
+    }
+}
+
+fn default_hosts_version() -> u32 {
+    1
+}
+
+/// Downgrade guard: a `hosts.json` written by a newer build
+/// (version > 1) must fail closed, never be parsed by this
+/// build and saved back stripped of what it does not model
+/// (credentials included).
+fn check_hosts_version(file: &HostsFile, path: &Path) -> crate::Result<()> {
+    if file.version > 1 {
+        return Err(crate::AgentsError::InvalidConfig(format!(
+            "{} has hosts store version {} newer than supported (1); refusing to read or overwrite it",
+            path.display(),
+            file.version
+        )));
+    }
+    Ok(())
 }
 
 pub struct HostRegistry {
@@ -216,7 +276,11 @@ impl HostRegistry {
 
     fn load(&self) -> crate::Result<HostsFile> {
         match crate::read_to_string_capped(&self.path, crate::MAX_STATE_FILE_BYTES) {
-            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Ok(text) => {
+                let file: HostsFile = serde_json::from_str(&text)?;
+                check_hosts_version(&file, &self.path)?;
+                Ok(file)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostsFile::default()),
             Err(e) => Err(e.into()),
         }
@@ -236,7 +300,10 @@ impl HostRegistry {
             crate::MAX_STATE_FILE_BYTES,
             std::time::Duration::from_secs(10),
             HostsFile::default(),
-            mutate,
+            |file| {
+                check_hosts_version(file, &self.path)?;
+                mutate(file)
+            },
         )
     }
 
@@ -324,7 +391,7 @@ impl HostRegistry {
                 .iter_mut()
                 .find(|r| r.producer == producer && r.source_key == source_key)
             {
-                if existing.target == target && existing.label == label {
+                if existing.target.same_modeled(&target) && existing.label == label {
                     return Ok((HostView::from(&*existing), false));
                 }
                 if !update {
@@ -333,6 +400,13 @@ impl HostRegistry {
                     )));
                 }
                 existing.label = label;
+                // The replacement target is built by this build
+                // (no unknown fields); keep the stored target's
+                // unknown fields rather than stripping them.
+                let mut target = target;
+                if target.extra.is_empty() {
+                    target.extra = std::mem::take(&mut existing.target.extra);
+                }
                 existing.target = target;
                 // Connection changed: identity must be re-learned.
                 existing.server_id = None;
@@ -351,6 +425,7 @@ impl HostRegistry {
                 target,
                 enabled: true,
                 server_id: None,
+                extra: Default::default(),
             };
             let view = HostView::from(&registration);
             file.registrations.push(registration);
@@ -454,7 +529,7 @@ impl HostRegistry {
                     crate::AgentsError::HostNotFound(registration_id.to_string())
                 })?;
             if let Some(expected) = expected_target {
-                if !existing.enabled || &existing.target != expected {
+                if !existing.enabled || !existing.target.same_modeled(expected) {
                     return Err(crate::AgentsError::Other(format!(
                         "host registration '{registration_id}' changed during connect; \
                          refusing to pin identity onto the new target"
@@ -484,6 +559,7 @@ mod tests {
             url: url.into(),
             credential: Some("test-credential".into()),
             auth_kind: None,
+            extra: Default::default(),
         }
     }
 
@@ -703,6 +779,7 @@ mod tests {
             url: url.into(),
             credential: None,
             auth_kind: None,
+            extra: Default::default(),
         };
         let view = registry
             .add("p", "ssh-1", None, ssh("ssh://user@example.com"), false)
@@ -740,6 +817,7 @@ mod tests {
                     url: "relay://example".into(),
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false
             )
@@ -773,6 +851,60 @@ mod tests {
             .pin_server_id(&view.registration_id, "server-3", false)
             .unwrap();
         assert_eq!(relearned.server_id.as_deref(), Some("server-3"));
+    }
+
+    #[test]
+    fn unknown_hosts_fields_preserved_and_newer_version_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let path = home.path().join(HOSTS_FILENAME);
+        // No version field: loads as version 1. Unknown fields
+        // at file, registration, and target level survive a
+        // save triggered by an unrelated update.
+        std::fs::write(
+            &path,
+            r#"{"futureSection":{"x":1},"registrations":[{"registrationId":"r1","producer":"p","sourceKey":"k","target":{"kind":"direct","url":"ws://127.0.0.1:6767","credential":"c","futureTarget":true},"enabled":true,"futureReg":2}]}"#,
+        )
+        .unwrap();
+        assert_eq!(registry.list().unwrap().len(), 1);
+        registry
+            .update("r1", Some(Some("label".into())), None, false)
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["futureSection"], serde_json::json!({"x": 1}));
+        assert_eq!(saved["registrations"][0]["futureReg"], 2);
+        assert_eq!(saved["registrations"][0]["target"]["futureTarget"], true);
+        // Unchanged repeat add still coalesces despite the
+        // stored target's unknown field.
+        let repeat = registry
+            .add(
+                "p",
+                "k",
+                Some("label".into()),
+                HostTarget {
+                    kind: "direct".into(),
+                    url: "ws://127.0.0.1:6767".into(),
+                    credential: Some("c".into()),
+                    auth_kind: None,
+                    extra: Default::default(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(repeat.registration_id, "r1");
+
+        // Newer version: load and update both refuse, file intact.
+        std::fs::write(&path, r#"{"version":2,"registrations":[]}"#).unwrap();
+        assert!(registry.list().is_err());
+        assert!(registry
+            .add("p", "k2", None, target("ws://127.0.0.1:6767"), false)
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":2,"registrations":[]}"#
+        );
     }
 
     #[test]

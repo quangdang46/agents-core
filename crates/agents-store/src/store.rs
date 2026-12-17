@@ -171,7 +171,13 @@ impl SqliteStore {
     /// `wal_autocheckpoint=0`). Returns SQLite's
     /// `(busy, log_frames, checkpointed_frames)`.
     pub fn checkpoint_passive(path: &Path) -> Result<(i64, i64, i64), StoreError> {
-        let conn = rusqlite::Connection::open(path)?;
+        // No CREATE: checkpointing a missing database must
+        // error, not create an empty file that later reads
+        // as an existing (already-migrated) database.
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -724,5 +730,13 @@ mod tests {
         }
         let (busy, _log, _done) = SqliteStore::checkpoint_passive(&path).unwrap();
         assert_eq!(busy, 0);
+    }
+
+    #[test]
+    fn checkpoint_passive_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        assert!(SqliteStore::checkpoint_passive(&path).is_err());
+        assert!(!path.exists(), "checkpoint must not create the database");
     }
 }

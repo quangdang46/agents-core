@@ -2744,6 +2744,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             url,
                             credential,
                             auth_kind,
+                            extra: Default::default(),
                         },
                         update,
                     )?;
