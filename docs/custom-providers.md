@@ -139,7 +139,7 @@ See [providers.md](providers.md) for the adapter contract.
 
 ## Extending a built-in provider
 
-Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
+Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, mock, muse, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending `mock` gives a custom mock (doctor `ok`); extending `muse` stays catalog-only (doctor `catalog-only`, run unavailable), like the built-in. Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
 
 ```json
 {

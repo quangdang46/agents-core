@@ -278,7 +278,8 @@ The matrix in detail:
   `workspace_not_found`, `project_not_found`,
   `schedule_not_found`, `host_not_found`, `plugin_not_found`,
   `workspace_label_not_found`, `queue_message_not_found`,
-  `message_not_found`): agent archive/delete and every other
+  `message_not_found`, `permission_request_not_found`): agent
+  archive/delete, `permission respond`, and every other
   agent command, workspace archive/restore/inspect, schedule
   pause/resume/delete/update, host probe/update/remove,
   plugin commands naming an unknown plugin, daemon revoke of

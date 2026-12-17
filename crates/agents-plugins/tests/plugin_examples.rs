@@ -834,6 +834,22 @@ async fn provider_template_status_catalog_session() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unknown model"), "{err}");
+    // Unknown mode / wrong-typed cwd are -32602 too, never
+    // echoed back as if they applied.
+    for request in [
+        json!({"prompt": "hello", "model": "acme-1", "mode": "nope"}),
+        json!({"prompt": "hello", "model": "acme-1", "cwd": 42}),
+    ] {
+        let err = h
+            .manager
+            .provider_session_run("provider-template", "template", request, &all_caller())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, agents_plugins::PluginError::Rpc { code: -32602, .. }),
+            "{err:?}"
+        );
+    }
     h.manager.shutdown_all().await;
 }
 
