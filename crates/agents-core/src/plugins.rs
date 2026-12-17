@@ -51,6 +51,16 @@ pub const MAX_MANIFEST_ENV_KEY_CHARS: usize = 128;
 pub const MAX_MANIFEST_ENV_VALUE_BYTES: usize = 8 * 1024;
 /// Cap on manifest `env` keys plus values together, in bytes.
 pub const MAX_MANIFEST_ENV_TOTAL_BYTES: usize = 64 * 1024;
+/// Cap on manifest `name`, in chars (displayed in listings).
+pub const MAX_MANIFEST_NAME_CHARS: usize = 128;
+/// Cap on manifest `description`, in chars.
+pub const MAX_MANIFEST_DESCRIPTION_CHARS: usize = 1024;
+/// Cap on manifest `media` entries.
+pub const MAX_MANIFEST_MEDIA_ENTRIES: usize = 32;
+/// Cap on one manifest `media` entry, in bytes.
+pub const MAX_MANIFEST_MEDIA_ENTRY_BYTES: usize = 2048;
+/// Cap on manifest `build` commands.
+pub const MAX_MANIFEST_BUILD_COMMANDS: usize = 16;
 
 /// A plugin id: lowercase, starts with a letter, letters/digits/dashes,
 /// at most [`MAX_PLUGIN_ID_CHARS`] chars.
@@ -411,6 +421,16 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
             let trimmed = trimmed_non_empty(raw).ok_or_else(|| {
                 format!("plugin manifest: field '{field}' must be a non-empty string")
             })?;
+            let cap = if field == "name" {
+                MAX_MANIFEST_NAME_CHARS
+            } else {
+                MAX_MANIFEST_DESCRIPTION_CHARS
+            };
+            if trimmed.chars().count() > cap {
+                return Err(format!(
+                    "plugin manifest: field '{field}' exceeds {cap} chars"
+                ));
+            }
             if field == "name" {
                 manifest.name = Some(trimmed);
             } else {
@@ -435,11 +455,24 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         let items = media
             .as_array()
             .ok_or_else(|| "plugin manifest: field 'media' must be an array".to_string())?;
+        if items.len() > MAX_MANIFEST_MEDIA_ENTRIES {
+            return Err(format!(
+                "plugin manifest: 'media' has {} entries, cap is {MAX_MANIFEST_MEDIA_ENTRIES}",
+                items.len()
+            ));
+        }
         let mut out = Vec::new();
         for item in items {
             let text = item
                 .as_str()
                 .ok_or_else(|| "plugin manifest: media entries must be strings".to_string())?;
+            if text.len() > MAX_MANIFEST_MEDIA_ENTRY_BYTES {
+                return Err(format!(
+                    "plugin manifest: media entry is {} bytes, cap is \
+                     {MAX_MANIFEST_MEDIA_ENTRY_BYTES} bytes",
+                    text.len()
+                ));
+            }
             if !is_valid_asset_path(text) && !is_https_url(text) {
                 return Err(format!(
                     "plugin manifest: media entry '{text}' is neither a relative asset path nor an https URL"
@@ -465,6 +498,13 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
                 "plugin manifest: field 'build' must list at least one command".to_string(),
             );
         }
+        if commands.len() > MAX_MANIFEST_BUILD_COMMANDS {
+            return Err(format!(
+                "plugin manifest: 'build' has {} commands, cap is \
+                 {MAX_MANIFEST_BUILD_COMMANDS}",
+                commands.len()
+            ));
+        }
         let mut out = Vec::new();
         for command in commands {
             let args = command.as_array().ok_or_else(|| {
@@ -473,6 +513,13 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
             if args.is_empty() {
                 return Err("plugin manifest: build commands must not be empty".to_string());
             }
+            if args.len() > MAX_MANIFEST_COMMAND_ARGS {
+                return Err(format!(
+                    "plugin manifest: build command has {} entries, cap is \
+                     {MAX_MANIFEST_COMMAND_ARGS}",
+                    args.len()
+                ));
+            }
             let mut argv = Vec::new();
             for arg in args {
                 let text = arg.as_str().ok_or_else(|| {
@@ -480,6 +527,16 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
                 })?;
                 if js_trim(text).is_empty() {
                     return Err("plugin manifest: build arguments must not be blank".to_string());
+                }
+                if text.len() > MAX_MANIFEST_COMMAND_ARG_BYTES {
+                    return Err(format!(
+                        "plugin manifest: build argument is {} bytes, cap is \
+                         {MAX_MANIFEST_COMMAND_ARG_BYTES} bytes",
+                        text.len()
+                    ));
+                }
+                if text.contains('\0') {
+                    return Err("plugin manifest: build arguments must not contain NUL".to_string());
                 }
                 argv.push(text.to_string());
             }
@@ -1455,6 +1512,46 @@ mod tests {
                 "should deny env key {key}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_display_media_build_caps() {
+        let ok = |v: Value| validate_plugin_manifest(&v).is_ok();
+        assert!(ok(
+            json!({"id":"echo","name":"n".repeat(MAX_MANIFEST_NAME_CHARS)})
+        ));
+        assert!(!ok(
+            json!({"id":"echo","name":"n".repeat(MAX_MANIFEST_NAME_CHARS+1)})
+        ));
+        assert!(ok(
+            json!({"id":"echo","description":"d".repeat(MAX_MANIFEST_DESCRIPTION_CHARS)})
+        ));
+        assert!(!ok(
+            json!({"id":"echo","description":"d".repeat(MAX_MANIFEST_DESCRIPTION_CHARS+1)})
+        ));
+        let media_at: Vec<String> = (0..MAX_MANIFEST_MEDIA_ENTRIES)
+            .map(|i| format!("media/{i}.png"))
+            .collect();
+        assert!(ok(json!({"id":"echo","media":media_at})));
+        let mut media_over = media_at.clone();
+        media_over.push("media/extra.png".into());
+        assert!(!ok(json!({"id":"echo","media":media_over})));
+        assert!(!ok(
+            json!({"id":"echo","media":["x".repeat(MAX_MANIFEST_MEDIA_ENTRY_BYTES+1)]})
+        ));
+        let build_at: Vec<Vec<String>> = (0..MAX_MANIFEST_BUILD_COMMANDS)
+            .map(|_| vec!["make".to_string()])
+            .collect();
+        assert!(ok(json!({"id":"echo","build":build_at})));
+        let mut build_over = build_at.clone();
+        build_over.push(vec!["make".to_string()]);
+        assert!(!ok(json!({"id":"echo","build":build_over})));
+        assert!(!ok(
+            json!({"id":"echo","build":[vec!["x".to_string(); MAX_MANIFEST_COMMAND_ARGS+1]]})
+        ));
+        assert!(!ok(
+            json!({"id":"echo","build":[["make", "x".repeat(MAX_MANIFEST_COMMAND_ARG_BYTES+1)]]})
+        ));
     }
 
     #[test]
