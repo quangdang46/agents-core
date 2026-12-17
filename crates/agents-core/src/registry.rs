@@ -145,7 +145,7 @@ impl AgentRegistry {
                         } else {
                             quarantine
                         };
-                        match std::fs::rename(file, &target) {
+                        match agents_fs::atomic_file::rename_durable(file, &target) {
                             Ok(()) => eprintln!(
                                 "warning: quarantined duplicate agent file {} -> {}",
                                 file.display(),
@@ -204,10 +204,7 @@ impl AgentRegistry {
             // Rename is a directory-entry change in both dirs:
             // sync both so the move (and the legacy file's
             // disappearance) survives power loss.
-            let renamed = std::fs::rename(file, &canonical).and_then(|()| {
-                agents_fs::atomic_file::sync_parent_dir(&canonical)
-                    .and(agents_fs::atomic_file::sync_parent_dir(file))
-            });
+            let renamed = agents_fs::atomic_file::rename_durable(file, &canonical);
             if let Err(e) = renamed {
                 eprintln!(
                     "warning: could not migrate agent file {} to {}: {}",

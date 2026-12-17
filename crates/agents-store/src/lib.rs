@@ -41,6 +41,49 @@ pub use receipts::{ReceiptClaim, ReceiptRecord, ReceiptState, ReceiptStore};
 pub use store::{ClaimQueueError, SqliteStore};
 pub use timeline::TimelineStore;
 
+/// Apply + verify writer pragmas shared by every module
+/// connection: WAL journal (file-backed only; in-memory is
+/// exempt), synchronous=NORMAL, no autocheckpoint, bounded
+/// journal size. Previously each setup ignored pragma errors
+/// (`let _ =`), so a database that silently stayed in rollback
+/// journal / FULL synchronous (or failed to apply) was never
+/// noticed. Verification reads the values back: a mismatch is
+/// an error, not a silent durability downgrade.
+pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let file: Option<String> = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(None);
+    let file_backed = file.as_deref().is_some_and(|f| !f.is_empty());
+    if file_backed {
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!(
+                    "journal_mode is '{mode}', expected 'wal'; refusing silent durability downgrade"
+                )),
+            ));
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        if synchronous != 1 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!("synchronous is {synchronous}, expected 1 (NORMAL)")),
+            ));
+        }
+    }
+    conn.pragma_update(None, "wal_autocheckpoint", "0")?;
+    conn.pragma_update(None, "journal_size_limit", "67108864")?;
+    Ok(())
+}
+
 /// The daemon database file name inside a core home.
 pub const AGENTS_DB_FILE: &str = "agents-core.db";
 /// Legacy database name, migrated on first writable open.
@@ -80,7 +123,7 @@ pub fn agents_db_path(home: &std::path::Path) -> std::io::Result<std::path::Path
         ));
     }
     if !new.exists() && legacy.exists() {
-        std::fs::rename(&legacy, &new).map_err(|e| {
+        agents_fs::atomic_file::rename_durable(&legacy, &new).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
@@ -107,7 +150,7 @@ pub fn agents_db_path(home: &std::path::Path) -> std::io::Result<std::path::Path
                 ));
             }
             if from.exists() {
-                std::fs::rename(&from, &to).map_err(|e| {
+                agents_fs::atomic_file::rename_durable(&from, &to).map_err(|e| {
                     std::io::Error::new(
                         e.kind(),
                         format!("migrating {} -> {}: {e}", from.display(), to.display()),
@@ -222,6 +265,33 @@ mod db_migration_tests {
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
             assert!(home.path().join("paseo.db").exists());
             assert!(!home.path().join("agents-core.db").exists());
+        }
+    }
+
+    #[cfg(test)]
+    mod pragma_tests {
+        #[test]
+        fn writer_pragmas_verified_wal_and_synchronous() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.db");
+            let store = crate::SqliteStore::open(&path).unwrap();
+            let conn = store.timeline_backend().connection();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 1);
+            // In-memory exempt: opens fine, journal stays memory.
+            let mem = crate::SqliteStore::open_in_memory().unwrap();
+            let mode: String = mem
+                .timeline_backend()
+                .connection()
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "memory");
         }
     }
 }

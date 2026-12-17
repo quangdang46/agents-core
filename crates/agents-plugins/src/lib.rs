@@ -930,7 +930,7 @@ fn install_git_plugin(
             let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
             return Err(e);
         }
-        std::fs::rename(&staging, &checkout).map_err(|e| {
+        agents_fs::atomic_file::rename_durable(&staging, &checkout).map_err(|e| {
             let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
             install_error(plugin_id, format!("install plugin checkout: {e}"))
         })?;

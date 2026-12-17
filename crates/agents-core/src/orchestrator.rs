@@ -715,11 +715,22 @@ impl WorkspaceLane {
 /// must not serialize teardown behind every other session
 /// (stop, registry-replace eviction). A panicking close is
 /// logged and does not stop the rest from closing.
+/// Per-task deadline for stop/shutdown teardown: one wedged
+/// provider close/shutdown must not hang stop (and daemon
+/// shutdown behind it) forever. Past the deadline the task is
+/// abandoned (its child is kill-on-drop / die-with-parent).
+const STOP_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn close_sessions_parallel(sessions: Vec<Arc<dyn AgentSession>>) {
     let mut tasks = tokio::task::JoinSet::new();
     for session in sessions {
         tasks.spawn(async move {
-            let _ = session.close().await;
+            if tokio::time::timeout(STOP_TASK_DEADLINE, session.close())
+                .await
+                .is_err()
+            {
+                eprintln!("warning: session close timed out during stop; abandoning");
+            }
         });
     }
     while let Some(joined) = tasks.join_next().await {
@@ -737,7 +748,12 @@ async fn shutdown_clients_parallel(clients: Vec<Arc<dyn AgentClient>>) {
     let mut tasks = tokio::task::JoinSet::new();
     for client in clients {
         tasks.spawn(async move {
-            let _ = client.shutdown().await;
+            if tokio::time::timeout(STOP_TASK_DEADLINE, client.shutdown())
+                .await
+                .is_err()
+            {
+                eprintln!("warning: provider shutdown timed out during stop; abandoning");
+            }
         });
     }
     while let Some(joined) = tasks.join_next().await {
@@ -2772,7 +2788,12 @@ impl AgentsCore {
             map.drain().map(|(_, o)| o).collect()
         };
         for observation in observations {
-            observation.unsubscribe().await;
+            if tokio::time::timeout(STOP_TASK_DEADLINE, observation.unsubscribe())
+                .await
+                .is_err()
+            {
+                eprintln!("warning: observation unsubscribe timed out during stop");
+            }
         }
         let sessions: Vec<Arc<dyn AgentSession>> = {
             let mut map = self.inner.sessions.lock().await;

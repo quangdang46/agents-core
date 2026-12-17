@@ -553,63 +553,76 @@ impl TimelineStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        // Repair a torn tail (crash mid-append left no newline):
-        // a partial final line is truncated (it was never a complete
-        // record; keeping it would make it a corrupt middle line),
-        // a complete final line just gains its newline.
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > 0 {
-                use std::io::{Read as _, Seek as _, SeekFrom};
-                let mut existing = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)?;
-                existing.seek(SeekFrom::End(-1))?;
-                let mut byte = [0u8; 1];
-                existing.read_exact(&mut byte)?;
-                if byte[0] != b'\n' {
-                    // Scan backwards for the previous newline.
-                    let len = meta.len();
-                    let mut window_end = len;
-                    let tail_start;
-                    loop {
-                        let window_start = window_end.saturating_sub(64 * 1024);
-                        let mut buf = vec![0u8; (window_end - window_start) as usize];
-                        existing.seek(SeekFrom::Start(window_start))?;
-                        existing.read_exact(&mut buf)?;
-                        // Exclude the final byte position search when
-                        // this window reaches EOF (it is not a newline).
-                        if let Some(pos) = buf.iter().rposition(|b| *b == b'\n') {
-                            tail_start = window_start + pos as u64 + 1;
-                            break;
-                        }
-                        if window_start == 0 {
-                            tail_start = 0;
-                            break;
-                        }
-                        window_end = window_start;
-                    }
-                    let mut tail = vec![0u8; (len - tail_start) as usize];
-                    existing.seek(SeekFrom::Start(tail_start))?;
-                    existing.read_exact(&mut tail)?;
-                    // A complete JSON line is a complete record
-                    // even when its row type is unknown to this
-                    // build — truncating it would destroy a
-                    // newer writer's row. Only a partial
-                    // (unparseable) tail is torn.
-                    if serde_json::from_slice::<Value>(&tail).is_ok() {
-                        existing.seek(SeekFrom::End(0))?;
-                        existing.write_all(b"\n")?;
-                    } else {
-                        existing.set_len(tail_start)?;
-                    }
-                    existing.sync_data()?;
-                }
-            }
-        }
+        Self::repair_torn_tail(&path, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
         let mut file = options.open(path)?;
         file.write_all(line.as_bytes())?;
         file.sync_data()
+    }
+
+    /// Repair a torn tail (crash mid-append left no newline):
+    /// a partial final line is truncated (it was never a
+    /// complete record; keeping it would make it a corrupt
+    /// middle line), a complete final line just gains its
+    /// newline. The tail read is capped: a hostile/corrupt
+    /// file with no newline for gigabytes must not be slurped
+    /// whole to decide torn-vs-complete — past the cap it
+    /// cannot be a record the loader would accept, so it is
+    /// torn by definition and truncated unread.
+    fn repair_torn_tail(path: &std::path::Path, cap: u64) -> std::io::Result<()> {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Ok(());
+        };
+        if meta.len() == 0 {
+            return Ok(());
+        }
+        let mut existing = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        existing.seek(SeekFrom::End(-1))?;
+        let mut byte = [0u8; 1];
+        existing.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return Ok(());
+        }
+        // Scan backwards for the previous newline.
+        let len = meta.len();
+        let mut window_end = len;
+        let tail_start;
+        loop {
+            let window_start = window_end.saturating_sub(64 * 1024);
+            let mut buf = vec![0u8; (window_end - window_start) as usize];
+            existing.seek(SeekFrom::Start(window_start))?;
+            existing.read_exact(&mut buf)?;
+            if let Some(pos) = buf.iter().rposition(|b| *b == b'\n') {
+                tail_start = window_start + pos as u64 + 1;
+                break;
+            }
+            if window_start == 0 {
+                tail_start = 0;
+                break;
+            }
+            window_end = window_start;
+        }
+        if len - tail_start > cap {
+            existing.set_len(tail_start)?;
+            return existing.sync_data();
+        }
+        let mut tail = vec![0u8; (len - tail_start) as usize];
+        existing.seek(SeekFrom::Start(tail_start))?;
+        existing.read_exact(&mut tail)?;
+        // A complete JSON line is a complete record even when
+        // its row type is unknown to this build — truncating
+        // it would destroy a newer writer's row. Only a
+        // partial (unparseable) tail is torn.
+        if serde_json::from_slice::<Value>(&tail).is_ok() {
+            existing.seek(SeekFrom::End(0))?;
+            existing.write_all(b"\n")?;
+        } else {
+            existing.set_len(tail_start)?;
+        }
+        existing.sync_data()
     }
 
     pub fn load(&self, agent_id: &str) -> std::io::Result<Vec<TimelineItem>> {
@@ -1241,6 +1254,18 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].assistant_text(), Some("hello"));
         assert!(store.load("missing").unwrap().is_empty());
+    }
+    #[test]
+    fn torn_tail_over_cap_truncated_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        std::fs::write(&path, format!("{{\"ok\":1}}\n{}", "x".repeat(5000))).unwrap();
+        TimelineStore::repair_torn_tail(&path, 1024).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":1}\n");
+        // Complete JSON tail under cap gains its newline.
+        std::fs::write(&path, "{\"ok\":1}").unwrap();
+        TimelineStore::repair_torn_tail(&path, 1024).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":1}\n");
     }
 }
 
