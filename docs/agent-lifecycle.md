@@ -99,11 +99,15 @@ extensions. A provider plugin adds its own veto through the runtime safety contr
 A provider runtime can still die on its own — crash, OOM kill, host suspend. Work the agent parked
 inside that process dies with it: Claude Code's background Bash shells, `Monitor` watches, and
 workflows all live in the CLI process, and the completion notification that would have woken the
-agent never arrives. A runtime that dies mid-turn is reported by whatever is draining its stream, but
-between turns nothing is watching, so the agent sits at `idle` looking healthy while its background
-work is gone. Report that exit as a turn failure so the agent lands in `error` with a timeline entry.
-Claude and OMP report exits between turns. OMP relaunches from its session file on the next prompt;
-the unfinished turn is lost.
+agent never arrives. A runtime that dies mid-turn is reported by whatever is draining its stream.
+Between turns nothing is watching, so the agent can sit at `idle` looking healthy while its
+background work is gone; the death is only observed when the next prompt arrives. That prompt must
+not be sacrificed to the dead process: Claude checks whether its child already exited before
+sending, respawns it with `--resume` for the same session, and clears the dead process's
+background-task roster (a fresh process starts empty; resume reconcile frames rebuild whatever it
+still knows). The parked background work itself is still lost — respawn restores the conversation,
+not the shells/watches/workflows that lived in the old process. OMP relaunches from its session
+file on the next prompt; the unfinished turn is lost.
 
 ### Cancellation
 

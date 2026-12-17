@@ -1222,9 +1222,30 @@ impl ClaudeSession {
 
     async fn ensure_process(&self) -> Result<()> {
         if self.stdin.lock().await.is_some() && !self.respawn_needed.load(Ordering::SeqCst) {
-            return Ok(());
+            // Idle death: the child exited between turns
+            // (crash, OOM kill, host suspend) while stdin/lines
+            // still look usable. Reusing it sacrifices this
+            // turn to a broken pipe / stdout EOF ("ended
+            // mid-turn"); fall through and respawn with
+            // --resume before the prompt is sent instead.
+            let exited = self
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+            if !exited {
+                return Ok(());
+            }
         }
         self.kill_child().await;
+        // A fresh process starts with an empty background-task
+        // roster: tasks the dead/replaced child owned died with
+        // it and will never report, so carrying their `running`
+        // rows over would veto idle collection forever. The
+        // resume reconcile frames (unfinished_at_resume) rebuild
+        // whatever the new process still knows about.
+        *self.task_state.lock().unwrap() = ClaudeTaskState::default();
         let resume = self.session_id.lock().unwrap().clone();
         let mut argv = interactive_args_with_options(
             resume.as_deref(),
@@ -2403,6 +2424,71 @@ done
                 .unwrap();
         assert_eq!(result.final_text, "hello");
         session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_death_respawns_with_resume_before_next_turn() {
+        // The child answers the first turn, then exits while
+        // idle. The next turn must respawn (with --resume) and
+        // succeed, not fail on the dead child's pipe/EOF.
+        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        let dir = std::env::temp_dir().join(format!("claude-idle-death-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first-ran");
+        let argv_log = dir.join("argv.log");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> {argv}
+while IFS= read -r line; do
+  if [ -f {marker} ]; then
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello2"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello2","session_id":"sess-idle"}}'
+  else
+    touch {marker}
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-idle"}}'
+    exit 0
+  fi
+done
+"#,
+                argv = argv_log.display(),
+                marker = marker.display()
+            ),
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        // Let the idle exit land so try_wait can observe it.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("hi again", &tx),
+        )
+        .await
+        .expect("turn after idle death must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        assert_eq!(result.session_id, "sess-idle");
+        session.close().await.unwrap();
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        let spawns: Vec<&str> = logged.lines().collect();
+        assert_eq!(spawns.len(), 2, "expected one respawn: {logged}");
+        assert!(
+            spawns[1].contains("--resume sess-idle"),
+            "respawn must resume the session: {logged}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
