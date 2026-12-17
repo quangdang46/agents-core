@@ -1313,23 +1313,38 @@ fn init_plugin_dir(
         ("plugin.py", PLUGIN_SCAFFOLD_PY.to_string()),
         ("README.md", format!("# {id}\n\nScaffolded by `agents plugin init`. Validate with\n`agents plugin validate .`, enable via the config snippet it\nprints, then `agents plugin ls` / `agents plugin call {id} echo '{{}}'`.\nSee `docs/plugins.md` and `plugin-examples/reference-python`\nfor host calls, settings, and hooks.\n")),
     ];
-    if !force {
-        for (name, _) in &files {
-            if directory.join(name).exists() {
-                return Err(err(format!(
-                    "{} already exists (use --force to overwrite scaffold files)",
-                    directory.join(name).display()
-                )));
-            }
-        }
-    }
+    // create_new without --force: a dangling symlink named
+    // plugin.py must fail, not write through to its target
+    // outside the plugin directory. Roll back partial scaffold.
+    let mut created: Vec<std::path::PathBuf> = Vec::new();
     for (name, content) in &files {
-        std::fs::write(directory.join(name), content).map_err(|e| {
-            err(format!(
-                "cannot write {}: {e}",
-                directory.join(name).display()
-            ))
-        })?;
+        let path = directory.join(name);
+        let result = if force {
+            std::fs::write(&path, content)
+        } else {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(content.as_bytes()))
+        };
+        if let Err(e) = result {
+            if !force {
+                for done in &created {
+                    let _ = std::fs::remove_file(done);
+                }
+            }
+            return Err(err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} already exists (use --force to overwrite scaffold files)",
+                    path.display()
+                )
+            } else {
+                format!("cannot write {}: {e}", path.display())
+            }));
+        }
+        created.push(path);
     }
     Ok(
         serde_json::json!({ "ok": true, "id": id, "directory": directory,
@@ -1580,6 +1595,27 @@ fn sanitize_display(input: &str, multiline: bool) -> String {
     agents_text::log_sanitize::sanitize_log(input, multiline)
 }
 
+/// Worker prompt from stdin, capped at the transport limit:
+/// `--worker` is callable by anyone, an unbounded read is OOM.
+fn read_worker_prompt(
+    reader: impl std::io::Read,
+    cap: usize,
+) -> Result<String, agents_core::AgentsError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(agents_core::AgentsError::Io)?;
+    if bytes.len() > cap {
+        return Err(agents_core::AgentsError::InvalidConfig(format!(
+            "worker prompt exceeds {cap} bytes"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| agents_core::AgentsError::InvalidConfig("worker prompt is not UTF-8".into()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_workspace_status(
     workspace_id: &str,
@@ -1592,15 +1628,15 @@ fn print_workspace_status(
     clean: bool,
 ) {
     if !is_git_repository {
-        println!(
-            "{}  {}  not a git repository",
+        write_stdout(&format!(
+            "{}  {}  not a git repository\n",
             display_field(workspace_id),
             display_field(cwd)
-        );
+        ));
         return;
     }
-    println!(
-        "{}  {}  {} @ {}  modified={} untracked={} {}",
+    write_stdout(&format!(
+        "{}  {}  {} @ {}  modified={} untracked={} {}\n",
         display_field(workspace_id),
         display_field(cwd),
         display_field(branch.unwrap_or("-")),
@@ -1608,7 +1644,7 @@ fn print_workspace_status(
         modified_files,
         untracked_files,
         if clean { "clean" } else { "dirty" }
-    );
+    ));
 }
 
 /// One single-line human field (id, title, label, cwd, …).
@@ -1899,10 +1935,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // Prompt arrives on stdin (see detach spawn): argv
                 // is world-readable via `ps`, prompts are not.
                 let prompt = if prompt == "-" {
-                    use std::io::Read;
-                    let mut text = String::new();
-                    std::io::stdin().read_to_string(&mut text)?;
-                    text
+                    read_worker_prompt(
+                        std::io::stdin(),
+                        agents_core::line_reader::MAX_STDIO_LINE_BYTES,
+                    )?
                 } else {
                     prompt
                 };
@@ -5396,6 +5432,13 @@ async fn run_worker(
 #[cfg(test)]
 mod cli_taxonomy_tests {
     use super::*;
+
+    #[test]
+    fn worker_prompt_capped() {
+        assert_eq!(read_worker_prompt(&b"hi"[..], 4).unwrap(), "hi");
+        assert!(read_worker_prompt(&b"12345"[..], 4).is_err());
+        assert!(read_worker_prompt(&[0xff][..], 4).is_err());
+    }
 
     #[test]
     fn not_found_taxonomy_local_and_routed() {
