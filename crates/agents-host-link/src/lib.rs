@@ -87,6 +87,34 @@ const MAX_QUEUED_FRAMES: usize = 64;
 const MAX_PENDING_CALLS: usize = 256;
 /// Writer deadline for one frame to a stalled destination.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Inbound flood bounds: before `server_info` a destination
+/// may send only a handful of small frames; after hello,
+/// unsolicited text (no pending request matches) is budgeted
+/// per minute window — legitimate replies are correlated and
+/// never charged, notifications are small.
+const MAX_PRE_HELLO_FRAMES: u32 = 16;
+const MAX_PRE_HELLO_BYTES: usize = 1024 * 1024;
+const MAX_UNSOLICITED_BYTES_PER_MIN: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct UnsolicitedWindow {
+    window_start: Option<std::time::Instant>,
+    bytes: usize,
+}
+
+impl UnsolicitedWindow {
+    /// Charge one unsolicited frame; false = budget exceeded,
+    /// close the link.
+    fn charge(&mut self, bytes: usize, now: std::time::Instant) -> bool {
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) >= Duration::from_secs(60) {
+            self.window_start = Some(now);
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.bytes <= MAX_UNSOLICITED_BYTES_PER_MIN
+    }
+}
 /// Caps on destination-reported strings retained or echoed in
 /// errors: `server_info` and rpc_error frames are destination
 /// input under the 100 MiB frame limit, so an unbounded
@@ -1048,7 +1076,20 @@ impl HostLinkManager {
             .map_err(|e| ConnectError::Retryable(format!("host hello failed: {e}")))?;
         // Wait for server_info (session-wrapped) or rejection/close.
         let info = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut pre_hello_frames: u32 = 0;
+            let mut pre_hello_bytes: usize = 0;
             while let Some(frame) = read.next().await {
+                if let Ok(Message::Text(text)) = &frame {
+                    pre_hello_frames += 1;
+                    pre_hello_bytes = pre_hello_bytes.saturating_add(text.len());
+                    if pre_hello_frames > MAX_PRE_HELLO_FRAMES
+                        || pre_hello_bytes > MAX_PRE_HELLO_BYTES
+                    {
+                        return Err(ConnectError::Fatal(
+                            "host flooded frames before server_info".to_string(),
+                        ));
+                    }
+                }
                 match frame {
                     Ok(Message::Text(text)) => {
                         let value: Value = serde_json::from_str(&text).map_err(|e| {
@@ -1215,6 +1256,7 @@ impl HostLinkManager {
         let reader_link = link.clone();
         let keepalive_timeout = self.policy.keepalive_timeout;
         tokio::spawn(async move {
+            let mut unsolicited = UnsolicitedWindow::default();
             loop {
                 // Any inbound frame (text, pong, binary) proves the
                 // peer is alive and re-arms the timeout.
@@ -1224,7 +1266,11 @@ impl HostLinkManager {
                 };
                 match frame {
                     Message::Text(text) => {
+                        let text_len = text.len();
                         let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                            if !unsolicited.charge(text_len, std::time::Instant::now()) {
+                                break;
+                            }
                             continue;
                         };
                         // Destination closed one virtual channel
@@ -1279,25 +1325,33 @@ impl HostLinkManager {
                             &value
                         };
                         let Some(request_id) = value["requestId"].as_str() else {
+                            if !unsolicited.charge(text_len, std::time::Instant::now()) {
+                                break;
+                            }
                             continue;
                         };
-                        if let Some(tx) =
-                            reader_link.take_pending_for_channel(request_id, envelope_channel)
-                        {
-                            if value["type"] == "rpc_error" {
-                                let _ = tx.send(Err(format!(
-                                    "{}: {}",
-                                    bounded_destination_string(
-                                        value["error"]["code"].as_str().unwrap_or("rpc_error"),
-                                        MAX_DESTINATION_ERROR_CODE_BYTES,
-                                    ),
-                                    bounded_destination_string(
-                                        value["error"]["message"].as_str().unwrap_or(""),
-                                        MAX_DESTINATION_ERROR_MESSAGE_BYTES,
-                                    )
-                                )));
-                            } else {
-                                let _ = tx.send(Ok(value["payload"].clone()));
+                        match reader_link.take_pending_for_channel(request_id, envelope_channel) {
+                            None => {
+                                if !unsolicited.charge(text_len, std::time::Instant::now()) {
+                                    break;
+                                }
+                            }
+                            Some(tx) => {
+                                if value["type"] == "rpc_error" {
+                                    let _ = tx.send(Err(format!(
+                                        "{}: {}",
+                                        bounded_destination_string(
+                                            value["error"]["code"].as_str().unwrap_or("rpc_error"),
+                                            MAX_DESTINATION_ERROR_CODE_BYTES,
+                                        ),
+                                        bounded_destination_string(
+                                            value["error"]["message"].as_str().unwrap_or(""),
+                                            MAX_DESTINATION_ERROR_MESSAGE_BYTES,
+                                        )
+                                    )));
+                                } else {
+                                    let _ = tx.send(Ok(value["payload"].clone()));
+                                }
                             }
                         }
                     }
@@ -1956,6 +2010,15 @@ mod tests {
         let links = manager(home.path());
         let err = links.probe(&view.registration_id).await.unwrap_err();
         assert!(!err.contains("plaintext"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unsolicited_window_budget_and_reset() {
+        let mut w = UnsolicitedWindow::default();
+        let t0 = std::time::Instant::now();
+        assert!(w.charge(MAX_UNSOLICITED_BYTES_PER_MIN, t0));
+        assert!(!w.charge(1, t0));
+        assert!(w.charge(1, t0 + Duration::from_secs(61)));
     }
 
     #[test]
