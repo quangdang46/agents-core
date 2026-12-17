@@ -136,6 +136,7 @@ as a positional, so its paths below omit it; see
 | `workspace ls` | in-process |
 | `workspace pin` | in-process |
 | `workspace restore` | daemon if it holds home |
+| `workspace status` | daemon if it holds home |
 | `workspace unpin` | in-process |
 <!-- cli-commands:end -->
 

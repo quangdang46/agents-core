@@ -763,6 +763,9 @@ enum WorkspaceCommands {
     Restore { workspace_id: String },
     /// Recovery state for a workspace.
     Inspect { workspace_id: String },
+    /// Git status for a workspace (branch, head, dirty
+    /// counts, derived forgeWeb).
+    Status { workspace_id: String },
     /// Pin a workspace to the top of the sidebar (`pinnedAt`).
     Pin { workspace_id: String },
     /// Clear a workspace's pin (`pinnedAt: null`).
@@ -1596,6 +1599,37 @@ fn sanitize_display(input: &str, multiline: bool) -> String {
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_workspace_status(
+    workspace_id: &str,
+    cwd: &str,
+    is_git_repository: bool,
+    branch: Option<&str>,
+    head: Option<&str>,
+    modified_files: u64,
+    untracked_files: u64,
+    clean: bool,
+) {
+    if !is_git_repository {
+        println!(
+            "{}  {}  not a git repository",
+            display_field(workspace_id),
+            display_field(cwd)
+        );
+        return;
+    }
+    println!(
+        "{}  {}  {} @ {}  modified={} untracked={} {}",
+        display_field(workspace_id),
+        display_field(cwd),
+        display_field(branch.unwrap_or("-")),
+        display_field(head.unwrap_or("-")),
+        modified_files,
+        untracked_files,
+        if clean { "clean" } else { "dirty" }
+    );
 }
 
 /// One single-line human field (id, title, label, cwd, …).
@@ -4402,6 +4436,51 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::ReadOnly).await?;
             let state = core.workspace_recovery_inspect(&workspace_id).await?;
             print_json_always(&state);
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Status { workspace_id }) => {
+            if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "workspace.git.status",
+                serde_json::json!({"workspaceId": workspace_id}),
+                60,
+            )
+            .await?
+            {
+                let status = &payload["status"];
+                if json_mode {
+                    print_json(true, status);
+                } else {
+                    print_workspace_status(
+                        status["workspaceId"].as_str().unwrap_or(&workspace_id),
+                        status["cwd"].as_str().unwrap_or_default(),
+                        status["isGitRepository"].as_bool().unwrap_or(false),
+                        status["branch"].as_str(),
+                        status["head"].as_str(),
+                        status["modifiedFiles"].as_u64().unwrap_or(0),
+                        status["untrackedFiles"].as_u64().unwrap_or(0),
+                        status["clean"].as_bool().unwrap_or(false),
+                    );
+                }
+                return Ok(());
+            }
+            let core = build_core(home, StartMode::ReadOnly).await?;
+            let status = core.workspace_git_status(&workspace_id).await?;
+            if json_mode {
+                print_json(true, &status);
+            } else {
+                print_workspace_status(
+                    status.workspace_id.as_deref().unwrap_or(&workspace_id),
+                    &status.cwd,
+                    status.is_git_repository,
+                    status.branch.as_deref(),
+                    status.head.as_deref(),
+                    status.modified_files,
+                    status.untracked_files,
+                    status.clean,
+                );
+            }
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Ls { background }) => {
