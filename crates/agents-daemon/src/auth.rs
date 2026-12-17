@@ -651,6 +651,15 @@ struct Invitation {
     /// SHA-256 (base64url) of the secret half of the pairing code.
     code_hash: String,
     permissions: Vec<String>,
+    /// Principal that minted this invitation over RPC, if
+    /// any. Redeem rechecks it: a revoked issuer, or one
+    /// whose grants no longer cover the invitation, cannot
+    /// delegate authority it no longer holds. `None` =
+    /// local CLI (filesystem trust) or a legacy store row
+    /// written before issuer binding (grandfathered to its
+    /// ≤1h expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer_principal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     created_at: i64,
@@ -1509,6 +1518,32 @@ impl AuthManager {
         kind: PrincipalKind,
         external_subject: Option<String>,
     ) -> AuthResult<CreatedInvitation> {
+        self.create_invitation_from_issuer(
+            None,
+            issuer_permissions,
+            requested,
+            ttl_secs,
+            label,
+            kind,
+            external_subject,
+        )
+    }
+
+    /// Like [`Self::create_invitation_typed`], binding the
+    /// invitation to the issuing principal (RPC path) so
+    /// redeem can recheck the issuer still exists, is not
+    /// revoked, and still holds every granted permission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_invitation_from_issuer(
+        &self,
+        issuer_principal_id: Option<String>,
+        issuer_permissions: &[String],
+        requested: Option<Vec<String>>,
+        ttl_secs: i64,
+        label: Option<String>,
+        kind: PrincipalKind,
+        external_subject: Option<String>,
+    ) -> AuthResult<CreatedInvitation> {
         let external_subject = external_subject
             .as_deref()
             .map(validate_external_subject)
@@ -1553,6 +1588,7 @@ impl AuthManager {
                 external_subject,
                 code_hash: hash_secret(&secret),
                 permissions: permissions.clone(),
+                issuer_principal_id,
                 label,
                 created_at: now,
                 expires_at,
@@ -1590,6 +1626,26 @@ impl AuthManager {
             }
             if now >= invitation.expires_at {
                 return Err(AuthError::InvitationExpired);
+            }
+            if let Some(issuer_id) = &invitation.issuer_principal_id {
+                // Delegated authority is rechecked at redeem,
+                // not just mint: the issuer must still exist,
+                // not be revoked, and still hold every grant
+                // the invitation carries.
+                let issuer = store
+                    .principals
+                    .iter()
+                    .find(|p| &p.id == issuer_id && p.revoked_at.is_none())
+                    .ok_or(AuthError::InvalidCredential)?;
+                let missing: Vec<String> = invitation
+                    .permissions
+                    .iter()
+                    .filter(|perm| !issuer.permissions.contains(perm))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(AuthError::PermissionDenied(missing));
+                }
             }
             if store.principals.len() >= MAX_PRINCIPALS
                 || store.credentials.len() >= MAX_CREDENTIALS
@@ -1694,6 +1750,14 @@ impl AuthManager {
                     .filter(|c| c.principal_id == principal_id && c.revoked_at.is_none())
                 {
                     cred.revoked_at = Some(now);
+                }
+                // Live invitations this principal minted die
+                // with it: revocation cuts off delegated
+                // access, not just existing credentials.
+                for invitation in store.invitations.iter_mut().filter(|i| {
+                    i.used_at.is_none() && i.issuer_principal_id.as_deref() == Some(principal_id)
+                }) {
+                    invitation.expires_at = invitation.expires_at.min(now);
                 }
             }
             Ok((found, found))
@@ -2174,6 +2238,54 @@ mod tests {
     }
 
     #[test]
+    fn pairing_invitation_dies_with_its_issuer() {
+        let (auth, _home) = manager();
+        let owner = owner_permissions();
+        // Issuer principal A (owner grant) mints for a viewer.
+        let issuer_invite = auth
+            .create_invitation(&owner, Some(owner.clone()), 600, None)
+            .unwrap();
+        let issuer = auth.redeem_invitation(&issuer_invite.code).unwrap();
+        let viewer = expand_preset("viewer").unwrap();
+        let delegated = auth
+            .create_invitation_from_issuer(
+                Some(issuer.principal_id.clone()),
+                &owner,
+                Some(viewer.clone()),
+                600,
+                None,
+                PrincipalKind::Device,
+                None,
+            )
+            .unwrap();
+        // Revoking the issuer expires its live invitations:
+        // the code no longer redeems into a fresh principal.
+        assert!(auth.revoke_principal(&issuer.principal_id).unwrap());
+        assert!(auth.redeem_invitation(&delegated.code).is_err());
+        // A CLI-issued (no issuer) invitation still redeems.
+        let cli = auth
+            .create_invitation(&owner, Some(viewer), 600, None)
+            .unwrap();
+        assert!(auth.redeem_invitation(&cli.code).is_ok());
+        // Unknown issuer principal cannot delegate either.
+        let orphan = auth
+            .create_invitation_from_issuer(
+                Some("prin_missing".into()),
+                &owner,
+                None,
+                600,
+                None,
+                PrincipalKind::Device,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            auth.redeem_invitation(&orphan.code),
+            Err(AuthError::InvalidCredential)
+        ));
+    }
+
+    #[test]
     fn pairing_label_capped_before_save_and_invitations_pruned() {
         let (auth, home) = manager();
         let owner = owner_permissions();
@@ -2195,6 +2307,7 @@ mod tests {
             external_subject: None,
             code_hash: "hash".into(),
             permissions: vec![],
+            issuer_principal_id: None,
             label: None,
             created_at: now - 100_000,
             expires_at,

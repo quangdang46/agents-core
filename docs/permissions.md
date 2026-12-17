@@ -142,6 +142,14 @@ Either way the grant must be a subset of the issuer's own permissions
 `permission_denied` naming the permissions the issuer does not hold.
 The code itself is single-use and expiring (default 600 seconds);
 only its hash is stored.
+An RPC-issued invitation is bound to its issuing principal:
+redeem rechecks that the issuer still exists, is not revoked,
+and still holds every granted permission, and revoking a
+principal expires the live invitations it minted — revocation
+cuts off delegated access, not just existing credentials.
+CLI-issued invitations carry no issuer (filesystem trust), and
+invitations stored before issuer binding are grandfathered to
+their expiry.
 
 Permissions are additive allows. Missing authority denies the operation. Do not add deny precedence.
 
@@ -152,8 +160,11 @@ other credential, or any principal, needs `access.manage`, and a
 service session cannot self-revoke at all (see Principal kinds).
 Revocation takes effect on in-flight work too: evicting a session
 (revoke, channel close, disconnect) aborts its spawned long RPCs
-and bumps its admission generation, so a long RPC dispatched
-before eviction cannot complete a mutation after it.
+and its mutating inline RPCs (awaited on the reader, abort-registered
+the same way) and bumps its admission generation, so work dispatched
+before eviction cannot complete a mutation after it. Auth-store
+commits additionally recheck the caller's authority at the commit
+point, since abort cannot recall a started blocking write.
 
 ## Resources
 
