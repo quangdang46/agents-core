@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -479,11 +479,34 @@ impl PluginSettingsStore {
     /// are unchanged; the atomic rename keeps concurrent
     /// readers from seeing a torn file.
     pub async fn set_async(&self, plugin_id: &str, settings: Value) -> Result<()> {
+        self.set_async_if(plugin_id, settings, || true).await
+    }
+
+    /// [`Self::set_async`] with `still_current` evaluated
+    /// inside the blocking closure, immediately before the
+    /// write: a host callback whose generation was stopped or
+    /// superseded while this write sat in the blocking queue
+    /// must not land its settings change afterwards. Checking
+    /// only before queueing would leave exactly that window.
+    pub async fn set_async_if(
+        &self,
+        plugin_id: &str,
+        settings: Value,
+        still_current: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
         let store = self.clone();
         let plugin_id = plugin_id.to_string();
-        tokio::task::spawn_blocking(move || store.set(&plugin_id, &settings))
-            .await
-            .expect("plugin settings write task panicked")
+        tokio::task::spawn_blocking(move || {
+            if !still_current() {
+                return Err(PluginError::NotRunning {
+                    plugin: plugin_id.clone(),
+                    message: "plugin generation superseded".to_string(),
+                });
+            }
+            store.set(&plugin_id, &settings)
+        })
+        .await
+        .expect("plugin settings write task panicked")
     }
 }
 
@@ -1158,21 +1181,21 @@ struct PluginProcess {
     granted: HashSet<String>,
     inner: Mutex<ProcessInner>,
     /// Plugin stdin under its own lock, tagged with the
-    /// generation that owns it: a write to a plugin that
-    /// stopped reading must not hold `inner` (status,
+    /// generation and pid that own it: a write to a plugin
+    /// that stopped reading must not hold `inner` (status,
     /// shutdown, pending insert) hostage for the write
     /// timeout. Frame atomicity is the stdin lock alone;
     /// the generation tag stops a stale writer clearing or
-    /// writing a successor's stream. Lock order is
+    /// writing a successor's stream, and the pid captured
+    /// with that generation is the only group a wedged
+    /// writer may kill — a shared pid cell published by a
+    /// respawn blocked behind the wedged writer would name
+    /// the successor's group instead. Lock order is
     /// `inner` -> `stdin` where both are taken (spawn);
     /// write/shutdown paths take `stdin` alone (shutdown
     /// only `try_lock`, so it never queues behind a wedged
     /// write).
-    stdin: Mutex<Option<(u64, ChildStdin)>>,
-    /// Mirror of `inner.pid` for write-error paths that hold
-    /// the stdin lock and must group-kill without taking
-    /// `inner`. 0 = none.
-    pid_atomic: AtomicU32,
+    stdin: Mutex<Option<(u64, Option<u32>, ChildStdin)>>,
     /// Bounded host-callback task slots (see
     /// MAX_HOST_CALLBACK_TASKS) + dropped-callback count.
     host_callback_slots: Arc<tokio::sync::Semaphore>,
@@ -1541,7 +1564,6 @@ impl PluginManager {
                 malformed_lines: 0,
             }),
             stdin: Mutex::new(None),
-            pid_atomic: AtomicU32::new(0),
             host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
@@ -1671,7 +1693,6 @@ impl PluginManager {
                             malformed_lines: 0,
                         }),
                         stdin: Mutex::new(None),
-                        pid_atomic: AtomicU32::new(0),
                         host_callback_slots: Arc::new(tokio::sync::Semaphore::new(
                             MAX_HOST_CALLBACK_TASKS,
                         )),
@@ -1841,11 +1862,19 @@ impl PluginManager {
         let stderr = child.stderr.take().expect("piped stderr");
         let (generation, cleared_pending) = {
             let mut inner = process.inner.lock().await;
+            // Take the stdin lock before publishing this
+            // generation or its pid anywhere: a wedged writer
+            // from the previous generation may still hold the
+            // lock, and until it times out (killing only the
+            // pid captured with its own stream) the previous
+            // generation must remain the published one, or
+            // that writer's timeout would group-kill this
+            // successor instead of its own process.
+            let mut stdin_guard = process.stdin.lock().await;
             let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
             inner.child = Some(child);
             inner.pid = pid;
-            process.pid_atomic.store(pid.unwrap_or(0), Ordering::SeqCst);
-            *process.stdin.lock().await = Some((generation, stdin));
+            *stdin_guard = Some((generation, pid, stdin));
             // No write-poison reset: it is generation-scoped,
             // so the previous generation's poison cannot refuse
             // writes to this one.
@@ -3405,7 +3434,6 @@ impl PluginManager {
                 malformed_lines: 0,
             }),
             stdin: Mutex::new(None),
-            pid_atomic: AtomicU32::new(0),
             host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
@@ -3564,15 +3592,21 @@ impl Drop for PendingGuard {
 struct WriteGuard {
     process: Arc<PluginProcess>,
     generation: u64,
+    /// Pid captured with this generation's stdin stream.
+    /// The only group this guard may kill: reading a shared
+    /// pid cell at drop time could name a successor that a
+    /// respawn published while this writer was wedged.
+    pid: Option<u32>,
     armed: bool,
     handle: Option<tokio::runtime::Handle>,
 }
 
 impl WriteGuard {
-    fn new(process: Arc<PluginProcess>, generation: u64) -> Self {
+    fn new(process: Arc<PluginProcess>, generation: u64, pid: Option<u32>) -> Self {
         WriteGuard {
             process,
             generation,
+            pid,
             armed: true,
             handle: tokio::runtime::Handle::try_current().ok(),
         }
@@ -3592,12 +3626,11 @@ impl Drop for WriteGuard {
             .write_poisoned_generation
             .fetch_max(self.generation, Ordering::SeqCst);
         if self.process.generation.load(Ordering::SeqCst) == self.generation {
-            let pid = self.process.pid_atomic.load(Ordering::SeqCst);
-            kill_process_group((pid != 0).then_some(pid));
+            kill_process_group(self.pid);
             if let Ok(mut stdin) = self.process.stdin.try_lock() {
                 if stdin
                     .as_ref()
-                    .is_some_and(|(tag, _)| *tag == self.generation)
+                    .is_some_and(|(tag, _, _)| *tag == self.generation)
                 {
                     *stdin = None;
                 }
@@ -3612,7 +3645,7 @@ impl Drop for WriteGuard {
             handle.spawn(async move {
                 if process.generation.load(Ordering::SeqCst) == generation {
                     let mut stdin = process.stdin.lock().await;
-                    if stdin.as_ref().is_some_and(|(tag, _)| *tag == generation) {
+                    if stdin.as_ref().is_some_and(|(tag, _, _)| *tag == generation) {
                         *stdin = None;
                     }
                 }
@@ -3634,7 +3667,7 @@ async fn request_process(
         .lock()
         .await
         .as_ref()
-        .is_some_and(|(tag, _)| Some(*tag) == generation);
+        .is_some_and(|(tag, _, _)| Some(*tag) == generation);
     let (id, rx, generation) = {
         let mut inner = process.inner.lock().await;
         let current = process.generation.load(Ordering::SeqCst);
@@ -4386,7 +4419,7 @@ async fn shutdown_process_inner_locked(
         .try_lock()
         .ok()
         .and_then(|mut guard| guard.take())
-        .map(|(_, stdin)| stdin);
+        .map(|(_, _, stdin)| stdin);
     for pending in pending {
         let _ = pending
             .tx
@@ -4476,7 +4509,7 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: 
         .lock()
         .await
         .as_ref()
-        .is_some_and(|(tag, _)| *tag == generation);
+        .is_some_and(|(tag, _, _)| *tag == generation);
     let (crash_pid, mut crash_child, pending) = {
         let mut inner = process.inner.lock().await;
         if process.generation.load(Ordering::SeqCst) != generation {
@@ -4562,7 +4595,7 @@ async fn write_line(
         }
     };
     if process.generation.load(Ordering::SeqCst) != generation
-        || guard.as_ref().is_some_and(|(tag, _)| *tag != generation)
+        || guard.as_ref().is_some_and(|(tag, _, _)| *tag != generation)
     {
         return Err(PluginError::NotRunning {
             plugin: process.id.clone(),
@@ -4575,7 +4608,7 @@ async fn write_line(
             message: "stdin poisoned by a cancelled write".to_string(),
         });
     }
-    let Some((_, stdin)) = guard.as_mut() else {
+    let Some((_, pid, stdin)) = guard.as_mut() else {
         return Err(PluginError::NotRunning {
             plugin: process.id.clone(),
             message: "stdin closed".to_string(),
@@ -4586,7 +4619,12 @@ async fn write_line(
     // kill the process group (same posture as write error /
     // timeout below) so the next frame cannot append to the
     // fragment and corrupt both.
-    let mut write_guard = WriteGuard::new(process.clone(), generation);
+    // Capture this generation's pid with its stream: the
+    // error/timeout kills below (and the guard's) may only
+    // ever target this group, never a successor a respawn
+    // published while this write was wedged on the lock.
+    let pid = *pid;
+    let mut write_guard = WriteGuard::new(process.clone(), generation, pid);
     let mut frame = Vec::with_capacity(line.len() + 1);
     frame.extend_from_slice(line.as_bytes());
     frame.push(b'\n');
@@ -4604,8 +4642,7 @@ async fn write_line(
             // would be lost. Kill the process instead of reusing
             // a corrupt stream — the reader EOF path settles
             // status/pending and auto-restart may respawn.
-            let pid = process.pid_atomic.load(Ordering::SeqCst);
-            kill_process_group((pid != 0).then_some(pid));
+            kill_process_group(pid);
             *guard = None;
             Err(PluginError::Io {
                 plugin: process.id.clone(),
@@ -4614,8 +4651,7 @@ async fn write_line(
         }
         Err(_) => {
             // Timed-out write: same partial-frame corruption.
-            let pid = process.pid_atomic.load(Ordering::SeqCst);
-            kill_process_group((pid != 0).then_some(pid));
+            kill_process_group(pid);
             *guard = None;
             Err(PluginError::Timeout {
                 plugin: process.id.clone(),
@@ -4623,6 +4659,17 @@ async fn write_line(
             })
         }
     }
+}
+
+/// Is `generation` still the current, running generation?
+/// Both halves under one `inner` hold: a callback blocked
+/// acquiring `inner` while a stop/restart completes must not
+/// be admitted by the successor's `Running` status, and a
+/// generation that stopped (or crashed) without a successor
+/// must not dispatch either.
+async fn generation_running(process: &Arc<PluginProcess>, generation: u64) -> bool {
+    let inner = process.inner.lock().await;
+    process.generation.load(Ordering::SeqCst) == generation && inner.status == PluginStatus::Running
 }
 
 async fn handle_plugin_line(
@@ -4715,17 +4762,27 @@ async fn handle_plugin_line(
             }
             return;
         }
-        // Re-check before dispatching a host callback: the
-        // generation may have been superseded while this line
-        // was parsed.
-        if process.generation.load(Ordering::SeqCst) != generation {
+        // Re-check before dispatching a host callback, with
+        // generation and status read under one `inner` hold:
+        // this task may have blocked acquiring `inner` while
+        // a stop/restart completed, and the successor's
+        // `Running` must never admit a stale generation's
+        // callback. No host callbacks before initialize
+        // completes either: status is Stopped until
+        // declarations validate, and a plugin must not reach
+        // host services (or write settings) from a generation
+        // that may still fail initialization.
+        let (current, running) = {
+            let inner = process.inner.lock().await;
+            (
+                process.generation.load(Ordering::SeqCst) == generation,
+                inner.status == PluginStatus::Running,
+            )
+        };
+        if !current {
             return;
         }
-        // No host callbacks before initialize completes: status
-        // is Stopped until declarations validate, and a plugin
-        // must not reach host services (or write settings) from
-        // a generation that may still fail initialization.
-        if process.inner.lock().await.status != PluginStatus::Running {
+        if !running {
             let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"plugin is not initialized yet"}});
             let _ = write_line(
                 process,
@@ -4756,14 +4813,38 @@ async fn handle_plugin_line(
                         plugin: process.id.clone(),
                         message: "plugin settings storage unavailable (no core home)".to_string(),
                     }),
-                    Some(store) if method == "host.settings.get" => store
-                        .get_async(&process.id)
-                        .await
-                        .map(|settings| json!({ "settings": settings })),
+                    Some(store) if method == "host.settings.get" => {
+                        // Recheck immediately before dispatch:
+                        // the callback is not registered for
+                        // cancellation, so a stop/restart that
+                        // landed after the gate above must be
+                        // caught here, not by the reply write.
+                        if generation_running(process, generation).await {
+                            store
+                                .get_async(&process.id)
+                                .await
+                                .map(|settings| json!({ "settings": settings }))
+                        } else {
+                            Err(PluginError::NotRunning {
+                                plugin: process.id.clone(),
+                                message: "plugin generation superseded".to_string(),
+                            })
+                        }
+                    }
                     Some(store) => {
                         let value = params.get("settings").cloned().unwrap_or(Value::Null);
+                        // The generation/Running recheck runs
+                        // inside the blocking closure, immediately
+                        // before the write: a stop/restart while
+                        // the write sat in the blocking queue must
+                        // not let the stale settings change land.
+                        let callback_process = process.clone();
                         store
-                            .set_async(&process.id, value.clone())
+                            .set_async_if(&process.id, value.clone(), move || {
+                                callback_process.generation.load(Ordering::SeqCst) == generation
+                                    && callback_process.inner.blocking_lock().status
+                                        == PluginStatus::Running
+                            })
                             .await
                             .map(|()| json!({ "settings": value }))
                     }
@@ -4785,18 +4866,29 @@ async fn handle_plugin_line(
                 None => {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"host services unavailable"}})
                 }
-                Some(host) => match host.handle(&process.id, method, params).await {
-                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-                    Err(e) => {
-                        let (code, message) = match &e {
-                            PluginError::Rpc { code, message, .. } => {
-                                (*code, bounded_plugin_error(message))
+                Some(host) => {
+                    // Recheck immediately before dispatch (see
+                    // settings above): an unregistered callback
+                    // task that was blocked while its generation
+                    // stopped and a successor reached Running
+                    // must not reach the host at all.
+                    if !generation_running(process, generation).await {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"plugin generation superseded"}})
+                    } else {
+                        match host.handle(&process.id, method, params).await {
+                            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                            Err(e) => {
+                                let (code, message) = match &e {
+                                    PluginError::Rpc { code, message, .. } => {
+                                        (*code, bounded_plugin_error(message))
+                                    }
+                                    _ => (-32000, bounded_plugin_error(&e.to_string())),
+                                };
+                                json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
                             }
-                            _ => (-32000, bounded_plugin_error(&e.to_string())),
-                        };
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+                        }
                     }
-                },
+                }
             },
         };
         let _ = write_line(
@@ -4931,6 +5023,14 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":result})
         if mode == "deaf":
             time.sleep(8)
+        if mode == "deaf-crash-once" and spawn_no == 1:
+            # Detached grandchild inherits stdio (so the stdin
+            # pipe keeps a reader and stdout never EOFs) but
+            # never reads; the leader then exits, leaving a
+            # wedged writer facing a dead generation.
+            subprocess.Popen([sys.executable, "-c", "import time;time.sleep(8)"], start_new_session=True)
+            time.sleep(1)
+            os._exit(3)
     elif method == "plugin.tool.call":
         name = msg["params"]["name"]
         if mode == "crash":
@@ -4942,7 +5042,12 @@ for line in sys.stdin:
             time.sleep(2)
         if mode == "slow-tool":
             time.sleep(10)
-        if name == "hostcall" and mode == "settings":
+        if name == "hostcall" and mode == "settings-set-delayed":
+            time.sleep(0.8)
+            send({"jsonrpc":"2.0","id":901,"method":"host.settings.set","params":{"settings":{"bumped":True}}})
+            set_reply = json.loads(sys.stdin.readline())
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"set":set_reply}})
+        elif name == "hostcall" and mode == "settings":
             send({"jsonrpc":"2.0","id":900,"method":"host.settings.get","params":{}})
             got = json.loads(sys.stdin.readline())
             current = got.get("result", {}).get("settings", {})
@@ -4955,6 +5060,8 @@ for line in sys.stdin:
                 send({"jsonrpc":"2.0","id":1000+i,"method":"host.agent.list","params":{}})
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"flooded":300}})
         elif name == "hostcall":
+            if mode == "hostcall-delayed":
+                time.sleep(0.8)
             send({"jsonrpc":"2.0","id":900,"method":"host.agent.list","params":{}})
             reply = json.loads(sys.stdin.readline())
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"hostReply":reply}})
@@ -5913,6 +6020,132 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         manager.shutdown_all().await;
+
+        // Wedged writer + respawn: the leader exits while a
+        // detached grandchild holds its stdio open, so the big
+        // write stays wedged on the stdin lock past the
+        // leader's death. The next call respawns a successor
+        // generation while that writer is still wedged; when
+        // the writer finally times out it must kill only its
+        // own generation's group, never the successor's, and
+        // the successor must answer tool calls.
+        let dir = write_plugin("deaf-crash-once", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.write_timeout = Duration::from_secs(5);
+        let manager = Arc::new(manager);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let wedged_manager = manager.clone();
+        let wedged = tokio::spawn(async move {
+            wedged_manager
+                .call_tool(
+                    "test-plugin",
+                    "echo",
+                    json!({ "big": "x".repeat(1024 * 1024) }),
+                    &perms(&["workspace.read"]),
+                )
+                .await
+        });
+        // Let the write wedge and the leader exit (1s) while
+        // the grandchild keeps the pipe reader alive.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            manager.call_tool(
+                "test-plugin",
+                "echo",
+                json!({ "hello": "successor" }),
+                &perms(&["workspace.read"]),
+            ),
+        )
+        .await
+        .expect("respawn wedged behind stale writer")
+        .expect("successor generation did not survive stale writer timeout");
+        assert_eq!(result["echo"]["hello"], "successor");
+        assert!(wedged.await.unwrap().is_err());
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stale_host_callback_after_restart_does_not_dispatch_or_write_settings() {
+        // A host callback blocked acquiring `inner` while its
+        // generation stops and a successor reaches Running
+        // must not dispatch to the host or land a settings
+        // write: the successor's Running status must never
+        // admit a stale generation's callback. Holding `inner`
+        // here blocks the callback task at its gate; bumping
+        // the generation while status stays Running is exactly
+        // the state a completed stop/restart leaves behind.
+        let host = Arc::new(CountingHost(std::sync::atomic::AtomicUsize::new(0)));
+        let dir = write_plugin("hostcall-delayed", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(Some(host.clone()), None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let process = manager.get("test-plugin").await.unwrap();
+        let caller = manager.clone();
+        let call = tokio::spawn(async move {
+            caller
+                .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+                .await
+        });
+        // Request is with the plugin (it sleeps 0.8s before
+        // calling back); hold `inner` so the callback blocks.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let inner = process.inner.lock().await;
+        assert_eq!(inner.status, PluginStatus::Running);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        process.generation.fetch_add(2, Ordering::SeqCst);
+        drop(inner);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            0,
+            "stale host callback dispatched to the host"
+        );
+        manager.shutdown_all().await;
+        assert!(call.await.unwrap().is_err());
+
+        // Same shape for host.settings.set: the stale write
+        // must not land.
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("settings-set-delayed", &["daemon.manage"]);
+        let manager = Arc::new(PluginManager::new(None, Some(home.path().to_path_buf())));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let process = manager.get("test-plugin").await.unwrap();
+        let caller = manager.clone();
+        let call = tokio::spawn(async move {
+            caller
+                .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let inner = process.inner.lock().await;
+        assert_eq!(inner.status, PluginStatus::Running);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        process.generation.fetch_add(2, Ordering::SeqCst);
+        drop(inner);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap(),
+            json!({}),
+            "stale settings.set landed after restart"
+        );
+        manager.shutdown_all().await;
+        assert!(call.await.unwrap().is_err());
+
+        // The blocking-closure recheck itself: a predicate
+        // that is false by the time the queued write runs
+        // refuses it and leaves the file untouched.
+        let store = PluginSettingsStore::new(home.path());
+        assert!(store
+            .set_async_if("test-plugin", json!({ "bumped": true }), || false)
+            .await
+            .is_err());
+        assert_eq!(store.get("test-plugin").unwrap(), json!({}));
+        store
+            .set_async_if("test-plugin", json!({ "bumped": true }), || true)
+            .await
+            .unwrap();
+        assert_eq!(store.get("test-plugin").unwrap()["bumped"], true);
     }
 
     #[test]
@@ -6893,7 +7126,6 @@ for line in sys.stdin:
                 malformed_lines: 0,
             }),
             stdin: Mutex::new(None),
-            pid_atomic: AtomicU32::new(0),
             host_callback_slots: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CALLBACK_TASKS)),
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
@@ -6947,15 +7179,13 @@ for line in sys.stdin:
             // guard's group-kill reaches it.
             command.process_group(0);
             let mut child = command.spawn().unwrap();
+            let pid = child.id();
             {
                 let mut inner = process.inner.lock().await;
-                inner.pid = child.id();
-                process
-                    .pid_atomic
-                    .store(child.id().unwrap_or(0), Ordering::SeqCst);
-                *process.stdin.lock().await = child.stdin.take().map(|stdin| (1, stdin));
+                inner.pid = pid;
+                *process.stdin.lock().await = child.stdin.take().map(|stdin| (1, pid, stdin));
             }
-            (WriteGuard::new(process.clone(), 1), child)
+            (WriteGuard::new(process.clone(), 1, pid), child)
         });
         drop(runtime);
         drop(guard);
@@ -6981,7 +7211,7 @@ for line in sys.stdin:
         let process = test_process();
         process.generation.store(2, Ordering::SeqCst);
         process.inner.try_lock().unwrap().pid = Some(424_242);
-        drop(WriteGuard::new(process.clone(), 1));
+        drop(WriteGuard::new(process.clone(), 1, None));
         assert_eq!(
             process.write_poisoned_generation.load(Ordering::SeqCst),
             1,
@@ -6992,16 +7222,16 @@ for line in sys.stdin:
         // guard drops: its group-kill must never target a
         // made-up pgid.
         process.inner.try_lock().unwrap().pid = None;
-        drop(WriteGuard::new(process.clone(), 2));
+        drop(WriteGuard::new(process.clone(), 2, None));
         assert_eq!(process.write_poisoned_generation.load(Ordering::SeqCst), 2);
-        drop(WriteGuard::new(process.clone(), 1));
+        drop(WriteGuard::new(process.clone(), 1, None));
         assert_eq!(
             process.write_poisoned_generation.load(Ordering::SeqCst),
             2,
             "stale guard lowered the poisoned generation"
         );
         // A disarmed guard (write completed) does nothing.
-        let mut guard = WriteGuard::new(process.clone(), 3);
+        let mut guard = WriteGuard::new(process.clone(), 3, None);
         guard.armed = false;
         drop(guard);
         assert_eq!(process.write_poisoned_generation.load(Ordering::SeqCst), 2);
