@@ -357,7 +357,22 @@ async fn run_one_shot_with_exit_grace(
                         "provider stdout line exceeded 100 MiB cap; killed",
                     ));
                 }
-                _ => break,
+                Ok(agents_core::line_reader::BoundedLine::Eof) => break,
+                Err(e) => {
+                    // Invalid UTF-8 / IO error is not EOF: treating
+                    // it as end-of-stream let a child that emitted
+                    // garbage then exited 0 report fake success.
+                    if let Some(writer) = &writer {
+                        writer.abort();
+                    }
+                    kill_child_group(&mut child);
+                    let _ = child.wait().await;
+                    stderr_tail.abort();
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        format!("provider stdout read failed: {e}"),
+                    ));
+                }
             }
         }
     }
@@ -925,5 +940,22 @@ mod path_tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(path, "/opt/bin");
+    }
+
+    #[tokio::test]
+    async fn one_shot_invalid_utf8_stdout_fails_turn_not_fake_success() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        let err = run_one_shot(
+            &sh,
+            &["-c".to_string(), "printf '\\377\\n'; exit 0".to_string()],
+            Path::new("/tmp"),
+            &HashMap::new(),
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("stdout read failed"), "{err}");
     }
 }

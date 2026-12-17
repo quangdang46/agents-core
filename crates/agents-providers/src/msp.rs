@@ -233,7 +233,7 @@ impl MspTransport {
     pub async fn initialize(&self) -> Result<()> {
         let result = self
             .inner
-            .request("initialize", initialize_params())
+            .request_timeout("initialize", initialize_params(), crate::SETUP_RPC_TIMEOUT)
             .await?;
         let fingerprint = result
             .get("schema")
@@ -389,20 +389,34 @@ impl AgentClient for MspClient {
             MspTransport::spawn(&binary, &self.args, &config.cwd).await?;
         // Drain setup-phase incoming so a flooding child cannot
         // fill the bounded channel and strand responses.
-        crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await?;
+        if let Err(e) = crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await {
+            transport.kill_child();
+            return Err(e);
+        }
         let started = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.command(
+            transport.command_timeout(
                 "session/start",
                 session_start_params(&config.cwd, config.model.as_deref()),
+                crate::SETUP_RPC_TIMEOUT,
             ),
         )
-        .await?;
+        .await;
+        let started = match started {
+            Ok(v) => v,
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         let native_id = started
             .get("session")
             .and_then(|s| s.get("sessionId"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AgentsError::provider("muse", "MSP session/start gave no sessionId"))?
+            .ok_or_else(|| {
+                transport.kill_child();
+                AgentsError::provider("muse", "MSP session/start gave no sessionId")
+            })?
             .to_string();
         let view_cursor = started
             .get("viewCursor")
@@ -413,9 +427,10 @@ impl AgentClient for MspClient {
         if let Some(cursor) = &view_cursor {
             let _ = crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.command(
+                transport.command_timeout(
                     "view/subscribe",
                     json!({ "sessionId": native_id, "cursor": cursor }),
+                    crate::SETUP_RPC_TIMEOUT,
                 ),
             )
             .await;
@@ -452,21 +467,31 @@ impl AgentClient for MspClient {
         })?;
         let (transport, mut incoming) =
             MspTransport::spawn(&binary, &self.args, &overrides.cwd).await?;
-        crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await?;
+        if let Err(e) = crate::jsonrpc::drain_while(&mut incoming, transport.initialize()).await {
+            transport.kill_child();
+            return Err(e);
+        }
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.command(
+            transport.command_timeout(
                 "session/resume",
                 json!({ "sessionId": handle.session_id, "config": { "mcpServers": [] } }),
+                crate::SETUP_RPC_TIMEOUT,
             ),
         )
         .await
-        .map_err(|e| crate::common::resume_error("muse", e))?;
+        .map_err(|e| {
+            transport.kill_child();
+            crate::common::resume_error("muse", e)
+        })?;
         let native_id = resumed
             .get("session")
             .and_then(|s| s.get("sessionId"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AgentsError::provider("muse", "MSP session/resume gave no sessionId"))?
+            .ok_or_else(|| {
+                transport.kill_child();
+                AgentsError::provider("muse", "MSP session/resume gave no sessionId")
+            })?
             .to_string();
         let view_cursor = resumed
             .get("viewCursor")
@@ -751,7 +776,7 @@ impl AgentSession for MspSession {
         // discarding pre-acceptance traffic could lose view
         // events or the completion itself. Failure restores the
         // receiver via the shared outcome path.
-        let mut acceptance = Some(Box::pin(self.transport.command(
+        let mut acceptance = Some(Box::pin(self.transport.command_timeout(
             "turn/start",
             json!({
                 "sessionId": self.native_id,
@@ -759,6 +784,7 @@ impl AgentSession for MspSession {
                 "displayText": prompt,
                 "ifBusy": "queue",
             }),
+            crate::SETUP_RPC_TIMEOUT,
         )));
         let mut accepted = false;
         let mut completed_before_acceptance = false;
@@ -767,6 +793,18 @@ impl AgentSession for MspSession {
         let mut final_text = String::new();
         let mut outcome: Result<()> = Ok(());
         loop {
+            if !accepted && self.cancelled.load(Ordering::SeqCst) {
+                // Cancel before acceptance: no native turn id to
+                // interrupt and the start may or may not have
+                // landed server-side. Kill the child so the turn
+                // settles bounded instead of waiting on an
+                // acceptance that may never come; the session is
+                // dead honestly rather than reused with a possibly
+                // live unseen turn.
+                self.transport.kill_child();
+                outcome = Err(AgentsError::provider("muse", "turn interrupted"));
+                break;
+            }
             if accepted && self.cancelled.load(Ordering::SeqCst) {
                 let native = self.native_turn_id.lock().unwrap().clone();
                 if let Some(native) = native {
@@ -942,7 +980,7 @@ impl AgentSession for MspSession {
             Some(_active) => {
                 let started = self
                     .transport
-                    .command(
+                    .command_timeout(
                         "turn/start",
                         json!({
                             "sessionId": self.native_id,
@@ -950,6 +988,7 @@ impl AgentSession for MspSession {
                             "displayText": prompt,
                             "ifBusy": "steer",
                         }),
+                        crate::SETUP_RPC_TIMEOUT,
                     )
                     .await;
                 match started {
@@ -1249,6 +1288,56 @@ done
             .unwrap();
         assert_eq!(second.final_text, "done");
         session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn msp_cancel_before_acceptance_settles() {
+        let fingerprint = MSP_FINGERPRINT;
+        let mock_script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"schema\":{{\"fingerprint\":\"{fingerprint}\"}}}}}}"
+      ;;
+    *'"method":"session/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"session\":{{\"sessionId\":\"muse-sess-1\"}},\"viewCursor\":\"cur-1\"}}}}"
+      ;;
+    *'"method":"view/subscribe"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      : # never accept
+      ;;
+  esac
+done
+"#
+        );
+        let dir = std::env::temp_dir().join(format!("agents-msp-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-muse.sh", &mock_script);
+        let client = MspClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "muse".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("cancel before acceptance must settle bounded")
+            .unwrap();
+        assert!(result.is_err(), "interrupted turn errors: {result:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

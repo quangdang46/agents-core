@@ -1221,6 +1221,20 @@ impl OpenCodeServer {
         Ok(scoped)
     }
 
+    /// Kill + reap the serve child without latching shutdown:
+    /// a wedged serve (abort unanswered, first-progress
+    /// timeout) must not linger unreaped, and the next
+    /// `ensure_http` respawns a fresh one.
+    async fn kill_child(&self) {
+        let guard = tokio::time::timeout(Duration::from_secs(5), self.server.lock()).await;
+        if let Ok(mut guard) = guard {
+            if let Some((_http, mut child)) = guard.take() {
+                crate::process::kill_child_group(&mut child);
+                let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            }
+        }
+    }
+
     async fn shutdown(&self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1333,6 +1347,7 @@ impl OpenCodeClient {
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
         })
     }
 }
@@ -1472,8 +1487,25 @@ impl AgentClient for OpenCodeClient {
     }
 }
 
-/// Admitted child sessions: child id -> (parent subagent id, title).
-type ChildSessions = HashMap<String, (Option<String>, Option<String>)>;
+/// Admitted child sessions: child id -> (parent subagent id,
+/// title, terminal). Capped: a serve declaring child sessions
+/// forever otherwise grows the map for the session's life.
+/// Terminal children prune first at the cap; past it with
+/// everything live, new children are refused admission (their
+/// events drop as foreign, like unadmitted sessions today).
+type ChildSessions = HashMap<String, (Option<String>, Option<String>, bool)>;
+const MAX_CHILD_SESSIONS: usize = 512;
+const MAX_CHILD_ID_BYTES: usize = 256;
+const MAX_CHILD_TITLE_BYTES: usize = 512;
+
+/// No meaningful SSE progress (anything but heartbeat/connected)
+/// and no /message response within this window after the prompt
+/// is sent: surface a bounded error instead of hanging on a
+/// serve wedged upstream (dogfood: unauthenticated provider
+/// hung >90s with no session.error). Only the first-progress
+/// window is bounded; once progress arrives, long tool runs
+/// are not stall-capped.
+const FIRST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// One OpenCode session.
 pub struct OpenCodeSession {
@@ -1509,6 +1541,7 @@ pub struct OpenCodeSession {
     /// (`info.parentID` is this session or an admitted child);
     /// foreign sessions on the shared server are never admitted.
     children: Mutex<ChildSessions>,
+    first_progress_timeout: Duration,
 }
 
 /// Unseen suffix of a cumulative part text. Normal growth:
@@ -1608,6 +1641,30 @@ impl OpenCodeSession {
 
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event(&self.provider_id, turn_id, kind)
+    }
+
+    /// Abort the running turn on serve, bounded: if the abort
+    /// itself is unanswered/failed the serve is wedged, so kill
+    /// + reap its child group instead of leaving it running
+    /// the aborted turn unseen (next turn respawns serve).
+    async fn abort_turn_bounded(&self, session_id: &str) {
+        let aborted = self
+            .http()
+            .request(
+                "POST",
+                &session_path(session_id, "/abort"),
+                None,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .map(|(status, _)| (200..300).contains(&status))
+            .unwrap_or(false);
+        if !aborted {
+            self.dead.store(true, Ordering::SeqCst);
+            if let Some(server) = &self.server {
+                server.kill_child().await;
+            }
+        }
     }
 
     /// Reply `once` to one permission request; true on a 2xx.
@@ -1718,13 +1775,13 @@ impl OpenCodeSession {
         turn_id: &str,
         events: &AgentEventSink,
     ) -> bool {
-        let (parent_subagent, title) = self
+        let (parent_subagent, title, _) = self
             .children
             .lock()
             .unwrap()
             .get(child_id)
             .cloned()
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, false));
         let descriptor = |status: &str| AgentStreamEvent::ProviderSubagent {
             provider: self.provider_id.clone(),
             event: serde_json::json!({
@@ -1740,9 +1797,15 @@ impl OpenCodeSession {
         };
         match event.event_type.as_str() {
             "session.idle" => {
+                if let Some(entry) = self.children.lock().unwrap().get_mut(child_id) {
+                    entry.2 = true;
+                }
                 let _ = events.send(descriptor("completed"));
             }
             "session.error" => {
+                if let Some(entry) = self.children.lock().unwrap().get_mut(child_id) {
+                    entry.2 = true;
+                }
                 let _ = events.send(descriptor("failed"));
             }
             "permission.asked" => {
@@ -1833,14 +1896,30 @@ impl OpenCodeSession {
                     _ => None,
                 };
                 if let (Some(parent_subagent), false) = (parent_subagent, child_id.is_empty()) {
-                    let title = info
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    self.children.lock().unwrap().insert(
-                        child_id.to_string(),
-                        (parent_subagent.clone(), title.clone()),
-                    );
+                    if child_id.len() > MAX_CHILD_ID_BYTES {
+                        return false;
+                    }
+                    let title = info.get("title").and_then(|v| v.as_str()).map(|t| {
+                        let mut end = t.len().min(MAX_CHILD_TITLE_BYTES);
+                        while !t.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        t[..end].to_string()
+                    });
+                    {
+                        let mut children = self.children.lock().unwrap();
+                        if !children.contains_key(child_id) && children.len() >= MAX_CHILD_SESSIONS
+                        {
+                            children.retain(|_, (_, _, terminal)| !*terminal);
+                            if children.len() >= MAX_CHILD_SESSIONS {
+                                return false;
+                            }
+                        }
+                        children.insert(
+                            child_id.to_string(),
+                            (parent_subagent.clone(), title.clone(), false),
+                        );
+                    }
                     let _ = events.send(AgentStreamEvent::ProviderSubagent {
                         provider: self.provider_id.clone(),
                         event: serde_json::json!({
@@ -2184,17 +2263,24 @@ impl AgentSession for OpenCodeSession {
         let mut final_text = String::new();
         let mut usage: Option<AgentUsage> = None;
         let mut outcome: Result<()> = Ok(());
+        let prompt_sent_at = tokio::time::Instant::now();
+        let mut saw_progress = false;
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
-                let _ = http
-                    .request(
-                        "POST",
-                        &session_path(&session_id, "/abort"),
-                        None,
-                        Some(DEFAULT_TIMEOUT),
-                    )
-                    .await;
+                self.abort_turn_bounded(&session_id).await;
                 outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
+                break;
+            }
+            if !saw_progress && prompt_sent_at.elapsed() >= self.first_progress_timeout {
+                self.abort_turn_bounded(&session_id).await;
+                self.dead.store(true, Ordering::SeqCst);
+                outcome = Err(AgentsError::provider(
+                    &self.provider_id,
+                    format!(
+                        "no progress from OpenCode server within {}s of sending the prompt; aborting (check provider authentication/configuration)",
+                        self.first_progress_timeout.as_secs()
+                    ),
+                ));
                 break;
             }
             tokio::select! {
@@ -2206,6 +2292,12 @@ impl AgentSession for OpenCodeSession {
                     };
                     match next {
                         Ok(Some(event)) => {
+                            if !matches!(
+                                event.event_type.as_str(),
+                                "server.connected" | "server.heartbeat"
+                            ) {
+                                saw_progress = true;
+                            }
                             if event.event_type == "session.error"
                                 && event.session_id.as_deref() == Some(session_id.as_str())
                             {
@@ -2411,23 +2503,20 @@ impl AgentSession for OpenCodeSession {
     async fn interrupt(&self) -> Result<()> {
         self.cancelled.store(true, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) {
-            let _ = self
-                .http()
-                .request(
-                    "POST",
-                    &session_path(&self.session_id(), "/abort"),
-                    None,
-                    Some(DEFAULT_TIMEOUT),
-                )
-                .await;
+            self.abort_turn_bounded(&self.session_id()).await;
         }
         Ok(())
     }
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
-        // Unblock a run waiting on a silent event stream.
+        // Unblock a run waiting on a silent event stream; if a
+        // turn is active, abort it bounded (reaping a wedged
+        // serve child) instead of leaving it running unseen.
         self.cancelled.store(true, Ordering::SeqCst);
+        if self.active.load(Ordering::SeqCst) {
+            self.abort_turn_bounded(&self.session_id()).await;
+        }
         Ok(())
     }
 
@@ -2562,6 +2651,7 @@ mod tests {
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
         };
         assert!(session.can_stop_runtime().await.unwrap());
         session.active.store(true, Ordering::SeqCst);
@@ -2626,6 +2716,7 @@ mod tests {
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
         };
         let event = OpenCodeEvent {
             event_type: "permission.asked".into(),
@@ -2699,6 +2790,7 @@ mod tests {
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
         }
     }
 
@@ -2719,7 +2811,7 @@ mod tests {
             .children
             .lock()
             .unwrap()
-            .insert("ses_child".into(), (None, None));
+            .insert("ses_child".into(), (None, None, false));
         let (tx, mut rx) = agents_core::agent_event_channel();
         let mut final_text = String::new();
         // Own + child asks auto-reply `once`: not stored, not surfaced.
@@ -3371,5 +3463,108 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             "LOOP29_DEFINITELY_UNSET_XYZ",
             &HashMap::new()
         ));
+    }
+
+    #[tokio::test]
+    async fn children_capped_terminal_pruned_title_truncated() {
+        let session = test_session(1, "build", true);
+        {
+            let mut children = session.children.lock().unwrap();
+            for i in 0..MAX_CHILD_SESSIONS {
+                children.insert(format!("ses_c{i}"), (None, None, false));
+            }
+        }
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let mut final_text = String::new();
+        let created = |id: &str, title: String| OpenCodeEvent {
+            event_type: "session.created".into(),
+            session_id: Some(id.into()),
+            properties: json!({
+                "sessionID": id,
+                "info": { "id": id, "parentID": "ses_1", "title": title },
+            }),
+            directory: None,
+        };
+        // Full of live children: new admission refused.
+        session
+            .map_event(
+                &created("ses_new", "t".into()),
+                "turn-1",
+                &tx,
+                &mut final_text,
+            )
+            .await;
+        assert!(!session.children.lock().unwrap().contains_key("ses_new"));
+        // One terminal child prunes, admission succeeds, title capped.
+        session
+            .children
+            .lock()
+            .unwrap()
+            .get_mut("ses_c0")
+            .unwrap()
+            .2 = true;
+        session
+            .map_event(
+                &created("ses_new", "y".repeat(MAX_CHILD_TITLE_BYTES + 50)),
+                "turn-1",
+                &tx,
+                &mut final_text,
+            )
+            .await;
+        let children = session.children.lock().unwrap();
+        assert!(!children.contains_key("ses_c0"));
+        assert!(children["ses_new"].1.as_ref().unwrap().len() <= MAX_CHILD_TITLE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn first_progress_timeout_surfaces_and_aborts() {
+        // Serve accepts /event (heartbeats only) and hangs
+        // /message (unauthenticated-upstream shape): the turn
+        // must fail bounded and send /abort, not hang.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = paths.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let paths = paths_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    paths.lock().unwrap().push(path.clone());
+                    if path == "/event" {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"type\":\"server.heartbeat\",\"properties\":{}}\n\n")
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else if path.contains("/abort") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else {
+                        // /message hangs.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        let mut session = test_session(port, "build", false);
+        session.first_progress_timeout = Duration::from_millis(300);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("turn must settle bounded")
+            .unwrap_err();
+        assert!(err.to_string().contains("no progress"), "{err}");
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
+            "abort sent: {:?}",
+            paths.lock().unwrap()
+        );
     }
 }

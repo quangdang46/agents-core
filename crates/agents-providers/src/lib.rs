@@ -69,6 +69,14 @@ pub(crate) const TRANSPORT_INCOMING_CAPACITY: usize = 1024;
 /// runtime's pending cap.
 pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
 
+/// Deadline for provider setup/control RPCs (initialize,
+/// session/thread start/resume/load, MSP setup commands,
+/// steer acceptance): a child that never answers must fail
+/// session creation bounded instead of hanging it forever.
+/// Callers kill the child on expiry/error where they own a
+/// not-yet-handed-out transport.
+pub(crate) const SETUP_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Cap on detached (spawned) respond/notify/send frames queued
 /// behind one transport's stdin lock. Each detached frame pins
 /// a task + its payload; a child flooding server requests (or a
