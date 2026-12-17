@@ -5216,7 +5216,13 @@ async fn dispatch_admitted_inner(
                         json!({
                             "agentId": forked.id,
                             "sourceAgentId": agent_id,
-                            "agent": forked,
+                            // Same wire projection as every other
+                            // agent surface: the raw record leaked
+                            // config.systemPrompt/mcpServers and
+                            // persistence.nativeHandle to
+                            // workspace.write callers and broke
+                            // routed-vs-local shape parity.
+                            "agent": agents_core::agent_record_wire_json(&forked),
                         }),
                     ),
                 ),
