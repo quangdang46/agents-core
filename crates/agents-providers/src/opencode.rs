@@ -1023,7 +1023,10 @@ pub async fn spawn_server_with_env(
     match ready {
         Ok(()) => Ok((http, child)),
         Err(e) => {
-            let _ = child.kill().await;
+            // Kill the whole group, not just the leader: serve
+            // grandchildren must not outlive a failed startup.
+            crate::process::kill_child_group(&mut child);
+            let _ = timeout(Duration::from_secs(5), child.wait()).await;
             Err(e)
         }
     }
@@ -1145,10 +1148,20 @@ pub struct OpenCodeServer {
     extra_args: Vec<String>,
     env: HashMap<String, String>,
     server: tokio::sync::Mutex<Option<(OpenCodeHttp, tokio::process::Child)>>,
+    /// Set by shutdown: ensure_http must not queue a spawn
+    /// behind (or resurrect after) shutdown, and shutdown must
+    /// not queue behind an in-flight spawn holding `server`.
+    shutdown: std::sync::atomic::AtomicBool,
 }
 
 impl OpenCodeServer {
     async fn ensure_http(&self, cwd: &str) -> Result<OpenCodeHttp> {
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.id,
+                "OpenCode server is shut down",
+            ));
+        }
         let mut guard = self.server.lock().await;
         if let Some((http, child)) = guard.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
@@ -1189,6 +1202,18 @@ impl OpenCodeServer {
                 }
             }
         };
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            // Shutdown raced the spawn and did not queue behind
+            // it; kill the just-spawned group instead of
+            // installing a server nobody will shut down.
+            let mut child = child;
+            crate::process::kill_child_group(&mut child);
+            let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            return Err(AgentsError::provider(
+                &self.id,
+                "OpenCode server is shut down",
+            ));
+        }
         http.provider = self.id.clone();
         let mut scoped = http.clone();
         scoped.directory = Some(cwd.to_string());
@@ -1197,9 +1222,17 @@ impl OpenCodeServer {
     }
 
     async fn shutdown(&self) {
-        if let Some((_http, mut child)) = self.server.lock().await.take() {
-            crate::process::kill_child_group(&mut child);
-            let _ = child.wait().await;
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Never queue behind an in-flight spawn (it holds the
+        // lock for the whole startup wait): if the lock is
+        // contended, the spawning ensure_http observes the flag
+        // and kills its child; shutdown returns immediately.
+        if let Ok(mut guard) = self.server.try_lock() {
+            if let Some((_http, mut child)) = guard.take() {
+                crate::process::kill_child_group(&mut child);
+                let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            }
         }
     }
 
@@ -1244,6 +1277,7 @@ impl OpenCodeClient {
                 extra_args: spec.extra_args.clone(),
                 env: spec.env.clone(),
                 server: tokio::sync::Mutex::new(None),
+                shutdown: std::sync::atomic::AtomicBool::new(false),
             })),
         }
     }

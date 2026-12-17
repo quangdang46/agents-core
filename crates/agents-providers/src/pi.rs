@@ -72,7 +72,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::time::{timeout, Duration};
 
 /// Default wall-clock timeout for control-plane RPCs (TS
@@ -166,6 +166,7 @@ pub struct PiTransport {
     next_pending_token: AtomicU64,
     pending: Arc<PiPending>,
     closed: Arc<AtomicBool>,
+    detached: Arc<Semaphore>,
     // Sole strong owner: the reader holds only a Weak, so dropping
     // the transport drops stdin + child (kill_on_drop) instead of
     // the reader Arc-cycle leaking the process and keeping the
@@ -193,6 +194,7 @@ impl PiTransport {
             next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
+            detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             _child: Arc::new(Mutex::new(Some(child))),
         });
         // Reader owns the only events sender (channel closes on
@@ -369,9 +371,18 @@ impl PiTransport {
     /// Orderly shutdown: closing stdin lets Pi exit on its own;
     /// kill the process group if it does not within the deadline.
     pub async fn shutdown(&self) {
-        {
-            let mut guard = self.stdin.lock().await;
-            *guard = None;
+        // Graceful stdin EOF only if no writer holds the lock:
+        // waiting behind a wedged large write (30s progress
+        // deadline) would stall shutdown, so kill the group
+        // first in that case, then clear stdin boundedly.
+        match self.stdin.try_lock() {
+            Ok(mut guard) => *guard = None,
+            Err(_) => {
+                self.kill_child();
+                if let Ok(mut guard) = timeout(Duration::from_secs(1), self.stdin.lock()).await {
+                    *guard = None;
+                }
+            }
         }
         let mut child = {
             let mut guard = self._child.lock().unwrap();
@@ -394,8 +405,18 @@ impl PiTransport {
     /// lock inline while a large write is pending and the
     /// child floods stdout (self-deadlock, see jsonrpc.rs).
     pub fn send_detached(self: &Arc<Self>, frame: Value) {
+        // Bounded detached sends; excess drops the frame and
+        // kills the child group (see MAX_DETACHED_SENDS).
+        let permit = match self.detached.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.kill_child();
+                return;
+            }
+        };
         let transport = self.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = transport.send(frame).await;
         });
     }

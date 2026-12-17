@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 /// One incoming server-side message that is not a response to our request.
 #[derive(Debug, Clone)]
@@ -74,6 +74,7 @@ pub struct JsonRpcTransport {
     next_pending_token: AtomicU64,
     pending: Arc<JsonRpcPending>,
     closed: Arc<AtomicBool>,
+    detached: Arc<Semaphore>,
     // Sole strong owner (reader holds a Weak): dropping the
     // transport kills the child instead of an Arc cycle leaking
     // it and keeping the incoming channel open (audit loop 8).
@@ -114,6 +115,7 @@ impl JsonRpcTransport {
             next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
+            detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             _child: Arc::new(Mutex::new(Some(child))),
         });
         let pending = transport.pending.clone();
@@ -450,25 +452,51 @@ impl JsonRpcTransport {
     /// (self-deadlock until the send deadline kills the child).
     /// Spawning frees the loop to drain; the respond frame
     /// queues behind the large write on the stdin lock.
+    /// Acquire a detached-send slot or apply the excess policy
+    /// (drop frame + kill child group; see MAX_DETACHED_SENDS).
+    fn detached_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self.detached.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                if let Some(child) = self._child.lock().unwrap().as_mut() {
+                    crate::process::kill_child_group(child);
+                }
+                None
+            }
+        }
+    }
+
     pub fn respond_detached(self: &Arc<Self>, id: Value, result: Value) {
+        let Some(permit) = self.detached_permit() else {
+            return;
+        };
         let transport = self.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = transport.respond(&id, result).await;
         });
     }
 
     pub fn respond_error_detached(self: &Arc<Self>, id: Value, code: i64, message: &str) {
+        let Some(permit) = self.detached_permit() else {
+            return;
+        };
         let transport = self.clone();
         let message = message.to_string();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = transport.respond_error(&id, code, &message).await;
         });
     }
 
     pub fn notify_detached(self: &Arc<Self>, method: &str, params: Value) {
+        let Some(permit) = self.detached_permit() else {
+            return;
+        };
         let transport = self.clone();
         let method = method.to_string();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = transport.notify(&method, params).await;
         });
     }
@@ -622,6 +650,40 @@ done
         assert!(transport.is_closed());
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "grandchild survived EOF kill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detached_send_cap_kills_child_on_excess() {
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "sleep.sh", "#!/bin/sh\nsleep 30\n");
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..crate::MAX_DETACHED_SENDS {
+            permits.push(transport.detached_permit().expect("within cap"));
+        }
+        assert!(transport.detached_permit().is_none(), "cap must refuse");
+        // Excess policy killed the child group.
+        let mut dead = false;
+        for _ in 0..50 {
+            if transport
+                ._child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+            {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(dead, "excess detached send must kill the child");
+        drop(permits);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
