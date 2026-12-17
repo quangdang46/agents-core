@@ -6,7 +6,34 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 31 (2026-12-16, stacked on main `6701215`, 6 units):
+- Loop 32 (2026-12-17, stacked on main `511ba03`, 9 units
+  + docs): security `31ffb5c` (worktree slug containment,
+  Bearer/sk- redaction, secret-env denylist, read-view
+  redaction, git URL scheme, gh repo pinning); rpc strict
+  `3dbad88` (skills selection strict, re-hello attenuation,
+  plugin envelope types, MCP config unknown fields);
+  durability `2d1e30f` (fail-closed queue dispatch/receipts,
+  timeline persist surfacing, IMMEDIATE sqlite tx); state
+  `a3abac0` (unknown-field preserve for agent/schedule/auth,
+  identity quarantine, downgrade version guards, DB
+  migration preflight, save rollback); cancellation
+  `bc69d11` (RAII pending/waiting guards, plugin write
+  poison, single host-link close path); schedule `4038167`
+  (load cadence/identity validation, admission headroom,
+  bounded run text); mcp/cli parity `c808456` (create_agent
+  thinking/system/mcp/feature fields, create_workspace
+  worktree fields, secondary reload coverage, schedule
+  validator sync, clean EPIPE exit, CLI --thinking);
+  examples `7123db6` (bounded capture, dedupe-after-success,
+  settings RMW locks, tunnel probe/close, webhook headers);
+  perf `c3c9b97` (precomputed list counts, indexed merge).
+  Tests 1227 passed / 0 failed / 2 ignored measured
+  workspace; clippy workspace clean after fixes.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi
+  file-edit exact `CLAUDE32`/`CODEX32`/`OC32`/`PI32`,
+  model `xxx`, exit 0 PASS; CLI --thinking create/run
+  exit 0 and worktree slug escape rejected exit 2 PASS.
+- Loop 31 (2026-12-16, merged to main `511ba03` via PR #456-462; stacked on `6701215`, 6 units):
   schedule maxRuns `d82bf82` (durable counter and settle
   transitions); archived/timeline `b17aaa1` (archived agents
   refuse prompts, timeline fallback merges and skips unknown
@@ -285,7 +312,7 @@ this file keeps only facts that are still load-bearing.
   past the beta turn, Pi recalled alpha and not beta
   (alpha-not-beta).
 - Prompt receipts landed: idempotent `agent.prompt` via
-  client `messageId` — a durable receipt in `paseo.db`
+  client `messageId` — a durable receipt in `agents-core.db`
   (`agent_request_receipts`, namespace `agent.prompt`, scope
   agent id) is claimed atomically before dispatch; retries
   answer duplicate without resubmitting, a reused id with a
@@ -335,11 +362,12 @@ this file keeps only facts that are still load-bearing.
   daemon auth required by default with pairing/principals/grants,
   Host/Origin validation, `wss://` via rustls + WebPKI roots
   (no self-signed/private-CA acceptance); SQLite timeline/queue
-  in `paseo.db` (JSONL is fallback/migration only); MCP server;
+  in `agents-core.db` (JSONL is fallback/migration only); MCP server;
   Docker image, auth fail-closed.
 - Providers wired: mock, Claude Code interactive stream-json, Codex AppServer,
-  OpenCode serve, Pi RPC, ACP. Muse is catalog-only; the Muse
-  MSP client is library-only.
+  OpenCode serve, Pi RPC, ACP (Copilot, Antigravity, Cursor,
+  Kimi, Kiro, Trae, opencode-acp). Muse is catalog-only; the
+  Muse MSP client is library-only.
 - Deliberately not ported: terminal/PTY execution and
   browser-tab tools (UI concerns; pure decision helpers live in
   leaf crates). Bundled skills content is operator-supplied

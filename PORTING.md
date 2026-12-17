@@ -18,7 +18,7 @@ was dropped because the TS tree no longer exists here.
 
 - All Rust lives in root `crates/` (36 crates). Runtime crates:
   `agents-core` (orchestration), `agents-providers`,
-  `agents-cli`, `agents-store` (SQLite `paseo.db`),
+  `agents-cli`, `agents-store` (SQLite `agents-core.db`),
   `agents-daemon` (WebSocket RPC), `agents-mcp`,
   `agents-host-link`, `agents-plugins`.
 - The other 27 crates are pure domain leaves split out of the
