@@ -127,6 +127,17 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
             )));
         };
         let seq = row.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        // Seqs are 1-based and `next_seq = max_seq + 1` must stay
+        // representable: 0/negative/`i64::MAX` is a corrupt row,
+        // not a sequence to import (it would seed the SQLite
+        // scope at/under existing rows or with no successor).
+        if !(1..i64::MAX).contains(&seq) {
+            return Err(StoreError::Message(format!(
+                "line {} of {} has corrupt seq {seq}",
+                index + 1,
+                path.display()
+            )));
+        }
         match index_by_seq.get(&seq) {
             Some(&pos) => by_seq[pos] = (seq, index, row),
             None => {
@@ -381,5 +392,27 @@ mod tests {
         let rows = store.read_rows("a").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["item"]["text"], "v2");
+    }
+    #[test]
+    fn migration_rejects_corrupt_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        for (agent, seq) in [
+            ("zero", "0"),
+            ("negative", "-3"),
+            ("max", "9223372036854775807"),
+        ] {
+            let path = write_jsonl(
+                &timeline_dir,
+                agent,
+                &[&format!(
+                    r#"{{"seq":{seq},"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"x"}}"#
+                )],
+            );
+            let err = read_jsonl_rows(&path).unwrap_err();
+            assert!(err.to_string().contains("corrupt seq"), "{agent}: {err}");
+        }
     }
 }
