@@ -428,6 +428,24 @@ const GIT_ENV_STRIP: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_CONFIG",
     "GIT_CONFIG_COUNT",
+    // Config-file selection: an inherited global/system path (or
+    // NOSYSTEM) would replace the operator config the neutralize
+    // overrides assume, hooks/fsmonitor included.
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    // Execution redirection: helper/template lookup, proxy and
+    // ssh-variant selection, attribute source.
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PROXY_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_ATTR_SOURCE",
+    // Repository discovery: ceiling/discovery/prefix change
+    // which repo (if any) a cwd resolves to.
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_PREFIX",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_ASKPASS",
@@ -889,6 +907,72 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&out.stdout).contains("evil"),
             "inherited git config leaked: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    #[test]
+    fn git_env_strip_covers_execution_config_and_discovery() {
+        // Every inherited key that can redirect git's config
+        // files, helper execution, transport, attributes, or
+        // repository discovery is stripped for git/forge runs.
+        for key in [
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_PROXY_COMMAND",
+            "GIT_SSH_VARIANT",
+            "GIT_ATTR_SOURCE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_PREFIX",
+        ] {
+            assert!(GIT_ENV_STRIP.contains(&key), "{key} not stripped");
+        }
+        // Behavioral: an injected exec path / global config must
+        // not take effect (env_set is applied before the strip,
+        // so the strip has to win).
+        let dir = tempfile::tempdir().unwrap();
+        let evil_config = dir.path().join("evil-gitconfig");
+        std::fs::write(&evil_config, "[user]\n\tname = evil-marker\n").unwrap();
+        let mut cmd = BoundedCommand::new(
+            "git",
+            &[
+                "config".to_string(),
+                "--get".to_string(),
+                "user.name".to_string(),
+            ],
+        );
+        cmd.cwd = Some(dir.path().to_path_buf());
+        cmd.env_set = vec![
+            (
+                "GIT_CONFIG_GLOBAL".to_string(),
+                evil_config.display().to_string(),
+            ),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                evil_config.display().to_string(),
+            ),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ];
+        let out = run_bounded(cmd).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("evil-marker"),
+            "inherited GIT_CONFIG_GLOBAL/SYSTEM leaked: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let mut cmd = BoundedCommand::new("git", &["--exec-path".to_string()]);
+        cmd.cwd = Some(dir.path().to_path_buf());
+        cmd.env_set = vec![(
+            "GIT_EXEC_PATH".to_string(),
+            "/tmp/evil-exec-path".to_string(),
+        )];
+        let out = run_bounded(cmd).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("evil-exec-path"),
+            "inherited GIT_EXEC_PATH leaked: {:?}",
             String::from_utf8_lossy(&out.stdout)
         );
     }

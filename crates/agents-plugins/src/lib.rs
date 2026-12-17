@@ -367,6 +367,18 @@ fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
     cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     let output = agents_core::subprocess::run_bounded(cmd)
         .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
+    // Truncated stdout is never a usable answer (a partial
+    // status/remote/clone listing would be parsed as complete),
+    // even when git exited successfully.
+    if output.stdout_truncated {
+        return Err(install_error(
+            plugin_id,
+            format!(
+                "git {} failed: stdout truncated (exceeded output cap)",
+                args.first().copied().unwrap_or("")
+            ),
+        ));
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(install_error(
@@ -7042,5 +7054,21 @@ for line in sys.stdin:
         assert!(detail.len() <= 512, "unbounded: {}", detail.len());
         assert_eq!(git_stderr_detail(""), "git failed");
         assert_eq!(git_stderr_detail("  \n"), "git failed");
+    }
+
+    #[test]
+    fn run_git_fails_on_truncated_stdout() {
+        // A successful git whose stdout exceeds the bounded cap
+        // must error, never return the partial text as complete.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        run_git("p", &["-C", &repo, "init", "-b", "main"]).unwrap();
+        std::fs::write(dir.path().join("big"), vec![b'x'; 9 * 1024 * 1024]).unwrap();
+        run_git("p", &["-C", &repo, "add", "big"]).unwrap();
+        let err = run_git("p", &["-C", &repo, "show", ":big"]).unwrap_err();
+        assert!(
+            err.to_string().contains("stdout truncated"),
+            "unexpected: {err}"
+        );
     }
 }

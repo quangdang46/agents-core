@@ -2121,12 +2121,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let _ = std::fs::remove_file(&pid_file);
                     return Ok(());
                 };
-                let status = tokio::process::Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status()
-                    .await;
-                let signaled = matches!(&status, Ok(s) if s.success());
+                // Signal directly, never by spawning a bare
+                // `kill` resolved through PATH/cwd.
+                let signaled = signal_worker(pid);
                 if json_mode {
                     println!(
                         "{}",
@@ -4912,16 +4909,40 @@ fn worker_pid_file(home: &std::path::Path, agent_id: &str) -> Option<PathBuf> {
 }
 
 /// Parse a pid-file body: a plain pid > 1, nothing else. A
-/// crafted file must not turn `stop` into `kill -TERM -1`
-/// (every process) or signal init.
+/// crafted file must not turn `stop` into signalling every
+/// process (`kill(-1, …)`) or init. Pids past `i32::MAX` are
+/// refused too: cast to `pid_t` they would wrap negative and
+/// name a process group instead of one worker.
 fn parse_worker_pid(text: &str) -> Option<u32> {
     let text = text.trim();
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     match text.parse::<u32>() {
-        Ok(pid) if pid > 1 => Some(pid),
+        Ok(pid) if pid > 1 && pid <= i32::MAX as u32 => Some(pid),
         _ => None,
+    }
+}
+
+/// SIGTERM one detached worker by pid, via `libc::kill`
+/// directly — never a bare `kill` program resolved through
+/// PATH/cwd. Refuses pids that are not a single process
+/// (<= 1, or past `i32::MAX` where the `pid_t` cast wraps
+/// into process-group territory). Off Unix there is no
+/// signal path and the caller reports not-signalled.
+fn signal_worker(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: pid is a validated single-process pid (> 1,
+        // fits pid_t); kill only delivers SIGTERM to it.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -5287,9 +5308,33 @@ mod worker_pid_tests {
     #[test]
     fn pid_parse_rejects_signal_tricks() {
         assert_eq!(parse_worker_pid("1234\n"), Some(1234));
-        for bad in ["-1", "0", "1", "12x", "", "1 2", "+12"] {
+        // Past i32::MAX the pid_t cast wraps negative (process
+        // group); a crafted pid file must not reach libc::kill.
+        for bad in [
+            "-1",
+            "0",
+            "1",
+            "12x",
+            "",
+            "1 2",
+            "+12",
+            "2147483648",
+            "4294967295",
+        ] {
             assert_eq!(parse_worker_pid(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn signal_worker_refuses_non_single_pids() {
+        // None of these may signal anything: init/every-process
+        // and wrapped process-group pids are refused outright,
+        // and a pid far past any live process just fails.
+        for pid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+            assert!(!signal_worker(pid), "{pid}");
+        }
+        #[cfg(unix)]
+        assert!(!signal_worker(i32::MAX as u32));
     }
 
     #[test]
