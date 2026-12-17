@@ -1,14 +1,54 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 39 stacked on main `56e4f99`
-(9 units + docs, see Current state). Loop 38 is merged to
-main (`56e4f99`, PR through #523).
+Resumed 2026-12-17; loop 40 stacked on main `fdf74f8`
+(9 units + dogfood unit + docs, see Current state). Loop 39
+is merged to main (`fdf74f8`, PR through #533).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 39 (2026-12-17, stacked on main `56e4f99`, 9 units
+- Loop 40 (2026-12-17, stacked on main `fdf74f8`, 9 units
+  + dogfood unit + docs): provider one-shot stdout errors
+  fail the turn, ACP/Codex/MSP setup RPCs bounded (30s,
+  kill on timeout), Claude task/OpenCode children maps
+  capped+pruned, OpenCode first-progress abort (90s) +
+  bounded abort/kill-reap; dogfood: custom first model is
+  default for Pi/OpenCode, OpenCode session errors surface
+  the upstream excerpt, envPassThrough warnings only where
+  relevant (doctor/daemon startup); daemon auth: password
+  removal evicts password sessions, evict clears identity,
+  auth store per-field caps, revalidation skip + log
+  rate-limit, per-source-IP attempt limiter; plugin log
+  redaction, git config denylist http cert/redirect keys,
+  backslash/tab/CR/LF URL delimiter rejection; SSH
+  transport process-group kill + finish_connect cleanup,
+  daemon global inbound byte budget (256 MiB, hello
+  exempt); stop/shutdown per-task deadlines, sqlite pragma
+  verification (WAL/synchronous, in-memory exempt),
+  embedder serve credential failure propagates, JSONL
+  torn-tail cap, rename_durable parent-sync sites; CLI
+  relative --cwd absolutized (create/run/schedule),
+  schedule timezone unknown id exit 3, MCP keyed native
+  worktree parentWorkspaceId hashed+set, RPC agent.create
+  strict notifyOnFinish; workspace ls --all + MCP
+  includeArchived, workspace create --background/
+  --project-id, logs --after-seq/--before-seq paging;
+  doc-link anchor validation + docs workflow paths,
+  daemon-client home rules (tilde rejected, no strip),
+  report-document exceptions documented, plugin-examples
+  README snippet drift test. Tests 1391 passed / 0 failed
+  / 2 ignored measured workspace stack head (loop 39
+  baseline 1369); fmt --check clean on the CI package list
+  (agents-protocol excluded); clippy workspace: the same
+  2 pre-existing warnings remain (providers cli.rs
+  redundant reference, core provider.rs
+  items-after-test-module), none introduced. Real
+  4-provider dogfood NOT claimed in loop 40 (provider key
+  absent from coordinator env); parent must run the real
+  Claude/Codex/OpenCode/Pi `xxx` gate outside `.dogfood`
+  before shipping. Owner/design/external list unchanged.
+- Loop 39 (2026-12-17, merged to main `fdf74f8` through PR #533, 9 units
   + docs): daemon outbound rollback exact + WAL
   journal_size_limit/checkpoint busy surfacing + EventBus
   clone outside lock; provider kill-group-before-stdin-lock,

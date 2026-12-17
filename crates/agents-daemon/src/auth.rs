@@ -809,10 +809,6 @@ impl AttemptLimiter {
         (last_failure + delay).checked_duration_since(Instant::now())
     }
 
-    fn backoff_remaining(&self) -> Option<Duration> {
-        self.backoff_remaining_from(None)
-    }
-
     fn backoff_remaining_from(&self, peer_ip: Option<std::net::IpAddr>) -> Option<Duration> {
         let global = {
             let mut state = self.state.lock().expect("limiter lock");
@@ -852,6 +848,7 @@ impl AttemptLimiter {
         self.acquire_from(None).await
     }
 
+    #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire_from(
         &self,
         peer_ip: Option<std::net::IpAddr>,
