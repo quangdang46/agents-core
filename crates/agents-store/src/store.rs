@@ -91,7 +91,9 @@ fn preflight_schema_versions(path: &Path, writable: bool) -> Result<(), StoreErr
 
 impl SqliteStore {
     /// Open (creating if needed) the database at `path` and ensure both
-    /// modules' schemas exist. Creates the parent directory when missing.
+    /// modules' schemas exist. Missing parent components are created
+    /// mode `0700` on Unix; a symlinked immediate parent is refused
+    /// and pre-existing parents are never chmodded.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         // Migration preflight before mutating anything (no
         // file creation, WAL pragma, or module migration): a
@@ -100,7 +102,7 @@ impl SqliteStore {
         preflight_schema_versions(path, true)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                agents_fs::ensure_private_parents(parent)?;
             }
         }
         // docs/data-model.md: the DB and its -wal/-shm files are
@@ -744,6 +746,39 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _store = SqliteStore::open(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_creates_private_parents_and_refuses_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        // Fresh nested path: missing parents 0700, file 0600.
+        let path = dir.path().join("a").join("b").join("paseo.db");
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(mode(&dir.path().join("a")), 0o700);
+        assert_eq!(mode(&dir.path().join("a").join("b")), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        drop(store);
+        // Pre-existing loose parent is never chmodded.
+        let loose = dir.path().join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose_path = loose.join("paseo.db");
+        let store = SqliteStore::open(&loose_path).unwrap();
+        assert_eq!(mode(&loose), 0o755);
+        assert_eq!(mode(&loose_path), 0o600);
+        drop(store);
+        // Symlinked immediate parent: refused, target untouched.
+        let target = dir.path().join("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(SqliteStore::open(&link.join("paseo.db")).is_err());
+        assert!(!target.join("paseo.db").exists());
+        assert_eq!(mode(&target), 0o755);
     }
 
     #[test]

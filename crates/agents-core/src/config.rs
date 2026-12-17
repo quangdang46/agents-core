@@ -151,133 +151,13 @@ impl Default for CoreConfig {
 /// existing home with group/other access is tightened to 0700:
 /// a loose home (created by an older build, a tarball extract,
 /// a shared volume) exposes every 0600 file's existence and
-/// any file a writer forgot to tighten. Only the leaf gets
-/// 0700, not parent chains.
+/// any file a writer forgot to tighten. Only the leaf is
+/// tightened, never pre-existing parent chains; a symlinked
+/// leaf is refused. The implementation is
+/// [`agents_fs::ensure_private_dir`], shared with every home
+/// subdirectory.
 pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
-    // A symlinked leaf is refused on Unix, never followed: the
-    // target could be a shared directory whose mode tightening
-    // (and every later credential-adjacent write) would land
-    // outside the home the operator named. Checked before the
-    // exists/create paths and again on the AlreadyExists race
-    // below, where a concurrent creator may have planted one.
-    #[cfg(unix)]
-    refuse_symlink_leaf(home)?;
-    if home.is_dir() {
-        return tighten_existing_home(home);
-    }
-    if let Some(parent) = home.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        match std::fs::DirBuilder::new().mode(0o700).create(home) {
-            Ok(()) => Ok(()),
-            // Lost a creation race: the winner may have made
-            // the leaf with a default (loose) mode or as a
-            // symlink, so re-check and tighten exactly like a
-            // pre-existing home instead of trusting it.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                refuse_symlink_leaf(home)?;
-                if home.is_dir() {
-                    tighten_existing_home(home)
-                } else {
-                    Err(e)
-                }
-            }
-            Err(e) => Err(e),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match std::fs::create_dir(home) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => {
-                tighten_existing_home(home)
-            }
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// Refuse a symlinked core-home leaf (Unix). A missing leaf is
-/// fine; other stat errors surface only when the leaf exists
-/// but cannot be inspected, so creation errors stay primary.
-#[cfg(unix)]
-fn refuse_symlink_leaf(home: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(home) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "core home {} is a symlink; refusing to follow it",
-                home.display()
-            ),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Tighten a pre-existing home leaf to 0700 when group/other
-/// have any access. On Linux the chmod goes through an
-/// `O_NOFOLLOW|O_DIRECTORY` fd so a leaf swapped for a symlink
-/// after the lstat check fails (`ELOOP`) instead of chmod-ing
-/// the target; the path-based fallback covers a home the owner
-/// cannot read (mode without owner `r`) and non-Linux Unix,
-/// where the lstat re-check is the guard. Non-Unix: no mode.
-fn tighten_existing_home(home: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        refuse_symlink_leaf(home)?;
-        let mode = std::fs::symlink_metadata(home)?.permissions().mode();
-        if mode & 0o077 == 0 {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let opened = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(home);
-            match opened {
-                Ok(dir) => {
-                    if !dir.metadata()?.is_dir() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("core home {} is not a directory", home.display()),
-                        ));
-                    }
-                    return dir.set_permissions(std::fs::Permissions::from_mode(0o700));
-                }
-                // Swapped for a symlink / non-directory after
-                // the check: refuse, never fall back to a
-                // path chmod that would follow it.
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(code) if code == libc::ELOOP || code == libc::ENOTDIR
-                    ) =>
-                {
-                    return Err(e);
-                }
-                // Unreadable-by-owner home: fall through to the
-                // lstat-guarded path chmod below.
-                Err(_) => {}
-            }
-        }
-        refuse_symlink_leaf(home)?;
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = home;
-        Ok(())
-    }
+    agents_fs::ensure_private_dir(home)
 }
 
 /// Byte view of an env/path value for the blank/tilde checks.

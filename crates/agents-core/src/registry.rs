@@ -197,7 +197,12 @@ impl AgentRegistry {
                 continue;
             }
             if let Some(parent) = canonical.parent() {
-                if std::fs::create_dir_all(parent).is_err() {
+                // The nested agents/<project> dir is private
+                // state: created/tightened 0700, and a
+                // symlinked one leaves the legacy file in
+                // place for the next load instead of moving
+                // the record through the link.
+                if agents_fs::ensure_private_dir(parent).is_err() {
                     continue;
                 }
             }
@@ -381,6 +386,12 @@ impl AgentRegistry {
     }
 
     fn record_lock(&self, record: &AgentRecord) -> Result<agents_fs::file_lock::FileLock> {
+        // The nested agents/<project> dir holds private
+        // records: ensure it private (0700, symlink refused)
+        // before the lock file or any record lands in it.
+        if let Some(parent) = self.path_for(record).parent() {
+            agents_fs::ensure_private_dir(parent)?;
+        }
         Ok(agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&self.path_for(record)),
             std::time::Duration::from_secs(10),
@@ -553,6 +564,9 @@ impl AgentRegistry {
 
     fn persist(&self, record: &AgentRecord) -> Result<()> {
         let path = self.path_for(record);
+        if let Some(parent) = path.parent() {
+            agents_fs::ensure_private_dir(parent)?;
+        }
         write_json_atomic(&path, record)
     }
 }

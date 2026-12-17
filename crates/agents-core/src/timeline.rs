@@ -577,7 +577,7 @@ impl TimelineStore {
         if !is_valid_stored_seq(item.seq) {
             return Err(corrupt_seq_error(agent_id, item.seq));
         }
-        std::fs::create_dir_all(&self.root)?;
+        agents_fs::ensure_private_dir(&self.root)?;
         let path = self.path_for(agent_id);
         let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
         line.push('\n');
