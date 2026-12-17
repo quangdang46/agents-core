@@ -118,7 +118,7 @@ fn copy_dir(src: &Path, dst: &Path) -> crate::Result<()> {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io("create backup dir", e))?;
         }
-        let mut source = std::fs::File::open(&from).map_err(|e| io("copy skill file", e))?;
+        let mut source = crate::open_regular_file(&from).map_err(|e| io("copy skill file", e))?;
         let permissions = source
             .metadata()
             .map_err(|e| io("copy skill file", e))?

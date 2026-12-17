@@ -2673,7 +2673,16 @@ impl AgentsCore {
         // marked merged. No time-based throttle: an external
         // create is visible on the very next list.
         let mut last_fingerprint = self.inner.external_refresh.lock().await;
-        let fingerprint = external_state_fingerprint(self.home());
+        // Stat walk off the async workers: concurrent list
+        // callers queue on the refresh lock (async), and the
+        // fingerprint itself must not pin a runtime thread.
+        let fingerprint = {
+            let home = self.home().to_path_buf();
+            match tokio::task::spawn_blocking(move || external_state_fingerprint(&home)).await {
+                Ok(fingerprint) => fingerprint,
+                Err(_) => return,
+            }
+        };
         if *last_fingerprint == Some(fingerprint) {
             return;
         }
@@ -9335,12 +9344,19 @@ impl AgentsCore {
     /// reload -> mutate -> rename so a secondary CLI/MCP edit
     /// and the daemon tick (or two CLI edits) cannot lose each
     /// other's changes by persisting a stale whole-file copy.
-    fn schedule_file_lock(&self, id: &str) -> Result<agents_fs::file_lock::FileLock> {
+    /// Acquire off the async workers: the flock wait polls with
+    /// `thread::sleep` for up to 10s, and a wedged external
+    /// holder must not pin a runtime thread (tick/mutate/delete
+    /// all serialize through here).
+    async fn schedule_file_lock(&self, id: &str) -> Result<agents_fs::file_lock::FileLock> {
         validate_schedule_id(id)?;
-        Ok(agents_fs::file_lock::FileLock::acquire(
-            &agents_fs::file_lock::lock_path_for(&self.schedule_file(id)),
-            std::time::Duration::from_secs(10),
-        )?)
+        let path = agents_fs::file_lock::lock_path_for(&self.schedule_file(id));
+        tokio::task::spawn_blocking(move || {
+            agents_fs::file_lock::FileLock::acquire(&path, std::time::Duration::from_secs(10))
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("schedule lock task failed: {e}")))?
+        .map_err(AgentsError::from)
     }
 
     /// Fresh on-disk copy of one schedule. Missing file is
@@ -9570,7 +9586,7 @@ impl AgentsCore {
             ));
         };
         schedule.id = id;
-        let _lock = self.schedule_file_lock(&schedule.id)?;
+        let _lock = self.schedule_file_lock(&schedule.id).await?;
         if schedules.contains_key(&schedule.id) || self.schedule_file(&schedule.id).exists() {
             return Err(AgentsError::Other(format!(
                 "schedule '{}' already exists",
@@ -9615,7 +9631,7 @@ impl AgentsCore {
         // cannot be overwritten by the daemon persisting its
         // stale in-memory copy (and vice versa).
         let _io = self.inner.schedules_io.lock().await;
-        let _lock = self.schedule_file_lock(id)?;
+        let _lock = self.schedule_file_lock(id).await?;
         let mut stored = match self.read_schedule_file(id)? {
             Some(schedule) => schedule,
             None => {
@@ -9673,7 +9689,7 @@ impl AgentsCore {
         self.require_writable("delete_schedule")?;
         validate_schedule_id(id)?;
         let _io = self.inner.schedules_io.lock().await;
-        let _lock = self.schedule_file_lock(id)?;
+        let _lock = self.schedule_file_lock(id).await?;
         let path = self.schedule_file(id);
         if !path.exists() {
             self.inner.schedules.lock().await.remove(id);
@@ -9713,7 +9729,7 @@ impl AgentsCore {
             .collect();
         for id in ids {
             let _io = self.inner.schedules_io.lock().await;
-            let Ok(_lock) = self.schedule_file_lock(&id) else {
+            let Ok(_lock) = self.schedule_file_lock(&id).await else {
                 eprintln!("warning: schedule {id} repair lock failed");
                 continue;
             };
@@ -9819,7 +9835,7 @@ impl AgentsCore {
             // the stale loaded one over that edit.
             let claimed = {
                 let _io = self.inner.schedules_io.lock().await;
-                let Ok(_lock) = self.schedule_file_lock(&due.id) else {
+                let Ok(_lock) = self.schedule_file_lock(&due.id).await else {
                     continue;
                 };
                 let fresh = match self.read_schedule_file(&due.id) {
@@ -10033,7 +10049,7 @@ impl AgentsCore {
                 // mid-run is not resurrected by this persist.
                 {
                     let _io = core.inner.schedules_io.lock().await;
-                    match core.schedule_file_lock(&schedule.id) {
+                    match core.schedule_file_lock(&schedule.id).await {
                         Ok(_lock) => match core.read_schedule_file(&schedule.id) {
                             Ok(Some(mut stored)) => {
                                 if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {

@@ -244,7 +244,7 @@ pub struct RemoveSkillTargets {
 
 fn hash_file(path: &Path) -> Option<String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::open_regular_file(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -265,7 +265,8 @@ fn hash_file(path: &Path) -> Option<String> {
 
 fn files_equal(a: &Path, b: &Path) -> bool {
     use std::io::Read;
-    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+    let (Ok(mut fa), Ok(mut fb)) = (crate::open_regular_file(a), crate::open_regular_file(b))
+    else {
         return false;
     };
     let mut ba = [0u8; 64 * 1024];
@@ -292,7 +293,7 @@ fn copy_atomic(src: &Path, dst: &Path) -> crate::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut source = std::fs::File::open(src).map_err(|e| io_err("read skill source", e))?;
+    let mut source = crate::open_regular_file(src).map_err(|e| io_err("read skill source", e))?;
     let permissions = source
         .metadata()
         .map_err(|e| io_err("stat skill source", e))?
@@ -332,7 +333,7 @@ fn copy_atomic(src: &Path, dst: &Path) -> crate::Result<()> {
 fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
     // Streamed compare + copy: skill assets can be large and must
     // not be slurped whole into memory.
-    std::fs::File::open(src).map_err(|e| io_err("read skill source", e))?;
+    crate::open_regular_file(src).map_err(|e| io_err("read skill source", e))?;
     if files_equal(src, dst) {
         return Ok(false);
     }
