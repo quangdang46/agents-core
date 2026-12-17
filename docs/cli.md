@@ -166,8 +166,15 @@ exit `2`, no agent created, whichever path would have run.
 
 Background agents and workspaces are excluded from `ls` /
 `workspace ls` by default; `ls --background` and
-`workspace ls --background` include them (`ls --all` still
-means archived agents only).
+`workspace ls --background` include them. Archived agents and
+workspaces are excluded by default; `ls --all` and
+`workspace ls --all` include them (daemon `includeArchived`
+parity). `workspace create` accepts `--background` and
+`--project-id <id>` (existing project; omission opens the
+project rooted at the path), local and routed alike.
+`logs --after-seq <seq>` pages forward and
+`logs --before-seq <seq>` pages backward (daemon `agent.logs`
+direction parity; the two conflict).
 
 ## `--json`
 

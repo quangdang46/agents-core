@@ -176,6 +176,14 @@ enum Commands {
         /// never a silently clamped page).
         #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=1000))]
         limit: u64,
+        /// Page forward: rows after this seq (daemon
+        /// `agent.logs` direction=after parity).
+        #[arg(long, conflicts_with = "before_seq")]
+        after_seq: Option<u64>,
+        /// Page backward: the `--limit` rows before this seq
+        /// (daemon `agent.logs` direction=before parity).
+        #[arg(long)]
+        before_seq: Option<u64>,
     },
     /// Stop an agent's running turn: routed to the daemon first
     /// when it holds the home, otherwise the detached worker's
@@ -764,6 +772,10 @@ enum ProviderCommands {
 enum WorkspaceCommands {
     /// List workspaces.
     Ls {
+        /// Include archived workspaces (hidden by default;
+        /// daemon `workspace.list` includeArchived parity).
+        #[arg(long)]
+        all: bool,
         /// Include background workspaces (hidden by default).
         #[arg(long)]
         background: bool,
@@ -809,6 +821,16 @@ enum WorkspaceCommands {
         /// (daemon or local), a different payload conflicts.
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Background workspace: hidden from default
+        /// `workspace ls` (daemon `background` parity; part of
+        /// the idempotency payload when keyed).
+        #[arg(long)]
+        background: bool,
+        /// Existing project id to create the workspace in
+        /// (daemon `projectId` parity); omission opens the
+        /// project rooted at the path.
+        #[arg(long)]
+        project_id: Option<String>,
     },
 }
 
@@ -2367,14 +2389,47 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
-        Commands::Logs { agent_id, limit } => {
+        Commands::Logs {
+            agent_id,
+            limit,
+            after_seq,
+            before_seq,
+        } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
             if core.snapshot(&agent_id).is_none() {
                 return Err(agents_core::AgentsError::AgentNotFound(agent_id));
             }
-            let rows = core
-                .fetch_timeline(&agent_id, 0, usize::try_from(limit).unwrap_or(usize::MAX))
-                .await;
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let rows = match (after_seq, before_seq) {
+                (Some(after), None) => core.fetch_timeline(&agent_id, after, limit).await,
+                (None, Some(before)) => {
+                    let page = core
+                        .fetch_timeline_wire(
+                            &agent_id,
+                            serde_json::json!({
+                                "direction": "before",
+                                "cursor": { "seq": before },
+                                "limit": limit,
+                            }),
+                        )
+                        .await;
+                    page["items"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    serde_json::from_value::<agents_core::TimelineItem>(
+                                        item.clone(),
+                                    )
+                                    .ok()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                _ => core.fetch_timeline(&agent_id, 0, limit).await,
+            };
             if json_mode {
                 print_json(true, &rows);
             } else if rows.is_empty() {
@@ -4548,9 +4603,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
-        Commands::Workspace(WorkspaceCommands::Ls { background }) => {
+        Commands::Workspace(WorkspaceCommands::Ls { all, background }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let workspaces = core.list_workspaces_filtered(false, background).await;
+            let workspaces = core.list_workspaces_filtered(all, background).await;
             if json_mode {
                 print_json(true, &workspaces);
             } else if workspaces.is_empty() {
@@ -4574,6 +4629,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             ref_name,
             action,
             idempotency_key,
+            background,
+            project_id,
         }) => {
             // Resolve relative paths against the CLI caller's
             // cwd before routing: the daemon would otherwise
@@ -4610,6 +4667,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 "workspace.create",
                 serde_json::json!({"cwd": path, "kind": kind, "worktreeSlug": slug,
                     "refName": ref_name, "action": explicit_action,
+                    "background": background.then_some(true),
+                    "projectId": project_id,
                     "idempotencyKey": idempotency_key}),
                 600,
             )
@@ -4638,19 +4697,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 "local_checkout" => WorkspaceKind::LocalCheckout,
                 _ => WorkspaceKind::Directory,
             };
-            let project = core.create_project(&path).await?;
+            let project_id = match project_id {
+                Some(id) => id,
+                None => core.create_project(&path).await?.project_id,
+            };
             // Local path honours the same receipt journal as
             // the daemon, so a key first used through one
             // returns the same workspace through the other.
+            // Background is creation-time payload when keyed,
+            // a set-after when not (daemon parity).
+            let background_opt = background.then_some(true);
             let ws = match (kind, slug, &idempotency_key) {
                 (WorkspaceKind::Worktree, Some(slug), Some(key)) => {
                     core.create_native_worktree_workspace_idempotent(
-                        &project.project_id,
+                        &project_id,
                         &path,
                         &slug,
                         ref_name.as_deref(),
                         &action,
-                        None,
+                        background_opt,
                         None,
                         key,
                     )
@@ -4658,23 +4723,40 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .0
                 }
                 (WorkspaceKind::Worktree, Some(slug), None) => {
-                    core.create_native_worktree_workspace(
-                        &project.project_id,
-                        &path,
-                        &slug,
-                        ref_name.as_deref(),
-                        &action,
-                    )
-                    .await?
+                    let ws = core
+                        .create_native_worktree_workspace(
+                            &project_id,
+                            &path,
+                            &slug,
+                            ref_name.as_deref(),
+                            &action,
+                        )
+                        .await?;
+                    match background_opt {
+                        Some(b) => core.set_workspace_background(&ws.workspace_id, b).await?,
+                        None => ws,
+                    }
                 }
                 (_, _, Some(key)) => {
-                    core.create_workspace_idempotent(&project.project_id, path, kind, key)
-                        .await?
-                        .0
+                    core.create_workspace_detailed_idempotent(
+                        &project_id,
+                        path,
+                        kind,
+                        None,
+                        std::collections::HashMap::new(),
+                        background_opt,
+                        None,
+                        key,
+                    )
+                    .await?
+                    .0
                 }
                 _ => {
-                    core.create_workspace(&project.project_id, path, kind)
-                        .await?
+                    let ws = core.create_workspace(&project_id, path, kind).await?;
+                    match background_opt {
+                        Some(b) => core.set_workspace_background(&ws.workspace_id, b).await?,
+                        None => ws,
+                    }
                 }
             };
             if json_mode {

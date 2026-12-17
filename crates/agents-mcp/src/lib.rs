@@ -897,6 +897,10 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
         "list_workspaces" => (
             "workspace.list",
             json!({
+                "includeArchived": args
+                    .get("includeArchived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 "includeBackground": args
                     .get("includeBackground")
                     .and_then(|v| v.as_bool())
@@ -2021,9 +2025,13 @@ impl ToolExecutor for CoreToolExecutor {
                     .get("includeBackground")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let include_archived = args
+                    .get("includeArchived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let workspaces: Vec<Value> = self
                     .core
-                    .list_workspaces_filtered(false, include_background)
+                    .list_workspaces_filtered(include_archived, include_background)
                     .await
                     .iter()
                     .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd, "background": w.background, "parentWorkspaceId": w.parent_workspace_id }))
@@ -2340,6 +2348,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "list_workspaces" => object(
             json!({
                 "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
+                "includeArchived": { "type": "boolean", "description": "Include archived workspaces (excluded by default)" },
                 "includeBackground": { "type": "boolean", "description": "Include background workspaces (excluded by default)" }
             }),
             &[],
