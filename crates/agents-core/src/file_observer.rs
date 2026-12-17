@@ -652,24 +652,37 @@ mod linux {
         /// mid-scan is churn and skipped; cap/permission failures
         /// propagate.
         fn add_tree(&mut self, dir: &Path, scope: Option<Scope>) -> Result<i32, AddError> {
+            // Iterative DFS: directory depth is filesystem data,
+            // not call stack — a tree nested near PATH_MAX must
+            // not overflow the watcher thread. Pre-order and
+            // error semantics match the recursive walk: churn
+            // subdirectories are skipped, cap/permission
+            // failures propagate.
             let top_wd = self.add_watch(dir)?;
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(top_wd),
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(AddError::Fatal)
+            let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+            while let Some(current) = stack.pop() {
+                let entries = match std::fs::read_dir(&current) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(AddError::Fatal)
+                    }
+                    Err(_) => continue,
+                };
+                let mut subdirs: Vec<PathBuf> = Vec::new();
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if is_dir && !self.pruned(&path, scope) {
+                        subdirs.push(path);
+                    }
                 }
-                Err(_) => return Ok(top_wd),
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if !is_dir || self.pruned(&path, scope) {
-                    continue;
-                }
-                match self.add_tree(&path, scope) {
-                    Ok(_) | Err(AddError::Churn) => {}
-                    Err(err) => return Err(err),
+                for path in subdirs.into_iter().rev() {
+                    match self.add_watch(&path) {
+                        Ok(_) => stack.push(path),
+                        Err(AddError::Churn) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             Ok(top_wd)
