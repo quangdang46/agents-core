@@ -11,6 +11,7 @@ pub mod error_utils;
 pub mod js_scanner;
 pub mod json_render;
 pub mod json_sanitize;
+pub mod log_sanitize;
 pub mod scan_slice;
 pub mod text_match;
 pub mod yaml_stringify;

@@ -41,6 +41,7 @@ dependencies = [
  "agents-host",
  "agents-plugins",
  "agents-providers",
+ "agents-text",
  "clap",
  "futures-util",
  "libc",
