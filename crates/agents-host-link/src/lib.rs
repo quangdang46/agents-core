@@ -372,16 +372,22 @@ struct Link {
     /// limit). Overflow refuses the call with `resource_limit`;
     /// it does not kill the link.
     budget: Arc<Mutex<agents_host::host_transport_budget::HostTransportBudget>>,
-    /// `alive` and `pending` under one synchronous lock: a call
-    /// inserts its pending entry only while alive, and close
-    /// marks dead + drains in the same critical section, so no
-    /// entry can be inserted after the close drain and hang
+    /// `alive`, `pending`, and the virtual-channel LRU under one
+    /// synchronous lock: a call inserts its pending entry (with
+    /// its channel) only while alive, and close marks dead +
+    /// drains in the same critical section, so no entry can be
+    /// inserted after the close drain and hang
     /// (settle-answered RPCs have no per-call deadline to save
-    /// them). Synchronous also lets the pending RAII guard
-    /// remove its entry in `Drop` without `tokio::spawn`, which
-    /// panics when the guard is dropped outside a runtime (or
-    /// during runtime shutdown). Critical sections are short
-    /// and never await, so a std mutex cannot wedge the executor.
+    /// them). Channel admission/eviction and the destination's
+    /// `{closed:true}` handling take the same lock, so a channel
+    /// close fails exactly the pending calls admitted on that
+    /// channel incarnation and drops its LRU entry atomically —
+    /// never one without the other. Synchronous also lets the
+    /// pending RAII guard remove its entry in `Drop` without
+    /// `tokio::spawn`, which panics when the guard is dropped
+    /// outside a runtime (or during runtime shutdown). Critical
+    /// sections are short and never await, so a std mutex cannot
+    /// wedge the executor.
     state: StdMutex<LinkState>,
     server_id: String,
     permissions: Vec<String>,
@@ -390,19 +396,74 @@ struct Link {
     /// SSH transport process for `ssh` targets; killed when the
     /// link dies so no orphan tunnel outlives its registration.
     transport_child: Arc<Mutex<Option<tokio::process::Child>>>,
-    /// Virtual channels admitted on this link, LRU order.
-    /// Destination caps channels per link; without local
-    /// tracking/close, distinct producers exhaust the cap and
-    /// every later producer fails forever.
-    channels: Mutex<std::collections::VecDeque<String>>,
     /// Close signal the writer selects on, so closing never
     /// queues behind a full outbound queue.
     close_tx: tokio::sync::watch::Sender<bool>,
 }
 
+/// One in-flight forwarded call. `channel_id`/`channel_generation`
+/// name the virtual-session incarnation it rode (both unset for
+/// plain forwarding), so a destination channel close fails
+/// exactly its calls instead of leaving them to hang.
+struct PendingEntry {
+    tx: oneshot::Sender<Result<Value, String>>,
+    channel_id: Option<String>,
+    channel_generation: u64,
+}
+
+/// One virtual channel tracked locally, LRU order in
+/// [`LinkState::channels`]. Destination caps channels per link;
+/// without local tracking/close, distinct producers exhaust the
+/// cap and every later producer fails forever. `generation`
+/// distinguishes incarnations of the same channel id: the wire
+/// `{closed:true}` frame carries no generation, so an ack for a
+/// close we sent must not fail calls admitted after we
+/// re-admitted the same id. `announced` records that an envelope
+/// for this incarnation was actually queued, so a failed first
+/// send can roll the entry back without untracking a channel
+/// another call already announced.
+struct ChannelEntry {
+    id: String,
+    generation: u64,
+    announced: bool,
+}
+
+/// Cap on remembered eviction closes awaiting their
+/// `{closed:true}` ack. Past it the oldest is forgotten and its
+/// ack is treated as destination-initiated (conservative:
+/// outcome-unknown for that channel's calls).
+const MAX_OUTSTANDING_CHANNEL_CLOSES: usize = 256;
+
 struct LinkState {
     alive: bool,
-    pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    pending: HashMap<String, PendingEntry>,
+    channels: std::collections::VecDeque<ChannelEntry>,
+    next_channel_generation: u64,
+    /// Eviction closes we sent, `(channel_id, generation)`,
+    /// awaiting the destination's `{closed:true}` ack.
+    outstanding_channel_closes: std::collections::VecDeque<(String, u64)>,
+}
+
+impl LinkState {
+    fn new() -> Self {
+        LinkState {
+            alive: true,
+            pending: HashMap::new(),
+            channels: std::collections::VecDeque::new(),
+            next_channel_generation: 0,
+            outstanding_channel_closes: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// What channel admission did for one call, so the caller can
+/// send the eviction close frame and roll back on send failure.
+struct Admission {
+    /// Idle channel evicted to make room; the caller must queue
+    /// its `{close:true}` frame (recorded as outstanding).
+    evicted: Option<(String, u64)>,
+    channel_generation: u64,
+    created_channel: bool,
 }
 
 /// Why a pending insert was refused.
@@ -411,6 +472,10 @@ enum PendingInsertError {
     Closed,
     /// `MAX_PENDING_CALLS` already in flight.
     Busy,
+    /// Every tracked channel has a call in flight, so none may
+    /// be evicted for a new channel. Refused before any frame
+    /// is sent; the caller may retry once a channel idles.
+    ChannelsBusy,
 }
 
 impl Link {
@@ -431,11 +496,31 @@ impl Link {
     /// the same lock close uses to mark dead + drain. Either the
     /// insert wins and close drains (fails) this entry, or close
     /// wins and the insert is refused before any frame is sent.
+    #[cfg(test)]
     fn insert_pending(
         &self,
         request_id: String,
         tx: oneshot::Sender<Result<Value, String>>,
     ) -> Result<(), PendingInsertError> {
+        self.insert_pending_on_channel(request_id, tx, None)
+            .map(|_| ())
+    }
+
+    /// [`Self::insert_pending`] plus virtual-channel admission in
+    /// the same critical section: the pending entry records its
+    /// channel incarnation, an existing channel moves to the LRU
+    /// back, and a new channel past the cap evicts the oldest
+    /// *idle* channel (no pending call on it) — evicting a busy
+    /// channel would make the destination abort its in-flight
+    /// calls. If every tracked channel is busy the insert is
+    /// refused (`ChannelsBusy`) with no LRU mutation, instead of
+    /// evicting a live call or exceeding the destination cap.
+    fn insert_pending_on_channel(
+        &self,
+        request_id: String,
+        tx: oneshot::Sender<Result<Value, String>>,
+        channel_id: Option<String>,
+    ) -> Result<Admission, PendingInsertError> {
         let mut state = self.lock_state();
         if !state.alive {
             return Err(PendingInsertError::Closed);
@@ -443,8 +528,56 @@ impl Link {
         if state.pending.len() >= MAX_PENDING_CALLS {
             return Err(PendingInsertError::Busy);
         }
-        state.pending.insert(request_id, tx);
-        Ok(())
+        let mut admission = Admission {
+            evicted: None,
+            channel_generation: 0,
+            created_channel: false,
+        };
+        if let Some(channel_id) = &channel_id {
+            if let Some(pos) = state.channels.iter().position(|c| &c.id == channel_id) {
+                let entry = state.channels.remove(pos).expect("position checked");
+                admission.channel_generation = entry.generation;
+                state.channels.push_back(entry);
+            } else {
+                if state.channels.len() >= MAX_LINK_CHANNELS {
+                    let idle = state.channels.iter().position(|channel| {
+                        !state
+                            .pending
+                            .values()
+                            .any(|pending| pending.channel_id.as_deref() == Some(&channel.id))
+                    });
+                    let Some(idle) = idle else {
+                        return Err(PendingInsertError::ChannelsBusy);
+                    };
+                    let evicted = state.channels.remove(idle).expect("position checked");
+                    while state.outstanding_channel_closes.len() >= MAX_OUTSTANDING_CHANNEL_CLOSES {
+                        state.outstanding_channel_closes.pop_front();
+                    }
+                    state
+                        .outstanding_channel_closes
+                        .push_back((evicted.id.clone(), evicted.generation));
+                    admission.evicted = Some((evicted.id, evicted.generation));
+                }
+                state.next_channel_generation =
+                    state.next_channel_generation.wrapping_add(1).max(1);
+                admission.channel_generation = state.next_channel_generation;
+                admission.created_channel = true;
+                state.channels.push_back(ChannelEntry {
+                    id: channel_id.clone(),
+                    generation: admission.channel_generation,
+                    announced: false,
+                });
+            }
+        }
+        state.pending.insert(
+            request_id,
+            PendingEntry {
+                tx,
+                channel_id,
+                channel_generation: admission.channel_generation,
+            },
+        );
+        Ok(admission)
     }
 
     fn remove_pending(&self, request_id: &str) {
@@ -455,8 +588,157 @@ impl Link {
         drop(removed);
     }
 
-    fn take_pending(&self, request_id: &str) -> Option<oneshot::Sender<Result<Value, String>>> {
-        self.lock_state().pending.remove(request_id)
+    fn pending_contains(&self, request_id: &str) -> bool {
+        self.lock_state().pending.contains_key(request_id)
+    }
+
+    /// Take the pending entry for a reply. An envelope naming a
+    /// different channel than the call rode is not that call's
+    /// reply (stale incarnation or destination confusion): leave
+    /// the entry pending for its real reply / channel close.
+    fn take_pending_for_channel(
+        &self,
+        request_id: &str,
+        envelope_channel: Option<&str>,
+    ) -> Option<oneshot::Sender<Result<Value, String>>> {
+        let mut state = self.lock_state();
+        match state.pending.get(request_id) {
+            Some(entry)
+                if envelope_channel.is_some()
+                    && entry.channel_id.is_some()
+                    && entry.channel_id.as_deref() != envelope_channel =>
+            {
+                None
+            }
+            Some(_) => state.pending.remove(request_id).map(|entry| entry.tx),
+            None => None,
+        }
+    }
+
+    /// Record that an envelope for this channel incarnation was
+    /// queued, so a concurrent failed first send cannot roll the
+    /// LRU entry back from under it.
+    fn mark_channel_announced(&self, channel_id: &str, generation: u64) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state
+            .channels
+            .iter_mut()
+            .find(|c| c.id == channel_id && c.generation == generation)
+        {
+            entry.announced = true;
+        }
+    }
+
+    /// Undo one call's admission after a send failure: drop its
+    /// pending entry, drop a channel entry it created that no
+    /// call announced and none is using, and — when the eviction
+    /// close frame itself never queued (`restore_evicted`) —
+    /// forget the outstanding close and restore the evicted
+    /// channel at the LRU front, since the destination still
+    /// holds it. A close frame that did queue stands: its ack
+    /// is handled by [`Self::handle_channel_closed`].
+    fn rollback_admission(
+        &self,
+        request_id: &str,
+        channel_id: Option<&str>,
+        admission: &Admission,
+        restore_evicted: bool,
+    ) {
+        let removed = {
+            let mut state = self.lock_state();
+            let removed = state.pending.remove(request_id);
+            if admission.created_channel {
+                if let Some(channel_id) = channel_id {
+                    let in_use = state
+                        .pending
+                        .values()
+                        .any(|pending| pending.channel_id.as_deref() == Some(channel_id));
+                    if !in_use {
+                        if let Some(pos) = state.channels.iter().position(|c| {
+                            c.id == channel_id
+                                && c.generation == admission.channel_generation
+                                && !c.announced
+                        }) {
+                            state.channels.remove(pos);
+                        }
+                    }
+                }
+            }
+            if restore_evicted {
+                if let Some((evicted_id, evicted_generation)) = &admission.evicted {
+                    if let Some(pos) =
+                        state
+                            .outstanding_channel_closes
+                            .iter()
+                            .position(|(id, generation)| {
+                                id == evicted_id && generation == evicted_generation
+                            })
+                    {
+                        state.outstanding_channel_closes.remove(pos);
+                    }
+                    if !state.channels.iter().any(|c| &c.id == evicted_id)
+                        && state.channels.len() < MAX_LINK_CHANNELS
+                    {
+                        state.channels.push_front(ChannelEntry {
+                            id: evicted_id.clone(),
+                            generation: *evicted_generation,
+                            announced: true,
+                        });
+                    }
+                }
+            }
+            removed
+        };
+        drop(removed);
+    }
+
+    /// Destination reported `{type:"session",channelId,
+    /// closed:true}`: that virtual session is gone (outbound
+    /// budget, grant/source change, forwarder exit, or the ack
+    /// for an eviction close we sent). Fail its pending calls
+    /// outcome-unknown — settle-answered RPCs have no deadline
+    /// to save them — and drop the LRU entry so the next call
+    /// re-admits fresh. Generation safety: an ack matching an
+    /// outstanding eviction close fails only calls from that
+    /// incarnation or older and keeps a re-admitted entry; a
+    /// destination-initiated close (no outstanding match) fails
+    /// every pending call on the channel. Returns the senders
+    /// to fail after releasing the lock.
+    fn handle_channel_closed(
+        &self,
+        channel_id: &str,
+    ) -> Vec<oneshot::Sender<Result<Value, String>>> {
+        let mut state = self.lock_state();
+        let ack_generation = state
+            .outstanding_channel_closes
+            .iter()
+            .position(|(id, _)| id == channel_id)
+            .and_then(|pos| state.outstanding_channel_closes.remove(pos))
+            .map(|(_, generation)| generation);
+        let doomed: Vec<String> = state
+            .pending
+            .iter()
+            .filter(|(_, entry)| {
+                entry.channel_id.as_deref() == Some(channel_id)
+                    && ack_generation
+                        .is_none_or(|generation| entry.channel_generation <= generation)
+            })
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        let mut failed = Vec::with_capacity(doomed.len());
+        for request_id in doomed {
+            if let Some(entry) = state.pending.remove(&request_id) {
+                failed.push(entry.tx);
+            }
+        }
+        if let Some(pos) = state.channels.iter().position(|c| c.id == channel_id) {
+            let keep_readmitted = ack_generation
+                .is_some_and(|generation| state.channels[pos].generation > generation);
+            if !keep_readmitted {
+                state.channels.remove(pos);
+            }
+        }
+        failed
     }
 
     /// Mark dead and drain pending atomically; the caller sends
@@ -464,7 +746,9 @@ impl Link {
     fn close_state(&self) -> Vec<oneshot::Sender<Result<Value, String>>> {
         let mut state = self.lock_state();
         state.alive = false;
-        state.pending.drain().map(|(_, tx)| tx).collect()
+        state.channels.clear();
+        state.outstanding_channel_closes.clear();
+        state.pending.drain().map(|(_, entry)| entry.tx).collect()
     }
 }
 
@@ -600,10 +884,25 @@ impl HostLinkManager {
                 let daemon_port = target["daemonPort"].as_i64().unwrap_or(6767);
                 let args = agents_host::ssh_transport::build_ssh_tunnel_args(&target)
                     .map_err(ConnectError::Fatal)?;
-                let ssh_program = self.ssh_program.clone();
+                // Trusted resolution only, fail closed: a bare
+                // spawn would let a relative/empty `PATH` entry or
+                // the daemon cwd choose the `ssh` binary, and the
+                // child gets a sanitized `PATH` so its own helpers
+                // (ProxyCommand) resolve the same way. No trusted
+                // executable means no spawn at all — never a
+                // fallback to the unresolved name.
+                let ssh_program =
+                    agents_core::subprocess::resolve_trusted_program(&self.ssh_program)
+                        .ok_or_else(|| {
+                            ConnectError::Fatal(format!(
+                                "ssh transport program '{}' is not a trusted executable; refusing to spawn it via PATH/cwd lookup",
+                                self.ssh_program
+                            ))
+                        })?;
                 let mut child = agents_core::subprocess::spawn_retrying_etxtbsy(|| {
                     let mut command = tokio::process::Command::new(&ssh_program);
                     command.args(&args);
+                    command.env("PATH", agents_core::subprocess::sanitized_path());
                     // The ssh child (and any ProxyCommand it runs) must
                     // not inherit daemon/operator secrets.
                     for (key, _) in std::env::vars_os() {
@@ -815,15 +1114,11 @@ impl HostLinkManager {
             target: registration.target.clone(),
             tx,
             budget,
-            state: StdMutex::new(LinkState {
-                alive: true,
-                pending: HashMap::new(),
-            }),
+            state: StdMutex::new(LinkState::new()),
             server_id,
             permissions,
             multiplexing,
             transport_child,
-            channels: Mutex::new(std::collections::VecDeque::new()),
             close_tx,
         });
         let writer_link = link.clone();
@@ -902,6 +1197,38 @@ impl HostLinkManager {
                         let Ok(value) = serde_json::from_str::<Value>(&text) else {
                             continue;
                         };
+                        // Destination closed one virtual channel
+                        // (`{type:"session",channelId,closed:true}`,
+                        // e.g. its outbound budget tripped): fail
+                        // that channel's pending calls
+                        // outcome-unknown and drop its LRU entry
+                        // so the next call re-admits fresh.
+                        // Ignoring this frame left settle-answered
+                        // calls hanging with no deadline and the
+                        // dead channel tracked as admitted. The
+                        // physical link and sibling channels stay
+                        // up. A malformed channelId closes nothing.
+                        if value["type"] == "session" && value["closed"] == true {
+                            if let Some(channel_id) = value["channelId"].as_str().filter(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 8192
+                                    && !id.chars().any(|c| c.is_control())
+                            }) {
+                                let reason = bounded_destination_string(
+                                    value["reason"].as_str().unwrap_or(""),
+                                    256,
+                                );
+                                let message = if reason.is_empty() {
+                                    "host channel closed (outcome unknown)".to_string()
+                                } else {
+                                    format!("host channel closed (outcome unknown): {reason}")
+                                };
+                                for tx in reader_link.handle_channel_closed(channel_id) {
+                                    let _ = tx.send(Err(message.clone()));
+                                }
+                            }
+                            continue;
+                        }
                         // Virtual-session channel envelope: the
                         // correlated reply is the inner message.
                         // Borrow it and check the pending map
@@ -910,6 +1237,11 @@ impl HostLinkManager {
                         // the 100 MiB frame limit) must not make
                         // the reader clone a payload nobody waits
                         // for.
+                        let envelope_channel = if value["type"] == "session" {
+                            value["channelId"].as_str()
+                        } else {
+                            None
+                        };
                         let value = if value["type"] == "session" && value.get("message").is_some()
                         {
                             &value["message"]
@@ -919,7 +1251,9 @@ impl HostLinkManager {
                         let Some(request_id) = value["requestId"].as_str() else {
                             continue;
                         };
-                        if let Some(tx) = reader_link.take_pending(request_id) {
+                        if let Some(tx) =
+                            reader_link.take_pending_for_channel(request_id, envelope_channel)
+                        {
                             if value["type"] == "rpc_error" {
                                 let _ = tx.send(Err(format!(
                                     "{}: {}",
@@ -1176,12 +1510,36 @@ impl HostLinkManager {
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        // Atomic with close (see `Link::insert_pending`): the
-        // link may have died after `link_for` returned it, and
-        // inserting into a drained pending map would hang this
-        // call — forever for settle-answered RPCs.
-        match link.insert_pending(request_id.clone(), tx) {
-            Ok(()) => {}
+        // Multiplexed destinations admit one virtual session per
+        // (producer, effective grant set) on this physical link;
+        // the channel envelope carries the attenuated grants so
+        // the destination scopes the session to caller ∩ link,
+        // never wider. Producers sharing a link never share a
+        // virtual session, so their source-key namespaces and
+        // subscriptions stay isolated on B.
+        let channel_id = link.multiplexing.then(|| {
+            format!(
+                "routed:{}:{}",
+                percent_encode_component(caller_producer),
+                effective.join(",")
+            )
+        });
+        // Atomic with close and with channel-close handling (see
+        // `Link::insert_pending_on_channel`): the link may have
+        // died after `link_for` returned it, and inserting into a
+        // drained pending map would hang this call — forever for
+        // settle-answered RPCs. Admission tracks channels LRU
+        // and evicts the oldest *idle* one before the destination
+        // cap (64/link) exhausts, so a long-lived link serving
+        // many producers does not fail every new producer forever;
+        // if every tracked channel is busy this call is refused
+        // instead of aborting another producer's in-flight call.
+        let admission = match link.insert_pending_on_channel(
+            request_id.clone(),
+            tx,
+            channel_id.clone(),
+        ) {
+            Ok(admission) => admission,
             Err(PendingInsertError::Closed) => {
                 return Err("host link lost before send (outcome unknown)".to_string());
             }
@@ -1190,74 +1548,57 @@ impl HostLinkManager {
                     "host link busy: {MAX_PENDING_CALLS} forwarded calls already in flight"
                 ));
             }
-        }
+            Err(PendingInsertError::ChannelsBusy) => {
+                return Err(format!(
+                    "{}: host link channels busy: all {MAX_LINK_CHANNELS} virtual channels have calls in flight; retry once one idles",
+                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                ));
+            }
+        };
         let _pending_guard = PendingGuard {
             link: link.clone(),
             request_id: request_id.clone(),
         };
         let message = build_forwarded_message(rpc, &request_id, &params);
-        // Multiplexed destinations admit one virtual session per
-        // effective grant set on this physical link; the channel
-        // envelope carries the attenuated grants so the destination
-        // scopes the session to caller ∩ link, never wider.
-        // Track admitted channels LRU and close the oldest
-        // before the destination cap (64/link) exhausts: a
-        // long-lived link serving many producers must not fail
-        // every new producer forever.
-        if link.multiplexing {
-            let channel_id = format!(
-                "routed:{}:{}",
-                percent_encode_component(caller_producer),
-                effective.join(",")
-            );
-            let evict = {
-                let mut channels = link.channels.lock().await;
-                if let Some(pos) = channels.iter().position(|c| c == &channel_id) {
-                    channels.remove(pos);
-                    channels.push_back(channel_id);
-                    None
-                } else {
-                    channels.push_back(channel_id);
-                    if channels.len() > MAX_LINK_CHANNELS {
-                        channels.pop_front()
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(oldest) = evict {
-                let close_frame = json!({
-                    "type": "session",
-                    "channelId": oldest,
-                    "close": true,
-                });
-                if link
-                    .tx
-                    .try_send(QueuedFrame::control(Message::Text(
-                        close_frame.to_string().into(),
-                    )))
-                    .is_err()
-                {
-                    link.remove_pending(&request_id);
-                    return Err(format!(
-                        "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
-                        agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
-                    ));
-                }
+        if let Some((oldest, _generation)) = &admission.evicted {
+            let close_frame = json!({
+                "type": "session",
+                "channelId": oldest,
+                "close": true,
+            });
+            if link
+                .tx
+                .try_send(QueuedFrame::control(Message::Text(
+                    close_frame.to_string().into(),
+                )))
+                .is_err()
+            {
+                // The eviction close never queued: restore the
+                // evicted channel (the destination still holds
+                // it) and roll this admission back.
+                link.rollback_admission(&request_id, channel_id.as_deref(), &admission, true);
+                return Err(format!(
+                    "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
+                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                ));
             }
         }
-        let frame = if link.multiplexing {
+        // The destination may have closed this channel while the
+        // eviction frame queued: its pending entry is already
+        // failed outcome-unknown, so do not queue an envelope
+        // that would silently re-admit a channel nobody tracks.
+        if !link.pending_contains(&request_id) {
+            link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
+            return Err(if channel_id.is_some() {
+                "host channel closed (outcome unknown)".to_string()
+            } else {
+                "host link lost before send (outcome unknown)".to_string()
+            });
+        }
+        let frame = if let Some(channel_id) = &channel_id {
             json!({
                 "type": "session",
-                // One channel per (producer, effective grant set):
-                // producers sharing a link never share a virtual
-                // session, so their source-key namespaces and
-                // subscriptions stay isolated on B.
-                "channelId": format!(
-                    "routed:{}:{}",
-                    percent_encode_component(caller_producer),
-                    effective.join(",")
-                ),
+                "channelId": channel_id,
                 "sessionPermissions": effective,
                 // Origin assertion inside the link principal's
                 // namespace; B qualifies it, params cannot spoof it
@@ -1280,7 +1621,7 @@ impl HostLinkManager {
             match budget.reserve(frame_text.len() as i64) {
                 Ok(id) => id,
                 Err(message) => {
-                    link.remove_pending(&request_id);
+                    link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
                     return Err(format!(
                         "{}: {message}",
                         agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
@@ -1292,12 +1633,16 @@ impl HostLinkManager {
             message: Message::Text(frame_text.into()),
             reservation: Some(reservation),
         }) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(channel_id) = &channel_id {
+                    link.mark_channel_announced(channel_id, admission.channel_generation);
+                }
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Queue-count bound hit, same contract as the byte
                 // budget: refuse this call, keep the link.
                 link.budget.lock().await.release(reservation);
-                link.remove_pending(&request_id);
+                link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
                 return Err(format!(
                     "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
                     agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
@@ -1305,7 +1650,7 @@ impl HostLinkManager {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 link.budget.lock().await.release(reservation);
-                link.remove_pending(&request_id);
+                link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
                 // Writer is gone: run the single close path so
                 // every other pending call fails now too, instead
                 // of only flipping `alive` and leaving them to
@@ -1444,15 +1789,11 @@ mod tests {
                     agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
                 ),
             )),
-            state: StdMutex::new(LinkState {
-                alive: true,
-                pending: HashMap::new(),
-            }),
+            state: StdMutex::new(LinkState::new()),
             server_id: "dest-server".to_string(),
             permissions: vec!["workspace.read".to_string()],
             multiplexing: false,
             transport_child: Arc::new(Mutex::new(None)),
-            channels: Mutex::new(std::collections::VecDeque::new()),
             close_tx: tokio::sync::watch::channel(false).0,
         })
     }
@@ -1643,6 +1984,11 @@ mod tests {
         RejectHello,
         Keepalive,
         Multiplex,
+        /// Multiplexing, but the first channel envelope is
+        /// answered with `{closed:true,reason:"outbound_budget"}`
+        /// instead of an RPC reply; later envelopes reply
+        /// normally (the next call re-admits the channel).
+        MultiplexCloseFirstChannel,
         /// No multiplexing, link principal wider than a narrow
         /// caller: plain forwarding must fail closed.
         PlainWideLink,
@@ -1701,7 +2047,7 @@ mod tests {
                             "serverId": "dest-server",
                             "features": {
                                 "dottedRpc": true,
-                                "hostMultiplexing": mode == FakeMode::Multiplex,
+                                "hostMultiplexing": matches!(mode, FakeMode::Multiplex | FakeMode::MultiplexCloseFirstChannel),
                             },
                             "permissions": if matches!(mode, FakeMode::PlainWideLink | FakeMode::SlowReply | FakeMode::HangReply) {
                                 json!(["workspace.read", "workspace.write"])
@@ -1720,6 +2066,7 @@ mod tests {
                     if mode == FakeMode::Keepalive {
                         let _ = ws.send(Message::Ping(b"probe".to_vec().into())).await;
                     }
+                    let mut channel_envelopes = 0usize;
                     while let Some(Ok(frame)) = ws.next().await {
                         match frame {
                             Message::Ping(payload) => {
@@ -1733,7 +2080,22 @@ mod tests {
                                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
                                     if value["type"] == "session"
                                         && value.get("channelId").is_some()
+                                        && value["close"] == true
                                     {
+                                        // Explicit channel release:
+                                        // ack like the daemon does.
+                                        let _ = events.send("channel-close");
+                                        let ack = json!({
+                                            "type": "session",
+                                            "channelId": value["channelId"],
+                                            "closed": true,
+                                        });
+                                        let _ =
+                                            ws.send(Message::Text(ack.to_string().into())).await;
+                                    } else if value["type"] == "session"
+                                        && value.get("channelId").is_some()
+                                    {
+                                        channel_envelopes += 1;
                                         // Assert the admitted scope is
                                         // exactly the attenuated grant set.
                                         assert_eq!(
@@ -1747,6 +2109,24 @@ mod tests {
                                         assert_eq!(value["originProducer"], "agent:caller-1");
                                         assert!(value["originServerId"].is_string());
                                         let _ = events.send("channel");
+                                        if mode == FakeMode::MultiplexCloseFirstChannel
+                                            && channel_envelopes == 1
+                                        {
+                                            // Destination closes the
+                                            // channel instead of
+                                            // replying (outbound
+                                            // budget tripped).
+                                            let closed = json!({
+                                                "type": "session",
+                                                "channelId": value["channelId"],
+                                                "closed": true,
+                                                "reason": "outbound_budget",
+                                            });
+                                            let _ = ws
+                                                .send(Message::Text(closed.to_string().into()))
+                                                .await;
+                                            continue;
+                                        }
                                         let response = json!({
                                             "type": "session",
                                             "channelId": value["channelId"],
@@ -2195,6 +2575,193 @@ pump(sock, sys.stdout.buffer)
         }
         assert!(saw_channel, "call must ride a virtual channel");
         links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn destination_channel_close_fails_pending_and_next_call_readmits() {
+        // Fake destination closes the virtual channel instead of
+        // replying to the first call: that call must fail
+        // outcome-unknown promptly (not hang to a deadline), the
+        // physical link stays up, and the next call re-admits
+        // the channel fresh and succeeds on the same connection.
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, _events) = fake_host(FakeMode::MultiplexCloseFirstChannel).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            links.call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            ),
+        )
+        .await
+        .expect("channel-closed call hung")
+        .unwrap_err();
+        assert!(err.contains("outcome unknown"), "unexpected: {err}");
+        assert!(err.contains("outbound_budget"), "unexpected: {err}");
+        let result = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "link must stay up");
+        links.disconnect_all().await;
+    }
+
+    #[test]
+    fn channel_eviction_only_idle_and_refuses_when_all_busy() {
+        // Fill the LRU with busy channels: a new channel is
+        // refused with no eviction (evicting a busy channel
+        // would abort its in-flight call destination-side).
+        // Once one channel idles, admission evicts that idle
+        // channel — not the busier, older ones.
+        let link = test_link();
+        let mut receivers = Vec::new();
+        for i in 0..MAX_LINK_CHANNELS {
+            let (tx, rx) = oneshot::channel();
+            receivers.push(rx);
+            let admission = link
+                .insert_pending_on_channel(format!("req-{i}"), tx, Some(format!("chan-{i}")))
+                .unwrap_or_else(|_| panic!("admit chan-{i}"));
+            assert!(admission.evicted.is_none());
+        }
+        let (tx, _rx) = oneshot::channel();
+        assert!(matches!(
+            link.insert_pending_on_channel("req-new".to_string(), tx, Some("chan-new".into())),
+            Err(PendingInsertError::ChannelsBusy)
+        ));
+        {
+            let state = link.lock_state();
+            assert_eq!(state.channels.len(), MAX_LINK_CHANNELS);
+            assert_eq!(state.channels.front().unwrap().id, "chan-0");
+            assert!(!state.pending.contains_key("req-new"));
+            assert!(state.outstanding_channel_closes.is_empty());
+        }
+        // Idle chan-2 (its call finished); the next admission
+        // evicts exactly it and records the outstanding close.
+        link.remove_pending("req-2");
+        let (tx, _rx) = oneshot::channel();
+        let admission = link
+            .insert_pending_on_channel("req-new".to_string(), tx, Some("chan-new".into()))
+            .unwrap_or_else(|_| panic!("admit after idle"));
+        assert_eq!(
+            admission.evicted.as_ref().map(|(id, _)| id.as_str()),
+            Some("chan-2")
+        );
+        let state = link.lock_state();
+        assert_eq!(state.channels.len(), MAX_LINK_CHANNELS);
+        assert!(state.channels.iter().any(|c| c.id == "chan-0"));
+        assert!(!state.channels.iter().any(|c| c.id == "chan-2"));
+        assert!(state.channels.iter().any(|c| c.id == "chan-new"));
+        assert_eq!(state.outstanding_channel_closes.len(), 1);
+    }
+
+    #[test]
+    fn channel_close_generation_safety_and_destination_initiated() {
+        // Eviction ack for an old incarnation must not fail a
+        // call admitted after the same channel id re-admitted,
+        // nor drop its LRU entry. A destination-initiated close
+        // (no outstanding eviction) fails the channel's pending
+        // call and drops the entry.
+        let link = test_link();
+        // Admit chan-a, finish its call, then fill/evict it:
+        // simpler to drive the state directly via admission of
+        // enough idle channels.
+        let (tx, _rx) = oneshot::channel();
+        let first = link
+            .insert_pending_on_channel("req-a1".into(), tx, Some("chan-a".into()))
+            .unwrap_or_else(|_| panic!("admit chan-a"));
+        link.remove_pending("req-a1");
+        for i in 0..MAX_LINK_CHANNELS {
+            let (tx, _rx) = oneshot::channel();
+            let request = format!("req-fill-{i}");
+            link.insert_pending_on_channel(request.clone(), tx, Some(format!("chan-{i}")))
+                .unwrap_or_else(|_| panic!("fill {i}"));
+            link.remove_pending(&request);
+        }
+        // The last fill evicted idle chan-a (oldest); its close
+        // ack is outstanding for `first`'s generation.
+        assert!(link
+            .lock_state()
+            .outstanding_channel_closes
+            .iter()
+            .any(|(id, generation)| id == "chan-a" && *generation == first.channel_generation));
+        // Re-admit chan-a (evicting another idle channel) with a
+        // live pending call, then deliver the stale ack.
+        let (tx, mut rx) = oneshot::channel();
+        let second = link
+            .insert_pending_on_channel("req-a2".into(), tx, Some("chan-a".into()))
+            .unwrap_or_else(|_| panic!("re-admit chan-a"));
+        assert!(second.channel_generation > first.channel_generation);
+        let failed = link.handle_channel_closed("chan-a");
+        assert!(failed.is_empty(), "stale ack failed the new incarnation");
+        assert!(link.pending_contains("req-a2"));
+        assert!(link
+            .lock_state()
+            .channels
+            .iter()
+            .any(|c| { c.id == "chan-a" && c.generation == second.channel_generation }));
+        // Destination-initiated close now fails it and drops LRU.
+        let failed = link.handle_channel_closed("chan-a");
+        assert_eq!(failed.len(), 1);
+        for tx in failed {
+            let _ = tx.send(Err("host channel closed (outcome unknown)".to_string()));
+        }
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap_err(),
+            "host channel closed (outcome unknown)"
+        );
+        assert!(!link.pending_contains("req-a2"));
+        assert!(!link.lock_state().channels.iter().any(|c| c.id == "chan-a"));
+        // Closing an unknown channel is a no-op.
+        assert!(link.handle_channel_closed("chan-unknown").is_empty());
+    }
+
+    #[tokio::test]
+    async fn ssh_program_must_resolve_trusted_or_fail_closed() {
+        // A bare name that does not resolve to a trusted
+        // executable is never spawned via PATH/cwd lookup.
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let view = registry
+            .add(
+                "producer",
+                "ssh-dest",
+                None,
+                HostTarget {
+                    kind: "ssh".into(),
+                    url: "ssh://user@example.com".into(),
+                    credential: None,
+                    auth_kind: None,
+                },
+                false,
+            )
+            .unwrap();
+        let policy = ReconnectPolicy {
+            max_attempts: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            keepalive_interval: Duration::from_secs(30),
+            keepalive_timeout: Duration::from_secs(5),
+        };
+        let links = HostLinkManager::with_policy(registry, "self-server".to_string(), policy)
+            .with_ssh_program("definitely-not-a-real-ssh-xyz");
+        let err = links.probe(&view.registration_id).await.unwrap_err();
+        assert!(
+            err.contains("not a trusted executable"),
+            "unexpected: {err}"
+        );
     }
 
     #[tokio::test]

@@ -9883,6 +9883,15 @@ pub(crate) fn git_text(cwd: &str, args: &[&str]) -> Result<String> {
     cmd.git_priority = Some(crate::subprocess::GitPriority::High);
     let out = crate::subprocess::run_bounded(cmd)
         .map_err(|e| AgentsError::Other(format!("git {}: {e}", args.join(" "))))?;
+    // Truncated stdout is never a usable answer (a partial
+    // worktree/status listing would be parsed as complete),
+    // even when git exited successfully.
+    if out.stdout_truncated {
+        return Err(AgentsError::Other(format!(
+            "git {} failed: stdout truncated (exceeded output cap)",
+            args.first().copied().unwrap_or("")
+        )));
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -14801,6 +14810,21 @@ mod queue_track_tests {
         )
         .unwrap();
         cwd
+    }
+
+    #[test]
+    fn git_text_fails_on_truncated_stdout() {
+        // A successful git whose stdout exceeds the bounded cap
+        // must error, never return the partial text as complete.
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = git_repo(dir.path());
+        std::fs::write(dir.path().join("big"), vec![b'x'; 9 * 1024 * 1024]).unwrap();
+        git_text(&cwd, &["add", "big"]).unwrap();
+        let err = git_text(&cwd, &["show", ":big"]).unwrap_err();
+        assert!(
+            err.to_string().contains("stdout truncated"),
+            "unexpected: {err}"
+        );
     }
 
     #[tokio::test]

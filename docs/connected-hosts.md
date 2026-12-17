@@ -220,6 +220,11 @@ channels cannot each buffer a full budget behind one slow consumer. A channel th
 shared budget closes alone (the destination reports
 `{type:"session",channelId,closed:true,reason:"outbound_budget"}` on the physical socket,
 best effort) without closing siblings or the saved link; its registration is removed, so
-the next envelope re-admits it fresh. The same unregistration happens on any channel
+the next envelope re-admits it fresh. The forwarding link handles that frame by failing
+the channel's in-flight calls outcome-unknown and dropping its local channel tracking,
+so no forwarded call hangs on a dead channel and the next call re-admits it. Local
+channel eviction under the cap closes only idle channels; when every tracked channel
+has a call in flight, a new channel's call is refused `resource_limit` instead of
+aborting another producer's call. The same unregistration happens on any channel
 forwarder exit (channel close frame, physical queue refusal), so fan-out never targets a
 dead channel. Routed sessions release resources on disconnect.
