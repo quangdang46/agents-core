@@ -4093,6 +4093,35 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
     let info = hello_local(&mut client, &home).await;
     assert_eq!(info["features"]["providerSwitch"], true);
 
+    // Blank model/thinking on create are invalid_request, not
+    // a stored `model: ""` (MCP parity), and create nothing.
+    for (request_id, extra) in [
+        ("sw-create-blank-model", json!({ "model": "" })),
+        (
+            "sw-create-blank-thinking",
+            json!({ "thinkingOptionId": "  " }),
+        ),
+    ] {
+        let mut frame = json!({
+            "type": "agent.create.request",
+            "requestId": request_id,
+            "provider": "mock",
+            "cwd": home.path().to_string_lossy(),
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(err["requestId"], request_id);
+    }
+    assert!(
+        core.list_snapshots(true, true).is_empty(),
+        "blank create left an agent behind"
+    );
+
     client
         .send(json!({
             "type": "agent.create.request",
@@ -4125,6 +4154,14 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
         ),
         ("sw-empty", json!({ "prompt": "   " })),
         ("sw-missing", json!({})),
+        // Blank switch settings are invalid_request, never
+        // silently dropped to absent/defaults.
+        ("sw-blank-model", json!({ "prompt": "go", "model": "" })),
+        (
+            "sw-blank-thinking",
+            json!({ "prompt": "go", "thinkingOptionId": " " }),
+        ),
+        ("sw-blank-mode", json!({ "prompt": "go", "modeId": " " })),
     ] {
         let mut frame = json!({
             "type": "agent.provider.switch.request",
@@ -4141,6 +4178,10 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
         assert_eq!(err["error"]["code"], "invalid_request", "{err}");
         assert_eq!(err["requestId"], request_id);
     }
+    assert!(
+        core.queued_messages(&agent_id).await.is_empty(),
+        "rejected switch was queued"
+    );
 
     // Cross-provider switch, queue behavior. A client messageId is
     // ignored: the response carries the core-generated queued id.

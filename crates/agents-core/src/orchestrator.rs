@@ -531,6 +531,22 @@ pub fn validate_prompt(prompt: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reject a present-but-blank optional session setting
+/// (`model`, `modeId`, `thinkingOptionId`) as
+/// [`AgentsError::InvalidConfig`]. Absent means "provider
+/// default / drop on switch"; a blank string is never a value
+/// and must not be stored on the record or silently dropped
+/// by a surface (MCP schema validation already rejects it
+/// with -32602; core is the shared backstop for CLI/RPC).
+fn validate_optional_setting(value: Option<&str>, field: &str) -> Result<()> {
+    if value.is_some_and(|v| v.trim().is_empty()) {
+        return Err(AgentsError::InvalidConfig(format!(
+            "{field} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
 /// SHA-256 (hex) of one prompt request: agent id, text, sender
 /// kind, and effective behaviour, each length-prefixed so field
 /// boundaries cannot be forged by crafted text. This is the
@@ -3507,6 +3523,12 @@ impl AgentsCore {
     /// validation, so an unknown key is a creation error before
     /// any record (or idempotency receipt) exists.
     async fn validate_create_options(&self, config: &AgentSessionConfig) -> Result<()> {
+        // Blank model/thinking are input validation, before the
+        // provider lookup: storing `model: ""` made the first
+        // turn fail (or silently use a default) instead of the
+        // create failing as `invalid_request` / CLI exit 2.
+        validate_optional_setting(config.model.as_deref(), "model")?;
+        validate_optional_setting(config.thinking_option_id.as_deref(), "thinkingOptionId")?;
         let client = self
             .inner
             .providers
@@ -4384,8 +4406,11 @@ impl AgentsCore {
 
     /// Refuse work for an archived (soft-deleted) agent: a prompt
     /// or turn must never resurrect it or its provider session.
-    /// Unknown agents keep the `AgentNotFound` taxonomy.
-    async fn require_agent_not_archived(&self, id: &str) -> Result<()> {
+    /// Unknown agents keep the `AgentNotFound` taxonomy. Public
+    /// so the CLI `run --detach` preflight can refuse an
+    /// unknown/archived agent before spawning a worker whose
+    /// stdio is discarded (the failure was silent success).
+    pub async fn require_agent_not_archived(&self, id: &str) -> Result<()> {
         let owned_id = id.to_string();
         let archived = self
             .registry_read(move |registry| {
@@ -5326,6 +5351,14 @@ impl AgentsCore {
                 return Err(AgentsError::AgentArchived(id.to_string()));
             }
         }
+        // Blank switch settings reject before admission: a
+        // queued `model: ""` would otherwise be stored on the
+        // record at dispatch (same-provider) or handed to the
+        // target session (cross-provider). Absent drops the
+        // current value; blank is never a value.
+        validate_optional_setting(settings.model.as_deref(), "model")?;
+        validate_optional_setting(settings.mode_id.as_deref(), "modeId")?;
+        validate_optional_setting(settings.thinking_option_id.as_deref(), "thinkingOptionId")?;
         let message_id = format!("switch-{id}-{}", uuid::Uuid::new_v4().simple());
         let message = QueuedMessage {
             message_id: message_id.clone(),
@@ -12322,6 +12355,142 @@ mod idle_collection_tests {
             .await
             .unwrap();
         admission.wait().await.unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blank_model_and_thinking_rejected_on_create_and_switch() {
+        // Present-but-blank `model`/`thinkingOptionId` (and
+        // switch `modeId`) are InvalidConfig on both admission
+        // paths, with no record or queued switch left behind:
+        // CLI/RPC previously stored `model: ""` on create and
+        // queued it on switch, where MCP already rejected it.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let base = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        for (field, config) in [
+            (
+                "model",
+                AgentSessionConfig {
+                    model: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "model",
+                AgentSessionConfig {
+                    model: Some("  ".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "thinkingOptionId",
+                AgentSessionConfig {
+                    thinking_option_id: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "thinkingOptionId",
+                AgentSessionConfig {
+                    thinking_option_id: Some(" \t".into()),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            let err = core.create_agent(config).await.unwrap_err();
+            assert!(
+                matches!(&err, AgentsError::InvalidConfig(message) if message.contains(field)),
+                "{field}: {err:?}"
+            );
+            assert_eq!(err.wire_code(), "invalid_request");
+        }
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "blank create left a record behind"
+        );
+        // Idempotent create validates before claiming, so the
+        // key stays usable after a blank rejection.
+        let err = core
+            .create_agent_idempotent(
+                AgentSessionConfig {
+                    model: Some(" ".into()),
+                    ..base.clone()
+                },
+                "blank-model-key",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        let (record, duplicate) = core
+            .create_agent_idempotent(base, "blank-model-key")
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        for (field, settings) in [
+            (
+                "model",
+                ProviderSwitchSettings {
+                    model: Some(String::new()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "thinkingOptionId",
+                ProviderSwitchSettings {
+                    thinking_option_id: Some("  ".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "modeId",
+                ProviderSwitchSettings {
+                    mode_id: Some(" ".into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = core
+                .queue_provider_switch(
+                    &record.id,
+                    "mock",
+                    settings,
+                    "switch",
+                    ProviderSwitchBehavior::Queue,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AgentsError::InvalidConfig(message) if message.contains(field)),
+                "{field}: {err:?}"
+            );
+        }
+        assert!(
+            core.queued_messages(&record.id).await.is_empty(),
+            "blank switch was queued"
+        );
+        // A real switch still admits and runs afterwards.
+        let receipt = core
+            .queue_provider_switch(
+                &record.id,
+                "mock",
+                ProviderSwitchSettings {
+                    model: Some("m1".into()),
+                    thinking_option_id: Some("high".into()),
+                    ..Default::default()
+                },
+                "switch for real",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap();
+        assert!(!receipt.queued, "{receipt:?}");
         core.stop().await.unwrap();
     }
 

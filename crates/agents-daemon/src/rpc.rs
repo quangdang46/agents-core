@@ -5028,10 +5028,14 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
+            // Blank settings pass through to the core, which
+            // rejects them as `invalid_request`; filtering them
+            // to absent here silently dropped a supplied value
+            // and switched with defaults instead.
             let settings = agents_core::ProviderSwitchSettings {
-                model: model.filter(|v| !v.trim().is_empty()),
-                mode_id: mode_id.filter(|v| !v.trim().is_empty()),
-                thinking_option_id: thinking_option_id.filter(|v| !v.trim().is_empty()),
+                model,
+                mode_id,
+                thinking_option_id,
             };
             // Long RPC (spawned by dispatch, capped per
             // connection): a synchronous idle dispatch must not

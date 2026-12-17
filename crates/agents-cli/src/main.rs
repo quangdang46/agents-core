@@ -2286,6 +2286,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
             };
             if detach {
+                // Preflight before spawning: the worker's stdio
+                // is discarded and it claims the pid file before
+                // `run_agent` refuses an unknown/archived agent,
+                // so detach reported `detached: true` success for
+                // a worker that immediately died. Refuse here
+                // with the foreground taxonomy (`agent_not_found`
+                // exit 3, `agent_archived` exit 1) and no worker
+                // or pid file at all.
+                core.require_agent_not_archived(&agent_id).await?;
                 // Spawn a detached worker running this same binary.
                 let exe = std::env::current_exe()?;
                 let mut cmd = tokio::process::Command::new(exe);
@@ -2326,6 +2335,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             break;
                         }
                         if let Ok(Some(status)) = child.try_wait() {
+                            // Exit 0 before the claim was
+                            // observed is a fast turn that
+                            // claimed, ran, released the pid
+                            // file, and finished between polls
+                            // (mock/fast providers) — success,
+                            // not a refused double-detach. Only
+                            // a nonzero exit is a refusal/failure.
+                            if status.success() {
+                                break;
+                            }
                             return Err(agents_core::AgentsError::Other(format!(
                                 "detached worker exited before claiming {agent_id} (status {status}); another worker may already be running"
                             )));
