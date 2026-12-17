@@ -363,7 +363,28 @@ impl CoreToolExecutor {
                             Ok(Some(subscription)) => {
                                 self.spawn_finish_observer(subscription)
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // Watch was consumed before this
+                                // prompt landed (prior turn settled
+                                // while the RPC was in flight):
+                                // register a fresh accepted watch
+                                // so this prompt still notifies.
+                                if let Some(caller_agent_id) = notify_agent_id {
+                                    match self.register_finish(
+                                        caller_agent_id,
+                                        required_arg(args, "agentId")?,
+                                        server_id,
+                                    ) {
+                                        Ok(new_id) => {
+                                            finish_subscription_id = Some(new_id)
+                                        }
+                                        Err(e) => eprintln!(
+                                            "mcp: finish subscription re-register failed: {}",
+                                            e.0
+                                        ),
+                                    }
+                                }
+                            }
                             Err(e) => {
                                 eprintln!(
                                     "mcp: finish subscription {id} acceptance not stored: {e}"
