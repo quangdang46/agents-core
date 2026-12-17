@@ -174,6 +174,11 @@ fn provider_err(message: impl Into<String>) -> AgentsError {
 /// headers/credentials never enter the excerpt.
 fn http_error_excerpt(value: &Value) -> Option<String> {
     fn truncate(text: &str) -> String {
+        // An upstream echoing the request auth header must not
+        // leak it into the error/timeline: redact before
+        // truncating (a cut could split a token past the
+        // redactor's shape checks).
+        let text = &agents_core::redact::redact_free_text(text);
         let flat: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })

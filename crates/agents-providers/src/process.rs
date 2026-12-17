@@ -391,7 +391,10 @@ async fn run_one_shot_with_exit_grace(
         if !tail.is_empty() {
             return Err(AgentsError::provider(
                 binary.to_string_lossy(),
-                format!("provider exited with status {status}: {tail}"),
+                format!(
+                    "provider exited with status {status}: {}",
+                    agents_core::redact::redact_free_text(&tail)
+                ),
             ));
         }
     }

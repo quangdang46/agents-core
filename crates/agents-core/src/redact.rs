@@ -58,6 +58,9 @@ pub fn is_secret_key(key: &str) -> bool {
         "sessionkey",
         "signingkey",
         "encryptionkey",
+        "secretkey",
+        "masterkey",
+        "authkey",
         "token",
         "dsn",
         "connectionstring",
@@ -72,37 +75,81 @@ fn is_env_map_key(key: &str) -> bool {
     matches!(normalized(key).as_str(), "env" | "headers" | "environment")
 }
 
-/// Redact URL userinfo and secret-named query values inside a
-/// string. Non-URL strings pass through unchanged.
+/// Query/fragment parameter names that are secret only in
+/// URL-parameter position (`?key=…`, `#access_token=…`):
+/// a bare JSON `key`/`code` field is not a secret.
+fn is_secret_param(name: &str) -> bool {
+    is_secret_key(name)
+        || matches!(
+            normalized(name).as_str(),
+            "key" | "code" | "sig" | "signature" | "accesstoken" | "idtoken"
+        )
+}
+
+fn redact_params(params: &str) -> String {
+    params
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if is_secret_param(name) => format!("{name}={REDACTED}"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Redact URL userinfo and secret-named query/fragment
+/// values inside a string, for every URL in it. Non-URL
+/// strings pass through unchanged.
 fn redact_url_secrets(text: &str) -> String {
     let mut out = text.to_string();
-    if let Some(scheme_end) = out.find("://") {
-        let authority_start = scheme_end + 3;
+    // Userinfo for each `scheme://authority` occurrence.
+    let mut search_from = 0;
+    while let Some(rel) = out[search_from..].find("://") {
+        let authority_start = search_from + rel + 3;
         let authority_end = out[authority_start..]
-            .find(['/', '?', '#'])
+            .find(['/', '?', '#', ' ', '\t', '"', '\''])
             .map(|i| authority_start + i)
             .unwrap_or(out.len());
         if let Some(at) = out[authority_start..authority_end].rfind('@') {
             let at = authority_start + at;
             out.replace_range(authority_start..at, REDACTED);
+            search_from = authority_start + REDACTED.len();
+        } else {
+            search_from = authority_end.max(authority_start);
+        }
+        if search_from >= out.len() {
+            break;
         }
     }
-    if let Some(query_start) = out.find('?') {
-        let (head, query) = out.split_at(query_start + 1);
-        let (query, tail) = match query.find('#') {
-            Some(hash) => query.split_at(hash),
-            None => (query, ""),
-        };
-        let redacted: Vec<String> = query
-            .split('&')
-            .map(|pair| match pair.split_once('=') {
-                Some((name, _)) if is_secret_key(name) => format!("{name}={REDACTED}"),
-                _ => pair.to_string(),
-            })
-            .collect();
-        out = format!("{head}{}{tail}", redacted.join("&"));
+    // Query and fragment params, each section once (a second
+    // URL's params ride in the same `&`-joined tail and are
+    // covered by the same pass).
+    for marker in ['?', '#'] {
+        if let Some(start) = out.find(marker) {
+            let (head, rest) = out.split_at(start + 1);
+            let (params, tail) = if marker == '?' {
+                match rest.find('#') {
+                    Some(hash) => rest.split_at(hash),
+                    None => (rest, ""),
+                }
+            } else {
+                (rest, "")
+            };
+            // Only treat as params when it looks like k=v pairs;
+            // a bare fragment word stays.
+            if params.contains('=') {
+                out = format!("{head}{}{tail}", redact_params(params));
+            }
+        }
     }
     out
+}
+
+/// Redact credential-shaped substrings in free text from an
+/// external process/service (provider stderr, upstream error
+/// bodies): URL userinfo/params plus [`redact_secret_text`].
+pub fn redact_free_text(text: &str) -> String {
+    redact_secret_text(&redact_url_secrets(text))
 }
 
 /// Whether a `--flag` token names a secret value
@@ -139,7 +186,7 @@ fn flag_value_len(value: &str) -> usize {
         }
         _ => value
             .char_indices()
-            .take_while(|(_, c)| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ';'))
+            .take_while(|(_, c)| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ';' | '&'))
             .map(|(idx, c)| idx + c.len_utf8())
             .last()
             .unwrap_or(0),
@@ -158,7 +205,7 @@ pub fn redact_secret_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    'outer: while i < bytes.len() {
         let rest = &text[i..];
         // Secret flag values: `--api-key=…` / `--token …` at a
         // boundary (start, or a non-word, non-dash byte before).
@@ -201,6 +248,80 @@ pub fn redact_secret_text(text: &str) -> String {
                             continue;
                         }
                     }
+                }
+            }
+        }
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if boundary {
+            // Known token prefixes (forge/chat tokens).
+            for prefix in [
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "glpat-",
+                "xoxb-",
+                "xoxp-",
+            ] {
+                if rest.starts_with(prefix) {
+                    let token_len = rest
+                        .char_indices()
+                        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .map(|(idx, c)| idx + c.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    if token_len >= prefix.len() + 8 {
+                        out.push_str(REDACTED);
+                        i += token_len;
+                        continue 'outer;
+                    }
+                }
+            }
+            // Env assignment `NAME=value` with a secret-named
+            // variable (argv elements, `env: ["K=V"]`, stderr).
+            let name_len = rest
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                .map(|(idx, c)| idx + c.len_utf8())
+                .last()
+                .unwrap_or(0);
+            if name_len >= 3 && rest[name_len..].starts_with('=') {
+                let name = &rest[..name_len];
+                if is_secret_key(name)
+                    || normalized(name).ends_with("apikey")
+                    || normalized(name).contains("secret")
+                    || normalized(name).contains("password")
+                {
+                    let value = &rest[name_len + 1..];
+                    let value_len = flag_value_len(value);
+                    if value_len > 0 {
+                        out.push_str(name);
+                        out.push('=');
+                        out.push_str(REDACTED);
+                        i += name_len + 1 + value_len;
+                        continue;
+                    }
+                }
+            }
+            // Basic <base64> credentials.
+            let lower6 = rest.get(..6).map(|s| s.to_ascii_lowercase());
+            if lower6.as_deref() == Some("basic ") || lower6.as_deref() == Some("basic\t") {
+                let after = &rest[6..];
+                let token_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
+                    })
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if token_len >= 8 {
+                    out.push_str(&rest[..6]);
+                    out.push_str(REDACTED);
+                    i += 6 + token_len;
+                    continue;
                 }
             }
         }
@@ -277,6 +398,21 @@ pub fn redact_secret_values(value: &mut Value) {
                             for env_value in env.values_mut() {
                                 if !env_value.is_null() {
                                     *env_value = Value::String(REDACTED.to_string());
+                                }
+                            }
+                        }
+                        Value::Array(items) => {
+                            // `env: ["K=V", …]` shape: every
+                            // value is a potential secret.
+                            for item in items.iter_mut() {
+                                if let Some(text) = item.as_str() {
+                                    if let Some((name, _)) = text.split_once('=') {
+                                        *item = Value::String(format!("{name}={REDACTED}"));
+                                        continue;
+                                    }
+                                }
+                                if !item.is_null() && !item.is_boolean() {
+                                    *item = Value::String(REDACTED.to_string());
                                 }
                             }
                         }
@@ -376,6 +512,35 @@ mod tests {
             .unwrap()
             .contains("mode=fast"));
     }
+    #[test]
+    fn redaction_gaps_secretkey_urls_basic_env_prefixes() {
+        let fake = concat!("PLA", "NTED");
+        let mut value = json!({
+            "secretKey": format!("{fake}-SK"),
+            "masterKey": format!("{fake}-MK"),
+            "authKey": format!("{fake}-AK"),
+            "key": "plain-key-field",
+            "author": "someone",
+            "tokenCount": 3,
+            "urls": format!(
+                "https://u:{fake}-1@a.example/x?key={fake}-2&mode=fast and https://u:{fake}-3@b.example/y#access_token={fake}-4"
+            ),
+            "env": [format!("CUSTOM_API_KEY={fake}-ENVARR"), "PLAIN=visible-shape"],
+            "note": format!(
+                "Authorization: Basic {fake}base64== API_KEY={fake}-ASSIGN token {}{fake}12345678",
+                concat!("gh", "p_")
+            ),
+        });
+        redact_secret_values(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains(fake), "secret leaked: {text}");
+        assert_eq!(value["key"], "plain-key-field");
+        assert_eq!(value["author"], "someone");
+        assert_eq!(value["tokenCount"], 3);
+        assert!(value["urls"].as_str().unwrap().contains("mode=fast"));
+        assert!(value["env"][1].as_str().unwrap().starts_with("PLAIN="));
+    }
+
     #[test]
     fn bearer_and_sk_keys_redacted_in_free_text() {
         let tok = "abcdef123456";
