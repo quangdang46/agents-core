@@ -267,31 +267,40 @@ impl Drop for EventReceiver {
 
 impl EventReceiver {
     fn poll(&mut self) -> Result<Option<CoreEvent>, broadcast::error::RecvError> {
-        let state = self.shared.state.lock().unwrap();
-        if let Some((oldest, _, _)) = state.events.front() {
-            if self.cursor < *oldest {
-                let lagged = *oldest - self.cursor;
-                self.cursor = *oldest;
-                return Err(broadcast::error::RecvError::Lagged(lagged));
-            }
-            // Seqs are contiguous from `oldest` (publish assigns
-            // next_seq and eviction pops the front), so the cursor
-            // indexes directly instead of scanning the ring on
-            // every poll — a lagging receiver draining a full
-            // 1024-event ring was O(n^2).
-            let index = usize::try_from(self.cursor - *oldest).unwrap_or(usize::MAX);
-            if let Some((seq, event, _)) = state.events.get(index) {
-                if *seq == self.cursor {
-                    let event = (**event).clone();
-                    self.cursor += 1;
-                    return Ok(Some(event));
+        // Clone only the Arc under the lock; clone the
+        // (potentially large) event itself after dropping it so
+        // publishers/other receivers are not stalled behind it.
+        let found = {
+            let state = self.shared.state.lock().unwrap();
+            if let Some((oldest, _, _)) = state.events.front() {
+                if self.cursor < *oldest {
+                    let lagged = *oldest - self.cursor;
+                    self.cursor = *oldest;
+                    return Err(broadcast::error::RecvError::Lagged(lagged));
                 }
+                // Seqs are contiguous from `oldest` (publish
+                // assigns next_seq, eviction pops the front), so
+                // the cursor indexes directly instead of scanning
+                // the ring on every poll.
+                let index = usize::try_from(self.cursor - *oldest).unwrap_or(usize::MAX);
+                match state.events.get(index) {
+                    Some((seq, event, _)) if *seq == self.cursor => {
+                        let event = event.clone();
+                        self.cursor += 1;
+                        Some(event)
+                    }
+                    _ if state.sender_count == 0 => {
+                        return Err(broadcast::error::RecvError::Closed);
+                    }
+                    _ => None,
+                }
+            } else if state.sender_count == 0 {
+                return Err(broadcast::error::RecvError::Closed);
+            } else {
+                None
             }
-        }
-        if state.sender_count == 0 {
-            return Err(broadcast::error::RecvError::Closed);
-        }
-        Ok(None)
+        };
+        Ok(found.map(|event| (*event).clone()))
     }
 
     pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {

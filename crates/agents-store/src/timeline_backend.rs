@@ -318,6 +318,10 @@ impl SqliteTimelineBackend {
         // (own connection, spawn_blocking) folds the WAL
         // instead; last-connection close still checkpoints.
         let _ = conn.pragma_update(None, "wal_autocheckpoint", "0");
+        // Bound WAL file growth between checkpoints: after a
+        // checkpoint folds it, SQLite truncates the WAL back
+        // to this size instead of keeping the high-water mark.
+        let _ = conn.pragma_update(None, "journal_size_limit", "67108864");
         // One IMMEDIATE transaction for check -> DDL -> stamp: a crash
         // mid-migration must not leave partial DDL with the old version
         // stamp (the next open would re-run DDL and brick the DB), and

@@ -2266,10 +2266,30 @@ impl AgentsCore {
                             // alive past the embedder's drop.
                             drop(core);
                             let path = path.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
+                            match tokio::task::spawn_blocking(move || {
                                 agents_store::SqliteStore::checkpoint_passive(&path)
                             })
-                            .await;
+                            .await
+                            {
+                                // Busy (a reader pinned the WAL)
+                                // or an error must be visible, not
+                                // silently dropped: a WAL that
+                                // never folds grows without bound.
+                                Ok(Ok((busy, log, done))) if busy != 0 => {
+                                    eprintln!(
+                                        "agents-core: WAL checkpoint busy \
+                                         (log={log} checkpointed={done}); \
+                                         will retry next interval"
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    eprintln!("agents-core: WAL checkpoint failed: {e}");
+                                }
+                                Err(e) => {
+                                    eprintln!("agents-core: WAL checkpoint task failed: {e}");
+                                }
+                                _ => {}
+                            }
                         }
                     });
                 }
@@ -2731,10 +2751,25 @@ impl AgentsCore {
                 .as_ref()
                 .and_then(|timeline| timeline.store().path().map(|p| p.to_path_buf()));
             if let Some(path) = path {
-                let _ = tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     agents_store::SqliteStore::checkpoint_passive(&path)
                 })
-                .await;
+                .await
+                {
+                    Ok(Ok((busy, log, done))) if busy != 0 => {
+                        eprintln!(
+                            "agents-core: final WAL checkpoint busy \
+                             (log={log} checkpointed={done})"
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("agents-core: final WAL checkpoint failed: {e}");
+                    }
+                    Err(e) => {
+                        eprintln!("agents-core: final WAL checkpoint task failed: {e}");
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
