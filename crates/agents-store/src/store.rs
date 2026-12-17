@@ -198,6 +198,7 @@ impl SqliteStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = conn.pragma_update(None, "journal_size_limit", "67108864");
         let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
@@ -746,6 +747,10 @@ mod tests {
                 .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(value, 0, "writer autocheckpoint must be off");
+            let limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(limit, 67_108_864, "WAL size limit must be set");
         }
         let (busy, _log, _done) = SqliteStore::checkpoint_passive(&path).unwrap();
         assert_eq!(busy, 0);

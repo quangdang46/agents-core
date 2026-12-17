@@ -331,10 +331,10 @@ impl Out {
             .budget_state
             .set_queued(queued + len, global_queued + len);
         if self.tx.send(outbound).is_err() {
-            self.state.budget_state.set_queued(
-                queued.saturating_sub(len),
-                global_queued.saturating_sub(len),
-            );
+            // Roll back to the pre-reservation counters exactly:
+            // subtracting `len` again would steal a sibling
+            // frame's reservation (double-subtract).
+            self.state.budget_state.set_queued(queued, global_queued);
             return Err(());
         }
         Ok(())
@@ -8157,6 +8157,23 @@ mod bounds_tests {
         assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES + close_len);
         out.release(close_len);
         assert_eq!(out.queued_bytes(), 2 * MIN_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[test]
+    fn outbound_send_to_dead_receiver_rolls_back_exactly() {
+        // Regression: the tx-failure rollback subtracted `len`
+        // from the pre-reservation counters, stealing a queued
+        // sibling frame's reservation on both accounts.
+        let global = GlobalOutbound::new(1 << 20);
+        let channel = Out::channel_with_global(1 << 20, Some(global.clone()));
+        let out = channel.out.clone();
+        assert!(out.send(Outbound::Text("x".repeat(500))).is_ok());
+        assert_eq!(out.queued_bytes(), 500);
+        assert_eq!(global.queued_bytes(), 500);
+        drop(channel.rx);
+        assert!(out.send(Outbound::Text("y".repeat(300))).is_err());
+        assert_eq!(out.queued_bytes(), 500, "rollback must not double-subtract");
+        assert_eq!(global.queued_bytes(), 500);
     }
 
     #[test]

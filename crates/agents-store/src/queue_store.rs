@@ -377,6 +377,10 @@ impl SqliteAgentMessageQueueStore {
         // (own connection, spawn_blocking) folds the WAL
         // instead; last-connection close still checkpoints.
         let _ = conn.pragma_update(None, "wal_autocheckpoint", "0");
+        // Bound WAL file growth between checkpoints: after a
+        // checkpoint folds it, SQLite truncates the WAL back
+        // to this size instead of keeping the high-water mark.
+        let _ = conn.pragma_update(None, "journal_size_limit", "67108864");
         // Check -> DDL -> stamp in one IMMEDIATE transaction (see
         // timeline setup): crash-safe and first-open race-safe.
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
