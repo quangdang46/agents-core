@@ -131,29 +131,27 @@ impl AgentRegistry {
             {
                 let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for (file, record) in &loaded {
-                    if !seen.insert(record.id.as_str()) {
-                        if file != &self.path_for(record) && file != &self.legacy_path_for(record) {
-                            let quarantine = file.with_extension("json.duplicate");
-                            let target = if quarantine.exists() {
-                                file.with_extension(format!(
-                                    "json.duplicate-{}",
-                                    std::process::id()
-                                ))
-                            } else {
-                                quarantine
-                            };
-                            match std::fs::rename(file, &target) {
-                                Ok(()) => eprintln!(
-                                    "warning: quarantined duplicate agent file {} -> {}",
-                                    file.display(),
-                                    target.display()
-                                ),
-                                Err(e) => eprintln!(
-                                    "warning: could not quarantine duplicate agent file {}: {}",
-                                    file.display(),
-                                    e
-                                ),
-                            }
+                    if !seen.insert(record.id.as_str())
+                        && file != &self.path_for(record)
+                        && file != &self.legacy_path_for(record)
+                    {
+                        let quarantine = file.with_extension("json.duplicate");
+                        let target = if quarantine.exists() {
+                            file.with_extension(format!("json.duplicate-{}", std::process::id()))
+                        } else {
+                            quarantine
+                        };
+                        match std::fs::rename(file, &target) {
+                            Ok(()) => eprintln!(
+                                "warning: quarantined duplicate agent file {} -> {}",
+                                file.display(),
+                                target.display()
+                            ),
+                            Err(e) => eprintln!(
+                                "warning: could not quarantine duplicate agent file {}: {}",
+                                file.display(),
+                                e
+                            ),
                         }
                     }
                 }
@@ -281,19 +279,21 @@ impl AgentRegistry {
         disk.load_from_disk_without_migration()?;
         let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
         for (id, record) in &disk.agents {
+            // Serialize the disk record once per merge pass.
+            let disk_json = record_json(record);
             match self.agents.get(id) {
                 None => {
                     self.agents.insert(id.clone(), record.clone());
-                    self.baseline.insert(id.clone(), record_json(record));
+                    self.baseline.insert(id.clone(), disk_json);
                     added.push(id.clone());
                 }
                 Some(_) if live.contains(id) => {}
                 Some(current)
-                    if record_json(current) != record_json(record)
-                        && self.baseline.get(id) != Some(&record_json(record)) =>
+                    if record_json(current) != disk_json
+                        && self.baseline.get(id) != Some(&disk_json) =>
                 {
                     self.agents.insert(id.clone(), record.clone());
-                    self.baseline.insert(id.clone(), record_json(record));
+                    self.baseline.insert(id.clone(), disk_json);
                     updated.push(id.clone());
                 }
                 _ => {}
