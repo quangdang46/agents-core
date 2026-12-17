@@ -23,8 +23,12 @@ use crate::timeline::TimelineStore as _;
 use crate::{SqliteStore, TimelineSeed};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+
+/// Per-line cap for migration reads (loader parity:
+/// `agents-core` stdio line cap; store cannot depend on core).
+const MAX_JSONL_LINE_BYTES: usize = 100 * 1024 * 1024;
 
 /// What one JSONL file's migration did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,12 +106,31 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
     // Stream line by line with a seq index: timelines are legitimately
     // large, so neither whole-file RAM nor O(n^2) same-seq scans.
     let file = std::fs::File::open(path)?;
-    let reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file);
     let mut by_seq: Vec<(i64, usize, Value)> = Vec::new();
     let mut index_by_seq: HashMap<i64, usize> = HashMap::new();
     let mut lines_read = 0;
-    for (index, line) in reader.lines().enumerate() {
-        let line = line?;
+    let mut index = 0usize;
+    loop {
+        // Capped line read: one hostile line must not OOM
+        // startup migration (loader parity).
+        let mut line = String::new();
+        let read = reader
+            .by_ref()
+            .take(MAX_JSONL_LINE_BYTES as u64 + 1)
+            .read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_JSONL_LINE_BYTES {
+            return Err(StoreError::Message(format!(
+                "line {} of {} exceeds the {}-byte line cap",
+                index + 1,
+                path.display(),
+                MAX_JSONL_LINE_BYTES
+            )));
+        }
+        index += 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -115,14 +138,14 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
         let item: Value = serde_json::from_str(&line).map_err(|e| {
             StoreError::Message(format!(
                 "invalid JSON on line {} of {}: {e}",
-                index + 1,
+                index,
                 path.display()
             ))
         })?;
         let Some(row) = jsonl_item_to_kernel_row(&item) else {
             return Err(StoreError::Message(format!(
                 "line {} of {} has no integer seq",
-                index + 1,
+                index,
                 path.display()
             )));
         };
@@ -134,7 +157,7 @@ pub fn read_jsonl_rows(path: &Path) -> Result<(Vec<Value>, usize), StoreError> {
         if !(1..i64::MAX).contains(&seq) {
             return Err(StoreError::Message(format!(
                 "line {} of {} has corrupt seq {seq}",
-                index + 1,
+                index,
                 path.display()
             )));
         }
