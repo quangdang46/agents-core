@@ -227,6 +227,9 @@ pub struct BoundedOutput {
 pub enum BoundedError {
     Spawn(std::io::Error),
     Timeout(Duration),
+    /// A bounded queue (the git process limiter) is full; the
+    /// command was refused immediately instead of queueing.
+    Overloaded(String),
     Io(std::io::Error),
 }
 
@@ -235,6 +238,7 @@ impl std::fmt::Display for BoundedError {
         match self {
             BoundedError::Spawn(e) => write!(f, "spawn: {e}"),
             BoundedError::Timeout(d) => write!(f, "timed out after {}s", d.as_secs()),
+            BoundedError::Overloaded(message) => write!(f, "{message}"),
             BoundedError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -345,6 +349,21 @@ struct GitLimiterState {
 struct GitLimiter {
     state: std::sync::Mutex<GitLimiterState>,
     ready: std::sync::Condvar,
+    waiter_cap: usize,
+}
+
+/// Hard ceiling for either git limit. An env/persisted value
+/// above this (including one that would wrap a `u32` cast to
+/// zero and deadlock every git command) clamps instead of
+/// being honored or wrapping.
+const MAX_GIT_LIMIT: u64 = 4096;
+/// Commands queued for a git permit. Past this, new commands
+/// fail fast ([`BoundedError::Overloaded`]) instead of piling
+/// up unbounded waiter threads behind a saturated limiter.
+const MAX_GIT_WAITERS: usize = 1024;
+
+fn clamp_git_limit(value: Option<u64>, default: u64) -> u32 {
+    value.unwrap_or(default).clamp(1, MAX_GIT_LIMIT) as u32
 }
 
 fn resolve_limits(persisted: Option<(u32, u32)>) -> (u32, u32) {
@@ -356,23 +375,108 @@ fn resolve_limits(persisted: Option<(u32, u32)>) -> (u32, u32) {
         persisted.map(|(_, conc)| conc as i64),
     );
     (
-        policy["maxProcessesPerSecond"].as_u64().unwrap_or(64) as u32,
-        policy["maxProcessConcurrency"].as_u64().unwrap_or(8) as u32,
+        clamp_git_limit(policy["maxProcessesPerSecond"].as_u64(), 64),
+        clamp_git_limit(policy["maxProcessConcurrency"].as_u64(), 8),
     )
 }
 
-fn git_limiter() -> &'static GitLimiter {
-    static LIMITER: std::sync::OnceLock<GitLimiter> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| GitLimiter {
-        state: std::sync::Mutex::new(GitLimiterState {
-            limits: resolve_limits(None),
-            running: 0,
-            starts: std::collections::VecDeque::new(),
-            next_ticket: 0,
-            waiters: Vec::new(),
-        }),
-        ready: std::sync::Condvar::new(),
-    })
+impl GitLimiter {
+    fn new(limits: (u32, u32), waiter_cap: usize) -> Self {
+        GitLimiter {
+            state: std::sync::Mutex::new(GitLimiterState {
+                limits,
+                running: 0,
+                starts: std::collections::VecDeque::new(),
+                next_ticket: 0,
+                waiters: Vec::new(),
+            }),
+            ready: std::sync::Condvar::new(),
+            waiter_cap,
+        }
+    }
+
+    fn acquire(
+        self: &std::sync::Arc<Self>,
+        priority: GitPriority,
+        deadline: Instant,
+    ) -> Result<GitPermit, GitAcquireError> {
+        fn prune_starts(state: &mut GitLimiterState, now: Instant) {
+            while state
+                .starts
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1))
+            {
+                state.starts.pop_front();
+            }
+        }
+        // Lane order: no higher-priority waiter, and FIFO within
+        // the lane, may be overtaken.
+        fn eligible(state: &GitLimiterState, priority: GitPriority, ticket: u64) -> bool {
+            let (rate, concurrency) = state.limits;
+            !state
+                .waiters
+                .iter()
+                .any(|&(p, t)| (p, t) < (priority, ticket))
+                && state.running < concurrency
+                && (state.starts.len() as u32) < rate
+        }
+        let mut state = self.state.lock().unwrap();
+        let ticket = state.next_ticket;
+        // Fail fast on a full queue unless this command could
+        // run immediately (a high-lane command overtaking queued
+        // background waiters while a slot is free).
+        prune_starts(&mut state, Instant::now());
+        if state.waiters.len() >= self.waiter_cap && !eligible(&state, priority, ticket) {
+            return Err(GitAcquireError::QueueFull);
+        }
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.waiters.push((priority, ticket));
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiters.retain(|&(_, t)| t != ticket);
+                // The departing waiter may have been the lane
+                // head blocking everyone behind it.
+                self.ready.notify_all();
+                return Err(GitAcquireError::Timeout);
+            }
+            prune_starts(&mut state, now);
+            if eligible(&state, priority, ticket) {
+                state.waiters.retain(|&(_, t)| t != ticket);
+                state.running += 1;
+                state.starts.push_back(now);
+                self.ready.notify_all();
+                return Ok(GitPermit {
+                    limiter: self.clone(),
+                });
+            }
+            // Wake when the oldest start leaves the one-second
+            // window even if no process exits meanwhile, and
+            // never sleep past the acquire deadline.
+            let wait = state
+                .starts
+                .front()
+                .map(|t| Duration::from_secs(1).saturating_sub(now.duration_since(*t)))
+                .unwrap_or(Duration::from_millis(50));
+            let wait = wait
+                .min(deadline.duration_since(now))
+                .max(Duration::from_millis(1));
+            let (next, _) = self.ready.wait_timeout(state, wait).unwrap();
+            state = next;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GitAcquireError {
+    Timeout,
+    QueueFull,
+}
+
+fn git_limiter() -> &'static std::sync::Arc<GitLimiter> {
+    static LIMITER: std::sync::OnceLock<std::sync::Arc<GitLimiter>> = std::sync::OnceLock::new();
+    LIMITER
+        .get_or_init(|| std::sync::Arc::new(GitLimiter::new(resolve_limits(None), MAX_GIT_WAITERS)))
 }
 
 /// Apply persisted `daemon.git` limits at core start. Environment
@@ -384,58 +488,24 @@ pub fn configure_git_limits(max_processes_per_second: u32, max_process_concurren
     limiter.ready.notify_all();
 }
 
-struct GitPermit;
+struct GitPermit {
+    limiter: std::sync::Arc<GitLimiter>,
+}
 impl Drop for GitPermit {
     fn drop(&mut self) {
-        let limiter = git_limiter();
-        let mut state = limiter.state.lock().unwrap();
+        let mut state = self.limiter.state.lock().unwrap();
         state.running = state.running.saturating_sub(1);
-        limiter.ready.notify_all();
+        self.limiter.ready.notify_all();
     }
 }
 
-fn acquire_git_permit(priority: GitPriority) -> GitPermit {
-    let limiter = git_limiter();
-    let mut state = limiter.state.lock().unwrap();
-    let ticket = state.next_ticket;
-    state.next_ticket += 1;
-    state.waiters.push((priority, ticket));
-    loop {
-        let now = Instant::now();
-        while state
-            .starts
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1))
-        {
-            state.starts.pop_front();
-        }
-        let (rate, concurrency) = state.limits;
-        // Lane order: no higher-priority waiter, and FIFO within
-        // the lane, may be overtaken.
-        let ahead = state
-            .waiters
-            .iter()
-            .any(|&(p, t)| (p, t) < (priority, ticket));
-        if !ahead && state.running < concurrency && (state.starts.len() as u32) < rate {
-            state.waiters.retain(|&(_, t)| t != ticket);
-            state.running += 1;
-            state.starts.push_back(now);
-            limiter.ready.notify_all();
-            return GitPermit;
-        }
-        // Wake when the oldest start leaves the one-second window
-        // even if no process exits meanwhile.
-        let wait = state
-            .starts
-            .front()
-            .map(|t| Duration::from_secs(1).saturating_sub(now.duration_since(*t)))
-            .unwrap_or(Duration::from_millis(50));
-        let (next, _) = limiter
-            .ready
-            .wait_timeout(state, wait.max(Duration::from_millis(1)))
-            .unwrap();
-        state = next;
-    }
+/// Queue for a git permit until `deadline` (the command's own
+/// timeout, so queueing cannot stretch a call past it).
+fn acquire_git_permit(
+    priority: GitPriority,
+    deadline: Instant,
+) -> Result<GitPermit, GitAcquireError> {
+    git_limiter().acquire(priority, deadline)
 }
 
 /// Inherited `GIT_*` keys that redirect git's repository, config,
@@ -520,6 +590,10 @@ const GIT_NEUTRALIZE_ARGS: &[&str] = &[
 ];
 
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
+    // One deadline for queueing, spawn, and the child itself:
+    // a git command stuck behind the limiter must not get a
+    // fresh full timeout once it finally starts.
+    let deadline = Instant::now() + cmd.timeout;
     // Fail closed on an unresolvable program: falling back to
     // the bare name would let `Command`'s own search (child
     // `PATH`, and on some platforms the cwd) choose the binary
@@ -540,7 +614,12 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
             .git_priority
             .or_else(|| GIT_PRIORITY.with(|c| c.get()))
             .unwrap_or(GitPriority::Normal);
-        Some(acquire_git_permit(priority))
+        Some(acquire_git_permit(priority, deadline).map_err(|e| match e {
+            GitAcquireError::Timeout => BoundedError::Timeout(cmd.timeout),
+            GitAcquireError::QueueFull => BoundedError::Overloaded(format!(
+                "git process queue full ({MAX_GIT_WAITERS} waiters); refusing to queue"
+            )),
+        })?)
     } else {
         None
     };
@@ -628,7 +707,6 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
     let mut child = command.spawn().map_err(BoundedError::Spawn)?;
     let stdout_thread = child.stdout.take().map(|r| drain(r, cmd.stdout_cap));
     let stderr_thread = child.stderr.take().map(|r| drain(r, cmd.stderr_cap));
-    let deadline = Instant::now() + cmd.timeout;
     let status = loop {
         match child.try_wait().map_err(BoundedError::Io)? {
             Some(status) => break status,
@@ -765,6 +843,10 @@ pub fn run_cli_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn acquire(priority: GitPriority) -> GitPermit {
+        acquire_git_permit(priority, Instant::now() + Duration::from_secs(10)).unwrap()
+    }
 
     fn sh(script: &str) -> BoundedCommand {
         BoundedCommand::new("sh", &["-c".to_string(), script.to_string()])
@@ -904,16 +986,16 @@ mod tests {
         // Concurrency 1: a normal-lane waiter overtakes a queued
         // background waiter when the running permit releases.
         configure_git_limits(64, 1);
-        let held = acquire_git_permit(GitPriority::Normal);
+        let held = acquire(GitPriority::Normal);
         let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
         let bg_tx = tx.clone();
         let bg = std::thread::spawn(move || {
-            let _permit = acquire_git_permit(GitPriority::Background);
+            let _permit = acquire(GitPriority::Background);
             bg_tx.send("background").unwrap();
         });
         std::thread::sleep(Duration::from_millis(50));
         let normal = std::thread::spawn(move || {
-            let _permit = acquire_git_permit(GitPriority::Normal);
+            let _permit = acquire(GitPriority::Normal);
             tx.send("normal").unwrap();
         });
         std::thread::sleep(Duration::from_millis(50));
@@ -929,15 +1011,78 @@ mod tests {
         // Let starts from the lane phase leave the window.
         std::thread::sleep(Duration::from_millis(1100));
         let started = Instant::now();
-        drop(acquire_git_permit(GitPriority::Normal));
-        drop(acquire_git_permit(GitPriority::Normal));
-        drop(acquire_git_permit(GitPriority::Normal));
+        drop(acquire(GitPriority::Normal));
+        drop(acquire(GitPriority::Normal));
+        drop(acquire(GitPriority::Normal));
         assert!(
             started.elapsed() >= Duration::from_millis(800),
             "third start inside one second: {:?}",
             started.elapsed()
         );
         configure_git_limits(64, 8);
+    }
+
+    #[test]
+    fn git_limit_clamp_never_zero_or_wrapped() {
+        assert_eq!(clamp_git_limit(None, 64), 64);
+        assert_eq!(clamp_git_limit(Some(0), 64), 1, "zero would deadlock");
+        assert_eq!(clamp_git_limit(Some(8), 64), 8);
+        assert_eq!(clamp_git_limit(Some(4096), 64), 4096);
+        // 2^32 wrapped to 0 under the old `as u32` cast.
+        assert_eq!(clamp_git_limit(Some(1 << 32), 64), 4096);
+        assert_eq!(clamp_git_limit(Some(u64::MAX), 64), 4096);
+    }
+
+    #[test]
+    fn git_limiter_acquire_deadline_and_waiter_cap() {
+        use std::sync::Arc;
+        // Concurrency 1, one waiter slot.
+        let limiter = Arc::new(GitLimiter::new((64, 1), 1));
+        let held = limiter
+            .acquire(GitPriority::Normal, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        // Deadline: a queued acquire gives up at its deadline
+        // instead of waiting for the holder, and leaves no
+        // waiter behind to block the lane.
+        let started = Instant::now();
+        let err = limiter.acquire(
+            GitPriority::Normal,
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(err.err(), Some(GitAcquireError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "acquire ignored its deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(limiter.state.lock().unwrap().waiters.is_empty());
+
+        // Waiter cap: with the single slot occupied, the next
+        // command fails fast instead of queueing.
+        let queued_limiter = limiter.clone();
+        let queued = std::thread::spawn(move || {
+            queued_limiter.acquire(
+                GitPriority::Background,
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+        for _ in 0..100 {
+            if limiter.state.lock().unwrap().waiters.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(limiter.state.lock().unwrap().waiters.len(), 1);
+        let started = Instant::now();
+        let err = limiter.acquire(GitPriority::Normal, Instant::now() + Duration::from_secs(5));
+        assert_eq!(err.err(), Some(GitAcquireError::QueueFull));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "queue-full was not fail-fast: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        drop(queued.join().unwrap().unwrap());
     }
 
     #[test]

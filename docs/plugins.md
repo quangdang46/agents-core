@@ -416,7 +416,12 @@ returns `status: "rate_limited"`; otherwise `status: "sent"` with
 the delivered session count.
 
 An ungranted host method returns error `-32003`; an unknown method
-returns `-32601`. Plugins may send `plugin.log` / `plugin.event`
+returns `-32601`. Host callbacks are rate-limited per plugin
+(token bucket: burst 20, refill 10/second, not reset by respawn
+or reload); excess callbacks return `-32000` with a
+`rate_limited` message and never reach the host, so a callback
+flood cannot queue ahead of the plugin's own tool responses.
+Plugins may send `plugin.log` / `plugin.event`
 notifications; they land in the plugin log buffer.
 
 Settings are one JSON object per plugin, persisted at

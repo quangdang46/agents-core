@@ -81,6 +81,86 @@ fn truncate_log_line(mut line: String) -> String {
     line.push_str("... [truncated]");
     line
 }
+/// Serialize `params` for a log line, stopping at `cap`
+/// bytes. Formatting first and truncating after (the old
+/// shape) allocated a second copy of a `plugin.log` params
+/// object that can already be ~100 MiB (the stdio line cap).
+fn format_params_capped(params: &Value, cap: usize) -> String {
+    struct CappedWriter {
+        buf: Vec<u8>,
+        cap: usize,
+        overflow: bool,
+    }
+    impl std::io::Write for CappedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let room = self.cap.saturating_sub(self.buf.len());
+            if bytes.len() <= room {
+                self.buf.extend_from_slice(bytes);
+                Ok(bytes.len())
+            } else {
+                self.buf.extend_from_slice(&bytes[..room]);
+                self.overflow = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "log params cap",
+                ))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CappedWriter {
+        buf: Vec::new(),
+        cap,
+        overflow: false,
+    };
+    let _ = serde_json::to_writer(&mut writer, params);
+    let mut text = String::from_utf8_lossy(&writer.buf).into_owned();
+    if writer.overflow {
+        text.push_str("... [truncated]");
+    }
+    text
+}
+
+/// Per-plugin host-callback token bucket. Callbacks are
+/// dispatched on the plugin's stdout reader, so an unbounded
+/// flood of `host.*` requests queues ahead of the plugin's
+/// tool responses and hammers host services; past the burst,
+/// excess callbacks get an immediate `-32000 rate_limited`
+/// reply and never reach the host. The bucket lives on the
+/// registration, so crash-respawn and reload do not reset it.
+const HOST_CALLBACK_BURST: f64 = 20.0;
+const HOST_CALLBACK_REFILL_PER_SEC: f64 = 10.0;
+
+#[derive(Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new() -> Self {
+        TokenBucket {
+            tokens: HOST_CALLBACK_BURST,
+            last: Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens =
+            (self.tokens + elapsed * HOST_CALLBACK_REFILL_PER_SEC).min(HOST_CALLBACK_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Bounded lifecycle-hook queue. When full, new hook events are
 /// dropped and logged instead of blocking event fan-out.
 pub const HOOK_QUEUE_CAPACITY: usize = 64;
@@ -993,6 +1073,7 @@ struct PluginProcess {
     /// reset-on-spawn is needed.
     write_poisoned_generation: AtomicU64,
     logs: StdMutex<VecDeque<String>>,
+    host_callback_bucket: StdMutex<TokenBucket>,
     restart_count: AtomicU64,
     auto_restart: bool,
     /// Operator-provided initial settings from config; seeded into
@@ -1020,6 +1101,13 @@ impl PluginProcess {
 
     fn drain_pending(&self) -> Vec<Pending> {
         self.lock_pending().drain().map(|(_, p)| p).collect()
+    }
+
+    fn try_take_host_callback(&self) -> bool {
+        self.host_callback_bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_take(Instant::now())
     }
 
     fn log(&self, line: String) {
@@ -1311,6 +1399,7 @@ impl PluginManager {
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(VecDeque::new()),
+            host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
             initial_settings,
@@ -1437,6 +1526,7 @@ impl PluginManager {
                         terminal: AtomicBool::new(false),
                         write_poisoned_generation: AtomicU64::new(0),
                         logs: StdMutex::new(VecDeque::new()),
+                        host_callback_bucket: StdMutex::new(TokenBucket::new()),
                         restart_count: AtomicU64::new(0),
                         auto_restart: self.auto_restart,
                         initial_settings: None,
@@ -3012,12 +3102,17 @@ impl PluginManager {
             None => requested,
         };
         let old = self.plugins.lock().await.get(expected_id).cloned();
-        let (logs, restart_count) = match &old {
+        let (logs, restart_count, host_callback_bucket) = match &old {
             Some(old) => (
                 old.logs.lock().unwrap().clone(),
                 old.restart_count.load(Ordering::SeqCst) + 1,
+                // Reload must not reset the callback rate limit.
+                old.host_callback_bucket
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
             ),
-            None => (std::collections::VecDeque::new(), 0),
+            None => (std::collections::VecDeque::new(), 0, TokenBucket::new()),
         };
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
@@ -3051,6 +3146,7 @@ impl PluginManager {
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(logs),
+            host_callback_bucket: StdMutex::new(host_callback_bucket),
             restart_count: AtomicU64::new(restart_count),
             auto_restart: self.auto_restart,
             initial_settings,
@@ -4258,7 +4354,10 @@ async fn handle_plugin_line(
                     return;
                 }
                 if process.generation.load(Ordering::SeqCst) == generation {
-                    process.log(format!("{method}: {params}"));
+                    process.log(format!(
+                        "{method}: {}",
+                        format_params_capped(&params, MAX_LOG_LINE_BYTES)
+                    ));
                 }
             }
             return;
@@ -4275,6 +4374,21 @@ async fn handle_plugin_line(
         // a generation that may still fail initialization.
         if process.inner.lock().await.status != PluginStatus::Running {
             let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"plugin is not initialized yet"}});
+            let _ = write_line(
+                process,
+                &response.to_string(),
+                Duration::from_secs(10),
+                generation,
+            )
+            .await;
+            return;
+        }
+        // Rate limit before dispatch (unknown/denied methods
+        // count too: they still cost reader work). Excess
+        // callbacks answer immediately so the reader reaches
+        // the plugin's tool responses queued behind the flood.
+        if !process.try_take_host_callback() {
+            let response = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"rate_limited: host callback rate limit exceeded"}});
             let _ = write_line(
                 process,
                 &response.to_string(),
@@ -4377,6 +4491,12 @@ def send(obj):
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
+    if method is None:
+        err = msg.get("error") or {}
+        if "rate_limited" in str(err.get("message", "")):
+            with open("rate-limited", "a") as f:
+                f.write("1\n")
+        continue
     if method == "shutdown":
         if mode == "ignore-shutdown":
             time.sleep(30)
@@ -4472,6 +4592,10 @@ for line in sys.stdin:
             send({"jsonrpc":"2.0","id":901,"method":"host.settings.set","params":{"settings":merged}})
             set_reply = json.loads(sys.stdin.readline())
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"got":got,"set":set_reply}})
+        elif name == "hostcall" and mode == "flood":
+            for i in range(300):
+                send({"jsonrpc":"2.0","id":1000+i,"method":"host.agent.list","params":{}})
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"flooded":300}})
         elif name == "hostcall":
             send({"jsonrpc":"2.0","id":900,"method":"host.agent.list","params":{}})
             reply = json.loads(sys.stdin.readline())
@@ -6392,6 +6516,7 @@ for line in sys.stdin:
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(VecDeque::new()),
+            host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: false,
             initial_settings: None,
@@ -6544,6 +6669,86 @@ for line in sys.stdin:
         let line = truncate_log_line("\u{1f600}".repeat(40_000));
         assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
         assert_eq!(truncate_log_line("short".into()), "short");
+    }
+
+    #[test]
+    fn log_params_capped_before_format_and_bucket_refills() {
+        let params = json!({ "message": "x".repeat(1024 * 1024) });
+        let text = format_params_capped(&params, MAX_LOG_LINE_BYTES);
+        assert!(text.len() <= MAX_LOG_LINE_BYTES + 32, "{}", text.len());
+        assert!(text.ends_with("[truncated]"));
+        assert_eq!(
+            format_params_capped(&json!({ "a": 1 }), MAX_LOG_LINE_BYTES),
+            r#"{"a":1}"#
+        );
+
+        let start = Instant::now();
+        let mut bucket = TokenBucket {
+            tokens: HOST_CALLBACK_BURST,
+            last: start,
+        };
+        for _ in 0..(HOST_CALLBACK_BURST as usize) {
+            assert!(bucket.try_take(start));
+        }
+        assert!(!bucket.try_take(start), "burst exhausted");
+        // One second refills at the refill rate, capped at burst.
+        let later = start + Duration::from_secs(1);
+        for _ in 0..(HOST_CALLBACK_REFILL_PER_SEC as usize) {
+            assert!(bucket.try_take(later));
+        }
+        assert!(!bucket.try_take(later));
+        assert!(bucket.try_take(start + Duration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn host_callback_flood_rate_limited_tool_response_not_blocked() {
+        struct SlowCountingHost(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl PluginHost for SlowCountingHost {
+            async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(json!({ "method": method, "agents": [] }))
+            }
+        }
+        let host = Arc::new(SlowCountingHost(std::sync::atomic::AtomicUsize::new(0)));
+        let dir = write_plugin("flood", &["workspace.read"]);
+        let manager = PluginManager::new(Some(host.clone()), None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // 300 host callbacks queued ahead of the tool response
+        // on the reader: uncapped, the slow host alone would
+        // take 6s; the bucket admits a burst and answers the
+        // rest rate_limited immediately.
+        let started = Instant::now();
+        let result = manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        assert_eq!(result["flooded"], 300);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "flood blocked the tool response: {:?}",
+            started.elapsed()
+        );
+        let host_calls = host.0.load(Ordering::SeqCst);
+        assert!(
+            host_calls <= (HOST_CALLBACK_BURST as usize) + 10,
+            "host call count not capped: {host_calls}"
+        );
+        // The excess got -32000 rate_limited replies (the
+        // plugin counts them as they arrive after its result).
+        let mut rate_limited = 0usize;
+        for _ in 0..100 {
+            rate_limited = std::fs::read_to_string(dir.path().join("rate-limited"))
+                .map(|text| text.lines().count())
+                .unwrap_or(0);
+            if rate_limited > 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rate_limited > 200, "only {rate_limited} rate_limited");
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

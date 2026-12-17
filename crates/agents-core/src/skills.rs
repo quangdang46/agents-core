@@ -340,34 +340,125 @@ fn write_file_if_changed(src: &Path, dst: &Path) -> crate::Result<bool> {
     Ok(true)
 }
 
-/// Recursively list files under `root`, relative paths, excluding the
-/// managed-files manifest at the root (TS `listFilesRecursive`).
-pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> crate::Result<()> {
-        for entry in std::fs::read_dir(dir).map_err(|e| io_err("read skill dir", e))? {
+/// Bounds for one skill tree walk. A managed skill directory
+/// is user-writable (and the bundle source is packaging input),
+/// so depth, entry count, and total bytes are capped before
+/// anything hashes or copies the tree: a sparse multi-GB file
+/// or a hundred-thousand-entry directory must fail closed, not
+/// be read/copied into a transaction backup first.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SkillTreeCaps {
+    pub max_depth: usize,
+    pub max_entries: usize,
+    pub max_total_bytes: u64,
+}
+
+pub(crate) const SKILL_TREE_CAPS: SkillTreeCaps = SkillTreeCaps {
+    max_depth: 32,
+    max_entries: 10_000,
+    max_total_bytes: 256 * 1024 * 1024,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SkillTreeEntry {
+    /// Path relative to the walk root, `/`-separated.
+    pub rel: String,
+    pub is_dir: bool,
+    /// Regular-file length (0 for directories). Sparse files
+    /// count at their logical length.
+    pub len: u64,
+    pub depth: usize,
+}
+
+/// Iteratively walk `root` (no recursion: depth is data, not
+/// call stack), failing closed past any cap. Symlinks and
+/// special files are counted as entries but neither followed
+/// nor returned — managed skills are plain files, and
+/// following a link could escape the skill directory.
+pub(crate) fn scan_skill_tree(
+    root: &Path,
+    caps: SkillTreeCaps,
+) -> crate::Result<Vec<SkillTreeEntry>> {
+    let mut out: Vec<SkillTreeEntry> = Vec::new();
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
+    // (directory, depth of its entries); root entries are depth 1.
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 1)];
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| io_err("read skill dir", e))? {
+            // An empty directory at the depth cap is fine; any
+            // entry past it is not.
+            if depth > caps.max_depth {
+                return Err(msg_err(format!(
+                    "skill tree exceeds maximum depth {} at {}",
+                    caps.max_depth,
+                    dir.display()
+                )));
+            }
             let entry = entry.map_err(|e| io_err("read skill entry", e))?;
+            entries_seen += 1;
+            if entries_seen > caps.max_entries {
+                return Err(msg_err(format!(
+                    "skill tree exceeds maximum of {} entries under {}",
+                    caps.max_entries,
+                    root.display()
+                )));
+            }
             let full = entry.path();
             let rel = full
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == MANAGED_FILES_MANIFEST {
-                continue;
-            }
             let ft = entry
                 .file_type()
                 .map_err(|e| io_err("stat skill entry", e))?;
             if ft.is_dir() {
-                walk(root, &full, out)?;
+                out.push(SkillTreeEntry {
+                    rel,
+                    is_dir: true,
+                    len: 0,
+                    depth,
+                });
+                stack.push((full, depth + 1));
             } else if ft.is_file() {
-                out.push(rel);
+                let len = entry
+                    .metadata()
+                    .map_err(|e| io_err("stat skill entry", e))?
+                    .len();
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| msg_err("skill tree total size overflow".to_string()))?;
+                if total_bytes > caps.max_total_bytes {
+                    return Err(msg_err(format!(
+                        "skill tree exceeds maximum total size of {} bytes under {}",
+                        caps.max_total_bytes,
+                        root.display()
+                    )));
+                }
+                out.push(SkillTreeEntry {
+                    rel,
+                    is_dir: false,
+                    len,
+                    depth,
+                });
             }
+            // Symlink/special: counted above, never followed.
         }
-        Ok(())
     }
-    let mut out = Vec::new();
-    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+/// Recursively list files under `root`, relative paths, excluding the
+/// managed-files manifest at the root (TS `listFilesRecursive`).
+/// Bounded by [`SKILL_TREE_CAPS`]; an over-cap tree is an error,
+/// not a truncated listing.
+pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
+    let mut out: Vec<String> = scan_skill_tree(root, SKILL_TREE_CAPS)?
+        .into_iter()
+        .filter(|entry| !entry.is_dir && entry.rel != MANAGED_FILES_MANIFEST)
+        .map(|entry| entry.rel)
+        .collect();
     out.sort();
     Ok(out)
 }
@@ -407,6 +498,7 @@ fn write_manifest_if_changed(
 }
 
 fn prune_empty_parent_dirs(root: &Path, rels: &[String]) {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     for rel in rels {
         let mut dir = Path::new(rel).parent().map(|p| p.to_path_buf());
@@ -414,7 +506,7 @@ fn prune_empty_parent_dirs(root: &Path, rels: &[String]) {
             if d.as_os_str().is_empty() {
                 break;
             }
-            if !dirs.contains(&d) {
+            if seen.insert(d.clone()) {
                 dirs.push(d.clone());
             }
             dir = d.parent().map(|p| p.to_path_buf());
@@ -481,10 +573,11 @@ fn sync_directory_files(src_dir: &Path, dst_dir: &Path) -> crate::Result<u64> {
             changed += 1;
         }
     }
+    let file_set: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
     let mut deleted: Vec<String> = Vec::new();
     if let Some(prev) = &previous {
         for (rel, prev_hash) in &prev.files {
-            if files.contains(rel) {
+            if file_set.contains(rel.as_str()) {
                 continue;
             }
             let dst_path = dst_dir.join(rel);
@@ -795,11 +888,15 @@ pub fn get_skills_status(
         .collect();
     let desired: std::collections::HashSet<&str> = match selection {
         SkillSelection::All => available.iter().map(String::as_str).collect(),
-        SkillSelection::Custom { skills } => available
-            .iter()
-            .map(String::as_str)
-            .filter(|name| skills.iter().any(|s| s == name))
-            .collect(),
+        SkillSelection::Custom { skills } => {
+            let wanted: std::collections::HashSet<&str> =
+                skills.iter().map(String::as_str).collect();
+            available
+                .iter()
+                .map(String::as_str)
+                .filter(|name| wanted.contains(name))
+                .collect()
+        }
     };
 
     let mut ops: Vec<SkillOp> = Vec::new();
@@ -825,16 +922,20 @@ pub fn get_skills_status(
         install_dirs: targets.install_dirs.clone(),
         codex_dir: targets.codex_dir.clone(),
     };
+    let mut op_names: std::collections::HashSet<String> =
+        ops.iter().map(|op| op.name().to_string()).collect();
     for name in codex_disk.keys() {
-        if ops.iter().any(|op| op.name() == name) {
+        if op_names.contains(name.as_str()) {
             continue;
         }
         if !is_legacy_codex_copy(name, &remove_targets) {
             continue;
         }
         if !desired.contains(name.as_str()) {
+            op_names.insert(name.clone());
             ops.push(SkillOp::Delete { name: name.clone() });
         } else if read_manifest(&Path::new(&targets.codex_dir).join(name)).is_some() {
+            op_names.insert(name.clone());
             ops.push(SkillOp::Update { name: name.clone() });
         }
     }
@@ -1319,5 +1420,56 @@ mod tests {
             .iter()
             .any(|op| op.is_delete() && op.name() == "paseo-chat"));
         assert!(list_managed_skill_names(&targets.source_dir).contains(&"paseo-chat".to_string()));
+    }
+
+    #[test]
+    fn tree_walk_caps_sparse_deep_and_many() {
+        // Sparse: logical length counts, so a sparse file past
+        // the byte cap fails the walk without being read.
+        let dir = tempfile::tempdir().unwrap();
+        let sparse = dir.path().join("big.bin");
+        std::fs::File::create(&sparse)
+            .unwrap()
+            .set_len(SKILL_TREE_CAPS.max_total_bytes + 1)
+            .unwrap();
+        let err = list_files_recursive(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("maximum total size"), "{err}");
+
+        // Deep: nesting past the depth cap fails closed (and
+        // the iterative walk never recurses on it).
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..(SKILL_TREE_CAPS.max_depth + 8) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("SKILL.md"), "x").unwrap();
+        let err = list_files_recursive(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("maximum depth"), "{err}");
+
+        // Many: entry count and total bytes, with small caps.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("f{i}.md")), "0123456789").unwrap();
+        }
+        let caps = SkillTreeCaps {
+            max_depth: 32,
+            max_entries: 8,
+            max_total_bytes: u64::MAX,
+        };
+        let err = scan_skill_tree(dir.path(), caps).unwrap_err();
+        assert!(err.to_string().contains("maximum of 8 entries"), "{err}");
+        let caps = SkillTreeCaps {
+            max_depth: 32,
+            max_entries: usize::MAX,
+            max_total_bytes: 50,
+        };
+        let err = scan_skill_tree(dir.path(), caps).unwrap_err();
+        assert!(err.to_string().contains("maximum total size"), "{err}");
+        // Under every cap the same tree scans whole.
+        assert_eq!(
+            scan_skill_tree(dir.path(), SKILL_TREE_CAPS).unwrap().len(),
+            20
+        );
     }
 }
