@@ -177,7 +177,10 @@ enum Commands {
     /// Wait until an agent settles (idle/error/closed) or the timeout elapses.
     Wait {
         agent_id: String,
-        #[arg(long, default_value = "60")]
+        /// Seconds to wait (default 60, max 31622400 = 366 days;
+        /// 0 checks once). Larger values are a usage error
+        /// (exit 2), never an overflowing deadline.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(0..=31_622_400))]
         timeout_secs: u64,
     },
     /// Show core status: home, counts, providers.
@@ -2508,7 +2511,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             timeout_secs,
         } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            // Clap caps timeout_secs at 366 days; checked_add is
+            // defense in depth so no value can panic the deadline
+            // arithmetic (exit 2, the usage class, if it ever did).
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(timeout_secs))
+                .ok_or_else(|| {
+                    agents_core::AgentsError::InvalidConfig(format!(
+                        "--timeout-secs {timeout_secs} is too large (max 31622400)"
+                    ))
+                })?;
             loop {
                 // The turn runs in another process (daemon/worker):
                 // re-read the record each poll instead of watching
@@ -2577,7 +2589,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(agents_core::AgentsError::Timeout {
                                 operation: format!("wait for agent {agent_id}"),
-                                waited_ms: timeout_secs * 1000,
+                                waited_ms: timeout_secs.saturating_mul(1000),
                             });
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;

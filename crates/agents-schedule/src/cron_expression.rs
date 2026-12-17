@@ -18,6 +18,7 @@
 //!   (`"Invalid cron expression"`) is dropped: every throw site in the
 //!   source is an `Error`.
 
+use agents_js::js_date::civil_from_days;
 use agents_js::js_text::{is_js_whitespace, js_number_to_string, js_trim};
 #[derive(Clone, Copy, Debug)]
 struct CronFieldBounds {
@@ -281,12 +282,47 @@ pub fn parse_cron_expression(expression: &str) -> Result<ParsedCronExpression, S
 }
 
 /// TS `validateCronExpression`: the parse error message, or the numeric-step
-/// rejection, or `None` (TS `null`) when valid.
+/// rejection, or `None` (TS `null`) when valid. Beyond the TS
+/// checks, a date that can never occur (April 31) is rejected:
+/// accepting it would store a schedule that silently never fires.
 /// Longest expression accepted for a new schedule. Listing every value
 /// of every field takes well under 1 KiB; the cap only stops persisted
 /// multi-hundred-KiB duplicate lists. Parsing stays uncapped (and now
 /// deduplicates) so already-persisted schedules keep firing.
 pub const MAX_CRON_EXPRESSION_BYTES: usize = 8192;
+
+/// Whether any calendar date can satisfy the month/day fields
+/// under the next-run day rule (both day fields must match when
+/// either source starts with `*`, otherwise either may match).
+/// The Gregorian calendar — month lengths, leap years, and
+/// weekdays — repeats every 400 years (146097 days, a whole
+/// number of weeks), so scanning one cycle starting 2000-01-01
+/// (epoch day 10957) decides feasibility exactly: `0 0 31 4 *`
+/// and `0 0 30 2 *` never occur, while `0 0 29 2 *` and the
+/// either-day form `0 0 31 4 1` (April Mondays) do. Minute and
+/// hour sets are never empty after a successful parse.
+fn cron_can_ever_fire(cron: &ParsedCronExpression) -> bool {
+    let has_wildcard_day = cron.day_of_month.is_wildcard || cron.day_of_week.is_wildcard;
+    for offset in 0..146_097_i64 {
+        let days = 10_957 + offset;
+        let (_year, month, day_of_month) = civil_from_days(days as i128);
+        if !cron.month.matches(month as f64) {
+            continue;
+        }
+        let day_of_week = (days + 4).rem_euclid(7); // 1970-01-01 was Thu (4)
+        let dom_matches = cron.day_of_month.matches(day_of_month as f64);
+        let dow_matches = cron.day_of_week.matches(day_of_week as f64);
+        let day_matches = if has_wildcard_day {
+            dom_matches && dow_matches
+        } else {
+            dom_matches || dow_matches
+        };
+        if day_matches {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn validate_cron_expression(expression: &str) -> Option<String> {
     if expression.len() > MAX_CRON_EXPRESSION_BYTES {
@@ -294,9 +330,10 @@ pub fn validate_cron_expression(expression: &str) -> Option<String> {
             "Cron expression exceeds {MAX_CRON_EXPRESSION_BYTES} bytes"
         ));
     }
-    if let Err(error) = parse_cron_expression(expression) {
-        return Some(error);
-    }
+    let cron = match parse_cron_expression(expression) {
+        Ok(cron) => cron,
+        Err(error) => return Some(error),
+    };
     // Parse succeeded, so this split has exactly 5 fields.
     let fields = split_fields(expression);
     for (index, field) in fields.iter().enumerate() {
@@ -315,6 +352,15 @@ pub fn validate_cron_expression(expression: &str) -> Option<String> {
             ));
         }
     }
+    // Structurally valid is not enough: an impossible date
+    // (April 31, February 30) would be accepted, stored, and
+    // then never fire — reject it at admission instead.
+    if !cron_can_ever_fire(&cron) {
+        return Some(
+            "Cron expression can never fire: no calendar date matches its month/day fields"
+                .to_string(),
+        );
+    }
     None
 }
 
@@ -331,6 +377,28 @@ mod tests {
         assert!(!cron.minute.matches(59.5));
         assert!(!cron.minute.matches(f64::NAN));
         assert_eq!(cron.minute.allowed, vec![59]);
+    }
+
+    #[test]
+    fn validate_rejects_impossible_dates_but_keeps_rare_ones() {
+        for expression in [
+            "0 0 31 4 *",          // April has 30 days
+            "0 0 30 2 *",          // February never reaches 30
+            "0 0 31 2,4,6,9,11 *", // no listed month has 31 days
+            "0 0 31 4 */2",        // wildcard-start DOW: both must match
+        ] {
+            let error = validate_cron_expression(expression).unwrap();
+            assert!(error.contains("can never fire"), "{expression}: {error}");
+        }
+        for expression in [
+            "0 0 29 2 *",   // leap day
+            "0 0 29 2 */7", // leap day that is also a Sunday
+            "0 0 31 1,4 *", // January 31 exists
+            "0 0 31 4 1",   // either-day rule: April Mondays fire
+            "0 0 * * *",
+        ] {
+            assert_eq!(validate_cron_expression(expression), None, "{expression}");
+        }
     }
 
     #[test]

@@ -326,6 +326,19 @@ impl AgentRegistry {
         self.agents.get_mut(id)
     }
 
+    /// Deterministic listing order: most recently updated first,
+    /// ties broken by agent id. Without the tie-break, agents
+    /// sharing an `updated_at` (same-second creates, restored
+    /// records) listed in HashMap order, which changes per
+    /// process and reshuffles CLI/MCP/daemon output between runs.
+    fn sort_listing(out: &mut [&AgentRecord]) {
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     /// All agents, optionally including archived and background ones.
     /// Default listings exclude both (see `AgentDirectory` in
     /// `docs/agent-lifecycle.md`).
@@ -336,7 +349,7 @@ impl AgentRegistry {
             .filter(|a| include_archived || !a.is_archived())
             .filter(|a| include_background || a.background != Some(true))
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Self::sort_listing(&mut out);
         out
     }
 
@@ -347,7 +360,7 @@ impl AgentRegistry {
             .filter(|a| a.workspace_id.as_deref() == Some(workspace_id))
             .filter(|a| !a.is_archived())
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Self::sort_listing(&mut out);
         out
     }
 
@@ -359,7 +372,7 @@ impl AgentRegistry {
             .filter(|a| a.parent_agent_id() == Some(parent_id))
             .filter(|a| !a.is_archived())
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Self::sort_listing(&mut out);
         out
     }
 
@@ -686,6 +699,43 @@ mod tests {
         assert_eq!(loaded.last_status, AgentStatus::Initializing);
         // file lives under the sanitized cwd directory
         assert!(reg2.path_for(loaded).ends_with("agents/tmp-work/a1.json"));
+    }
+
+    #[test]
+    fn list_order_is_updated_desc_then_id() {
+        let dir = tmp_home();
+        let mut reg = AgentRegistry::new(dir.path());
+        let stamp = AgentRecord::new("seed".into(), "mock".into(), "/tmp/work".into()).updated_at;
+        // Insert in reverse id order with one shared updated_at:
+        // listing must not follow insertion/HashMap order.
+        for id in ["c-agent", "b-agent", "a-agent"] {
+            let mut rec = AgentRecord::new(id.into(), "mock".into(), "/tmp/work".into());
+            rec.updated_at = stamp;
+            rec.workspace_id = Some("ws-1".into());
+            rec.labels
+                .insert("agents.parent-agent-id".into(), "parent-1".into());
+            reg.insert(rec).unwrap();
+        }
+        // Newer updated_at still wins over id order.
+        let mut newer = AgentRecord::new("z-agent".into(), "mock".into(), "/tmp/work".into());
+        newer.updated_at = stamp + chrono::Duration::seconds(60);
+        newer.workspace_id = Some("ws-1".into());
+        newer
+            .labels
+            .insert("agents.parent-agent-id".into(), "parent-1".into());
+        reg.insert(newer).unwrap();
+
+        let ids =
+            |records: Vec<&AgentRecord>| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let expected = vec![
+            "z-agent".to_string(),
+            "a-agent".to_string(),
+            "b-agent".to_string(),
+            "c-agent".to_string(),
+        ];
+        assert_eq!(ids(reg.list(false, false)), expected);
+        assert_eq!(ids(reg.list_for_workspace("ws-1")), expected);
+        assert_eq!(ids(reg.children_of("parent-1")), expected);
     }
 
     #[test]

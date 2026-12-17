@@ -273,6 +273,31 @@ fn exit_codes_and_json_error_surface() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// A huge `--timeout-secs` used to overflow the deadline
+/// arithmetic and panic; over the 366-day cap it is a usage
+/// error (exit 2, one JSON doc) before any core is built, and
+/// the cap itself is accepted (unknown agent still exits 3).
+#[test]
+fn wait_timeout_over_cap_is_usage_error_not_overflow() {
+    let home = TempHome::new();
+    for value in ["31622401", "18446744073709551615"] {
+        let out = agents(
+            home.path(),
+            &["--json", "wait", "nope", "--timeout-secs", value],
+        );
+        assert_eq!(out.status.code(), Some(2), "{value}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], "usage", "{value}: {doc}");
+    }
+    let out = agents(
+        home.path(),
+        &["--json", "wait", "nope", "--timeout-secs", "31622400"],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+}
+
 #[test]
 fn create_rejects_missing_cwd_and_unknown_mode() {
     let home = TempHome::new();

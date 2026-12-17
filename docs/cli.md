@@ -195,7 +195,9 @@ The matrix in detail:
   never stranded in `initializing`.
 - `wait` settling in `error`/`closed` is `1`; its `--json` result
   is `{agentId, status, error, code}` (error/code null when idle).
-  `wait` past `--timeout-secs` is `124`.
+  `wait` past `--timeout-secs` is `124`. `--timeout-secs` defaults
+  to 60, accepts 0 (check once), and caps at 31622400 (366 days);
+  larger values are a usage error (`2`), never an overflow.
 - Not found is `3` with the entity code (`agent_not_found`,
   `workspace_not_found`, `project_not_found`,
   `schedule_not_found`, `host_not_found`, `plugin_not_found`,
