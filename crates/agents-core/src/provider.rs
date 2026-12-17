@@ -714,9 +714,7 @@ impl AgentEventSink {
         }
         // Serialized size is the accounting unit: it tracks the
         // payload strings/values that dominate event memory.
-        let bytes = serde_json::to_vec(&event)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX / 2);
+        let bytes = serialized_len_capped(&event, self.shared.budget_bytes);
         let prev = self.shared.queued_bytes.fetch_add(bytes, Ordering::SeqCst);
         if !bypass_budget && prev.saturating_add(bytes) > self.shared.budget_bytes {
             self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
@@ -1331,5 +1329,73 @@ mod tests {
         assert!(whole.len() <= MAX_FINAL_TEXT_BYTES);
         assert!(whole.ends_with(FINAL_TEXT_TRUNCATION_MARKER));
         assert_eq!(bounded_final_text("short".into()), "short");
+    }
+}
+
+/// Serialized length without allocating the document: a
+/// counting writer that aborts traversal once `cap` is
+/// exceeded (returns `cap + 1` sentinel). Serialize-to-measure
+/// allocated a full copy of every streamed event.
+pub(crate) fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
+    struct Counter {
+        count: usize,
+        cap: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            if self.count > self.cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "serialized length over cap",
+                ));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { count: 0, cap };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.count,
+        Err(_) if counter.count > cap => cap.saturating_add(1),
+        Err(_) => usize::MAX / 2,
+    }
+}
+
+/// Structural serialized-length estimate for a JSON value
+/// (exact for structure, >= for escaped strings), no alloc.
+pub(crate) fn value_serialized_len(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(n) => n.to_string().len(),
+        Value::String(text) => {
+            2 + text.len()
+                + text
+                    .bytes()
+                    .filter(|b| matches!(b, b'"' | b'\\') || *b < 0x20)
+                    .count()
+                    * 5
+        }
+        Value::Array(items) => {
+            2 + items.iter().map(value_serialized_len).sum::<usize>()
+                + items.len().saturating_sub(1)
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 3 + value_serialized_len(v))
+                .sum::<usize>()
+                + map.len().saturating_sub(1)
+        }
     }
 }
