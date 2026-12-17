@@ -605,6 +605,21 @@ impl MspSession {
         const MAX_BACKFILL_PAGES: usize = 1000;
         const MAX_BACKFILL_EVENTS: usize = 100_000;
         const MAX_PENDING_INCOMING: usize = 4096;
+        // Count caps alone retained GiB: one stdio line may
+        // be 100 MiB, and moving a message from the
+        // byte-bounded transport channel into `pending`
+        // released its transport charge. Retained pending +
+        // collected bytes share the transport's 64 MiB
+        // budget; overflow is a provider error.
+        const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
+        fn incoming_bytes(msg: &JsonRpcIncoming) -> usize {
+            let (method, params) = match msg {
+                JsonRpcIncoming::Notification { method, params } => (method, params),
+                JsonRpcIncoming::Request { method, params, .. } => (method, params),
+            };
+            method.len() + agents_core::serialized_len_capped(params, MAX_BACKFILL_BYTES)
+        }
+        let mut retained_bytes: usize = pending.iter().map(incoming_bytes).sum();
         let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
         let mut collected = Vec::new();
         for _ in 0..MAX_BACKFILL_PAGES {
@@ -623,7 +638,11 @@ impl MspSession {
                     page = &mut page_fut => break page?,
                     msg = incoming.recv() => match msg {
                         Some(msg) => {
-                            if pending.len() >= MAX_PENDING_INCOMING {
+                            retained_bytes =
+                                retained_bytes.saturating_add(incoming_bytes(&msg));
+                            if pending.len() >= MAX_PENDING_INCOMING
+                                || retained_bytes > MAX_BACKFILL_BYTES
+                            {
                                 return Err(AgentsError::provider(
                                     "muse",
                                     "incoming flood during view backfill",
@@ -641,7 +660,18 @@ impl MspSession {
                 }
             };
             if let Some(events) = page.get("events").and_then(|v| v.as_array()) {
-                collected.extend(events.iter().cloned());
+                for event in events {
+                    retained_bytes = retained_bytes.saturating_add(
+                        agents_core::serialized_len_capped(event, MAX_BACKFILL_BYTES),
+                    );
+                    if retained_bytes > MAX_BACKFILL_BYTES {
+                        return Err(AgentsError::provider(
+                            "muse",
+                            "view backfill byte cap exceeded",
+                        ));
+                    }
+                    collected.push(event.clone());
+                }
                 if collected.len() > MAX_BACKFILL_EVENTS {
                     return Err(AgentsError::provider(
                         "muse",

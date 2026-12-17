@@ -1250,7 +1250,7 @@ pub fn reject_nonempty_attachments(body: &Value) -> std::result::Result<(), Stri
 /// counting writer that aborts traversal once `cap` is
 /// exceeded (returns `cap + 1` sentinel). Serialize-to-measure
 /// allocated a full copy of every streamed event.
-pub(crate) fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
+pub fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
     struct Counter {
         count: usize,
         cap: usize,
