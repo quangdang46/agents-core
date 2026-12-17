@@ -371,7 +371,7 @@ fn prune_empty_parent_dirs(root: &Path, rels: &[String]) {
     }
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for rel in dirs {
-        let _ = std::fs::remove_dir(root.join(rel));
+        let _ = agents_fs::atomic_file::remove_dir_durable(&root.join(rel));
     }
 }
 
@@ -440,7 +440,7 @@ fn sync_directory_files(src_dir: &Path, dst_dir: &Path) -> crate::Result<u64> {
             if hash_file(&dst_path).as_deref() != Some(prev_hash.as_str()) {
                 continue;
             }
-            let _ = std::fs::remove_file(&dst_path);
+            let _ = agents_fs::atomic_file::remove_file_durable(&dst_path);
             deleted.push(rel.clone());
             changed += 1;
         }
@@ -462,9 +462,9 @@ pub fn remove_skill(skill_name: &str, targets: &RemoveSkillTargets) -> crate::Re
     {
         let path = Path::new(root).join(skill_name);
         let result = if path.is_dir() && !path.is_symlink() {
-            std::fs::remove_dir_all(&path)
+            agents_fs::atomic_file::remove_dir_all_durable(&path)
         } else if path.exists() || path.is_symlink() {
-            std::fs::remove_file(&path)
+            agents_fs::atomic_file::remove_file_durable(&path)
         } else {
             Ok(())
         };
@@ -517,13 +517,14 @@ fn retire_managed_skill(dst_dir: &Path) -> crate::Result<u64> {
         if hash_file(&file_path).as_deref() != Some(prev_hash.as_str()) {
             continue;
         }
-        std::fs::remove_file(&file_path).map_err(|e| io_err("retire skill file", e))?;
+        agents_fs::atomic_file::remove_file_durable(&file_path)
+            .map_err(|e| io_err("retire skill file", e))?;
         removed.push(rel.clone());
     }
     prune_empty_parent_dirs(dst_dir, &removed);
-    std::fs::remove_file(dst_dir.join(MANAGED_FILES_MANIFEST))
+    agents_fs::atomic_file::remove_file_durable(&dst_dir.join(MANAGED_FILES_MANIFEST))
         .map_err(|e| io_err("retire manifest", e))?;
-    match std::fs::remove_dir(dst_dir) {
+    match agents_fs::atomic_file::remove_dir_durable(dst_dir) {
         Ok(()) => {}
         Err(e)
             if matches!(

@@ -847,7 +847,7 @@ impl AuthManager {
             let path = self.local_credential_path();
             if let Ok(contents) = agents_core::read_to_string_capped(&path, 4096) {
                 if constant_time_eq(contents.trim().as_bytes(), token.as_bytes()) {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = agents_fs::atomic_file::remove_file_durable(&path);
                 }
             }
         }

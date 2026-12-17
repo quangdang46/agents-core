@@ -156,7 +156,7 @@ impl AgentRegistry {
                 continue;
             }
             if canonical.exists() {
-                let _ = std::fs::remove_file(file);
+                let _ = agents_fs::atomic_file::remove_file_durable(file);
                 continue;
             }
             if let Some(parent) = canonical.parent() {
@@ -164,7 +164,14 @@ impl AgentRegistry {
                     continue;
                 }
             }
-            if let Err(e) = std::fs::rename(file, &canonical) {
+            // Rename is a directory-entry change in both dirs:
+            // sync both so the move (and the legacy file's
+            // disappearance) survives power loss.
+            let renamed = std::fs::rename(file, &canonical).and_then(|()| {
+                agents_fs::atomic_file::sync_parent_dir(&canonical)
+                    .and(agents_fs::atomic_file::sync_parent_dir(file))
+            });
+            if let Err(e) = renamed {
                 eprintln!(
                     "warning: could not migrate agent file {} to {}: {}",
                     file.display(),
@@ -437,7 +444,7 @@ impl AgentRegistry {
             }
         }
         for path in [self.path_for(&record), self.legacy_path_for(&record)] {
-            match std::fs::remove_file(&path) {
+            match agents_fs::atomic_file::remove_file_durable(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),

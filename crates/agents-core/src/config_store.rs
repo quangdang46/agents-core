@@ -41,9 +41,12 @@
 //! stored-no-consumer, never as applied or restart-required —
 //! a restart would not make them take effect either.
 //!
-//! Reads redact secrets: `daemon.auth.password` and every
-//! `agents.providers.<id>.env` value come back as `[redacted]`
-//! (keys stay visible so clients see which variables are set).
+//! Reads redact secrets: `daemon.auth.password`, every
+//! `agents.providers.<id>.env` value, plugin `settings`, and
+//! any secret-named field (`apiKey`, `token`, …) or
+//! `env`/`headers` map value anywhere in the document come
+//! back as `[redacted]` (keys stay visible so clients see
+//! which variables are set; see `crate::redact`).
 //! Patching an env value to the redaction sentinel is refused,
 //! so a get-modify-update round trip cannot overwrite a secret
 //! with the sentinel; omit unchanged env entries instead.
@@ -61,7 +64,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Sentinel replacing secret values in the read view.
-pub const REDACTED: &str = "[redacted]";
+pub const REDACTED: &str = crate::redact::REDACTED;
 
 /// Redacted read view of the persisted config.
 #[derive(Debug, Clone)]
@@ -298,6 +301,13 @@ fn effective_require_protected_security(raw: &Value) -> bool {
 /// The file itself is never materialized this way.
 fn read_view(raw: &Value) -> Value {
     let mut view = raw.clone();
+    // Recursive secret-key + env/headers redaction first:
+    // provider `options.apiKey`, MCP env/headers, and any
+    // secret-named field in a stored-no-consumer section must
+    // not ride the read view just because no explicit path
+    // below names it. The explicit paths after this keep the
+    // documented whole-value redactions (plugin settings).
+    crate::redact::redact_secret_values(&mut view);
     let effective = effective_require_protected_security(raw);
     if let Some(map) = view.as_object_mut() {
         if let Some(password) = map
@@ -878,7 +888,58 @@ fn check_object<'a>(value: &'a Value, path: &str) -> Result<Option<&'a Map<Strin
     }
 }
 
+/// A get-modify-update round trip must not overwrite a secret
+/// with the `[redacted]` sentinel the read view showed: any
+/// secret-named or `env`/`headers` value carrying the sentinel
+/// is refused, wherever it sits in the patch. Omit unchanged
+/// secret entries instead.
+fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                let env_map = matches!(key.as_str(), "env" | "headers" | "environment");
+                if crate::redact::is_secret_key(key) && entry.as_str() == Some(REDACTED) {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "config patch field '{child}' carries the redaction \
+                         sentinel; omit unchanged secret entries instead of \
+                         writing the redacted value back"
+                    )));
+                }
+                if env_map {
+                    if let Some(env) = entry.as_object() {
+                        for (name, env_value) in env {
+                            if env_value.as_str() == Some(REDACTED) {
+                                return Err(AgentsError::InvalidConfig(format!(
+                                    "config patch field '{child}.{name}' carries \
+                                     the redaction sentinel; omit unchanged env \
+                                     entries instead of writing the redacted \
+                                     value back"
+                                )));
+                            }
+                        }
+                    }
+                }
+                reject_redaction_sentinel(entry, &child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_redaction_sentinel(item, path)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
+    reject_redaction_sentinel(&Value::Object(patch.clone()), "")?;
     for (key, value) in patch {
         match key.as_str() {
             "version" => {
@@ -1838,6 +1899,29 @@ mod tests {
             !text.contains("sk-secret") && !text.contains("$2b$hash"),
             "{text}"
         );
+        // Secret-named fields anywhere (provider options, MCP
+        // env/headers, plugin settings, unknown sections) are
+        // redacted too, not only the explicit paths.
+        let home2 = tempfile::tempdir().unwrap();
+        let store2 = store_with(
+            home2.path(),
+            Some(
+                r#"{"agents":{"providers":{"custom":{"options":{"apiKey":"PLANTED-OPT","supportsMcpServers":false}}}},"daemon":{"mcp":{"servers":{"srv":{"env":{"K":"PLANTED-MCP"},"headers":{"Authorization":"Bearer PLANTED-HDR"}}}}},"plugins":{"p":{"settings":{"apiToken":"PLANTED-PLUGIN"}}},"future":{"refreshToken":"PLANTED-FUTURE"}}"#,
+            ),
+        );
+        let view2 = store2.get().unwrap();
+        let text2 = view2.config.to_string();
+        assert!(!text2.contains("PLANTED"), "{text2}");
+        assert_eq!(
+            view2.config["agents"]["providers"]["custom"]["options"]["supportsMcpServers"],
+            false
+        );
+        // Writing the sentinel back into a secret field refuses.
+        assert!(store2
+            .apply_patch(
+                &json!({"agents": {"providers": {"custom": {"options": {"apiKey": REDACTED}}}}})
+            )
+            .is_err());
         // The file still holds the real values.
         assert!(std::fs::read_to_string(home.path().join("config.json"))
             .unwrap()

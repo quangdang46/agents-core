@@ -52,6 +52,7 @@ pub mod line_reader;
 pub mod orchestrator;
 pub mod plugins;
 pub mod provider;
+pub mod redact;
 pub mod registry;
 pub mod schedule;
 pub mod session;
@@ -100,6 +101,7 @@ pub use provider::{
     FINAL_TEXT_TRUNCATION_MARKER, MAX_FINAL_TEXT_BYTES, MAX_PENDING_PERMISSIONS,
     TURN_EVENT_CHANNEL_CAPACITY, TURN_EVENT_QUEUED_BYTES_BUDGET,
 };
+pub use redact::{redact_secret_values, redacted_json};
 pub use schedule::{
     schedule_wire_json, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus,
     ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS, MAX_SCHEDULE_PROMPT_BYTES,

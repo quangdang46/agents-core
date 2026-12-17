@@ -38,7 +38,12 @@ unknown `type` after admission is answered `unknown_rpc`, not dropped.
 wrong-typed known hello field rejects the whole hello
 (`invalid_hello`, close 4002) instead of discarding the body and
 admitting on the upgrade bearer token. Session envelopes unwrap at
-most two deep.
+most two deep. Known optional fields are strict in the same way:
+absent or `null` means not provided, but a present wrong-typed
+value is `invalid_request`, never silently read as absent — a
+numeric `agentId` must not widen a subscription to all agents, and
+a wrong-typed `credential` must not register a credential-less
+host. Unknown keys stay ignored.
 
 - New fields are optional on read, with a sensible default. In serde
   terms: `#[serde(default)]` or `Option<T>`, never a bare required field

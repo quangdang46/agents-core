@@ -34,7 +34,10 @@ Workspace archive runs lifecycle teardown from the exact `cwd` but removes only 
 `worktreeRoot` after its last active reference disappears. Worktree recovery recreates that backing
 checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot` to `cwd`.
 
-Most stores are JSON files; agent timelines and agent message queues live in the [daemon database](#daemon-database). JSON data is validated at runtime with serde types in `crates/agents-core`. JSON stores write atomically (write to temp file, then rename). There is no schema-versioning/migration framework for JSON stores — types rely on optional fields with defaults for forward compatibility.
+Most stores are JSON files; agent timelines and agent message queues live in the [daemon database](#daemon-database). JSON data is validated at runtime with serde types in `crates/agents-core`. JSON stores write atomically (write to temp file, then rename) and fsync the
+parent directory after the rename; deleting a durable state file fsyncs the
+parent directory the same way, so a crash cannot resurrect a deleted record
+or lose a committed rename. There is no schema-versioning/migration framework for JSON stores — types rely on optional fields with defaults for forward compatibility.
 
 State files use `agents-core.db`/`agents-core.pid`/`agents-plugin.json`; legacy `paseo.db` migrates on first writable open, `paseo.pid` is dual-locked, and `paseo-plugin.json` is still accepted.
 
@@ -285,8 +288,9 @@ The config RPCs are `daemon.config.get.request` (`daemon.read`) and
 `daemon.config.update.request` (`daemon.manage`), gated on
 `server_info.features.daemonConfig`; they are local-daemon only and are not forwarded over
 connected-host links. `get` returns `{config, restartRequired, storedNoConsumer}`: the stored document with
-`daemon.auth.password` and every `agents.providers.<id>.env` value redacted to `[redacted]`
-(env keys stay visible), plus the startup-only paths whose stored value differs from the
+secret values redacted to `[redacted]` — `daemon.auth.password`, provider
+`env`/`options`, MCP `env`/`headers`, plugin settings, and any other
+secret-named field, with keys and shape visible — plus the startup-only paths whose stored value differs from the
 launch snapshot. `update` takes `{patch}` — a sparse object merged recursively into the raw
 document — and returns `{config, applied, restartRequired, storedNoConsumer}` with the same redacted view.
 `null` removes a key and restores its default semantics; arrays replace whole, never merge
@@ -294,7 +298,7 @@ document — and returns `{config, applied, restartRequired, storedNoConsumer}` 
 Known fields are validated before writing, and a malformed patch (or one whose result no
 longer parses) leaves the file byte-for-byte unchanged. `daemon.auth` is not
 patchable — password changes go through `daemon.auth.password.set` — and writing the
-`[redacted]` sentinel back into a provider `env` value is refused, so a get-modify-update
+`[redacted]` sentinel back into any redacted secret field is refused, so a get-modify-update
 round trip cannot overwrite a secret; omit unchanged env entries instead.
 
 Live fields are the ones a consumer re-reads per session or per operation:

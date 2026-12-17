@@ -151,6 +151,15 @@ Routed and local `--json` shapes match: the daemon's transport
 get|set`/`tunnel status|open|close` unwrap to the same value
 the local manager prints (no `result`/`settings` wrapper).
 
+JSON output never prints stored secret values: secret-named
+fields and `env`/`headers` values are redacted to `[redacted]`
+(keys stay visible) in `--json` documents and in the JSON
+payloads some commands print without the flag (plugin
+settings/call results, `workspace inspect`). The deliberate
+exceptions are values the operator explicitly asked to mint:
+the `daemon pair` code and an issued credential token print
+once, as requested.
+
 Errors under `--json` are one JSON document on stdout:
 `{"error": "<message>", "code": "<machine code>"}` — never a report
 document followed by a second error document. Clap usage errors

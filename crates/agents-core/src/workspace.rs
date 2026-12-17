@@ -439,13 +439,15 @@ impl WorkspaceRegistry {
                     .and_then(|()| {
                         write_json_atomic(&self.workspaces_path(), &txn.before.workspaces)
                     })
-                    .and_then(
-                        |()| match std::fs::remove_file(self.label_transaction_path()) {
+                    .and_then(|()| {
+                        match agents_fs::atomic_file::remove_file_durable(
+                            &self.label_transaction_path(),
+                        ) {
                             Ok(()) => Ok(()),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                             Err(e) => Err(AgentsError::from(e)),
-                        },
-                    );
+                        }
+                    });
                 if let Err(e) = rolled_back {
                     eprintln!(
                         "warning: workspace label transaction rollback failed ({e}); \
@@ -457,7 +459,7 @@ impl WorkspaceRegistry {
             Some(Some(txn)) if txn.phase == "committed" => {
                 // Both data files were written before the commit
                 // point; only marker cleanup remains.
-                let _ = std::fs::remove_file(self.label_transaction_path());
+                let _ = agents_fs::atomic_file::remove_file_durable(&self.label_transaction_path());
             }
             Some(_) => {
                 eprintln!(
@@ -584,7 +586,8 @@ impl WorkspaceRegistry {
                 if under_lock {
                     // Data files already hold the commit; only
                     // marker cleanup remains.
-                    let _ = std::fs::remove_file(self.label_transaction_path());
+                    let _ =
+                        agents_fs::atomic_file::remove_file_durable(&self.label_transaction_path());
                 }
             }
             Some(_) => {
@@ -720,7 +723,7 @@ impl WorkspaceRegistry {
                 #[cfg(test)]
                 self.fail_at(LabelFault::RollbackWorkspaces)?;
                 write_json_atomic(&self.workspaces_path(), &txn.before.workspaces)?;
-                match std::fs::remove_file(self.label_transaction_path()) {
+                match agents_fs::atomic_file::remove_file_durable(&self.label_transaction_path()) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(e) => Err(e.into()),
@@ -738,7 +741,7 @@ impl WorkspaceRegistry {
         self.workspaces = txn.after.workspaces;
         self.baseline_labels = self.labels.clone();
         self.baseline_workspaces = self.workspaces.clone();
-        let _ = std::fs::remove_file(self.label_transaction_path());
+        let _ = agents_fs::atomic_file::remove_file_durable(&self.label_transaction_path());
         Ok(())
     }
 

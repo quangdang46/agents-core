@@ -63,7 +63,7 @@ pub fn read_discovery(home: &Path) -> Option<DaemonDiscovery> {
 pub fn remove_discovery_if_own(home: &Path) {
     if let Some(found) = read_discovery(home) {
         if found.pid == std::process::id() {
-            let _ = std::fs::remove_file(home.join(DISCOVERY_FILENAME));
+            let _ = agents_fs::atomic_file::remove_file_durable(&home.join(DISCOVERY_FILENAME));
         }
     }
 }

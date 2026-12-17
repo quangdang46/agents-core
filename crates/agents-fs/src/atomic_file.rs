@@ -196,20 +196,56 @@ fn write_file_atomic_inner(
         // Sync the parent directory so the rename itself survives
         // power loss; without it an acknowledged revoke/config
         // write can revert to the previous file.
-        #[cfg(unix)]
-        {
-            let parent = file_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            fs::File::open(parent)?.sync_all()?;
-        }
+        sync_parent_dir(file_path)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Fsync the directory containing `path` so a directory-entry
+/// change (rename into it, deletion from it) survives power
+/// loss. Unix only: other platforms have no portable directory
+/// fsync, and the rename/delete itself is still performed.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Delete a durable state file and fsync its parent directory,
+/// mirroring the atomic-write rename sync: without it an
+/// acknowledged delete (registry record, schedule, credential,
+/// marker) can resurrect after power loss. Errors propagate
+/// exactly like `fs::remove_file` (including `NotFound`); a
+/// parent-sync failure after a successful removal is also an
+/// error, so callers never acknowledge a non-durable delete.
+pub fn remove_file_durable(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    sync_parent_dir(path)
+}
+
+/// [`remove_file_durable`] for an empty directory.
+pub fn remove_dir_durable(path: &Path) -> io::Result<()> {
+    fs::remove_dir(path)?;
+    sync_parent_dir(path)
+}
+
+/// [`remove_file_durable`] for a directory tree (transaction /
+/// staging state whose resurrection would replay stale work).
+pub fn remove_dir_all_durable(path: &Path) -> io::Result<()> {
+    fs::remove_dir_all(path)?;
+    sync_parent_dir(path)
 }
 
 /// Write `data` to `file_path` atomically (temp file + rename), creating
@@ -293,6 +329,38 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn durable_removal_deletes_and_reports_missing() {
+        // The parent fsync itself is not observable from
+        // userspace; what is pinned here is the contract
+        // callers rely on: the entry is gone on Ok, and a
+        // missing path is the same NotFound remove_file gives
+        // (callers match on it to tolerate already-deleted).
+        let dir = std::env::temp_dir().join(format!(
+            "agents-fs-remove-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("tree/nested")).unwrap();
+        let file = dir.join("record.json");
+        fs::write(&file, b"x").unwrap();
+        remove_file_durable(&file).unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            remove_file_durable(&file).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        remove_dir_all_durable(&dir.join("tree")).unwrap();
+        assert!(!dir.join("tree").exists());
+        fs::create_dir(dir.join("empty")).unwrap();
+        remove_dir_durable(&dir.join("empty")).unwrap();
+        assert!(!dir.join("empty").exists());
         let _ = fs::remove_dir_all(dir);
     }
 }

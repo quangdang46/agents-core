@@ -420,6 +420,21 @@ pub struct SessionState {
     /// physical link: no second hello/pairing, however wrapped.
     pub virtual_channel: bool,
     pub long_rpc_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// Bumped on every admission and eviction. A spawned long
+    /// RPC captures it at dispatch and rechecks before running:
+    /// revocation (or channel close) between dispatch and
+    /// execution — or an evict + re-admit of the same session
+    /// object — must not let the old admission's work run
+    /// under new authority.
+    pub admission_generation: u64,
+    /// Abort handles of spawned long RPCs for this session.
+    /// Eviction aborts them: a long RPC that already passed
+    /// its permission gate and is awaiting (op lock, provider,
+    /// plugin resolve) must not complete its mutation after
+    /// the session's authority is revoked. Inline RPCs need
+    /// no handle — they run on the reader, and the gate
+    /// re-reads cleared permissions if eviction lands first.
+    pub long_rpc_tasks: Vec<tokio::task::AbortHandle>,
 }
 
 impl SessionState {
@@ -487,6 +502,7 @@ impl SessionState {
         self.permissions = effective;
         self.pending_bearer = None;
         self.closed = false;
+        self.admission_generation = self.admission_generation.wrapping_add(1);
     }
 
     fn evict(&mut self) {
@@ -498,6 +514,16 @@ impl SessionState {
         self.subscriptions.clear();
         self.channels.clear();
         self.pending_bearer = None;
+        self.admission_generation = self.admission_generation.wrapping_add(1);
+        // Abort in-flight long RPCs: they passed their gate
+        // under the old admission and must not complete a
+        // mutation now that authority is gone. Aborting drops
+        // the future at its next await point; durable writes
+        // already landed stay landed (they were authorized
+        // when they ran), nothing further executes.
+        for task in self.long_rpc_tasks.drain(..) {
+            task.abort();
+        }
     }
 }
 
@@ -536,10 +562,17 @@ fn close(out: &Out, code: u16, reason: &str) {
     let _ = out.send(Outbound::Close(code, reason.to_string()));
 }
 
-/// Queue a close frame and mark the session closed (reader stops).
+/// Queue a close frame and end the session's authority
+/// (reader stops; in-flight long RPCs abort via eviction).
 async fn close_session(session: &Arc<Mutex<SessionState>>, out: &Out, code: u16, reason: &str) {
-    session.lock().await.closed = true;
+    session.lock().await.evict();
     close(out, code, reason);
+}
+
+/// End one session's authority (channel close, physical
+/// disconnect): clear grants and abort its long RPCs.
+pub(crate) async fn evict_session_state(session: &Arc<Mutex<SessionState>>) {
+    session.lock().await.evict();
 }
 
 fn req_str(body: &Value, field: &str) -> Option<String> {
@@ -649,12 +682,106 @@ fn req_metadata(body: &Value) -> Option<std::collections::HashMap<String, Value>
     Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-fn req_bool(body: &Value, field: &str, default: bool) -> bool {
-    body.get(field).and_then(|v| v.as_bool()).unwrap_or(default)
+/// Strict optional-field getters. Absent or `null` means
+/// "not provided" (protocol compatibility for optional
+/// fields); a present value of the wrong type is
+/// `invalid_request`, never a silent default — defaulting
+/// widens or changes behavior the client did not ask for
+/// (`agent.subscribe` with a numeric `agentId` used to mean
+/// subscribe-to-all, `workspace.create` with a numeric
+/// `worktreeManagerPluginId` skipped the daemon.manage gate,
+/// `host.add` with a numeric `credential` registered
+/// credential-less, `senderKind: 123` became a human
+/// interrupt). Each returns `None` after sending the error;
+/// callers `let Some(x) = … else { return }`.
+fn opt_str_or_err(
+    body: &Value,
+    field: &str,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<Option<String>> {
+    match body.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => Some(Some(value.clone())),
+        Some(_) => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("'{field}' must be a string"),
+            );
+            None
+        }
+    }
 }
 
-fn req_u64(body: &Value, field: &str, default: u64) -> u64 {
-    body.get(field).and_then(|v| v.as_u64()).unwrap_or(default)
+fn opt_bool_or_err(
+    body: &Value,
+    field: &str,
+    default: bool,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<bool> {
+    match body.get(field) {
+        None | Some(Value::Null) => Some(default),
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("'{field}' must be a boolean"),
+            );
+            None
+        }
+    }
+}
+
+/// [`opt_bool_or_err`] keeping absent/null distinct from an
+/// explicit `false` (fields where omission means "leave as-is").
+fn opt_bool_option_or_err(
+    body: &Value,
+    field: &str,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<Option<bool>> {
+    match body.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Bool(value)) => Some(Some(*value)),
+        Some(_) => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("'{field}' must be a boolean"),
+            );
+            None
+        }
+    }
+}
+
+fn opt_u64_or_err(
+    body: &Value,
+    field: &str,
+    default: u64,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<u64> {
+    match body.get(field) {
+        None | Some(Value::Null) => Some(default),
+        Some(value) => match value.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    &format!("'{field}' must be a non-negative integer"),
+                );
+                None
+            }
+        },
+    }
 }
 
 /// Map a queue-track core error to its wire code; `fallback` is
@@ -1353,9 +1480,23 @@ async fn handle_channel_envelope(
         return;
     }
     let channel_id = channel_id.to_string();
-    if body.get("close").and_then(|v| v.as_bool()) == Some(true) {
+    // `close` is strict: a wrong-typed value must not fall
+    // through into admission/message handling for the channel.
+    let close_channel = match body.get("close") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            err(out, None, "invalid_channel", "close must be a boolean");
+            return;
+        }
+    };
+    if close_channel {
         let removed = session.lock().await.channels.remove(&channel_id);
         if let Some(channel) = removed {
+            // Authority ends with the channel: its in-flight
+            // long RPCs abort instead of completing mutations
+            // for a closed scope.
+            evict_session_state(&channel.session).await;
             ctx.registry.lock().await.remove(&channel.registry_id);
         }
         send(
@@ -1459,6 +1600,7 @@ async fn handle_channel_envelope(
                 // qualified identity.
                 physical.channels.remove(&channel_id);
                 drop(physical);
+                evict_session_state(&existing.session).await;
                 ctx.registry.lock().await.remove(&existing.registry_id);
                 send(
                     out,
@@ -1476,6 +1618,7 @@ async fn handle_channel_envelope(
                 // silently re-scope a live virtual session.
                 physical.channels.remove(&channel_id);
                 drop(physical);
+                evict_session_state(&existing.session).await;
                 ctx.registry.lock().await.remove(&existing.registry_id);
                 send(
                     out,
@@ -2856,6 +2999,43 @@ fn is_long_rpc(msg_type: &str) -> bool {
         )
 }
 
+/// Spawn a long RPC under the session's current admission:
+/// the task rechecks the admission generation before running
+/// (revocation/channel-close between dispatch and first poll
+/// refuses), and its abort handle is registered on the
+/// session so eviction aborts it mid-await instead of
+/// letting it complete a mutation under revoked authority.
+/// Registration rechecks the generation too, closing the
+/// race where eviction drained the handle list before this
+/// task registered.
+async fn spawn_long_rpc<F>(
+    session: &Arc<Mutex<SessionState>>,
+    work: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let generation = session.lock().await.admission_generation;
+    let task_session = session.clone();
+    let handle = tokio::spawn(async move {
+        let current = {
+            let s = task_session.lock().await;
+            s.authenticated && s.admission_generation == generation
+        };
+        if current {
+            work.await;
+        }
+    });
+    let mut s = session.lock().await;
+    if s.authenticated && s.admission_generation == generation {
+        s.long_rpc_tasks.retain(|task| !task.is_finished());
+        s.long_rpc_tasks.push(handle.abort_handle());
+    } else {
+        handle.abort();
+    }
+    handle
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -2900,7 +3080,7 @@ async fn dispatch_admitted(
             request_id.map(str::to_string),
             body.clone(),
         );
-        tokio::spawn(async move {
+        spawn_long_rpc(&session.clone(), async move {
             let _permit = permit;
             dispatch_admitted_inner(
                 &ctx,
@@ -2911,7 +3091,8 @@ async fn dispatch_admitted(
                 &body,
             )
             .await;
-        });
+        })
+        .await;
         return;
     }
     dispatch_admitted_inner(ctx, session, out, msg_type, request_id, body).await;
@@ -3193,13 +3374,22 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
-            let include_archived = req_bool(body, "includeArchived", false);
+            let Some(include_archived) =
+                opt_bool_or_err(body, "includeArchived", false, out, request_id)
+            else {
+                return;
+            };
             // Workspace-only visibility without the
             // `background_agents` hello capability: an inclusive
             // read still excludes agent-level background agents
             // (agents in background workspaces stay visible).
-            let include_background = req_bool(body, "includeBackground", false)
-                && session.lock().await.has_capability("background_agents");
+            let Some(include_background) =
+                opt_bool_or_err(body, "includeBackground", false, out, request_id)
+            else {
+                return;
+            };
+            let include_background =
+                include_background && session.lock().await.has_capability("background_agents");
             ctx.core.refresh_external_state().await;
             let agents: Vec<Value> = ctx
                 .core
@@ -3279,17 +3469,52 @@ async fn dispatch_admitted_inner(
                     }
                 },
             };
+            // Optional config fields are strict-typed: a
+            // wrong-typed `modeId`/`workspaceId`/`background`
+            // must not silently create the agent in the default
+            // mode/workspace/visibility.
+            let Some(title) = opt_str_or_err(body, "title", out, request_id) else {
+                return;
+            };
+            let Some(mode_id) = opt_str_or_err(body, "modeId", out, request_id) else {
+                return;
+            };
+            let Some(model) = opt_str_or_err(body, "model", out, request_id) else {
+                return;
+            };
+            let Some(thinking_option_id) =
+                opt_str_or_err(body, "thinkingOptionId", out, request_id)
+            else {
+                return;
+            };
+            let Some(system_prompt) = opt_str_or_err(body, "systemPrompt", out, request_id) else {
+                return;
+            };
+            let Some(workspace_id) = opt_str_or_err(body, "workspaceId", out, request_id) else {
+                return;
+            };
+            let Some(prompt) = opt_str_or_err(body, "prompt", out, request_id) else {
+                return;
+            };
+            let Some(auto_archive) = opt_bool_option_or_err(body, "autoArchive", out, request_id)
+            else {
+                return;
+            };
+            let Some(background) = opt_bool_option_or_err(body, "background", out, request_id)
+            else {
+                return;
+            };
             let config = AgentSessionConfig {
                 provider,
                 cwd,
-                title: req_str(body, "title"),
-                auto_archive: body.get("autoArchive").and_then(|v| v.as_bool()),
-                mode_id: req_str(body, "modeId"),
-                model: req_str(body, "model"),
-                thinking_option_id: req_str(body, "thinkingOptionId"),
-                system_prompt: req_str(body, "systemPrompt"),
-                workspace_id: req_str(body, "workspaceId"),
-                background: body.get("background").and_then(|v| v.as_bool()),
+                title,
+                auto_archive,
+                mode_id,
+                model,
+                thinking_option_id,
+                system_prompt,
+                workspace_id,
+                background,
                 provider_options,
                 mcp_servers,
                 ..Default::default()
@@ -3315,7 +3540,7 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            if idempotency_key.is_some() && req_str(body, "prompt").is_some() {
+            if idempotency_key.is_some() && prompt.is_some() {
                 err(
                     out,
                     request_id,
@@ -3335,7 +3560,7 @@ async fn dispatch_admitted_inner(
             match created {
                 Ok(record) => {
                     let agent_id = record.id.clone();
-                    if let Some(prompt) = req_str(body, "prompt") {
+                    if let Some(prompt) = prompt {
                         let core = ctx.core.clone();
                         let run_id = agent_id.clone();
                         tokio::spawn(async move {
@@ -3486,9 +3711,15 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let Some(prompt) = req_str(body, "prompt")
+            let Some(prompt_field) = opt_str_or_err(body, "prompt", out, request_id) else {
+                return;
+            };
+            let Some(message_field) = opt_str_or_err(body, "message", out, request_id) else {
+                return;
+            };
+            let Some(prompt) = prompt_field
                 .filter(|v| !v.trim().is_empty())
-                .or_else(|| req_str(body, "message").filter(|v| !v.trim().is_empty()))
+                .or_else(|| message_field.filter(|v| !v.trim().is_empty()))
             else {
                 err(
                     out,
@@ -3548,10 +3779,34 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
-            let sender = match req_str(body, "senderKind").as_deref() {
-                Some("agent") => agents_core::tasks::MessageSenderKind::Agent,
-                Some("system") => agents_core::tasks::MessageSenderKind::System,
-                _ => agents_core::tasks::MessageSenderKind::Human,
+            // Strict: an unknown/wrong-typed senderKind must
+            // not become Human, whose default behavior
+            // (interrupt) is more disruptive than agent/system.
+            let sender = match body.get("senderKind") {
+                None | Some(Value::Null) => agents_core::tasks::MessageSenderKind::Human,
+                Some(Value::String(kind)) => match kind.as_str() {
+                    "human" => agents_core::tasks::MessageSenderKind::Human,
+                    "agent" => agents_core::tasks::MessageSenderKind::Agent,
+                    "system" => agents_core::tasks::MessageSenderKind::System,
+                    _ => {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            "agent.prompt 'senderKind' must be 'human', 'agent' or 'system'",
+                        );
+                        return;
+                    }
+                },
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.prompt 'senderKind' must be 'human', 'agent' or 'system'",
+                    );
+                    return;
+                }
             };
             // COMPAT(agentActiveTurnBehaviors): added in v0.1 (Rust
             // daemon), remove after clients that send explicit
@@ -3675,9 +3930,15 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let Some(prompt) = req_str(body, "prompt")
+            let Some(prompt_field) = opt_str_or_err(body, "prompt", out, request_id) else {
+                return;
+            };
+            let Some(message_field) = opt_str_or_err(body, "message", out, request_id) else {
+                return;
+            };
+            let Some(prompt) = prompt_field
                 .filter(|v| !v.trim().is_empty())
-                .or_else(|| req_str(body, "message").filter(|v| !v.trim().is_empty()))
+                .or_else(|| message_field.filter(|v| !v.trim().is_empty()))
             else {
                 err(
                     out,
@@ -3715,11 +3976,21 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
+            let Some(model) = opt_str_or_err(body, "model", out, request_id) else {
+                return;
+            };
+            let Some(mode_id) = opt_str_or_err(body, "modeId", out, request_id) else {
+                return;
+            };
+            let Some(thinking_option_id) =
+                opt_str_or_err(body, "thinkingOptionId", out, request_id)
+            else {
+                return;
+            };
             let settings = agents_core::ProviderSwitchSettings {
-                model: req_str(body, "model").filter(|v| !v.trim().is_empty()),
-                mode_id: req_str(body, "modeId").filter(|v| !v.trim().is_empty()),
-                thinking_option_id: req_str(body, "thinkingOptionId")
-                    .filter(|v| !v.trim().is_empty()),
+                model: model.filter(|v| !v.trim().is_empty()),
+                mode_id: mode_id.filter(|v| !v.trim().is_empty()),
+                thinking_option_id: thinking_option_id.filter(|v| !v.trim().is_empty()),
             };
             // Long RPC (spawned by dispatch, capped per
             // connection): a synchronous idle dispatch must not
@@ -3806,7 +4077,9 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let since_cursor = req_str(body, "sinceCursor");
+            let Some(since_cursor) = opt_str_or_err(body, "sinceCursor", out, request_id) else {
+                return;
+            };
             match ctx.core.queue_snapshot(&agent_id).await {
                 Ok(snapshot) => send(
                     out,
@@ -4078,7 +4351,9 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
-            let title = req_str(body, "title").map(|v| v.to_string());
+            let Some(title) = opt_str_or_err(body, "title", out, request_id) else {
+                return;
+            };
             match ctx.core.fork_agent(&agent_id, title).await {
                 Ok(forked) => send(
                     out,
@@ -4200,7 +4475,12 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            let limit = req_u64(body, "limit", DEFAULT_FETCH_PAGE as u64).clamp(1, 1000) as usize;
+            let Some(limit) =
+                opt_u64_or_err(body, "limit", DEFAULT_FETCH_PAGE as u64, out, request_id)
+            else {
+                return;
+            };
+            let limit = limit.clamp(1, 1000) as usize;
             if ctx.core.snapshot(&agent_id).is_none() {
                 err(
                     out,
@@ -4210,7 +4490,9 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
-            let after_seq = req_u64(body, "afterSeq", 0);
+            let Some(after_seq) = opt_u64_or_err(body, "afterSeq", 0, out, request_id) else {
+                return;
+            };
             let (direction, cursor) = match (direction, cursor) {
                 (Some(d), c) => (d, c),
                 (None, Some(c)) => ("after".to_string(), Some(c)),
@@ -4504,7 +4786,11 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
-            let agent_id = req_str(body, "agentId");
+            // Absent/null subscribes to all agents; a
+            // wrong-typed agentId must not widen into that.
+            let Some(agent_id) = opt_str_or_err(body, "agentId", out, request_id) else {
+                return;
+            };
             if agent_id.as_deref().map(str::len).unwrap_or(0) > 256 {
                 err(out, request_id, "invalid_request", "agentId too long");
                 return;
@@ -4640,7 +4926,9 @@ async fn dispatch_admitted_inner(
         }
         "agent.unsubscribe.request" => {
             // No permission required beyond admission.
-            let agent_id = req_str(body, "agentId");
+            let Some(agent_id) = opt_str_or_err(body, "agentId", out, request_id) else {
+                return;
+            };
             {
                 let mut s = session.lock().await;
                 s.subscriptions.remove(&agent_id);
@@ -4665,8 +4953,16 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
-            let include_archived = req_bool(body, "includeArchived", false);
-            let include_background = req_bool(body, "includeBackground", false);
+            let Some(include_archived) =
+                opt_bool_or_err(body, "includeArchived", false, out, request_id)
+            else {
+                return;
+            };
+            let Some(include_background) =
+                opt_bool_or_err(body, "includeBackground", false, out, request_id)
+            else {
+                return;
+            };
             // Descriptors carry the derived forgeWeb; the
             // persisted workspace record never does.
             ctx.core.refresh_external_state().await;
@@ -5045,9 +5341,17 @@ async fn dispatch_admitted_inner(
             }
             // workspaceId selects a record on this daemon; cwd is
             // the shape a routed caller from another host sends.
-            let result = if let Some(workspace_id) = req_str(body, "workspaceId") {
+            // Strict types: a wrong-typed workspaceId must not
+            // fall through to the cwd scope (or vice versa).
+            let Some(workspace_id) = opt_str_or_err(body, "workspaceId", out, request_id) else {
+                return;
+            };
+            let Some(cwd_field) = opt_str_or_err(body, "cwd", out, request_id) else {
+                return;
+            };
+            let result = if let Some(workspace_id) = workspace_id {
                 ctx.core.workspace_git_status(&workspace_id).await
-            } else if let Some(cwd) = req_str(body, "cwd") {
+            } else if let Some(cwd) = cwd_field {
                 tokio::task::spawn_blocking(move || agents_core::workspace_git_status(&cwd))
                     .await
                     .unwrap_or_else(|e| {
@@ -5175,7 +5479,34 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            if idempotency_key.is_some() && req_str(body, "worktreeManagerPluginId").is_some() {
+            // Strict optional types, before any side effect: a
+            // wrong-typed `kind` must not default to
+            // localCheckout, a wrong-typed
+            // `worktreeManagerPluginId` must not skip the
+            // daemon.manage gate into plain creation, and a
+            // wrong-typed `projectId` must not find-or-create a
+            // different project.
+            let Some(kind_field) = opt_str_or_err(body, "kind", out, request_id) else {
+                return;
+            };
+            let Some(plugin_id_field) =
+                opt_str_or_err(body, "worktreeManagerPluginId", out, request_id)
+            else {
+                return;
+            };
+            let Some(slug_field) = opt_str_or_err(body, "worktreeSlug", out, request_id) else {
+                return;
+            };
+            let Some(ref_name_field) = opt_str_or_err(body, "refName", out, request_id) else {
+                return;
+            };
+            let Some(project_id_field) = opt_str_or_err(body, "projectId", out, request_id) else {
+                return;
+            };
+            let Some(action_field) = opt_str_or_err(body, "action", out, request_id) else {
+                return;
+            };
+            if idempotency_key.is_some() && plugin_id_field.as_deref().is_some() {
                 err(
                     out,
                     request_id,
@@ -5188,7 +5519,7 @@ async fn dispatch_admitted_inner(
             // create_project below persists a project record, so
             // an invalid kind / unauthorized worktree-manager
             // request must not leave one behind.
-            let kind = match req_str(body, "kind").as_deref() {
+            let kind = match kind_field.as_deref() {
                 Some("worktree") => agents_core::WorkspaceKind::Worktree,
                 Some("directory") => agents_core::WorkspaceKind::Directory,
                 None | Some("localCheckout") | Some("local_checkout") => {
@@ -5204,7 +5535,7 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            if let Some(plugin_id) = req_str(body, "worktreeManagerPluginId") {
+            if let Some(plugin_id) = &plugin_id_field {
                 if kind != agents_core::WorkspaceKind::Worktree {
                     err(
                         out,
@@ -5236,12 +5567,12 @@ async fn dispatch_admitted_inner(
             // 2 local and routed). Validated before
             // create_project persists anything.
             {
-                let slug = req_str(body, "worktreeSlug").filter(|slug| !slug.trim().is_empty());
+                let slug = slug_field.as_deref().filter(|slug| !slug.trim().is_empty());
                 let action = body.get("action").filter(|v| !v.is_null());
                 if action.is_some()
                     && (kind != agents_core::WorkspaceKind::Worktree
                         || slug.is_none()
-                        || req_str(body, "worktreeManagerPluginId").is_some())
+                        || plugin_id_field.is_some())
                 {
                     err(
                         out,
@@ -5266,8 +5597,7 @@ async fn dispatch_admitted_inner(
                     }
                 }
                 if kind != agents_core::WorkspaceKind::Worktree
-                    && (body.get("worktreeSlug").is_some_and(|v| !v.is_null())
-                        || body.get("refName").is_some_and(|v| !v.is_null()))
+                    && (slug_field.is_some() || ref_name_field.is_some())
                 {
                     err(
                         out,
@@ -5282,7 +5612,7 @@ async fn dispatch_admitted_inner(
             // omission opens (find-or-create) the project rooted at
             // cwd, which is what a routed caller on another host can
             // meaningfully ask for.
-            let project_id = match req_str(body, "projectId") {
+            let project_id = match project_id_field {
                 Some(id) => id,
                 None => match ctx.core.create_project(&cwd).await {
                     Ok(project) => project.project_id,
@@ -5302,7 +5632,7 @@ async fn dispatch_admitted_inner(
             // that plugin first; the workspace record is created
             // at the path the manager settled on. Without the
             // field, creation is the plain record path as before.
-            if let Some(plugin_id) = req_str(body, "worktreeManagerPluginId") {
+            if let Some(plugin_id) = &plugin_id_field {
                 if kind != agents_core::WorkspaceKind::Worktree {
                     err(
                         out,
@@ -5342,7 +5672,7 @@ async fn dispatch_admitted_inner(
                 let caller: HashSet<String> = session.lock().await.permissions.clone();
                 let result = match ctx
                     .plugins
-                    .worktree_create(&plugin_id, request, &caller)
+                    .worktree_create(plugin_id, request, &caller)
                     .await
                 {
                     Ok(result) => result,
@@ -5423,9 +5753,10 @@ async fn dispatch_admitted_inner(
             // Without a slug the record-only path below keeps
             // meaning "worktree already on disk".
             if kind == agents_core::WorkspaceKind::Worktree {
-                if let Some(slug) = req_str(body, "worktreeSlug") {
-                    let action =
-                        req_str(body, "action").unwrap_or_else(|| "branch-off".to_string());
+                if let Some(slug) = &slug_field {
+                    let action = action_field
+                        .clone()
+                        .unwrap_or_else(|| "branch-off".to_string());
                     let action = if action == "checkout-branch" {
                         "checkout".to_string()
                     } else {
@@ -5442,8 +5773,8 @@ async fn dispatch_admitted_inner(
                             .create_native_worktree_workspace_idempotent(
                                 &project_id,
                                 &cwd,
-                                &slug,
-                                req_str(body, "refName").as_deref(),
+                                slug,
+                                ref_name_field.as_deref(),
                                 &action,
                                 background,
                                 key,
@@ -5455,8 +5786,8 @@ async fn dispatch_admitted_inner(
                                 .create_native_worktree_workspace(
                                     &project_id,
                                     &cwd,
-                                    &slug,
-                                    req_str(body, "refName").as_deref(),
+                                    slug,
+                                    ref_name_field.as_deref(),
                                     &action,
                                 )
                                 .await
@@ -5578,7 +5909,9 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
             }
-            let confirm = req_bool(body, "confirm", false);
+            let Some(confirm) = opt_bool_or_err(body, "confirm", false, out, request_id) else {
+                return;
+            };
             skills_rpc(ctx, out, request_id, "agent.skills.reconcile", move |c| {
                 c.reconcile(confirm)
             })
@@ -5600,7 +5933,9 @@ async fn dispatch_admitted_inner(
             let selection = agents_core::skills::coerce_skill_selection(
                 body.get("selection").unwrap_or(&Value::Null),
             );
-            let confirm = req_bool(body, "confirm", false);
+            let Some(confirm) = opt_bool_or_err(body, "confirm", false, out, request_id) else {
+                return;
+            };
             skills_rpc(
                 ctx,
                 out,
@@ -5909,19 +6244,31 @@ async fn dispatch_admitted_inner(
                     .or_else(|| s.principal_id.clone())
                     .unwrap_or_else(|| "local".to_string())
             };
-            let target = agents_core::HostTarget {
-                kind: req_str(body, "kind").unwrap_or_else(|| "direct".to_string()),
-                url,
-                credential: req_str(body, "credential"),
-                auth_kind: req_str(body, "authKind"),
+            // Strict optionals: a wrong-typed `credential`/
+            // `authKind`/`kind` must not register a
+            // credential-less or differently-authed host.
+            let Some(kind) = opt_str_or_err(body, "kind", out, request_id) else {
+                return;
             };
-            match ctx.hosts.add(
-                &producer,
-                &source_key,
-                req_str(body, "label"),
-                target,
-                req_bool(body, "update", false),
-            ) {
+            let Some(credential) = opt_str_or_err(body, "credential", out, request_id) else {
+                return;
+            };
+            let Some(auth_kind) = opt_str_or_err(body, "authKind", out, request_id) else {
+                return;
+            };
+            let Some(label) = opt_str_or_err(body, "label", out, request_id) else {
+                return;
+            };
+            let Some(update) = opt_bool_or_err(body, "update", false, out, request_id) else {
+                return;
+            };
+            let target = agents_core::HostTarget {
+                kind: kind.unwrap_or_else(|| "direct".to_string()),
+                url,
+                credential,
+                auth_kind,
+            };
+            match ctx.hosts.add(&producer, &source_key, label, target, update) {
                 Ok(host) => {
                     // An update may have retargeted the
                     // registration: never ride the old link.
@@ -5952,8 +6299,27 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let label = body.get("label").map(|v| v.as_str().map(str::to_string));
-            let enabled = body.get("enabled").and_then(|v| v.as_bool());
+            // Absent label keeps, null clears, string sets; a
+            // wrong type must not read as a clear. Same for
+            // `enabled`: wrong type is not "leave as-is" while
+            // replaceIdentity still applies.
+            let label = match body.get("label") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(value)) => Some(Some(value.clone())),
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "host.update 'label' must be a string or null",
+                    );
+                    return;
+                }
+            };
+            let Some(enabled) = opt_bool_option_or_err(body, "enabled", out, request_id) else {
+                return;
+            };
             let replace_identity = match body.get("replaceIdentity") {
                 None => false,
                 Some(v) => match v.as_bool() {
@@ -6264,7 +6630,10 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let method = req_str(body, "method").unwrap_or_else(|| "merge".to_string());
-            let delete_branch = req_bool(body, "deleteBranch", false);
+            let Some(delete_branch) = opt_bool_or_err(body, "deleteBranch", false, out, request_id)
+            else {
+                return;
+            };
             forge_rpc(
                 out,
                 request_id,
@@ -6392,8 +6761,13 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let squash = req_bool(body, "squash", false);
-            let delete_branch = req_bool(body, "deleteBranch", false);
+            let Some(squash) = opt_bool_or_err(body, "squash", false, out, request_id) else {
+                return;
+            };
+            let Some(delete_branch) = opt_bool_or_err(body, "deleteBranch", false, out, request_id)
+            else {
+                return;
+            };
             gitlab_rpc(
                 out,
                 request_id,
@@ -6520,7 +6894,10 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let style = req_str(body, "method").unwrap_or_else(|| "merge".to_string());
-            let delete_branch = req_bool(body, "deleteBranch", false);
+            let Some(delete_branch) = opt_bool_or_err(body, "deleteBranch", false, out, request_id)
+            else {
+                return;
+            };
             gitea_rpc(
                 out,
                 request_id,
@@ -7232,6 +7609,128 @@ async fn dispatch_admitted_inner(
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
+
+    #[test]
+    fn strict_optional_getters_reject_wrong_types() {
+        // Absent/null = not provided; wrong type = error sent,
+        // never a silent default that widens/changes behavior.
+        let channel = Out::channel(1 << 20);
+        let out = channel.out;
+        assert_eq!(
+            opt_str_or_err(&json!({}), "agentId", &out, None),
+            Some(None)
+        );
+        assert_eq!(
+            opt_str_or_err(&json!({ "agentId": null }), "agentId", &out, None),
+            Some(None)
+        );
+        assert_eq!(
+            opt_str_or_err(&json!({ "agentId": "a1" }), "agentId", &out, None),
+            Some(Some("a1".to_string()))
+        );
+        // The subscribe-to-all widening: numeric agentId errors.
+        assert_eq!(
+            opt_str_or_err(&json!({ "agentId": 123 }), "agentId", &out, None),
+            None
+        );
+        assert_eq!(
+            opt_bool_or_err(&json!({ "confirm": "yes" }), "confirm", false, &out, None),
+            None
+        );
+        assert_eq!(
+            opt_bool_or_err(&json!({ "confirm": true }), "confirm", false, &out, None),
+            Some(true)
+        );
+        assert_eq!(
+            opt_bool_option_or_err(&json!({ "enabled": 1 }), "enabled", &out, None),
+            None
+        );
+        assert_eq!(
+            opt_u64_or_err(&json!({ "limit": "10" }), "limit", 50, &out, None),
+            None
+        );
+        assert_eq!(
+            opt_u64_or_err(&json!({ "limit": -1 }), "limit", 50, &out, None),
+            None
+        );
+        assert_eq!(
+            opt_u64_or_err(&json!({ "limit": 10 }), "limit", 50, &out, None),
+            Some(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn evicted_sessions_long_rpc_cannot_complete_mutation() {
+        // A long RPC that passed its gate and is awaiting
+        // (here: a notify standing in for an op lock/provider)
+        // is aborted by eviction; the mutation after the
+        // await never runs.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let mutated = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handle = {
+            let mutated = mutated.clone();
+            let started = started.clone();
+            let release = release.clone();
+            spawn_long_rpc(&session, async move {
+                started.notify_one();
+                release.notified().await;
+                mutated.store(true, Ordering::SeqCst);
+            })
+            .await
+        };
+        started.notified().await;
+        evict_session_state(&session).await;
+        release.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("aborted task settles");
+        assert!(outcome.is_err(), "task was aborted, not completed");
+        assert!(!mutated.load(Ordering::SeqCst), "mutation never ran");
+        assert!(!session.lock().await.authenticated);
+    }
+
+    #[tokio::test]
+    async fn stale_admission_generation_long_rpc_never_runs() {
+        // Evict + re-admit before the spawned task first polls:
+        // the old admission's work must not run under the new
+        // authority. Simulate by bumping the generation and
+        // re-authenticating before releasing the task gate —
+        // here the task is spawned after the bump with the
+        // pre-bump generation captured via a first spawn that
+        // we then supersede: directly assert the guard by
+        // spawning, evicting, and re-authenticating.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let mutated = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handle = {
+            let mutated = mutated.clone();
+            let release = release.clone();
+            spawn_long_rpc(&session, async move {
+                release.notified().await;
+                mutated.store(true, Ordering::SeqCst);
+            })
+            .await
+        };
+        evict_session_state(&session).await;
+        {
+            // Re-admission of the same session object.
+            let mut s = session.lock().await;
+            s.authenticated = true;
+            s.closed = false;
+            s.admission_generation = s.admission_generation.wrapping_add(1);
+        }
+        release.notify_one();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        assert!(!mutated.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn freshness_subscriptions_entry_cap_precedes_parsing() {

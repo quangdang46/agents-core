@@ -87,7 +87,9 @@ Routed operations retain both caller and link authority, see
 [Connected hosts](connected-hosts.md#ownership-and-authority).
 
 Daemon configuration follows the table directly: `daemon.config.get` needs `daemon.read` and
-returns the stored config with the auth password and provider `env` values redacted;
+returns the stored config with secret values redacted (auth password, provider
+`env`/`options`, MCP `env`/`headers`, plugin settings, and any other
+secret-named field; keys and shape stay visible);
 `daemon.config.update` needs `daemon.manage` and applies a sparse patch through the config
 store. The password itself is never patchable through config — `daemon.auth.password.set`
 keeps its `daemon.manage` + `access.manage` gate. A legacy bcrypt hash at
@@ -148,6 +150,10 @@ One exception: a device session may revoke its own credential
 `access.manage` — signing yourself out needs no grant. Revoking any
 other credential, or any principal, needs `access.manage`, and a
 service session cannot self-revoke at all (see Principal kinds).
+Revocation takes effect on in-flight work too: evicting a session
+(revoke, channel close, disconnect) aborts its spawned long RPCs
+and bumps its admission generation, so a long RPC dispatched
+before eviction cannot complete a mutation after it.
 
 ## Resources
 
