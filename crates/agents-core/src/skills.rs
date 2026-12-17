@@ -284,33 +284,72 @@ fn files_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Create the copy temp file owner-only (0600 on Unix) before
+/// any bytes land in it: skill contents must not sit
+/// world-readable in the destination directory for the whole
+/// copy just because the source mode is applied afterwards.
+/// `create_new` so a planted name is never followed/truncated.
+pub(crate) fn create_private_temp(
+    parent: &Path,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let candidate = parent.join(format!(".agents-skill-tmp-{}-{n}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Open a copy destination (transaction backup / rollback
+/// restore) owner-only before writing: created 0600 on Unix,
+/// and a pre-existing loose file is tightened through the
+/// handle before any copied bytes land in it. The caller
+/// applies the source permissions after the copy completes.
+pub(crate) fn create_private_dest(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Creation mode does not apply to a pre-existing file.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// Streamed copy via a temp file in the destination
 /// directory + rename: a crash/kill mid-copy (or a reader
 /// mid-sync) never sees a torn skill file — the old contents
 /// stay until the new ones are complete. Permissions come
-/// from the source, as `fs::copy` did.
+/// from the source, as `fs::copy` did, applied to the
+/// owner-only temp after the copy and before the rename.
 fn copy_atomic(src: &Path, dst: &Path) -> crate::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| io_err("create skill dir", e))?;
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut source = crate::open_regular_file(src).map_err(|e| io_err("read skill source", e))?;
     let permissions = source
         .metadata()
         .map_err(|e| io_err("stat skill source", e))?
         .permissions();
-    let (temp_path, mut temp) = loop {
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let candidate = parent.join(format!(".agents-skill-tmp-{}-{n}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_err("write skill file", e)),
-        }
-    };
+    let (temp_path, mut temp) =
+        create_private_temp(parent).map_err(|e| io_err("write skill file", e))?;
     let result = (|| -> std::io::Result<()> {
         std::io::copy(&mut source, &mut temp)?;
         temp.set_permissions(permissions)?;
@@ -1229,6 +1268,40 @@ mod tests {
         assert!(!managed_path_is_inside("/absolute.txt"));
         assert!(!managed_path_is_inside(""));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_temp_and_backup_dest_are_owner_only_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Temp: 0600 at creation, whatever the umask.
+        let (temp_path, _temp) = create_private_temp(dir.path()).unwrap();
+        let mode = std::fs::metadata(&temp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Backup dest: a pre-existing world-readable file is
+        // tightened before copied bytes land; a fresh one is
+        // created 0600.
+        let loose = dir.path().join("loose.md");
+        std::fs::write(&loose, "old").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let _dest = create_private_dest(&loose).unwrap();
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let fresh = dir.path().join("fresh.md");
+        let _dest = create_private_dest(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // End to end: the source mode still wins after the copy.
+        let src = dir.path().join("src.md");
+        std::fs::write(&src, "body").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dst = dir.path().join("out/dst.md");
+        copy_atomic(&src, &dst).unwrap();
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "body");
+    }
+
     // ---- sync engine tests, ported from sync.test.ts (12 cases) ----
     fn write(path: &std::path::Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

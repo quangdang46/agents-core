@@ -18,9 +18,9 @@
 use crate::config::DaemonConfig;
 use crate::config_store::DaemonConfigStore;
 use crate::skills::{
-    auto_update_installed_skills, coerce_skill_selection, get_skills_status, install_skills,
-    list_managed_skill_names, resolve_skill_targets, scan_skill_tree, uninstall_skills,
-    SkillSelection, SkillTargets, SkillsStatus, SKILL_TREE_CAPS,
+    auto_update_installed_skills, coerce_skill_selection, create_private_dest, get_skills_status,
+    install_skills, list_managed_skill_names, resolve_skill_targets, scan_skill_tree,
+    uninstall_skills, SkillSelection, SkillTargets, SkillsStatus, SKILL_TREE_CAPS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,7 +123,10 @@ fn copy_dir(src: &Path, dst: &Path) -> crate::Result<()> {
             .metadata()
             .map_err(|e| io("copy skill file", e))?
             .permissions();
-        let mut dest = std::fs::File::create(&to).map_err(|e| io("copy skill file", e))?;
+        // Owner-only during the copy (0600 Unix, tightening a
+        // pre-existing loose dest); source mode applied below
+        // once the bytes are complete.
+        let mut dest = create_private_dest(&to).map_err(|e| io("copy skill file", e))?;
         // One byte past the scanned length detects growth.
         let copied = std::io::copy(&mut source.by_ref().take(entry.len + 1), &mut dest)
             .map_err(|e| io("copy skill file", e))?;
@@ -430,7 +433,7 @@ impl SkillsController {
     /// convergence copies skill dirs, so allow a slow holder
     /// to finish instead of failing the contender outright.
     fn file_lock(&self) -> crate::Result<agents_fs::file_lock::FileLock> {
-        std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
+        crate::config::ensure_core_home(&self.home).map_err(|e| io("create core home", e))?;
         Ok(agents_fs::file_lock::FileLock::acquire(
             &self.home.join("skills.lock"),
             std::time::Duration::from_secs(60),
@@ -447,7 +450,7 @@ impl SkillsController {
     }
 
     fn patch_config(&self, patch: Value) -> crate::Result<()> {
-        std::fs::create_dir_all(&self.home).map_err(|e| io("create core home", e))?;
+        crate::config::ensure_core_home(&self.home).map_err(|e| io("create core home", e))?;
         self.config_store.apply_patch(&patch)?;
         Ok(())
     }

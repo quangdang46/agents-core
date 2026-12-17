@@ -5788,7 +5788,11 @@ async fn run_worker(
     prompt: String,
 ) -> Result<(), agents_core::AgentsError> {
     agents_core::validate_prompt(&prompt)?;
-    std::fs::create_dir_all(home.join("workers"))?;
+    // Route through the 0700 home creation: a bare
+    // create_dir_all here made a missing home (and workers/)
+    // with the default loose mode before the core started.
+    agents_core::config::ensure_core_home(&home)?;
+    agents_core::config::ensure_core_home(&home.join("workers"))?;
     let (pid_file, _claim) = claim_worker_pid_file(&home, &agent_id)?;
     let core = build_core(home.clone(), StartMode::Secondary).await?;
     let result = core.run_agent(&agent_id, &prompt).await;

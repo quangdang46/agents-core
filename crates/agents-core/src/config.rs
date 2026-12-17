@@ -154,16 +154,16 @@ impl Default for CoreConfig {
 /// any file a writer forgot to tighten. Only the leaf gets
 /// 0700, not parent chains.
 pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
+    // A symlinked leaf is refused on Unix, never followed: the
+    // target could be a shared directory whose mode tightening
+    // (and every later credential-adjacent write) would land
+    // outside the home the operator named. Checked before the
+    // exists/create paths and again on the AlreadyExists race
+    // below, where a concurrent creator may have planted one.
+    #[cfg(unix)]
+    refuse_symlink_leaf(home)?;
     if home.is_dir() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(home)?.permissions().mode();
-            if mode & 0o077 != 0 {
-                std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        return Ok(());
+        return tighten_existing_home(home);
     }
     if let Some(parent) = home.parent() {
         if !parent.as_os_str().is_empty() {
@@ -175,7 +175,18 @@ pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         match std::fs::DirBuilder::new().mode(0o700).create(home) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => Ok(()),
+            // Lost a creation race: the winner may have made
+            // the leaf with a default (loose) mode or as a
+            // symlink, so re-check and tighten exactly like a
+            // pre-existing home instead of trusting it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                refuse_symlink_leaf(home)?;
+                if home.is_dir() {
+                    tighten_existing_home(home)
+                } else {
+                    Err(e)
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -183,9 +194,89 @@ pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
     {
         match std::fs::create_dir(home) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => {
+                tighten_existing_home(home)
+            }
             Err(e) => Err(e),
         }
+    }
+}
+
+/// Refuse a symlinked core-home leaf (Unix). A missing leaf is
+/// fine; other stat errors surface only when the leaf exists
+/// but cannot be inspected, so creation errors stay primary.
+#[cfg(unix)]
+fn refuse_symlink_leaf(home: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(home) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "core home {} is a symlink; refusing to follow it",
+                home.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Tighten a pre-existing home leaf to 0700 when group/other
+/// have any access. On Linux the chmod goes through an
+/// `O_NOFOLLOW|O_DIRECTORY` fd so a leaf swapped for a symlink
+/// after the lstat check fails (`ELOOP`) instead of chmod-ing
+/// the target; the path-based fallback covers a home the owner
+/// cannot read (mode without owner `r`) and non-Linux Unix,
+/// where the lstat re-check is the guard. Non-Unix: no mode.
+fn tighten_existing_home(home: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        refuse_symlink_leaf(home)?;
+        let mode = std::fs::symlink_metadata(home)?.permissions().mode();
+        if mode & 0o077 == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(home);
+            match opened {
+                Ok(dir) => {
+                    if !dir.metadata()?.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("core home {} is not a directory", home.display()),
+                        ));
+                    }
+                    return dir.set_permissions(std::fs::Permissions::from_mode(0o700));
+                }
+                // Swapped for a symlink / non-directory after
+                // the check: refuse, never fall back to a
+                // path chmod that would follow it.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(code) if code == libc::ELOOP || code == libc::ENOTDIR
+                    ) =>
+                {
+                    return Err(e);
+                }
+                // Unreadable-by-owner home: fall through to the
+                // lstat-guarded path chmod below.
+                Err(_) => {}
+            }
+        }
+        refuse_symlink_leaf(home)?;
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        Ok(())
     }
 }
 
@@ -446,6 +537,30 @@ mod home_tests {
         ensure_core_home(&home).unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_home_leaf_is_refused_and_target_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ensure-home-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = base.join(".agents-core");
+        std::os::unix::fs::symlink(&target, &home).unwrap();
+        let err = ensure_core_home(&home).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // The target was neither followed nor tightened.
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // A dangling symlink leaf is refused too, not created through.
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("missing"), &dangling).unwrap();
+        assert!(ensure_core_home(&dangling).is_err());
+        assert!(!base.join("missing").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
@@ -1286,12 +1401,22 @@ pub struct AgentsSettings {
 /// Default per-provider catalog-refresh timeout (2 minutes).
 pub const DEFAULT_CATALOG_REFRESH_TIMEOUT_MS: u64 = 120_000;
 
+/// Ceiling for the catalog-refresh timeout (1 hour). The value
+/// feeds `tokio::time::timeout`, whose deadline arithmetic
+/// (`Instant + Duration`) panics on overflow: an unbounded
+/// config/env value (up to `u64::MAX` ms) must never reach it.
+/// Patch validation rejects over-cap writes; resolution clamps
+/// hand-edited config and env values to this ceiling.
+pub const MAX_CATALOG_REFRESH_TIMEOUT_MS: u64 = 3_600_000;
+
 /// Resolve the catalog-refresh timeout: config field wins, then
 /// `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS`, then the 120s default.
 /// Non-positive or unparsable values are ignored (a hand-edited
 /// config must not turn every refresh into an instant timeout);
-/// patch validation rejects them on the write path. Pure: the
-/// env value is a parameter so tests do not mutate process env.
+/// patch validation rejects them on the write path. Values
+/// over [`MAX_CATALOG_REFRESH_TIMEOUT_MS`] clamp to the ceiling
+/// so the duration can never overflow a timer deadline. Pure:
+/// the env value is a parameter so tests do not mutate process env.
 pub fn resolve_catalog_refresh_timeout(
     config_ms: Option<u64>,
     env_ms: Option<&str>,
@@ -1303,7 +1428,8 @@ pub fn resolve_catalog_refresh_timeout(
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .filter(|ms| *ms > 0)
         })
-        .unwrap_or(DEFAULT_CATALOG_REFRESH_TIMEOUT_MS);
+        .unwrap_or(DEFAULT_CATALOG_REFRESH_TIMEOUT_MS)
+        .min(MAX_CATALOG_REFRESH_TIMEOUT_MS);
     std::time::Duration::from_millis(ms)
 }
 
@@ -1349,6 +1475,25 @@ mod tests {
                 "{bad}"
             );
         }
+        // Over-cap values clamp to the 1h ceiling instead of
+        // overflowing the timer deadline: config, env, and the
+        // extreme u64::MAX from either source.
+        for huge in [MAX_CATALOG_REFRESH_TIMEOUT_MS + 1, u64::MAX] {
+            assert_eq!(
+                resolve_catalog_refresh_timeout(Some(huge), None),
+                Duration::from_millis(MAX_CATALOG_REFRESH_TIMEOUT_MS),
+                "config {huge}"
+            );
+            assert_eq!(
+                resolve_catalog_refresh_timeout(None, Some(&huge.to_string())),
+                Duration::from_millis(MAX_CATALOG_REFRESH_TIMEOUT_MS),
+                "env {huge}"
+            );
+        }
+        assert_eq!(
+            resolve_catalog_refresh_timeout(Some(MAX_CATALOG_REFRESH_TIMEOUT_MS), None),
+            Duration::from_millis(MAX_CATALOG_REFRESH_TIMEOUT_MS)
+        );
         // Field parses/round-trips under its config spelling.
         let cfg: DaemonConfig =
             serde_json::from_str(r#"{"agents":{"catalogRefreshTimeoutMs":180000}}"#).unwrap();
