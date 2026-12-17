@@ -11,7 +11,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Default timeline fetch page size.
@@ -524,6 +523,37 @@ pub struct TimelineStore {
     root: PathBuf,
 }
 
+/// Which slice of a JSONL timeline a windowed load retains.
+/// Retention is bounded by the window size (plus one folded
+/// update per retained seq), never by the full history; the
+/// scan itself streams line by line.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TimelineWindow {
+    All,
+    /// The `n` largest seqs.
+    Tail(usize),
+    /// The `limit` smallest seqs greater than `seq`.
+    After {
+        seq: u64,
+        limit: usize,
+    },
+    /// The `limit` largest seqs smaller than `seq`.
+    Before {
+        seq: u64,
+        limit: usize,
+    },
+}
+
+/// A windowed JSONL load: retained rows ascending by seq,
+/// plus the true min/max seq over every typed row in the
+/// file (retained or not), so callers can answer gap /
+/// hasOlder / hasNewer without holding the full history.
+pub(crate) struct WindowedRows {
+    pub rows: Vec<TimelineItem>,
+    pub min_seq: Option<u64>,
+    pub max_seq: Option<u64>,
+}
+
 impl TimelineStore {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         TimelineStore {
@@ -626,13 +656,27 @@ impl TimelineStore {
     }
 
     pub fn load(&self, agent_id: &str) -> std::io::Result<Vec<TimelineItem>> {
+        Ok(self.load_window(agent_id, TimelineWindow::All)?.rows)
+    }
+
+    pub(crate) fn load_window(
+        &self,
+        agent_id: &str,
+        window: TimelineWindow,
+    ) -> std::io::Result<WindowedRows> {
         let path = self.path_for(agent_id);
         // Stream line by line with a per-line cap: the JSONL file
         // is append-only and legitimately large, but one hostile
         // line must not be slurped whole.
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WindowedRows {
+                    rows: Vec::new(),
+                    min_seq: None,
+                    max_seq: None,
+                })
+            }
             Err(e) => return Err(e),
         };
         // A final line without a trailing newline may be a torn
@@ -649,12 +693,19 @@ impl TimelineStore {
             }
         };
         let mut reader = std::io::BufReader::new(file);
-        let mut out: Vec<TimelineItem> = Vec::new();
         // The store is append-only, but the projection folds continuations
         // in place: an update to an existing row is appended as a new line
         // with the SAME seq. Loading keeps the last line per seq (the
         // folded version), mirroring the SQLite backend's fold behaviour.
-        let mut by_seq: HashMap<u64, usize> = HashMap::new();
+        // A windowed load retains only its slice: eviction sets a
+        // watermark so a later folded update to an evicted seq
+        // cannot re-enter and displace a retained row.
+        let mut retained: std::collections::BTreeMap<u64, TimelineItem> =
+            std::collections::BTreeMap::new();
+        let mut min_seq: Option<u64> = None;
+        let mut max_seq: Option<u64> = None;
+        let mut low_watermark: u64 = 0;
+        let mut high_watermark: u64 = u64::MAX;
         let mut pending =
             read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
         while let Some(line) = pending.take() {
@@ -696,15 +747,40 @@ impl TimelineStore {
             if !is_valid_stored_seq(item.seq) {
                 return Err(corrupt_seq_error(agent_id, item.seq));
             }
-            match by_seq.get(&item.seq) {
-                Some(&pos) => out[pos] = item,
-                None => {
-                    by_seq.insert(item.seq, out.len());
-                    out.push(item);
+            min_seq = Some(min_seq.map_or(item.seq, |m: u64| m.min(item.seq)));
+            max_seq = Some(max_seq.map_or(item.seq, |m: u64| m.max(item.seq)));
+            let (eligible, cap, evict_smallest) = match window {
+                TimelineWindow::All => (true, usize::MAX, true),
+                TimelineWindow::Tail(n) => (true, n, true),
+                TimelineWindow::After { seq, limit } => (item.seq > seq, limit, false),
+                TimelineWindow::Before { seq, limit } => (item.seq < seq, limit, true),
+            };
+            if !eligible || cap == 0 {
+                continue;
+            }
+            if !retained.contains_key(&item.seq)
+                && (item.seq <= low_watermark || item.seq >= high_watermark)
+            {
+                continue;
+            }
+            retained.insert(item.seq, item);
+            while retained.len() > cap {
+                if evict_smallest {
+                    let evicted = *retained.keys().next().expect("non-empty");
+                    retained.remove(&evicted);
+                    low_watermark = low_watermark.max(evicted);
+                } else {
+                    let evicted = *retained.keys().next_back().expect("non-empty");
+                    retained.remove(&evicted);
+                    high_watermark = high_watermark.min(evicted);
                 }
             }
         }
-        Ok(out)
+        Ok(WindowedRows {
+            rows: retained.into_values().collect(),
+            min_seq,
+            max_seq,
+        })
     }
 
     /// Highest `seq` present in the file, counting rows whose
@@ -859,6 +935,45 @@ mod tests {
         );
         let limited = limit_timeline_item(tool);
         assert!(serde_json::to_string(&limited).unwrap().len() <= 64 * 1024);
+    }
+
+    #[test]
+    fn jsonl_windowed_load_retains_only_the_slice() {
+        // Planted assembled history: 100 rows, then folded
+        // updates to an evicted seq (1) and a retained seq
+        // (100). Windowed loads must keep only their slice,
+        // apply the retained fold, ignore the evicted fold's
+        // re-entry, and still report true bounds.
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        for seq in 1..=100u64 {
+            let mut item = assistant(&format!("m{seq}"), &format!("row {seq}"), "t1");
+            item.seq = seq;
+            store.append("a1", &item).unwrap();
+        }
+        for (seq, text) in [(1u64, "folded old"), (100, "folded new")] {
+            let mut item = assistant(&format!("m{seq}"), text, "t1");
+            item.seq = seq;
+            store.append("a1", &item).unwrap();
+        }
+        let seqs = |rows: &[TimelineItem]| rows.iter().map(|r| r.seq).collect::<Vec<_>>();
+        let tail = store.load_window("a1", TimelineWindow::Tail(3)).unwrap();
+        assert_eq!(seqs(&tail.rows), vec![98, 99, 100]);
+        assert_eq!(tail.rows[2].assistant_text(), Some("folded new"));
+        assert_eq!((tail.min_seq, tail.max_seq), (Some(1), Some(100)));
+        let after = store
+            .load_window("a1", TimelineWindow::After { seq: 10, limit: 2 })
+            .unwrap();
+        assert_eq!(seqs(&after.rows), vec![11, 12]);
+        assert_eq!((after.min_seq, after.max_seq), (Some(1), Some(100)));
+        let before = store
+            .load_window("a1", TimelineWindow::Before { seq: 50, limit: 2 })
+            .unwrap();
+        assert_eq!(seqs(&before.rows), vec![48, 49]);
+        // Full load still applies both folds.
+        let all = store.load("a1").unwrap();
+        assert_eq!(all.len(), 100);
+        assert_eq!(all[0].assistant_text(), Some("folded old"));
     }
 
     #[test]
