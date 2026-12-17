@@ -319,6 +319,27 @@ struct AuthStore {
     /// instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_password_retired: bool,
+    /// Unknown fields/records sections preserved across save:
+    /// a newer build's auth state must survive this build.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Downgrade guard: a store written by a newer build
+/// (version > 1) must fail closed, never be parsed by this
+/// build and saved back stripped of what it does not model.
+fn check_store_version(store: &AuthStore, path: &Path) -> AuthResult<()> {
+    if store.version > 1 {
+        return Err(AuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} has auth store version {} newer than supported (1); refusing to read or overwrite it",
+                path.display(),
+                store.version
+            ),
+        )));
+    }
+    Ok(())
 }
 
 fn default_store_version() -> u32 {
@@ -411,6 +432,8 @@ struct Principal {
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked_at: Option<i64>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +448,8 @@ struct Credential {
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked_at: Option<i64>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +471,8 @@ struct Invitation {
     used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     used_by_principal_id: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Public view of a principal + its credentials. No hashes, ever.
@@ -778,12 +805,16 @@ impl AuthManager {
             &self.store_path(),
             agents_core::MAX_STATE_FILE_BYTES,
         ) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| {
-                AuthError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{} is corrupt: {e}", self.store_path().display()),
-                ))
-            }),
+            Ok(text) => {
+                let store: AuthStore = serde_json::from_str(&text).map_err(|e| {
+                    AuthError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{} is corrupt: {e}", self.store_path().display()),
+                    ))
+                })?;
+                check_store_version(&store, &self.store_path())?;
+                Ok(store)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthStore {
                 version: 1,
                 ..Default::default()
@@ -811,7 +842,10 @@ impl AuthManager {
                 version: 1,
                 ..Default::default()
             },
-            f,
+            |store| {
+                check_store_version(store, &self.store_path())?;
+                f(store)
+            },
         )
     }
 
@@ -1101,6 +1135,7 @@ impl AuthManager {
             expires_at: now + ttl,
             used_at: None,
             used_by_principal_id: None,
+            extra: Default::default(),
         };
         let expires_at = invitation.expires_at;
         self.with_store(|store| {
@@ -1169,6 +1204,7 @@ impl AuthManager {
                 permissions: permissions.clone(),
                 created_at: now,
                 revoked_at: None,
+                extra: Default::default(),
             });
             store.credentials.push(Credential {
                 id: credential_id.clone(),
@@ -1177,6 +1213,7 @@ impl AuthManager {
                 label,
                 created_at: now,
                 revoked_at: None,
+                extra: Default::default(),
             });
             let invitation = &mut store.invitations[idx];
             invitation.used_at = Some(now);
@@ -1299,6 +1336,31 @@ mod tests {
     fn manager() -> (AuthManager, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
         (AuthManager::new(home.path().to_path_buf(), None), home)
+    }
+
+    #[test]
+    fn unknown_auth_fields_preserved_and_newer_version_refused() {
+        let (auth, home) = manager();
+        let path = home.path().join("daemon-auth.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"futureSection":{"x":1},"principals":[{"id":"p1","permissions":[],"createdAt":0,"futureFlag":true}],"credentials":[],"invitations":[]}"#,
+        )
+        .unwrap();
+        // A save through with_store preserves unknown fields.
+        auth.with_store(|_store| Ok(((), true))).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["futureSection"], serde_json::json!({"x": 1}));
+        assert_eq!(saved["principals"][0]["futureFlag"], true);
+        // Newer version: load and save both refuse, file intact.
+        std::fs::write(&path, r#"{"version":2,"principals":[]}"#).unwrap();
+        assert!(auth.load_store().is_err());
+        assert!(auth.with_store(|_store| Ok(((), true))).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":2,"principals":[]}"#
+        );
     }
 
     #[test]
@@ -1472,6 +1534,7 @@ mod tests {
                 permissions: vec![],
                 created_at: 0,
                 revoked_at: Some(1),
+                extra: Default::default(),
             })
             .collect();
         std::fs::write(
@@ -1544,6 +1607,7 @@ mod tests {
             expires_at,
             used_at,
             used_by_principal_id: None,
+            extra: Default::default(),
         };
         let mut store = AuthStore {
             invitations: vec![

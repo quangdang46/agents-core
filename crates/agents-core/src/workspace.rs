@@ -648,6 +648,22 @@ impl WorkspaceRegistry {
             self.baseline_workspaces = self.workspaces.clone();
             Ok(())
         })();
+        if result.is_err() {
+            // Roll back to the last durable baseline in memory
+            // and best-effort on disk (the first file may have
+            // landed): a caller that mutated before save must
+            // not ack-on-retry a change that never persisted,
+            // and the two files must not split-brain.
+            let projects = self.baseline_projects.clone();
+            let workspaces = self.baseline_workspaces.clone();
+            let disk_rollback = write_json_atomic(&self.projects_path(), &projects)
+                .and_then(|()| write_json_atomic(&self.workspaces_path(), &workspaces));
+            if disk_rollback.is_err() {
+                self.frozen_external = true;
+            }
+            self.projects = projects;
+            self.workspaces = workspaces;
+        }
         self.end_write();
         result
     }

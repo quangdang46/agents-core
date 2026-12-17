@@ -875,7 +875,10 @@ fn default_plugin_source() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonConfig {
-    #[serde(default = "daemon_config_version")]
+    #[serde(
+        default = "daemon_config_version",
+        deserialize_with = "deserialize_daemon_config_version"
+    )]
     pub version: u32,
     #[serde(default)]
     pub daemon: DaemonSettings,
@@ -891,6 +894,22 @@ pub struct DaemonConfig {
 
 fn daemon_config_version() -> u32 {
     1
+}
+
+/// Downgrade guard: a config written by a newer build
+/// (version > 1) fails closed on every typed parse instead of
+/// being read, partially understood, and saved back stripped.
+fn deserialize_daemon_config_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = u32::deserialize(deserializer)?;
+    if version > 1 {
+        return Err(serde::de::Error::custom(format!(
+            "config.json version {version} is newer than supported (1); refusing to read or overwrite it"
+        )));
+    }
+    Ok(version)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1418,6 +1437,14 @@ mod tests {
             resolve_listen(Some(" 127.0.0.4 "), None, None).unwrap().0,
             "127.0.0.4"
         );
+    }
+
+    #[test]
+    fn newer_config_version_fails_closed() {
+        let err = serde_json::from_str::<DaemonConfig>(r#"{"version":2}"#).unwrap_err();
+        assert!(err.to_string().contains("newer than supported"), "{err}");
+        assert!(serde_json::from_str::<DaemonConfig>(r#"{"version":1}"#).is_ok());
+        assert!(serde_json::from_str::<DaemonConfig>(r#"{}"#).is_ok());
     }
 
     #[test]

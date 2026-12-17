@@ -182,6 +182,12 @@ impl DaemonConfigStore {
     /// clobber it (or be clobbered by it) — whole-file vs
     /// sparse writers must serialize on one lock.
     pub fn save_typed(&self, config: &DaemonConfig) -> Result<()> {
+        if config.version > 1 {
+            return Err(AgentsError::InvalidConfig(format!(
+                "config version {} is newer than supported (1); refusing to write it",
+                config.version
+            )));
+        }
         let _guard = self.lock.lock().unwrap();
         let _file_lock = agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&self.path),

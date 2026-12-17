@@ -415,6 +415,10 @@ pub struct Schedule {
     pub total_runs: u64,
     #[serde(default)]
     pub runs: Vec<ScheduleRun>,
+    /// Unknown fields preserved through load/save (downgrade
+    /// must not strip a newer build's schedule state).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Wire view of a schedule for daemon/MCP responses: MCP server
@@ -469,6 +473,7 @@ impl Schedule {
             max_runs: None,
             total_runs: 0,
             runs: Vec::new(),
+            extra: serde_json::Map::new(),
         })
     }
 
