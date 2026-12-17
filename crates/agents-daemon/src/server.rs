@@ -745,6 +745,9 @@ impl Daemon {
             )),
             config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: crate::rpc::GlobalOutbound::new(
+                crate::rpc::MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
+            ),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
@@ -1244,7 +1247,8 @@ async fn serve_connection(
     let mut source = ws.clone();
     let limits = ws;
     let mut limits_raised = !ctx.auth_required;
-    let channel = Out::channel(MAX_OUTBOUND_QUEUED_BYTES);
+    let channel =
+        Out::channel_with_global(MAX_OUTBOUND_QUEUED_BYTES, Some(ctx.global_outbound.clone()));
     let tx = channel.out;
     let mut rx = channel.rx;
     let writer_out = tx.clone();
