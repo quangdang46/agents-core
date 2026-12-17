@@ -1603,6 +1603,21 @@ impl HostLinkManager {
                 "permission_denied: caller lacks '{required}' required by '{rpc}'"
             ));
         }
+        // Destination caps originServerId/originProducer at
+        // 1..=128 bytes with no controls and rejects the
+        // envelope with an uncorrelated invalid_channel frame:
+        // the pending call would hang (forever for
+        // settle-answered RPCs). Fail locally instead.
+        for (field, value) in [
+            ("originServerId", self.self_server_id.as_str()),
+            ("originProducer", caller_producer),
+        ] {
+            if value.is_empty() || value.len() > 128 || value.chars().any(|c| c.is_control()) {
+                return Err(format!(
+                    "invalid_request: {field} must be 1..=128 bytes without control characters"
+                ));
+            }
+        }
         let link = self.link_for(registration_id).await?;
         // Grant intersection: the link principal's authority bounds
         // every routed scope sharing this physical link. A caller
@@ -1640,11 +1655,25 @@ impl HostLinkManager {
         // virtual session, so their source-key namespaces and
         // subscriptions stay isolated on B.
         let channel_id = link.multiplexing.then(|| {
-            format!(
+            let readable = format!(
                 "routed:{}:{}",
                 percent_encode_component(caller_producer),
                 effective.join(",")
-            )
+            );
+            if readable.len() <= 256 {
+                readable
+            } else {
+                // Destination caps channelId at 256 bytes; a
+                // percent-encoded producer plus a long grant
+                // list exceeds it and the uncorrelated reject
+                // would hang the call. Digest the identity
+                // instead — deterministic per (producer,
+                // grant set), no truncation collisions.
+                format!(
+                    "routed:sha256:{}",
+                    agents_core::creation_request_hash(&[caller_producer, &effective.join(","),])
+                )
+            }
         });
         // Atomic with close and with channel-close handling (see
         // `Link::insert_pending_on_channel`): the link may have
