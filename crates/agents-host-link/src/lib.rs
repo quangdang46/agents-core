@@ -1753,6 +1753,7 @@ mod tests {
                     url: "ws://127.0.0.1:9".into(),
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false,
             )
@@ -1782,6 +1783,7 @@ mod tests {
                 url: "ws://127.0.0.1:9".into(),
                 credential: None,
                 auth_kind: None,
+                extra: Default::default(),
             },
             tx,
             budget: Arc::new(Mutex::new(
@@ -1889,6 +1891,7 @@ mod tests {
                     url: "ws://192.0.2.10:6767".into(),
                     credential: Some("secret".into()),
                     auth_kind: Some("credential".into()),
+                    extra: Default::default(),
                 },
                 true,
             )
@@ -1915,6 +1918,7 @@ mod tests {
                     url: "wss://127.0.0.1:9".into(),
                     credential: Some("secret".into()),
                     auth_kind: Some("credential".into()),
+                    extra: Default::default(),
                 },
                 true,
             )
@@ -2180,6 +2184,7 @@ mod tests {
                     url,
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false,
             )
@@ -2381,6 +2386,7 @@ pump(sock, sys.stdout.buffer)
                     url: "ssh://user@example.com:2222?daemonPort=7000".into(),
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false,
             )
@@ -2744,6 +2750,7 @@ pump(sock, sys.stdout.buffer)
                     url: "ssh://user@example.com".into(),
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false,
             )

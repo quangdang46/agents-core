@@ -3514,6 +3514,7 @@ mod tests {
                     url,
                     credential: None,
                     auth_kind: None,
+                    extra: Default::default(),
                 },
                 false,
             )
@@ -3561,6 +3562,7 @@ mod tests {
             child_agent_id: "child".to_string(),
             server_id: "dest-server".to_string(),
             accepted: true,
+            extra: Default::default(),
         };
         executor.spawn_finish_observer(subscription.clone());
         assert!(

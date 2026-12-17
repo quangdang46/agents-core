@@ -135,7 +135,14 @@ pub fn ensure_sqlite_store(home: &Path) -> Result<EnsuredStore> {
         std::time::Duration::from_secs(10),
     )?;
     let db_path = agents_db_path(home)?;
-    let created = !db_path.exists();
+    // A zero-byte file is a fresh database (SQLite treats it
+    // as empty; it can be left by a crash after pre-creation),
+    // not an already-migrated one: JSONL import must still run.
+    let created = match std::fs::metadata(&db_path) {
+        Ok(metadata) => metadata.len() == 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
     let marker = jsonl_migration_marker(home);
     let resume = marker.exists();
     if created && !resume && has_jsonl_timelines(home) {
@@ -966,6 +973,38 @@ mod tests {
         assert!(ensured.migrated.is_empty());
         let timeline = SqliteTimeline::from_store(ensured.store);
         assert_eq!(timeline.load_items("agent-9").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ensure_treats_zero_byte_db_as_fresh_for_jsonl_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let timeline_dir = home.join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::UserMessage {
+                message_id: "m1".into(),
+                text: "do it".into(),
+            },
+        );
+        item.seq = 1;
+        std::fs::write(
+            timeline_dir.join("agent-5.jsonl"),
+            format!("{}\n", serde_json::to_string(&item).unwrap()),
+        )
+        .unwrap();
+        // Zero-byte database left by a crashed first start:
+        // exists, but holds nothing and was never migrated.
+        std::fs::write(home.join(agents_store::AGENTS_DB_FILE), b"").unwrap();
+
+        let ensured = ensure_sqlite_store(home).unwrap();
+        assert!(ensured.created);
+        assert_eq!(ensured.migrated.len(), 1);
+        assert_eq!(ensured.migrated[0].agent_id, "agent-5");
+        assert_eq!(ensured.migrated[0].rows_imported, 1);
+        let timeline = SqliteTimeline::from_store(ensured.store);
+        assert_eq!(timeline.load_items("agent-5").unwrap().len(), 1);
     }
 
     #[test]
