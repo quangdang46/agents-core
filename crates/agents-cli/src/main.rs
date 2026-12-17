@@ -3839,13 +3839,26 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             password_env,
             unsafe_disable_auth,
         }) => {
-            // Exec the sibling agents-daemon binary (same dir as `agents`,
-            // falling back to PATH); one implementation, two entry points.
-            let exe = std::env::current_exe()
+            // Exec the sibling agents-daemon binary (same dir
+            // as `agents`), else a trusted PATH resolution
+            // (absolute entries only, exec bit required): a
+            // bare-name fallback would exec a planted
+            // `./agents-daemon` from the cwd under `PATH=.`.
+            let sibling = std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("agents-daemon")))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| PathBuf::from("agents-daemon"));
+                .and_then(|p| p.parent().map(|d| d.join("agents-daemon")));
+            let exe = sibling
+                .as_deref()
+                .and_then(|p| {
+                    agents_core::subprocess::resolve_trusted_program(&p.to_string_lossy())
+                })
+                .or_else(|| agents_core::subprocess::resolve_trusted_program("agents-daemon"))
+                .ok_or_else(|| {
+                    agents_core::AgentsError::Other(
+                        "agents-daemon binary not found next to agents or on a trusted PATH"
+                            .to_string(),
+                    )
+                })?;
             let mut cmd = std::process::Command::new(exe);
             // Only explicit flags are passed: agents-daemon
             // resolves `daemon.listen` from config.json for the

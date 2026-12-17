@@ -26,6 +26,14 @@ pub fn launch_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
     // configured provider env entry below still wins.
     agents_core::strip_secret_env(&mut env);
     env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // Provider children run with cwd = workspace; a relative
+    // or empty PATH entry (inherited or configured) would let
+    // workspace-planted helpers shadow system tools.
+    let path = env.get("PATH").cloned();
+    env.insert(
+        "PATH".to_string(),
+        agents_core::subprocess::sanitized_path_from(path.as_deref().map(std::ffi::OsStr::new)),
+    );
     env
 }
 
@@ -34,6 +42,27 @@ pub fn launch_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
 /// process group so [`kill_child_group`] reaches tool
 /// grandchildren instead of orphaning them in the workspace.
 pub fn configure_provider_child(cmd: &mut Command) {
+    // Last word on PATH (see launch_env): sanitize whatever
+    // explicit PATH the spawn site set, else the inherited
+    // one, so helper lookups never resolve inside the
+    // workspace cwd.
+    let explicit_path = cmd
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .and_then(|(_, value)| value.map(|v| v.to_os_string()));
+    let inherited;
+    let path_var = match &explicit_path {
+        Some(path) => Some(path.as_os_str()),
+        None => {
+            inherited = std::env::var_os("PATH");
+            inherited.as_deref()
+        }
+    };
+    cmd.env(
+        "PATH",
+        agents_core::subprocess::sanitized_path_from(path_var),
+    );
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -867,5 +896,34 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains('\u{e9}'), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn launch_env_sanitizes_relative_path_entries() {
+        let env = launch_env(&[("PATH".to_string(), ".:relative::/usr/bin".to_string())].into());
+        assert_eq!(env["PATH"], "/usr/bin");
+        let env = launch_env(&[("PATH".to_string(), ".".to_string())].into());
+        assert_eq!(env["PATH"], "/usr/bin:/bin");
+    }
+
+    #[test]
+    fn configure_provider_child_sanitizes_explicit_path() {
+        let mut cmd = Command::new("/bin/true");
+        cmd.env("PATH", ".:/opt/bin:relative");
+        configure_provider_child(&mut cmd);
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(path, "/opt/bin");
     }
 }

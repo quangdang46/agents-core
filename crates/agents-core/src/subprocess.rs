@@ -163,7 +163,7 @@ fn trusted_path_dirs_from(path_var: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     dirs
 }
 
-fn sanitized_path_from(path_var: Option<&std::ffi::OsStr>) -> String {
+pub fn sanitized_path_from(path_var: Option<&std::ffi::OsStr>) -> String {
     trusted_path_dirs_from(path_var)
         .iter()
         .map(|d| d.to_string_lossy().into_owned())
