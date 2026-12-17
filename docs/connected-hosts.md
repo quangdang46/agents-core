@@ -206,7 +206,8 @@ count) inside the keepalive timeout dead, drops it, and fails in-flight calls wi
 unknown.
 
 Text session envelopes carry a channel identifier. There is no binary routing: the daemon
-ignores binary frames (no terminal or file-transfer surface in this core), and forwarded calls
+ignores a few binary frames (no terminal or file-transfer surface in this core) and closes
+the socket (1003) past 16 frames / 1 MiB cumulative, and forwarded calls
 are text JSON under the 100 MiB message limit. That limit applies
 after admission: an unauthenticated socket is accepted with a
 64 KiB frame/message framing cap, so a declared oversized frame is

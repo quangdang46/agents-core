@@ -4384,7 +4384,12 @@ async fn handle_plugin_line(
             }
             inner.malformed_lines += 1;
             drop(inner);
-            process.log(format!("malformed stdout line ignored: {e}"));
+            // Malformed/log floods share the host-callback
+            // bucket: they cost the same reader work and must
+            // not churn the log buffer ahead of tool responses.
+            if process.try_take_host_callback() {
+                process.log(format!("malformed stdout line ignored: {e}"));
+            }
             return;
         }
     };
@@ -4400,17 +4405,21 @@ async fn handle_plugin_line(
                 inner.malformed_lines += 1;
             }
             drop(inner);
-            process.log("malformed stdout line ignored: invalid JSON-RPC envelope".to_string());
+            if process.try_take_host_callback() {
+                process.log("malformed stdout line ignored: invalid JSON-RPC envelope".to_string());
+            }
         }
     };
     if !value.is_object()
         || value
             .get("jsonrpc")
             .is_some_and(|v| v.as_str() != Some("2.0"))
-        || value.get("method").is_some_and(|m| !m.is_string())
+        || value
+            .get("method")
+            .is_some_and(|m| !m.is_string() || m.as_str().is_some_and(|m| m.len() > 128))
         || value
             .get("id")
-            .is_some_and(|id| !(id.is_string() || id.is_number()))
+            .is_some_and(|id| !(id.is_number() || id.as_str().is_some_and(|id| id.len() <= 256)))
         || value
             .get("params")
             .is_some_and(|p| !(p.is_object() || p.is_array()))
@@ -4428,7 +4437,9 @@ async fn handle_plugin_line(
                     malformed(process).await;
                     return;
                 }
-                if process.generation.load(Ordering::SeqCst) == generation {
+                if process.generation.load(Ordering::SeqCst) == generation
+                    && process.try_take_host_callback()
+                {
                     process.log(format!(
                         "{method}: {}",
                         format_params_capped(&params, MAX_LOG_LINE_BYTES)

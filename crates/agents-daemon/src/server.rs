@@ -1378,6 +1378,11 @@ async fn serve_connection(
         tokio::time::Instant::now() + IDLE_PING_INTERVAL,
         IDLE_PING_INTERVAL,
     );
+    // Binary frames have no consumer; a few are tolerated for
+    // compat, a flood closes the socket instead of resetting
+    // idle forever outside the inbound byte budget.
+    let mut binary_frames: u32 = 0;
+    let mut binary_bytes: usize = 0;
     loop {
         let admitted = session.lock().await.authenticated;
         if admitted != limits_raised {
@@ -1416,7 +1421,9 @@ async fn serve_connection(
         };
         let msg = match msg {
             Some(Ok(m)) => {
-                last_inbound = tokio::time::Instant::now();
+                if !matches!(m, Message::Binary(_)) {
+                    last_inbound = tokio::time::Instant::now();
+                }
                 m
             }
             Some(Err(_)) => break,
@@ -1430,9 +1437,19 @@ async fn serve_connection(
                 }
             }
             // Binary frames (terminal stream / file transfer in the TS
-            // daemon) have no Rust consumer yet; ignore rather than
-            // dropping the socket so a client sending one stays connected.
-            Message::Binary(_) => {}
+            // daemon) have no Rust consumer yet; ignore a few so a
+            // client sending one stays connected, close on flood.
+            Message::Binary(payload) => {
+                binary_frames += 1;
+                binary_bytes = binary_bytes.saturating_add(payload.len());
+                if binary_frames > 16 || binary_bytes > 1024 * 1024 {
+                    let _ = tx.send(Outbound::Close(
+                        1003,
+                        "binary frames are not supported".to_string(),
+                    ));
+                    break;
+                }
+            }
             // Answer pings through the writer task: tungstenite's
             // auto-pong only flushes on the next outbound write, so
             // an idle connection would look dead to host-link
