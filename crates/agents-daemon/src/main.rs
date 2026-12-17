@@ -27,6 +27,8 @@ struct Cli {
     #[arg(long)]
     port: Option<u16>,
     /// Home directory for agent records, timelines, workspaces.
+    /// Default: $AGENTS_CORE_HOME, else legacy $PASEO_HOME,
+    /// else ~/.agents-core (core resolution, same as CLI).
     #[arg(long)]
     home: Option<PathBuf>,
     /// Name of an environment variable holding the daemon password

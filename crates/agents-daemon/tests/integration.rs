@@ -2531,7 +2531,39 @@ async fn workspace_list_and_create_rpc() {
         }))
         .await;
     let denied = client.next_of_type("rpc_error").await;
-    assert_eq!(denied["error"]["code"], "workspace_git_status_failed");
+    // Unknown workspace keeps the not-found taxonomy.
+    assert_eq!(denied["error"]["code"], "workspace_not_found");
+    // Bare native-worktree fields are invalid, not dropped:
+    // action without worktree+slug, slug without worktree.
+    for (request_id, body) in [
+        (
+            "w7",
+            json!({ "cwd": cwd, "kind": "directory", "action": "checkout" }),
+        ),
+        (
+            "w8",
+            json!({ "cwd": cwd, "kind": "worktree", "action": "branch-off" }),
+        ),
+        (
+            "w9",
+            json!({ "cwd": cwd, "kind": "directory", "worktreeSlug": "feat" }),
+        ),
+    ] {
+        let mut message = json!({
+            "type": "workspace.create.request",
+            "requestId": request_id,
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        client.send(message).await;
+        let denied = client.next_of_type("rpc_error").await;
+        assert_eq!(
+            denied["error"]["code"], "invalid_request",
+            "{request_id}: {denied}"
+        );
+    }
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
@@ -2710,7 +2742,8 @@ for line in sys.stdin:
         }))
         .await;
     let denied = owner.next_of_type("rpc_error").await;
-    assert_eq!(denied["error"]["code"], "workspace_create_failed");
+    // Unknown manager plugin keeps the not-found taxonomy.
+    assert_eq!(denied["error"]["code"], "plugin_not_found");
 
     owner
         .send(json!({
@@ -5854,7 +5887,7 @@ fn corrupt_identity_or_config_refuses_daemon_start() {
             .env_remove("PASEO_PASSWORD")
             .env_remove("AGENTS_DAEMON_PASSWORD")
             .env_remove("AGENTS_CORE_PASSWORD")
-            .env_remove("AGENTS_SERVER_ID")
+            .env_remove("AGENTS_CORE_SERVER_ID")
             .env_remove("PASEO_SERVER_ID")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -5877,4 +5910,64 @@ fn corrupt_identity_or_config_refuses_daemon_start() {
         );
         assert!(!home.path().join("local-credential").exists());
     }
+}
+
+/// Env home parity with CLI/MCP: blank `AGENTS_CORE_HOME`
+/// with no legacy home and tilde spellings are exit 2 naming
+/// the variable (no literal `~` home); blank primary with a
+/// usable legacy `PASEO_HOME` resolves to the legacy home
+/// (proven by its corrupt config refusing start).
+#[test]
+fn env_home_parity_blank_legacy_and_tilde() {
+    use std::process::{Command, Stdio};
+    let run = |primary: &str, legacy: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents-daemon"));
+        cmd.args(["--host", "127.0.0.1", "--port", "0"])
+            .env("AGENTS_CORE_HOME", primary)
+            .env_remove("AGENTS_CORE_PASSWORD")
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match legacy {
+            Some(path) => {
+                cmd.env("PASEO_HOME", path);
+            }
+            None => {
+                cmd.env_remove("PASEO_HOME");
+            }
+        }
+        cmd.output().expect("run agents-daemon")
+    };
+    for (primary, needle) in [
+        ("", "AGENTS_CORE_HOME"),
+        ("   ", "AGENTS_CORE_HOME"),
+        ("~/agents", "AGENTS_CORE_HOME"),
+    ] {
+        let out = run(primary, None);
+        assert_eq!(out.status.code(), Some(2), "{primary:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{primary:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Blank primary + legacy home: legacy wins.
+    let legacy = tempfile::tempdir().expect("legacy home");
+    std::fs::write(legacy.path().join("config.json"), "{not json").unwrap();
+    let out = run("", Some(legacy.path()));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("config.json"),
+        "legacy home must be the resolved home: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Tilde legacy is an error naming PASEO_HOME.
+    let out = run("", Some(std::path::Path::new("~/agents")));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("PASEO_HOME"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

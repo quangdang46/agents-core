@@ -50,7 +50,7 @@ fn check_host_label(label: &Option<String>) -> crate::Result<()> {
     }
 }
 
-/// `PASEO_SERVER_ID` override: a non-empty, bounded,
+/// `AGENTS_CORE_SERVER_ID` override (legacy `PASEO_SERVER_ID` alias): a non-empty, bounded,
 /// whitespace-free value wins over the persisted identity and is
 /// never written to `<home>/server-id` (removing the env var
 /// restores the persisted id). Invalid values are an error, not
@@ -62,7 +62,7 @@ pub fn server_id_override(raw: Option<&str>) -> crate::Result<Option<String>> {
             Ok(Some(id.to_string()))
         }
         Some(_) => Err(crate::AgentsError::InvalidConfig(
-            "PASEO_SERVER_ID must be 1..=256 bytes without whitespace".into(),
+            "AGENTS_CORE_SERVER_ID (legacy PASEO_SERVER_ID) must be 1..=256 bytes without whitespace".into(),
         )),
     }
 }
@@ -70,7 +70,8 @@ pub fn server_id_override(raw: Option<&str>) -> crate::Result<Option<String>> {
 /// Load the persistent server identity from `<home>/server-id`,
 /// creating and persisting a fresh UUID on first use. Identity pinning
 /// by peers is meaningless if this changes every run.
-/// `PASEO_SERVER_ID` overrides it (see [`server_id_override`]).
+/// `AGENTS_CORE_SERVER_ID` (legacy `PASEO_SERVER_ID`) overrides it
+/// (see [`server_id_override`]).
 pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
     if let Some(id) = server_id_override(agents_config::env_alias::var("SERVER_ID").as_deref())? {
         return Ok(id);
@@ -91,7 +92,8 @@ pub fn load_or_create_server_id(home: &Path) -> crate::Result<String> {
                 // An existing but unreadable identity is an error,
                 // never a silent rotation peers have pinned against.
                 return Err(crate::AgentsError::InvalidConfig(format!(
-                    "{} is corrupt; refusing to rotate server identity",
+                    "{} is corrupt; refusing to rotate server identity \
+                     (fix or remove it, or set AGENTS_CORE_SERVER_ID)",
                     path.display()
                 )));
             }
@@ -520,7 +522,8 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(ids.len(), 1);
         std::fs::write(home.path().join(SERVER_ID_FILENAME), "  \n").unwrap();
-        assert!(load_or_create_server_id(home.path()).is_err());
+        let err = load_or_create_server_id(home.path()).unwrap_err();
+        assert!(err.to_string().contains("AGENTS_CORE_SERVER_ID"), "{err}");
     }
 
     #[test]
@@ -531,7 +534,8 @@ mod tests {
             server_id_override(Some(" srv_pinned ")).unwrap().as_deref(),
             Some("srv_pinned")
         );
-        assert!(server_id_override(Some("has space")).is_err());
+        let err = server_id_override(Some("has space")).unwrap_err();
+        assert!(err.to_string().contains("AGENTS_CORE_SERVER_ID"), "{err}");
         assert!(server_id_override(Some(&"x".repeat(257))).is_err());
     }
 

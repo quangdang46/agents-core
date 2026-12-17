@@ -82,6 +82,12 @@ pub enum AgentsError {
     #[error("no host registration '{0}'")]
     HostNotFound(String),
 
+    /// No plugin with this id is configured/registered. Wire
+    /// code `plugin_not_found` (CLI exit 3, local and
+    /// daemon-routed, like every other not-found).
+    #[error("plugin '{0}' not found")]
+    PluginNotFound(String),
+
     #[error("invalid lifecycle transition: {from} -> {to}")]
     InvalidTransition { from: String, to: String },
 
