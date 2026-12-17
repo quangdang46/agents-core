@@ -218,6 +218,11 @@ enum Commands {
     /// would read its own empty one). Needs `agents daemon start`.
     #[command(subcommand, arg_required_else_help = true)]
     Queue(QueueCommands),
+    /// Respond to a pending permission request in the running
+    /// daemon (live sessions belong to the daemon; needs
+    /// `agents daemon start`).
+    #[command(subcommand, arg_required_else_help = true)]
+    Permission(PermissionCommands),
     /// Rewind an agent's conversation to before a user message
     /// (its timeline message id; see `agents logs`). Providers
     /// without a wired rewind refuse.
@@ -469,16 +474,39 @@ enum SkillsCommands {
 }
 
 #[derive(Subcommand)]
+enum PermissionCommands {
+    /// Allow or deny one pending permission request (ids from
+    /// `agents logs --json` permission_request rows / inspect).
+    Respond {
+        agent_id: String,
+        /// Permission request id (RPC `permissionRequestId`).
+        permission_request_id: String,
+        #[arg(long, value_parser = ["allow", "deny"])]
+        behavior: String,
+        #[arg(long)]
+        selected_action_id: Option<String>,
+        /// Deny message shown to the agent.
+        #[arg(long)]
+        message: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum HostCommands {
     /// List registered hosts (credentials never shown).
     Ls,
-    /// Register a direct WebSocket host.
+    /// Register a host (direct WebSocket, or SSH transport).
     Add {
         /// Stable registration key for this producer (re-adding the
         /// same key unchanged returns the saved entry).
         source_key: String,
-        /// Destination daemon WebSocket URL (ws:// or wss://).
+        /// Destination URL: ws:// or wss:// for direct,
+        /// ssh://user@host[:port][?daemonPort=N] for ssh.
         url: String,
+        /// Transport kind: direct (default) or ssh (the remote
+        /// path for hosts without a public wss endpoint).
+        #[arg(long, default_value = "direct", value_parser = ["direct", "ssh"])]
+        kind: String,
         /// Display label shown in host lists.
         #[arg(long)]
         label: Option<String>,
@@ -734,6 +762,9 @@ enum DaemonCommands {
         #[arg(long)]
         external_subject: Option<String>,
     },
+    /// Set/clear the persisted daemon password (never via argv).
+    #[command(subcommand, arg_required_else_help = true)]
+    Password(DaemonPasswordCommands),
     /// List paired principals and their credentials (no secrets).
     Principals,
     /// Revoke a principal (and its credentials) or a single credential.
@@ -745,6 +776,22 @@ enum DaemonCommands {
         #[arg(long)]
         credential_id: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum DaemonPasswordCommands {
+    /// Set the persisted password from an environment variable.
+    /// Routed through the running daemon when it holds the home
+    /// (sessions evict); otherwise written to the auth store.
+    Set {
+        /// Name of an environment variable holding the new
+        /// password (1..=72 bytes; never pass it directly).
+        #[arg(long)]
+        password_env: String,
+    },
+    /// Clear the persisted password (password sessions evict
+    /// when routed through the running daemon).
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -2822,6 +2869,57 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
+        Commands::Permission(PermissionCommands::Respond {
+            agent_id,
+            permission_request_id,
+            behavior,
+            selected_action_id,
+            message,
+        }) => {
+            let mut response = serde_json::json!({ "behavior": behavior });
+            if let Some(id) = &selected_action_id {
+                response["selectedActionId"] = serde_json::json!(id);
+            }
+            if let Some(message) = &message {
+                response["message"] = serde_json::json!(message);
+            }
+            let payload = daemon_client::call_daemon_gated(
+                &home,
+                &daemon_url,
+                "agent.permission.respond",
+                serde_json::json!({
+                    "agentId": agent_id,
+                    "permissionRequestId": permission_request_id,
+                    "response": response,
+                }),
+                "cliAgentRouting",
+                40,
+            )
+            .await
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.starts_with("agent_not_found:") {
+                    agents_core::AgentsError::AgentNotFound(agent_id.clone())
+                } else if text.starts_with("permission_request_not_found:") {
+                    agents_core::AgentsError::PermissionRequestNotFound(
+                        permission_request_id.clone(),
+                    )
+                } else {
+                    e
+                }
+            })?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "responded {} to permission {} on agent {}",
+                    display_field(&behavior),
+                    display_field(&permission_request_id),
+                    display_field(&agent_id)
+                );
+            }
+            Ok(())
+        }
         Commands::Rewind {
             agent_id,
             message_id,
@@ -3094,6 +3192,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 HostCommands::Add {
                     source_key,
                     url,
+                    kind,
                     label,
                     credential_env,
                     auth_kind,
@@ -3131,7 +3230,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         &source_key,
                         label,
                         agents_core::HostTarget {
-                            kind: "direct".to_string(),
+                            kind,
                             url,
                             credential,
                             auth_kind,
@@ -4096,6 +4195,74 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "redeem with daemon.auth.pairing.redeem.request, then hello \
                      with the issued credential"
                 );
+            }
+            Ok(())
+        }
+        Commands::Daemon(DaemonCommands::Password(command)) => {
+            let new_password: Option<String> = match &command {
+                DaemonPasswordCommands::Set { password_env } => {
+                    let value = std::env::var(password_env);
+                    std::env::remove_var(password_env);
+                    let value = value.map_err(|e| {
+                        agents_core::AgentsError::InvalidConfig(format!(
+                            "--password-env {password_env}: {}",
+                            match e {
+                                std::env::VarError::NotUnicode(_) => "variable is not valid UTF-8",
+                                std::env::VarError::NotPresent => "variable is unset",
+                            }
+                        ))
+                    })?;
+                    if value.is_empty() || value.len() > 72 {
+                        return Err(agents_core::AgentsError::InvalidConfig(
+                            "password must be non-empty and at most 72 UTF-8 bytes".into(),
+                        ));
+                    }
+                    Some(value)
+                }
+                DaemonPasswordCommands::Clear => None,
+            };
+            // Through the daemon when it holds the home so
+            // session eviction happens; local credential proves
+            // same-user access, no currentPassword needed.
+            let payload = match routed(
+                &home,
+                &daemon_url,
+                "daemon.auth.password.set",
+                serde_json::json!({ "password": new_password }),
+                40,
+            )
+            .await?
+            {
+                Some(payload) => payload,
+                None => {
+                    let auth = agents_daemon::AuthManager::from_env(home.clone())
+                        .map_err(agents_core::AgentsError::InvalidConfig)?;
+                    if auth.password_managed_by_env() {
+                        return Err(agents_core::AgentsError::InvalidConfig(
+                            "password is managed by environment and cannot be changed here".into(),
+                        ));
+                    }
+                    let hash = match &new_password {
+                        Some(password) => Some(
+                            agents_daemon::auth::AuthManager::hash_password(password)
+                                .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?,
+                        ),
+                        None => None,
+                    };
+                    auth.set_password_hash(hash)
+                        .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
+                    serde_json::json!({
+                        "passwordConfigured": new_password.is_some(),
+                        "disconnectedSessionCount": 0,
+                    })
+                }
+            };
+            if json_mode {
+                print_json(true, &payload);
+            } else if payload["passwordConfigured"].as_bool() == Some(true) {
+                outln!("daemon password set");
+            } else {
+                outln!("daemon password cleared");
             }
             Ok(())
         }
