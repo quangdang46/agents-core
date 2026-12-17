@@ -77,6 +77,22 @@ pub fn die_with_parent(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// SIGKILL a tokio child's whole process group (Unix; the
+/// child must have been spawned with `process_group(0)`),
+/// falling back to the leader alone elsewhere. Does not reap:
+/// callers `wait`/`kill().await` after.
+pub fn kill_tokio_child_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: pid is our spawned child and group leader;
+        // negative pid targets its group.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
 /// [`die_with_parent`] for a std child (the bounded runner).
 pub fn die_with_parent_std(cmd: &mut Command) {
     #[cfg(target_os = "linux")]

@@ -114,6 +114,111 @@ pub const MIN_OUTBOUND_FRAME_BYTES: usize = 128;
 /// (that connection/channel closes), like a per-socket trip.
 pub const MAX_GLOBAL_OUTBOUND_QUEUED_BYTES: usize = 4 * MAX_OUTBOUND_QUEUED_BYTES;
 
+/// Daemon-wide inbound parse/dispatch byte budget: admitted
+/// frames are charged their raw length while being parsed and
+/// dispatched (long-RPC body clones are charged again for the
+/// spawned task's lifetime). Per-connection frame caps alone
+/// scale with connection count (256 sockets x 100 MiB frames
+/// parsed concurrently); this bounds the total. Try-acquire
+/// only: past the cap the frame is refused (close 1013 before
+/// parse, `resource_limit` for a long-RPC spawn) instead of
+/// queueing. Pre-admission frames (hello/pairing, already
+/// capped at 64 KiB) are exempt so admission always works.
+pub const MAX_GLOBAL_INBOUND_BYTES: usize = 256 * 1024 * 1024;
+
+/// Shared daemon-wide inbound account (see
+/// [`MAX_GLOBAL_INBOUND_BYTES`]).
+#[derive(Debug)]
+pub struct GlobalInbound {
+    used: AtomicUsize,
+    budget: usize,
+}
+
+impl GlobalInbound {
+    pub fn new(budget: usize) -> Arc<Self> {
+        Arc::new(GlobalInbound {
+            used: AtomicUsize::new(0),
+            budget,
+        })
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    /// Charge `bytes` if the budget allows; the guard releases
+    /// on drop (finish, abort, or refusal path alike).
+    pub fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<InboundGuard> {
+        let mut current = self.used.load(Ordering::SeqCst);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > self.budget {
+                return None;
+            }
+            match self
+                .used
+                .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => {
+                    return Some(InboundGuard {
+                        account: self.clone(),
+                        bytes,
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// RAII charge against [`GlobalInbound`].
+#[derive(Debug)]
+pub struct InboundGuard {
+    account: Arc<GlobalInbound>,
+    bytes: usize,
+}
+
+impl Drop for InboundGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .account
+            .used
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                Some(used.saturating_sub(self.bytes))
+            });
+    }
+}
+
+/// Cheap retained-size estimate of a parsed body (string/key
+/// lengths + per-node overhead), capped early: charging a
+/// long-RPC clone must not serialize it to measure.
+fn estimate_value_bytes(value: &Value, budget: &mut usize) -> usize {
+    fn walk(value: &Value, total: &mut usize, budget: &mut usize, depth: usize) {
+        if *total > *budget || depth > 64 {
+            return;
+        }
+        *total += 32;
+        match value {
+            Value::String(s) => *total += s.len(),
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, total, budget, depth + 1);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    *total += key.len();
+                    walk(item, total, budget, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut total = 0;
+    walk(value, &mut total, budget, 0);
+    total
+}
+
 /// Shared daemon-wide outbound account (see
 /// [`MAX_GLOBAL_OUTBOUND_QUEUED_BYTES`]). Lock order is
 /// always per-socket budget lock, then this lock.
@@ -750,6 +855,9 @@ pub struct RpcContext {
     /// Daemon-wide queued outbound account shared by every
     /// physical socket (see `MAX_GLOBAL_OUTBOUND_QUEUED_BYTES`).
     pub global_outbound: Arc<GlobalOutbound>,
+    /// Daemon-wide inbound parse/dispatch budget (see
+    /// `MAX_GLOBAL_INBOUND_BYTES`).
+    pub global_inbound: Arc<GlobalInbound>,
 }
 
 fn send(out: &Out, value: Value) {
@@ -1316,7 +1424,8 @@ pub async fn handle_inbound(
     out: &Out,
     raw: &str,
 ) {
-    if raw.len() > MAX_PRE_AUTH_FRAME_BYTES && !is_authenticated(session).await {
+    let authenticated = is_authenticated(session).await;
+    if raw.len() > MAX_PRE_AUTH_FRAME_BYTES && !authenticated {
         close_session(
             session,
             out,
@@ -1326,6 +1435,28 @@ pub async fn handle_inbound(
         .await;
         return;
     }
+    // Global inbound budget: admitted frames charge their raw
+    // length for parse+dispatch; pre-admission (hello/pairing,
+    // 64 KiB capped above) is exempt. Refusal closes 1013
+    // before parsing — there is no requestId to answer yet
+    // without paying the parse this budget exists to bound.
+    let _inbound_guard = if authenticated {
+        match ctx.global_inbound.try_acquire(raw.len().max(1)) {
+            Some(guard) => Some(guard),
+            None => {
+                close_session(
+                    session,
+                    out,
+                    close_code::THROTTLED,
+                    "daemon inbound budget exceeded; retry",
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let parsed: std::result::Result<InboundMessage, _> = serde_json::from_str(raw);
     let msg = match parsed {
         Ok(m) => m,
@@ -3407,6 +3538,20 @@ async fn dispatch_admitted(
                 return;
             }
         };
+        // The spawned task retains a body clone past dispatch:
+        // charge its estimated size to the global inbound
+        // budget for the task's lifetime.
+        let mut estimate_budget = MAX_GLOBAL_INBOUND_BYTES;
+        let body_bytes = estimate_value_bytes(body, &mut estimate_budget);
+        let Some(inbound_guard) = ctx.global_inbound.try_acquire(body_bytes.max(1)) else {
+            err(
+                out,
+                request_id,
+                "resource_limit",
+                "daemon inbound budget exceeded; retry",
+            );
+            return;
+        };
         let (ctx, session, out, msg_type, request_id, body) = (
             ctx.clone(),
             session.clone(),
@@ -3419,6 +3564,7 @@ async fn dispatch_admitted(
             // Held for the whole spawned run (per-session +
             // daemon-wide); dropped on finish or abort.
             let _permits = permits;
+            let _inbound_guard = inbound_guard;
             dispatch_admitted_inner(
                 &ctx,
                 &session,
@@ -8908,5 +9054,22 @@ mod hostlink_daemon_tests {
         assert!(session.client_id.is_none());
         assert!(session.client_type.is_none());
         assert!(session.source_id.is_none());
+    }
+
+    #[test]
+    fn global_inbound_budget_try_acquire_and_release() {
+        let account = GlobalInbound::new(100);
+        let a = account.try_acquire(60).expect("fits");
+        assert!(account.try_acquire(41).is_none(), "over budget refused");
+        let b = account.try_acquire(40).expect("exactly fits");
+        assert_eq!(account.used_bytes(), 100);
+        drop(a);
+        assert_eq!(account.used_bytes(), 40);
+        assert!(account.try_acquire(60).is_some());
+        drop(b);
+        // Estimate charges string payload, not just node count.
+        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
+        let est = estimate_value_bytes(&json!({ "prompt": "x".repeat(1000) }), &mut budget);
+        assert!(est >= 1000, "{est}");
     }
 }

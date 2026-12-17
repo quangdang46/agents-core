@@ -764,6 +764,7 @@ impl Daemon {
             global_outbound: crate::rpc::GlobalOutbound::new(
                 crate::rpc::MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
             ),
+            global_inbound: crate::rpc::GlobalInbound::new(crate::rpc::MAX_GLOBAL_INBOUND_BYTES),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.
