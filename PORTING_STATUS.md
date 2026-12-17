@@ -6,7 +6,42 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 40 (2026-12-17, stacked on main `fdf74f8`, 9 units
+- Loop 41 (2026-12-17, stacked on main `4559508`, 12 units
+  + docs): queue corrupt rows fail closed; schedule outcome
+  error bounded, loaded history normalized to newest 50,
+  memory follows disk on persist failure; provider tracking
+  bounds (OpenCode parts/messages, ACP catalog/permission
+  options, permission fields) + aggregate stale-reject
+  deadline; password rotation epoch CAS (stale proof cannot
+  admit or overwrite, `password_changed`); inbound flood
+  bounds (daemon binary frames, host-link pre-hello +
+  unsolicited window, plugin log/malformed bucket + envelope
+  caps); `inspect --json` wire projection (no
+  nativeHandle/systemPrompt), `workspaceId` must exist at
+  create; CLI `host add --kind ssh`, `permission respond`,
+  `daemon password set|clear`; MCP envelope `-32600`, exit
+  taxonomy, workspace kind default parity; FIFO-safe
+  regular-file reads, flock/auth/fingerprint off async
+  workers; workspace archive provenance stamped before
+  cascade, JSONL mirror rolls back on write failure;
+  plugin-examples routing/settings truth + KNOWN_SETTINGS
+  drift test; clippy workspace `--all-targets` clean.
+  Tests 1402 passed / 0 failed / 2 ignored measured
+  workspace stack head (loop 40 baseline 1391); fmt
+  --check clean on the CI package list on every loop-41
+  branch (agents-protocol excluded). Real 4-provider
+  dogfood attempted outside `.dogfood` (model `xxx`) but
+  NOT claimed: provider key absent from coordinator env
+  (Claude not logged in, Codex/OpenCode missing
+  `PROVIDER_API_KEY`, Pi no API key; all exit 1 with honest
+  errors). Parent must run the real Claude/Codex/OpenCode/
+  Pi file-edit gate with the key before shipping. New CLI/
+  MCP surfaces real-checked with the built binary (ssh host
+  add/ls, password set/clear, permission respond no-daemon
+  exit 1, unknown workspaceId exit 3, plugin validate
+  missing exit 3, inspect JSON shape, MCP `-32600`).
+  Owner/design/external list unchanged.
+- Loop 40 (2026-12-17, merged to main `4559508` through PR #543, 9 units
   + dogfood unit + docs): provider one-shot stdout errors
   fail the turn, ACP/Codex/MSP setup RPCs bounded (30s,
   kill on timeout), Claude task/OpenCode children maps
