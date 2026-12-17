@@ -160,6 +160,111 @@ fn provider_err(message: impl Into<String>) -> AgentsError {
     AgentsError::provider("opencode", message.into())
 }
 
+/// Bounded excerpt of a non-2xx response body for error
+/// messages. Serve wraps upstream failures in an HTTP 500
+/// whose body carries the real cause (dogfood loop 35: an
+/// upstream 410 deprecated-endpoint answer inside the body
+/// surfaced only as "HTTP 500"). Extract `error` / `message`
+/// (and sibling code/status/name) fields wherever they nest
+/// (`error.data.message`, `info.error`, ...); with none
+/// present, fall back to the compact JSON / plain text.
+/// Truncated to ~500 chars, control characters flattened so a
+/// hostile body cannot inject terminal escapes into logs.
+/// Only the body the server already sent is quoted — request
+/// headers/credentials never enter the excerpt.
+fn http_error_excerpt(value: &Value) -> Option<String> {
+    fn truncate(text: &str) -> String {
+        let flat: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let flat = flat.trim();
+        if flat.chars().count() <= 500 {
+            flat.to_string()
+        } else {
+            let head: String = flat.chars().take(497).collect();
+            format!("{head}...")
+        }
+    }
+    fn collect(value: &Value, out: &mut Vec<String>, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for key in [
+                    "message",
+                    "error",
+                    "name",
+                    "code",
+                    "status",
+                    "statusCode",
+                    "detail",
+                    "details",
+                    "title",
+                ] {
+                    match map.get(key) {
+                        Some(Value::String(text)) if !text.trim().is_empty() => {
+                            if !out.iter().any(|seen| seen == text) {
+                                out.push(text.clone());
+                            }
+                        }
+                        Some(Value::Number(number)) => {
+                            let text = format!("{key} {number}");
+                            if !out.contains(&text) {
+                                out.push(text);
+                            }
+                        }
+                        Some(nested @ (Value::Object(_) | Value::Array(_))) => {
+                            collect(nested, out, depth + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                // Containers the error detail nests under.
+                for key in ["data", "info", "cause"] {
+                    if let Some(nested) = map.get(key) {
+                        collect(nested, out, depth + 1);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    match value {
+        Value::Null => None,
+        Value::String(text) => {
+            let excerpt = truncate(text);
+            (!excerpt.is_empty()).then_some(excerpt)
+        }
+        other => {
+            let mut parts = Vec::new();
+            collect(other, &mut parts, 0);
+            let excerpt = if parts.is_empty() {
+                truncate(&other.to_string())
+            } else {
+                truncate(&parts.join("; "))
+            };
+            // An empty object/array body carries no cause.
+            (!excerpt.is_empty() && excerpt != "{}" && excerpt != "[]").then_some(excerpt)
+        }
+    }
+}
+
+/// `"<action> failed with HTTP <status>"` plus the bounded
+/// body excerpt when the server sent one.
+fn http_status_error(action: &str, status: u16, value: &Value) -> String {
+    match http_error_excerpt(value) {
+        Some(excerpt) => format!("{action} failed with HTTP {status}: {excerpt}"),
+        None => format!("{action} failed with HTTP {status}"),
+    }
+}
+
 /// Reject anything that could split the request line or inject a
 /// header. `directory` comes from a workspace cwd, which may
 /// legally contain CR/LF on Unix — that cwd cannot be represented
@@ -307,10 +412,14 @@ impl OpenCodeHttp {
                 .await
                 .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
             let (status, _, body) = read_http_response(&mut stream).await?;
+            // A non-JSON body is preserved as text, not dropped
+            // to Null: on a non-2xx it is often the only place
+            // the real upstream cause is stated.
             let value = if body.is_empty() {
                 Value::Null
             } else {
-                serde_json::from_slice(&body).unwrap_or(Value::Null)
+                serde_json::from_slice(&body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
             };
             Ok((status, value))
         };
@@ -1157,7 +1266,7 @@ impl AgentClient for OpenCodeClient {
         if !(200..300).contains(&status) {
             return Err(AgentsError::provider(
                 &self.id,
-                format!("POST /session failed with HTTP {status}"),
+                http_status_error("POST /session", status, &value),
             ));
         }
         let session_id = value
@@ -1179,7 +1288,7 @@ impl AgentClient for OpenCodeClient {
             overrides.provider_options.as_ref(),
         )?;
         let http = self.ensure_http(&overrides.cwd).await?;
-        let (status, _value) = http
+        let (status, value) = http
             .request(
                 "GET",
                 &session_path(&handle.session_id, ""),
@@ -1191,10 +1300,16 @@ impl AgentClient for OpenCodeClient {
             // Only 404 is a stale handle (fresh fallback);
             // 401/403/5xx are auth/config/server failures and
             // must propagate, not mask as a fresh session.
-            let message = format!(
-                "session {} no longer exists (HTTP {status})",
-                handle.session_id
-            );
+            let message = match http_error_excerpt(&value) {
+                Some(excerpt) => format!(
+                    "session {} no longer exists (HTTP {status}): {excerpt}",
+                    handle.session_id
+                ),
+                None => format!(
+                    "session {} no longer exists (HTTP {status})",
+                    handle.session_id
+                ),
+            };
             return Err(if status == 404 {
                 AgentsError::stale_session_handle(&self.id, message)
             } else {
@@ -1355,7 +1470,10 @@ impl OpenCodeSession {
             if !(200..300).contains(&status) {
                 return Err(AgentsError::provider(
                     &self.provider_id,
-                    format!("POST /session failed with HTTP {status} after serve respawn"),
+                    format!(
+                        "{} after serve respawn",
+                        http_status_error("POST /session", status, &value)
+                    ),
                 ));
             }
             if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
@@ -2003,7 +2121,11 @@ impl AgentSession for OpenCodeSession {
                             if !(200..300).contains(&status) {
                                 outcome = Err(AgentsError::provider(
                                     &self.provider_id,
-                                    format!("POST /session/:id/message failed with HTTP {status}"),
+                                    http_status_error(
+                                        "POST /session/:id/message",
+                                        status,
+                                        &value,
+                                    ),
                                 ));
                                 break;
                             }
@@ -2263,7 +2385,7 @@ impl AgentSession for OpenCodeSession {
             "/permission/{}/reply",
             agents_js::js_text::encode_uri_component(request_id)
         );
-        let (status, _) = self
+        let (status, value) = self
             .http()
             .request(
                 "POST",
@@ -2275,7 +2397,7 @@ impl AgentSession for OpenCodeSession {
         if !(200..300).contains(&status) {
             return Err(AgentsError::provider(
                 &self.provider_id,
-                format!("permission reply failed with HTTP {status}"),
+                http_status_error("permission reply", status, &value),
             ));
         }
         self.pending_permissions
@@ -2540,6 +2662,147 @@ mod tests {
             rx.try_recv(),
             Ok(AgentStreamEvent::PermissionRequested { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn http_500_errors_carry_bounded_body_excerpt() {
+        // Dogfood loop 35: serve answered POST /session/:id/message
+        // with HTTP 500 wrapping an upstream 410 deprecated
+        // endpoint in the body; the error said only "HTTP 500".
+        // Every non-2xx error path must quote a bounded excerpt.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.is_err() {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.trim().split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut buf = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut buf).await;
+                    }
+                    let stream = reader.into_inner();
+                    let (status, body): (u16, &str) = if request_line.starts_with("GET /event") {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                            )
+                            .await;
+                        let _ = stream
+                            .write_all(
+                                b"data: {\"type\":\"server.connected\",\"properties\":{}}\n\n",
+                            )
+                            .await;
+                        let mut buf = [0u8; 1];
+                        let _ = stream.read(&mut buf).await;
+                        return;
+                    } else if request_line.contains("/message") {
+                        (
+                            500,
+                            r#"{"error":{"name":"APIError","data":{"message":"upstream endpoint returned 410 Gone: this model endpoint is deprecated","statusCode":410}}}"#,
+                        )
+                    } else if request_line.starts_with("POST /session ") {
+                        // Non-JSON body: preserved as text.
+                        (500, "upstream 410 deprecated (plain text)")
+                    } else if request_line.starts_with("GET /session/") {
+                        (503, r#"{"error":"resume store exploded"}"#)
+                    } else if request_line.starts_with("POST /permission/") {
+                        (500, r#"{"message":"permission store unavailable"}"#)
+                    } else {
+                        (404, "{}")
+                    };
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // Message path (the reported bug).
+        let session = test_session(port, "build", false);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("hi", &tx).await.unwrap_err().to_string();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(err.contains("410"), "body cause swallowed: {err}");
+        assert!(err.contains("deprecated"), "body cause swallowed: {err}");
+
+        // Session create path, non-JSON body preserved as text.
+        let client = OpenCodeClient::for_server("127.0.0.1", port);
+        let config = AgentSessionConfig {
+            provider: "opencode".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let err = client
+            .create_session(&config)
+            .await
+            .err()
+            .expect("create must fail")
+            .to_string();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(err.contains("410 deprecated (plain text)"), "{err}");
+
+        // Resume path: 503 stays a provider error, with excerpt.
+        let handle = crate::common::persistence_handle("opencode".into(), "ses_gone".into());
+        let err = client
+            .resume_session(&handle, &config)
+            .await
+            .err()
+            .expect("resume must fail")
+            .to_string();
+        assert!(err.contains("HTTP 503"), "{err}");
+        assert!(err.contains("resume store exploded"), "{err}");
+
+        // Permission reply path.
+        let err = session
+            .respond_to_permission(
+                "perm-1",
+                AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: None,
+                    interrupt: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(err.contains("permission store unavailable"), "{err}");
+
+        // Excerpt bounds: no error/message fields falls back to
+        // compact JSON truncated to ~500 chars; empty body none.
+        let long = json!({ "detail_blob": "x".repeat(2000) });
+        let excerpt = http_error_excerpt(&long).unwrap();
+        assert!(excerpt.chars().count() <= 500, "{}", excerpt.len());
+        assert_eq!(http_error_excerpt(&json!({})), None);
+        assert_eq!(http_error_excerpt(&Value::Null), None);
     }
 
     #[tokio::test]

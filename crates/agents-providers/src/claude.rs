@@ -422,6 +422,10 @@ pub struct ClaudeLineMapper {
     is_error: bool,
     error_text: Option<String>,
     permission_denials: Vec<String>,
+    /// A tool result succeeded this turn: the agent got work
+    /// done (possibly recovering from a denial via an allowed
+    /// tool), so denials alone do not fail the turn.
+    saw_successful_tool_result: bool,
     saw_result: bool,
     result_num_turns: Option<u64>,
     saw_unfinished_at_resume: bool,
@@ -437,6 +441,7 @@ impl ClaudeLineMapper {
             is_error: false,
             error_text: None,
             permission_denials: Vec::new(),
+            saw_successful_tool_result: false,
             saw_result: false,
             result_num_turns: None,
             saw_unfinished_at_resume: false,
@@ -470,6 +475,7 @@ impl ClaudeLineMapper {
         self.is_error = false;
         self.error_text = None;
         self.permission_denials.clear();
+        self.saw_successful_tool_result = false;
         self.saw_result = false;
         self.result_num_turns = None;
         self.saw_unfinished_at_resume = false;
@@ -529,11 +535,16 @@ impl ClaudeLineMapper {
     }
 
     /// Permission-blocked surface: tools Claude denied this
-    /// turn. Non-empty means the turn did not do what was
-    /// asked even when the result claims success; callers fail
-    /// the turn with this instead of reporting fake success.
+    /// turn. Denials with no successful tool result mean the
+    /// turn did not do what was asked even when the result
+    /// claims success; callers fail the turn with this instead
+    /// of reporting fake success. A successful tool result
+    /// this turn means the agent recovered through an allowed
+    /// tool (dogfood loop 35: Bash denied, the edit then landed
+    /// via Write) — that turn succeeded and must not be failed
+    /// over the earlier denial.
     pub fn permission_blocked_error(&self) -> Option<String> {
-        if self.permission_denials.is_empty() {
+        if self.permission_denials.is_empty() || self.saw_successful_tool_result {
             None
         } else {
             Some(format!(
@@ -624,6 +635,9 @@ impl ClaudeLineMapper {
                     content,
                     is_error,
                 } => {
+                    if !is_error {
+                        self.saw_successful_tool_result = true;
+                    }
                     out.push(timeline_event(
                         provider,
                         turn_id,
@@ -1940,6 +1954,57 @@ mod tests {
         let blocked = mapper.permission_blocked_error().unwrap();
         assert!(blocked.contains("permission blocked"), "{blocked}");
         assert!(blocked.contains("Bash"), "{blocked}");
+    }
+
+    #[test]
+    fn permission_denial_after_successful_tool_result_is_recovery_not_failure() {
+        // Dogfood loop 35: Bash denied, the agent recovered via
+        // an allowed Write edit, result success carried the
+        // denial — the turn must not be failed over it.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-bash","content":"permission denied","is_error":true}]}}"#,
+            "claude",
+            "turn-1",
+        );
+        mapper.feed(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-write","content":"edit applied"}]}}"#,
+            "claude",
+            "turn-1",
+        );
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu-bash"}]}"#,
+            "claude",
+            "turn-1",
+        );
+        assert!(mapper.error().is_none());
+        assert_eq!(mapper.permission_blocked_error(), None);
+
+        // Per-turn: reset clears the recovery, so a denial-only
+        // next turn still fails instead of fake-succeeding.
+        mapper.reset_turn();
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"Bash","tool_use_id":"t2"}]}"#,
+            "claude",
+            "turn-2",
+        );
+        let blocked = mapper.permission_blocked_error().unwrap();
+        assert!(blocked.contains("Bash"), "{blocked}");
+
+        // Denial-only fake success (only an error tool result)
+        // still fails.
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-bash","content":"permission denied","is_error":true}]}}"#,
+            "claude",
+            "turn-1",
+        );
+        mapper.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu-bash"}]}"#,
+            "claude",
+            "turn-1",
+        );
+        assert!(mapper.permission_blocked_error().is_some());
     }
 
     #[test]
