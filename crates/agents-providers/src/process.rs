@@ -491,8 +491,54 @@ pub async fn spawn_piped(
 /// Write config JSON (may carry MCP secrets) to a private 0600
 /// temp file so it never appears in child argv (`ps`/`/proc`).
 /// Caller owns deletion.
+/// Sweep stale MCP config temp files left by a crashed or
+/// SIGKILLed daemon: they may carry MCP secrets and otherwise
+/// sit in the temp dir forever. Only files whose embedded
+/// pid is dead are removed — a live pid (another daemon, or
+/// pid reuse) keeps its file. Runs once per process.
+fn sweep_stale_mcp_config_files() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix("agents-mcp-config-") else {
+                continue;
+            };
+            let Some(pid) = rest
+                .split('-')
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == std::process::id() || pid_is_alive(pid) {
+                continue;
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
+    });
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    // Signal 0: existence/permission probe, no signal sent.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    // No portable probe: never delete another process's file.
+    true
+}
+
 pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    sweep_stale_mcp_config_files();
     for attempt in 0..16 {
         let path = std::env::temp_dir().join(format!(
             "agents-mcp-config-{}-{}-{attempt}.json",
