@@ -850,7 +850,9 @@ enum WorkspaceCommands {
     /// Create a workspace (and its project, if needed).
     Create {
         path: String,
-        #[arg(long, default_value = "directory", value_parser = ["directory", "worktree", "local_checkout"])]
+        /// Workspace kind (default local_checkout, matching
+        /// MCP/RPC omission; directory stays explicit).
+        #[arg(long, default_value = "local_checkout", value_parser = ["directory", "worktree", "local_checkout"])]
         kind: String,
         /// Native worktree: new branch slug (kind=worktree cuts a
         /// core-owned git worktree under <home>/worktrees).
@@ -1229,12 +1231,11 @@ async fn build_core(
 fn validate_plugin_dir(
     directory: &std::path::Path,
 ) -> Result<serde_json::Value, agents_core::AgentsError> {
-    let err = |m: String| agents_core::AgentsError::Other(m);
+    let err = |m: String| agents_core::AgentsError::InvalidConfig(m);
     if !directory.is_dir() {
-        return Err(err(format!(
-            "plugin directory not found: {}",
-            directory.display()
-        )));
+        return Err(agents_core::AgentsError::PluginNotFound(
+            directory.display().to_string(),
+        ));
     }
     let manifest_file = agents_core::plugins::manifest_path(directory);
     let raw = agents_core::read_to_string_capped(&manifest_file, agents_core::MAX_MANIFEST_BYTES)
@@ -1373,7 +1374,7 @@ fn init_plugin_dir(
     id: Option<&str>,
     force: bool,
 ) -> Result<serde_json::Value, agents_core::AgentsError> {
-    let err = |m: String| agents_core::AgentsError::Other(m);
+    let err = |m: String| agents_core::AgentsError::InvalidConfig(m);
     let id = match id {
         Some(id) => id.to_string(),
         None => directory
@@ -3722,7 +3723,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = AgentsCore::new(CoreConfig::new(home.clone()));
             let config = core.load_daemon_config()?;
             if !config.plugins_enabled {
-                return Err(agents_core::AgentsError::Other(
+                return Err(agents_core::AgentsError::InvalidConfig(
                     "plugins are disabled: set pluginsEnabled=true in config.json".to_string(),
                 ));
             }
@@ -4170,7 +4171,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     kind,
                     external_subject.clone(),
                 )
-                .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
+                .map_err(|e| {
+                    if e.code().starts_with("invalid_") {
+                        agents_core::AgentsError::InvalidConfig(e.to_string())
+                    } else {
+                        agents_core::AgentsError::Other(e.to_string())
+                    }
+                })?;
             if json_mode {
                 // The code is the operator-requested output, shown once.
                 outln!(
