@@ -2309,3 +2309,50 @@ fn routed_create_run_flags_match_local() {
     assert_eq!(run_row["background"], true, "{run_row}");
     assert_eq!(run_row["config"]["systemPrompt"], "run prompt", "{run_row}");
 }
+
+#[test]
+fn workspace_status_cli_json_human_and_not_found() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "workspace", "create", &cwd]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "status", &workspace_id],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["workspaceId"], workspace_id, "{status}");
+    assert_eq!(status["isGitRepository"], false, "{status}");
+    assert_eq!(status["clean"], true, "{status}");
+
+    let out = agents(home.path(), &["workspace", "status", &workspace_id]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("not a git repository"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "status", "no-such-workspace"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
