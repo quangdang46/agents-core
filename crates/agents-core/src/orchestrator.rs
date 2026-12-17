@@ -1231,43 +1231,59 @@ impl Drop for TurnAbortGuard {
                 }
             }
             let record_running = {
-                let registry = core.inner.registry.read().await;
-                registry
-                    .get(&agent_id)
-                    .map(|record| record.last_status == AgentStatus::Running)
+                let owned_id = agent_id.clone();
+                core.registry_read(move |registry| {
+                    registry
+                        .get(&owned_id)
+                        .map(|record| record.last_status == AgentStatus::Running)
+                })
+                .await
             };
-            if record_running == Some(true) {
-                let status = if success {
-                    AgentStatus::Idle
-                } else {
-                    AgentStatus::Error
-                };
-                let attention = if success {
-                    AttentionReason::Finished
-                } else {
-                    AttentionReason::Error
-                };
-                let _ = core.set_status(&agent_id, status, Some(attention)).await;
-            }
             if record_running.is_some() {
-                let mut registry = core.inner.registry.write().await;
-                if let Some(record) = registry.get_mut(&agent_id) {
-                    let mut changed = false;
-                    if let Some(error) = &error {
-                        record.last_error = Some(error.clone());
-                        record.last_error_code =
-                            Some(code.clone().unwrap_or_else(|| "turn_failed".into()));
-                        changed = true;
+                // One blocking operation for the whole settle:
+                // status save, then error/persistence save,
+                // under one std lock hold, so a concurrent
+                // snapshot never observes the settled status
+                // without its error fields.
+                let owned_id = agent_id.clone();
+                let owned_error = error.clone();
+                let owned_code = code.clone();
+                let owned_session = session.clone();
+                let bus = core.inner.bus.clone();
+                core.registry_blocking(move |registry| {
+                    if record_running == Some(true) {
+                        let status = if success {
+                            AgentStatus::Idle
+                        } else {
+                            AgentStatus::Error
+                        };
+                        let attention = if success {
+                            AttentionReason::Finished
+                        } else {
+                            AttentionReason::Error
+                        };
+                        let _ =
+                            registry_set_status(registry, &bus, &owned_id, status, Some(attention));
                     }
-                    if let Some(handle) = session.describe_persistence() {
-                        record.persistence = Some(handle);
-                        changed = true;
+                    if let Some(record) = registry.get_mut(&owned_id) {
+                        let mut changed = false;
+                        if let Some(error) = &owned_error {
+                            record.last_error = Some(error.clone());
+                            record.last_error_code =
+                                Some(owned_code.clone().unwrap_or_else(|| "turn_failed".into()));
+                            changed = true;
+                        }
+                        if let Some(handle) = owned_session.describe_persistence() {
+                            record.persistence = Some(handle);
+                            changed = true;
+                        }
+                        if changed {
+                            let snapshot = record.clone();
+                            let _ = registry.save(&snapshot);
+                        }
                     }
-                    if changed {
-                        let snapshot = record.clone();
-                        let _ = registry.save(&snapshot);
-                    }
-                }
+                })
+                .await;
             }
             // A stop+restart superseded this epoch: settle the
             // agent (above) but do not wake a parent in the new
@@ -1381,7 +1397,21 @@ struct Inner {
     /// is when listen/provider-registry resolution reads the
     /// same file (docs/data-model.md §2).
     config_store: Arc<DaemonConfigStore>,
-    registry: RwLock<AgentRegistry>,
+    /// Agent registry behind two locks: `registry_order`
+    /// (tokio) serializes async callers — the write guard is
+    /// held across the `spawn_blocking` await in
+    /// `registry_blocking`, so ordering is unchanged — and
+    /// the std rwlock lets the registry itself move to a
+    /// blocking thread by `Arc` clone instead of being
+    /// taken out of the core. The `Arc` sits outside the
+    /// tokio lock so the sync `snapshot`/`list_snapshots`
+    /// reads can take the std lock directly: they wait out
+    /// an in-flight blocking save instead of reporting the
+    /// agent missing / the list empty for its whole flock
+    /// wait, which the held-across-await tokio guard would
+    /// otherwise make observable.
+    registry: Arc<std::sync::RwLock<AgentRegistry>>,
+    registry_order: RwLock<()>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
@@ -1564,6 +1594,44 @@ fn label_remove_both(labels: &mut std::collections::HashMap<String, String>, nam
     labels.remove(&format!("paseo.{name}"));
 }
 
+/// Status transition + save + AgentState publish, run inside
+/// a `registry_blocking` closure. Settle paths that follow
+/// the status save with an error/persistence save call this
+/// from the same closure, so the sequence stays atomic
+/// against readers (the std lock is held throughout) instead
+/// of exposing the intermediate status at a yield point
+/// between two blocking operations.
+fn registry_set_status(
+    registry: &mut AgentRegistry,
+    bus: &EventBus,
+    id: &str,
+    status: AgentStatus,
+    attention: Option<AttentionReason>,
+) -> Result<()> {
+    let record = registry
+        .get_mut(id)
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+    record.last_status = status;
+    record.last_activity_at = Some(Utc::now());
+    if let Some(reason) = attention {
+        // Background agents never raise attention.
+        if record.background != Some(true) {
+            record.requires_attention = Some(true);
+            record.attention_reason = Some(reason);
+            record.attention_timestamp = Some(Utc::now());
+        }
+    }
+    record.touch();
+    let snapshot = record.clone();
+    registry.save(&snapshot)?;
+    // Published under the registry lock, as before, so
+    // AgentState events cannot reorder against saves.
+    bus.publish(CoreEvent::AgentState {
+        agent_id: id.to_string(),
+    });
+    Ok(())
+}
+
 /// Stat-only fingerprint of the on-disk registries
 /// `refresh_external_state` merges: agent record files under
 /// `agents/` (one level of project dirs) plus the workspace
@@ -1690,7 +1758,8 @@ impl AgentsCore {
             inner: Arc::new(Inner {
                 config_store: Arc::new(DaemonConfigStore::new(&home)),
                 config,
-                registry: RwLock::new(AgentRegistry::new(home.clone())),
+                registry: Arc::new(std::sync::RwLock::new(AgentRegistry::new(home.clone()))),
+                registry_order: RwLock::new(()),
                 timelines: TimelineStore::new(home.clone()),
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
@@ -1800,6 +1869,100 @@ impl AgentsCore {
         .expect("workspace read task panicked");
         drop(guard);
         result
+    }
+
+    /// Run one synchronous agent-registry operation on the
+    /// blocking pool. Every registry mutator (insert / save /
+    /// remove) takes the per-record `record_lock` flock (up
+    /// to 10s behind a wedged holder), re-reads the disk
+    /// record, and persists with an atomic fsync write; load
+    /// and merge scan every project dir and record file (up
+    /// to 4MiB each), with quarantine/migration renames on
+    /// load. This is the hottest path in the core (every
+    /// status transition saves), and none of it may pin an
+    /// async worker. The outer tokio write guard is held
+    /// across the await, so operations keep their previous
+    /// global serialization and ordering; only the worker
+    /// is freed. The closure must not call back into the
+    /// core (it would deadlock on the held guard).
+    ///
+    /// Cancellation caveat: dropping this future releases
+    /// the tokio guard while the blocking operation still
+    /// runs to completion (`spawn_blocking` cannot be
+    /// cancelled), so the caller loses the result but the
+    /// mutation may still land. The inner std rwlock then
+    /// serializes every later registry operation behind the
+    /// dropped one, so data and apply order are preserved.
+    async fn registry_blocking<T, F>(&self, op: F) -> T
+    where
+        F: FnOnce(&mut AgentRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.inner.registry_order.write().await;
+        let result = Self::registry_blocking_on(self.inner.registry.clone(), op).await;
+        drop(guard);
+        result
+    }
+
+    /// [`AgentsCore::registry_blocking`] on an already-cloned
+    /// registry `Arc`, for the few callers that must hold the
+    /// tokio guard across follow-up async work after the
+    /// blocking operation (archive's queue clear, start's
+    /// machine seeding), exactly as they held the write
+    /// guard before.
+    async fn registry_blocking_on<T, F>(registry: Arc<std::sync::RwLock<AgentRegistry>>, op: F) -> T
+    where
+        F: FnOnce(&mut AgentRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let mut registry = registry.write().expect("agent registry lock poisoned");
+            op(&mut registry)
+        })
+        .await
+        .expect("agent registry blocking task panicked")
+    }
+
+    /// In-memory agent-registry read: the std lock is taken
+    /// briefly under the tokio read guard, inline on the
+    /// async worker. Contention on the std lock is only
+    /// possible after a dropped `registry_blocking` future
+    /// (see its caveat); that case waits on the blocking
+    /// pool instead of pinning the worker behind the
+    /// orphaned operation's flock wait.
+    async fn registry_read<T, F>(&self, op: F) -> T
+    where
+        F: FnOnce(&AgentRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.inner.registry_order.read().await;
+        let result = Self::registry_read_on(self.inner.registry.clone(), op).await;
+        drop(guard);
+        result
+    }
+
+    /// [`AgentsCore::registry_read`] on an already-cloned
+    /// registry `Arc`, for callers holding the tokio read
+    /// guard across follow-up async work (external-refresh
+    /// machine seeding), as they held it before.
+    async fn registry_read_on<T, F>(registry: Arc<std::sync::RwLock<AgentRegistry>>, op: F) -> T
+    where
+        F: FnOnce(&AgentRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        match registry.try_read() {
+            Ok(registry) => return op(&registry),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                panic!("agent registry lock poisoned")
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        tokio::task::spawn_blocking(move || {
+            let registry = registry.read().expect("agent registry lock poisoned");
+            op(&registry)
+        })
+        .await
+        .expect("agent registry read task panicked")
     }
 
     /// Run one synchronous SQLite operation on the blocking
@@ -2515,14 +2678,14 @@ impl AgentsCore {
         }
         // Only the primary migrates legacy record files; a
         // secondary/read-only load is a pure read of the registry.
-        {
-            let mut registry = self.inner.registry.write().await;
+        self.registry_blocking(move |registry| {
             if mode.is_primary() {
-                registry.load_from_disk()?;
+                registry.load_from_disk()
             } else {
-                registry.load_from_disk_without_migration()?;
+                registry.load_from_disk_without_migration()
             }
-        }
+        })
+        .await?;
         // Only the primary recovers a leftover label transaction;
         // secondary/read-only loads are pure reads that freeze
         // writes instead of racing the daemon's compound commit.
@@ -2569,41 +2732,72 @@ impl AgentsCore {
         // `running` with no live runtime. Secondary/read-only
         // loads keep the recorded status exactly as the daemon
         // left it.
-        let mut recovered_running: Vec<String> = Vec::new();
+        let recovered_running: Vec<String>;
         {
-            let mut registry = self.inner.registry.write().await;
+            // The tokio write guard stays held across the
+            // machine seeding below, as before; the registry
+            // scan + stale-record saves run on the blocking
+            // pool. Machines seed after the saves (they were
+            // inserted first, then flipped to Closed per save):
+            // the closure reports which stale saves landed, so
+            // the seeded statuses — including on a save error
+            // partway through — match the previous state.
+            let guard = self.inner.registry_order.write().await;
+            let primary = mode.is_primary();
+            let (records, stale, saved_stale, result) =
+                Self::registry_blocking_on(self.inner.registry.clone(), move |registry| {
+                    let records: Vec<(String, AgentStatus)> = registry
+                        .list(true, true)
+                        .iter()
+                        .map(|r| (r.id.clone(), r.last_status))
+                        .collect();
+                    let mut stale: Vec<String> = Vec::new();
+                    let mut saved_stale: Vec<String> = Vec::new();
+                    let mut result: Result<()> = Ok(());
+                    if primary {
+                        stale = registry
+                            .list(true, true)
+                            .iter()
+                            .filter(|r| r.last_status == AgentStatus::Running)
+                            .map(|r| r.id.clone())
+                            .collect();
+                        for id in &stale {
+                            if let Some(record) = registry.get_mut(id) {
+                                record.last_status = AgentStatus::Closed;
+                                record.touch();
+                                let snapshot = record.clone();
+                                if let Err(e) = registry.save(&snapshot) {
+                                    result = Err(e);
+                                    break;
+                                }
+                            }
+                            saved_stale.push(id.clone());
+                        }
+                    }
+                    (records, stale, saved_stale, result)
+                })
+                .await;
+            recovered_running = stale;
             let mut machines = self.inner.machines.lock().await;
-            for record in registry.list(true, true) {
+            for (id, status) in records {
                 machines.insert(
-                    record.id.clone(),
+                    id.clone(),
                     ManagedAgent {
-                        id: record.id.clone(),
-                        status: record.last_status,
+                        id,
+                        status,
                         active_turn_id: None,
                         run_generation: 0,
                     },
                 );
             }
-            if mode.is_primary() {
-                let stale: Vec<String> = registry
-                    .list(true, true)
-                    .iter()
-                    .filter(|r| r.last_status == AgentStatus::Running)
-                    .map(|r| r.id.clone())
-                    .collect();
-                recovered_running = stale.clone();
-                for id in stale {
-                    if let Some(record) = registry.get_mut(&id) {
-                        record.last_status = AgentStatus::Closed;
-                        record.touch();
-                        let snapshot = record.clone();
-                        registry.save(&snapshot)?;
-                    }
-                    if let Some(m) = machines.get_mut(&id) {
-                        m.status = AgentStatus::Closed;
-                    }
+            for id in &saved_stale {
+                if let Some(m) = machines.get_mut(id) {
+                    m.status = AgentStatus::Closed;
                 }
             }
+            drop(machines);
+            drop(guard);
+            result?;
         }
         *self.inner.start_mode.lock().expect("start mode lock") = Some(mode);
         self.set_lifecycle_phase(CoreLifecycle::Started);
@@ -2636,18 +2830,19 @@ impl AgentsCore {
                 .resume_prompt
                 .clone()
                 .unwrap_or_else(|| "Resume working.".to_string());
-            let stale: Vec<String> = {
-                let registry = self.inner.registry.read().await;
-                let visible: std::collections::HashSet<String> = registry
-                    .list(false, false)
-                    .iter()
-                    .map(|r| r.id.clone())
-                    .collect();
-                recovered_running
-                    .into_iter()
-                    .filter(|id| visible.contains(id))
-                    .collect()
-            };
+            let visible: std::collections::HashSet<String> = self
+                .registry_read(|registry| {
+                    registry
+                        .list(false, false)
+                        .iter()
+                        .map(|r| r.id.clone())
+                        .collect()
+                })
+                .await;
+            let stale: Vec<String> = recovered_running
+                .into_iter()
+                .filter(|id| visible.contains(id))
+                .collect();
             for id in stale {
                 // Weak: a resume spawn that has not started yet
                 // must not keep a dropped core alive (or run
@@ -2760,25 +2955,23 @@ impl AgentsCore {
             }
             None => return Err(AgentsError::NotStarted),
         }
-        self.inner
-            .registry
-            .write()
-            .await
-            .load_from_disk_without_migration()?;
+        self.registry_blocking(|registry| registry.load_from_disk_without_migration())
+            .await?;
         self.workspace_blocking(|workspaces| workspaces.load_read_only())
             .await?;
         self.load_schedules().await?;
         // Seed machines for agents that appeared since load;
         // existing machines may hold a live turn in this process
         // and are left alone.
-        let records: Vec<(String, AgentStatus)> = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .list(true, true)
-                .iter()
-                .map(|r| (r.id.clone(), r.last_status))
-                .collect()
-        };
+        let records: Vec<(String, AgentStatus)> = self
+            .registry_read(|registry| {
+                registry
+                    .list(true, true)
+                    .iter()
+                    .map(|r| (r.id.clone(), r.last_status))
+                    .collect()
+            })
+            .await;
         let mut machines = self.inner.machines.lock().await;
         for (id, status) in records {
             machines.entry(id.clone()).or_insert(ManagedAgent {
@@ -2835,24 +3028,42 @@ impl AgentsCore {
             }
             live
         };
-        let merged = self.inner.registry.write().await.merge_from_disk(&live);
+        let merged = self
+            .registry_blocking(move |registry| registry.merge_from_disk(&live))
+            .await;
         if merged.is_err() {
             merged_ok = false;
         }
         if let Ok((added, updated, removed)) = merged {
             if !added.is_empty() {
-                let registry = self.inner.registry.read().await;
+                // Read guard held across the machine seeding,
+                // as before, so a delete cannot interleave
+                // between the status read and the insert.
+                let guard = self.inner.registry_order.read().await;
+                let owned_added = added.clone();
+                let statuses =
+                    Self::registry_read_on(self.inner.registry.clone(), move |registry| {
+                        owned_added
+                            .iter()
+                            .filter_map(|id| {
+                                registry
+                                    .get(id)
+                                    .map(|record| (id.clone(), record.last_status))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
                 let mut machines = self.inner.machines.lock().await;
-                for id in &added {
-                    if let Some(record) = registry.get(id) {
-                        machines.entry(id.clone()).or_insert(ManagedAgent {
-                            id: id.clone(),
-                            status: record.last_status,
-                            active_turn_id: None,
-                            run_generation: 0,
-                        });
-                    }
+                for (id, status) in statuses {
+                    machines.entry(id.clone()).or_insert(ManagedAgent {
+                        id,
+                        status,
+                        active_turn_id: None,
+                        run_generation: 0,
+                    });
                 }
+                drop(machines);
+                drop(guard);
             }
             for id in added.into_iter().chain(updated) {
                 self.inner
@@ -3202,7 +3413,9 @@ impl AgentsCore {
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
         }
-        let record = self.inner.registry.write().await.insert(record)?;
+        let record = self
+            .registry_blocking(move |registry| registry.insert(record))
+            .await?;
         self.inner
             .machines
             .lock()
@@ -3482,7 +3695,12 @@ impl AgentsCore {
             )
             .await?;
         if existing {
-            if let Some(record) = self.inner.registry.read().await.get(&assigned_id).cloned() {
+            let existing_record = {
+                let owned_id = assigned_id.clone();
+                self.registry_read(move |registry| registry.get(&owned_id).cloned())
+                    .await
+            };
+            if let Some(record) = existing_record {
                 self.complete_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
                 return Ok((record, true));
@@ -3533,7 +3751,19 @@ impl AgentsCore {
     }
 
     pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
-        let registry = self.inner.registry.try_read().ok()?;
+        // Sync in-memory read. This waits on the std lock
+        // behind an in-flight blocking-pool save (its flock
+        // wait included) rather than reporting the agent
+        // missing for the save's duration; the save completes
+        // independently on the blocking pool, so this cannot
+        // deadlock, but a caller on an async worker is pinned
+        // for the wait. Async callers that must not pin a
+        // worker need an async snapshot path instead.
+        let registry = self
+            .inner
+            .registry
+            .read()
+            .expect("agent registry lock poisoned");
         let record = registry.get(id)?.clone();
         let children = registry.children_of(id).len();
         let pending = self
@@ -3556,9 +3786,14 @@ impl AgentsCore {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<AgentSnapshot> {
-        let Ok(registry) = self.inner.registry.try_read() else {
-            return Vec::new();
-        };
+        // Waits behind an in-flight save, like `snapshot`:
+        // an empty list for a save's whole flock wait would
+        // read as every agent deleted.
+        let registry = self
+            .inner
+            .registry
+            .read()
+            .expect("agent registry lock poisoned");
         // Precompute child counts and pending-permission counts
         // once: children_of per agent was an O(n^2) registry
         // scan+sort, and the pending lock was taken per row.
@@ -3818,14 +4053,12 @@ impl AgentsCore {
                 }
             }
         }
-        let record = self
-            .inner
-            .registry
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+                .await
+        }
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         // Counted before the client lookup: a registry replace
         // retiring the client grabbed below must not prune it
         // while this creation is in flight (the session is not
@@ -3885,11 +4118,14 @@ impl AgentsCore {
     /// or turn must never resurrect it or its provider session.
     /// Unknown agents keep the `AgentNotFound` taxonomy.
     async fn require_agent_not_archived(&self, id: &str) -> Result<()> {
-        let registry = self.inner.registry.read().await;
-        let record = registry
-            .get(id)
+        let owned_id = id.to_string();
+        let archived = self
+            .registry_read(move |registry| {
+                registry.get(&owned_id).map(|record| record.is_archived())
+            })
+            .await
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        if record.is_archived() {
+        if archived {
             return Err(AgentsError::AgentArchived(id.to_string()));
         }
         Ok(())
@@ -4176,11 +4412,14 @@ impl AgentsCore {
             let mut drain = Vec::new();
             for (agent_id, items, held) in grouped {
                 let known = {
-                    let registry = self.inner.registry.read().await;
-                    registry
-                        .get(&agent_id)
-                        .map(|r| !r.is_archived())
-                        .unwrap_or(false)
+                    let owned_id = agent_id.clone();
+                    self.registry_read(move |registry| {
+                        registry
+                            .get(&owned_id)
+                            .map(|r| !r.is_archived())
+                            .unwrap_or(false)
+                    })
+                    .await
                 };
                 if !known {
                     self.persist_queue_logged(&agent_id).await;
@@ -4388,7 +4627,11 @@ impl AgentsCore {
     /// is [`AgentsError::AgentNotFound`]; an agent with no queue
     /// reads as empty and not held.
     pub async fn queue_snapshot(&self, id: &str) -> Result<QueueSnapshot> {
-        if self.inner.registry.read().await.get(id).is_none() {
+        let owned_id = id.to_string();
+        if self
+            .registry_read(move |registry| registry.get(&owned_id).is_none())
+            .await
+        {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
         // Cursor first: a mutation landing while rows are read
@@ -4443,7 +4686,11 @@ impl AgentsCore {
     pub async fn withdraw_queued(&self, id: &str, message_id: &str) -> Result<QueuedMessage> {
         self.require_started()?;
         self.require_writable("withdraw_queued")?;
-        if self.inner.registry.read().await.get(id).is_none() {
+        let owned_id = id.to_string();
+        if self
+            .registry_read(move |registry| registry.get(&owned_id).is_none())
+            .await
+        {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
         if self
@@ -4560,14 +4807,16 @@ impl AgentsCore {
                 result: receipt.result,
             });
         }
-        let running = self
-            .inner
-            .registry
-            .read()
+        let running = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                registry
+                    .get(&owned_id)
+                    .map(|r| r.last_status == AgentStatus::Running)
+                    .unwrap_or(false)
+            })
             .await
-            .get(id)
-            .map(|r| r.last_status == AgentStatus::Running)
-            .unwrap_or(false);
+        };
         if behavior == ActiveTurnBehavior::Steer && running {
             let switch_ahead = snapshot
                 .messages
@@ -4798,11 +5047,14 @@ impl AgentsCore {
             ));
         }
         {
-            let registry = self.inner.registry.read().await;
-            let record = registry
-                .get(id)
+            let owned_id = id.to_string();
+            let archived = self
+                .registry_read(move |registry| {
+                    registry.get(&owned_id).map(|record| record.is_archived())
+                })
+                .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-            if record.is_archived() {
+            if archived {
                 return Err(AgentsError::AgentArchived(id.to_string()));
             }
         }
@@ -4902,10 +5154,9 @@ impl AgentsCore {
                 ))
             })?;
         let current_provider = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .get(id)
-                .map(|r| r.provider.clone())
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id).map(|r| r.provider.clone()))
+                .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
         };
         if switch.target_provider != current_provider {
@@ -4996,9 +5247,12 @@ impl AgentsCore {
             .clone()
             .expect("switch batch carries a switch");
         let record = {
-            let registry = self.inner.registry.read().await;
-            match registry.get(id) {
-                Some(record) => record.clone(),
+            let owned_id = id.to_string();
+            match self
+                .registry_read(move |registry| registry.get(&owned_id).cloned())
+                .await
+            {
+                Some(record) => record,
                 None => {
                     return Err(DispatchFailure::return_batch(AgentsError::AgentNotFound(
                         id.to_string(),
@@ -5075,11 +5329,8 @@ impl AgentsCore {
         }
         prospective.config = Some(config);
         prospective.touch();
-        self.inner
-            .registry
-            .write()
+        self.registry_blocking(move |registry| registry.save(&prospective))
             .await
-            .save(&prospective)
             .map_err(DispatchFailure::return_batch)?;
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
@@ -5164,7 +5415,10 @@ impl AgentsCore {
         // Swap the record (durable + in-memory in one save). A
         // failure here is still pre-swap: close the new session
         // and leave the old provider untouched.
-        if let Err(e) = self.inner.registry.write().await.save(&prospective) {
+        let save_result = self
+            .registry_blocking(move |registry| registry.save(&prospective))
+            .await;
+        if let Err(e) = save_result {
             let _ = new_session.close().await;
             return Err(DispatchFailure::return_batch(e));
         }
@@ -5328,16 +5582,25 @@ impl AgentsCore {
             }
             let _ = machine.transition_to(AgentStatus::Error);
         }
-        let _ = self
-            .set_status(id, AgentStatus::Error, Some(AttentionReason::Error))
-            .await;
-        let mut registry = self.inner.registry.write().await;
-        if let Some(record) = registry.get_mut(id) {
-            record.last_error = Some(error.to_string());
-            record.last_error_code = Some("turn_failed".into());
-            let snapshot = record.clone();
-            let _ = registry.save(&snapshot);
-        }
+        let owned_id = id.to_string();
+        let owned_error = error.to_string();
+        let bus = self.inner.bus.clone();
+        self.registry_blocking(move |registry| {
+            let _ = registry_set_status(
+                registry,
+                &bus,
+                &owned_id,
+                AgentStatus::Error,
+                Some(AttentionReason::Error),
+            );
+            if let Some(record) = registry.get_mut(&owned_id) {
+                record.last_error = Some(owned_error);
+                record.last_error_code = Some("turn_failed".into());
+                let snapshot = record.clone();
+                let _ = registry.save(&snapshot);
+            }
+        })
+        .await;
     }
 
     /// Execute a single turn where the provider receives `prompt`
@@ -5640,25 +5903,38 @@ impl AgentsCore {
         } else {
             Some(AttentionReason::Error)
         };
-        self.set_status(id, status, attention).await?;
-        if let Some(err) = &failed {
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(id) {
-                record.last_error = Some(err.clone());
-                record.last_error_code =
-                    Some(failed_code.clone().unwrap_or_else(|| "turn_failed".into()));
-                let snapshot = record.clone();
-                let _ = registry.save(&snapshot);
-            }
-        }
-        // Persist the provider's session handle for resume.
-        if let Some(handle) = session.describe_persistence() {
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(id) {
-                record.persistence = Some(handle);
-                let snapshot = record.clone();
-                let _ = registry.save(&snapshot);
-            }
+        // One blocking operation for the whole settle (status
+        // save, error save, persistence save in the previous
+        // order), so readers never observe the settled status
+        // without its error fields at a yield between saves.
+        {
+            let owned_id = id.to_string();
+            let owned_failed = failed.clone();
+            let owned_code = failed_code.clone();
+            let owned_session = session.clone();
+            let bus = self.inner.bus.clone();
+            self.registry_blocking(move |registry| -> Result<()> {
+                registry_set_status(registry, &bus, &owned_id, status, attention)?;
+                if let Some(err) = &owned_failed {
+                    if let Some(record) = registry.get_mut(&owned_id) {
+                        record.last_error = Some(err.clone());
+                        record.last_error_code =
+                            Some(owned_code.unwrap_or_else(|| "turn_failed".into()));
+                        let snapshot = record.clone();
+                        let _ = registry.save(&snapshot);
+                    }
+                }
+                // Persist the provider's session handle for resume.
+                if let Some(handle) = owned_session.describe_persistence() {
+                    if let Some(record) = registry.get_mut(&owned_id) {
+                        record.persistence = Some(handle);
+                        let snapshot = record.clone();
+                        let _ = registry.save(&snapshot);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
         }
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
@@ -5747,12 +6023,16 @@ impl AgentsCore {
                     *usage = u.clone();
                 }
                 if let Some(metrics) = metrics {
-                    let mut registry = self.inner.registry.write().await;
-                    if let Some(record) = registry.get_mut(agent_id) {
-                        record.session_metrics = Some(metrics.clone());
-                        let snapshot = record.clone();
-                        let _ = registry.save(&snapshot);
-                    }
+                    let owned_id = agent_id.to_string();
+                    let owned_metrics = metrics.clone();
+                    self.registry_blocking(move |registry| {
+                        if let Some(record) = registry.get_mut(&owned_id) {
+                            record.session_metrics = Some(owned_metrics);
+                            let snapshot = record.clone();
+                            let _ = registry.save(&snapshot);
+                        }
+                    })
+                    .await;
                 }
             }
             AgentStreamEvent::UsageUpdated { usage: u, .. } => {
@@ -5837,15 +6117,19 @@ impl AgentsCore {
         let child_id = child_id.to_string();
         tokio::spawn(async move {
             let parent_id = {
-                let registry = core.inner.registry.read().await;
-                registry.get(&child_id).and_then(|r| {
-                    if label_get(&r.labels, "notify-on-finish").map(String::as_str) == Some("false")
-                    {
-                        None
-                    } else {
-                        r.parent_agent_id().map(str::to_string)
-                    }
+                let owned_id = child_id.clone();
+                core.registry_read(move |registry| {
+                    registry.get(&owned_id).and_then(|r| {
+                        if label_get(&r.labels, "notify-on-finish").map(String::as_str)
+                            == Some("false")
+                        {
+                            None
+                        } else {
+                            r.parent_agent_id().map(str::to_string)
+                        }
+                    })
                 })
+                .await
             };
             let Some(parent_id) = parent_id else {
                 return;
@@ -5856,11 +6140,14 @@ impl AgentsCore {
                 format!("Subagent {child_id} failed its work.")
             };
             let parent_running = {
-                let registry = core.inner.registry.read().await;
-                registry
-                    .get(&parent_id)
-                    .map(|r| r.last_status == AgentStatus::Running)
-                    .unwrap_or(true)
+                let owned_id = parent_id.clone();
+                core.registry_read(move |registry| {
+                    registry
+                        .get(&owned_id)
+                        .map(|r| r.last_status == AgentStatus::Running)
+                        .unwrap_or(true)
+                })
+                .await
             };
             if parent_running {
                 let mut queues = core.inner.queues.lock().await;
@@ -6395,53 +6682,42 @@ impl AgentsCore {
         status: AgentStatus,
         attention: Option<AttentionReason>,
     ) -> Result<()> {
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.last_status = status;
-        record.last_activity_at = Some(Utc::now());
-        if let Some(reason) = attention {
-            // Background agents never raise attention.
-            if record.background != Some(true) {
-                record.requires_attention = Some(true);
-                record.attention_reason = Some(reason);
-                record.attention_timestamp = Some(Utc::now());
-            }
-        }
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        self.inner.bus.publish(CoreEvent::AgentState {
-            agent_id: id.to_string(),
-        });
-        Ok(())
+        let owned_id = id.to_string();
+        let bus = self.inner.bus.clone();
+        self.registry_blocking(move |registry| {
+            registry_set_status(registry, &bus, &owned_id, status, attention)
+        })
+        .await
     }
 
     async fn set_attention(&self, id: &str, attention: Option<AttentionReason>) -> Result<()> {
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        match attention {
-            Some(reason) => {
-                record.requires_attention = Some(true);
-                record.attention_reason = Some(reason);
-                record.attention_timestamp = Some(Utc::now());
+        let owned_id = id.to_string();
+        let bus = self.inner.bus.clone();
+        self.registry_blocking(move |registry| {
+            let record = registry
+                .get_mut(&owned_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+            match attention {
+                Some(reason) => {
+                    record.requires_attention = Some(true);
+                    record.attention_reason = Some(reason);
+                    record.attention_timestamp = Some(Utc::now());
+                }
+                None => {
+                    record.requires_attention = Some(false);
+                    record.attention_reason = None;
+                }
             }
-            None => {
-                record.requires_attention = Some(false);
-                record.attention_reason = None;
-            }
-        }
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        self.inner.bus.publish(CoreEvent::Attention {
-            agent_id: id.to_string(),
-            reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
-        });
-        Ok(())
+            record.touch();
+            let snapshot = record.clone();
+            registry.save(&snapshot)?;
+            bus.publish(CoreEvent::Attention {
+                agent_id: owned_id,
+                reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
+            });
+            Ok(())
+        })
+        .await
     }
 
     /// Acknowledge attention (deliberate focus / interaction with the chat).
@@ -6863,12 +7139,13 @@ impl AgentsCore {
     }
 
     async fn agent_is_running(&self, id: &str) -> bool {
-        self.inner
-            .registry
-            .read()
-            .await
-            .get(id)
-            .is_some_and(|r| r.last_status == AgentStatus::Running)
+        let owned_id = id.to_string();
+        self.registry_read(move |registry| {
+            registry
+                .get(&owned_id)
+                .is_some_and(|r| r.last_status == AgentStatus::Running)
+        })
+        .await
     }
 
     async fn queue_is_held(&self, id: &str) -> bool {
@@ -6900,17 +7177,22 @@ impl AgentsCore {
         }
         let behavior = behavior.unwrap_or_else(|| sender.default_behavior());
         let mut status = {
-            let registry = self.inner.registry.read().await;
-            let record = registry
-                .get(id)
+            let owned_id = id.to_string();
+            let found = self
+                .registry_read(move |registry| {
+                    registry
+                        .get(&owned_id)
+                        .map(|record| (record.is_archived(), record.last_status))
+                })
+                .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
             // Before any receipt claim or queue admission: an
             // archived agent accepts no prompt (the receipt must
             // not be claimed for a prompt that can never run).
-            if record.is_archived() {
+            if found.0 {
                 return Err(AgentsError::AgentArchived(id.to_string()));
             }
-            record.last_status
+            found.1
         };
         if status == AgentStatus::Running {
             // Stale `running` with no live turn (persisted
@@ -7494,11 +7776,14 @@ impl AgentsCore {
     /// to the lock, which waits for the turn to settle on its own.
     async fn interrupt_if_running(&self, id: &str) {
         let running = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .get(id)
-                .map(|r| r.last_status == AgentStatus::Running)
-                .unwrap_or(false)
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                registry
+                    .get(&owned_id)
+                    .map(|r| r.last_status == AgentStatus::Running)
+                    .unwrap_or(false)
+            })
+            .await
         };
         if running {
             let _ = self.interrupt_agent(id).await;
@@ -7524,7 +7809,12 @@ impl AgentsCore {
     /// runtime owns the relationship the descendant reports
     /// through (docs/agent-lifecycle.md).
     async fn descendant_veto(&self, id: &str) -> (Vec<String>, bool) {
-        let registry = self.inner.registry.read().await;
+        let owned_id = id.to_string();
+        self.registry_read(move |registry| Self::descendant_veto_in(registry, &owned_id))
+            .await
+    }
+
+    fn descendant_veto_in(registry: &AgentRegistry, id: &str) -> (Vec<String>, bool) {
         let records = registry.list(true, true);
         let mut descendants: Vec<String> = Vec::new();
         let mut frontier: Vec<String> = vec![id.to_string()];
@@ -7612,16 +7902,24 @@ impl AgentsCore {
     ) -> IdleEligibility {
         let policy = IdleCollectionPolicy::default();
         let (status, idle_secs) = {
-            let registry = self.inner.registry.read().await;
-            let Some(record) = registry.get(id) else {
+            let owned_id = id.to_string();
+            let found = self
+                .registry_read(move |registry| {
+                    registry.get(&owned_id).and_then(|record| {
+                        if record.archived_at.is_some() {
+                            None
+                        } else {
+                            let last = record.last_activity_at.unwrap_or(record.updated_at);
+                            let idle_secs = (now - last).num_seconds().max(0) as u64;
+                            Some((record.last_status, idle_secs))
+                        }
+                    })
+                })
+                .await;
+            let Some(found) = found else {
                 return IdleEligibility::Gone;
             };
-            if record.archived_at.is_some() {
-                return IdleEligibility::Gone;
-            }
-            let last = record.last_activity_at.unwrap_or(record.updated_at);
-            let idle_secs = (now - last).num_seconds().max(0) as u64;
-            (record.last_status, idle_secs)
+            found
         };
         if status != AgentStatus::Idle || idle_secs < policy.idle_timeout_secs {
             return IdleEligibility::NotYet;
@@ -7828,14 +8126,15 @@ impl AgentsCore {
     /// the agent was archived.
     async fn maybe_auto_archive(&self, id: &str) -> AutoArchive {
         let (opted_in, workspace_id) = {
-            let registry = self.inner.registry.read().await;
-            match registry.get(id) {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| match registry.get(&owned_id) {
                 Some(r) => (
                     r.auto_archive == Some(true) && r.archived_at.is_none(),
                     r.workspace_id.clone(),
                 ),
                 None => (false, None),
-            }
+            })
+            .await
         };
         // Caller (`run_agent`) already holds the operation lock;
         // the workspace archive itself is deferred to the caller
@@ -7850,12 +8149,16 @@ impl AgentsCore {
         }
         if let Some(workspace_id) = workspace_id {
             let still_referenced = {
-                let registry = self.inner.registry.read().await;
-                registry.list(true, true).iter().any(|r| {
-                    r.id != id
-                        && r.archived_at.is_none()
-                        && r.workspace_id.as_deref() == Some(workspace_id.as_str())
+                let owned_id = id.to_string();
+                let owned_workspace = workspace_id.clone();
+                self.registry_read(move |registry| {
+                    registry.list(true, true).iter().any(|r| {
+                        r.id != owned_id
+                            && r.archived_at.is_none()
+                            && r.workspace_id.as_deref() == Some(owned_workspace.as_str())
+                    })
                 })
+                .await
             };
             if !still_referenced {
                 let isolated = self
@@ -7914,22 +8217,25 @@ impl AgentsCore {
     ) -> Result<AgentRecord> {
         self.require_started()?;
         let (workspace_id, children) = {
-            let registry = self.inner.registry.read().await;
-            let record = registry
-                .get(id)
-                .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-            let children: Vec<(String, Option<String>, bool)> = registry
-                .children_of(id)
-                .iter()
-                .map(|c| {
-                    (
-                        c.id.clone(),
-                        c.workspace_id.clone(),
-                        agents_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
-                    )
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                registry.get(&owned_id).map(|record| {
+                    let children: Vec<(String, Option<String>, bool)> = registry
+                        .children_of(&owned_id)
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.id.clone(),
+                                c.workspace_id.clone(),
+                                agents_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
+                            )
+                        })
+                        .collect();
+                    (record.workspace_id.clone(), children)
                 })
-                .collect();
-            (record.workspace_id.clone(), children)
+            })
+            .await
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
         };
         for (child_id, child_ws, open_tab) in children {
             if open_tab || child_ws != workspace_id {
@@ -7948,22 +8254,34 @@ impl AgentsCore {
                 m.status = AgentStatus::Closed;
             }
         }
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.archived_at = Some(Utc::now());
-        record.last_status = AgentStatus::Closed;
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        self.inner.bus.publish(CoreEvent::AgentState {
-            agent_id: id.to_string(),
-        });
+        // The tokio write guard stays held across the queue
+        // clear below, as before; the mutate + save (and the
+        // AgentState publish, previously under the guard) run
+        // on the blocking pool.
+        let guard = self.inner.registry_order.write().await;
+        let owned_id = id.to_string();
+        let bus = self.inner.bus.clone();
+        let snapshot = Self::registry_blocking_on(
+            self.inner.registry.clone(),
+            move |registry| -> Result<AgentRecord> {
+                let record = registry
+                    .get_mut(&owned_id)
+                    .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+                record.archived_at = Some(Utc::now());
+                record.last_status = AgentStatus::Closed;
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
+                bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+                Ok(snapshot)
+            },
+        )
+        .await?;
         // Archiving clears the agent's message queue.
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
+        drop(guard);
         Ok(snapshot)
     }
 
@@ -7971,24 +8289,26 @@ impl AgentsCore {
     /// keeps its cwd/workspace and behaves like a root agent.
     pub async fn detach_agent(&self, id: &str) -> Result<()> {
         self.require_writable("detach_agent")?;
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        label_remove_both(&mut record.labels, "parent-agent-id");
-        record
-            .labels
-            .remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
-        record
-            .labels
-            .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        self.inner.bus.publish(CoreEvent::AgentState {
-            agent_id: id.to_string(),
-        });
-        Ok(())
+        let owned_id = id.to_string();
+        let bus = self.inner.bus.clone();
+        self.registry_blocking(move |registry| {
+            let record = registry
+                .get_mut(&owned_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+            label_remove_both(&mut record.labels, "parent-agent-id");
+            record
+                .labels
+                .remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
+            record
+                .labels
+                .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
+            record.touch();
+            let snapshot = record.clone();
+            registry.save(&snapshot)?;
+            bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+            Ok(())
+        })
+        .await
     }
 
     /// Delete an agent entirely (record + timeline + queue).
@@ -8006,7 +8326,11 @@ impl AgentsCore {
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
-        let record = self.inner.registry.write().await.remove(id)?;
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_blocking(move |registry| registry.remove(&owned_id))
+                .await?
+        };
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }
@@ -8047,10 +8371,9 @@ impl AgentsCore {
             ));
         }
         let provider = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .get(id)
-                .map(|r| r.provider.clone())
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id).map(|r| r.provider.clone()))
+                .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
         };
         let session = self.inner.sessions.lock().await.get(id).cloned();
@@ -8081,19 +8404,22 @@ impl AgentsCore {
         if let Some(session) = session {
             session.set_mode(mode_id).await?;
         }
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.last_mode_id = Some(mode_id.to_string());
-        record.config.get_or_insert_with(Default::default).mode_id = Some(mode_id.to_string());
-        if let Some(info) = &mut record.runtime_info {
-            info.mode_id = Some(mode_id.to_string());
-        }
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        Ok(())
+        let owned_id = id.to_string();
+        let owned_mode = mode_id.to_string();
+        self.registry_blocking(move |registry| {
+            let record = registry
+                .get_mut(&owned_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+            record.last_mode_id = Some(owned_mode.clone());
+            record.config.get_or_insert_with(Default::default).mode_id = Some(owned_mode.clone());
+            if let Some(info) = &mut record.runtime_info {
+                info.mode_id = Some(owned_mode);
+            }
+            record.touch();
+            let snapshot = record.clone();
+            registry.save(&snapshot)
+        })
+        .await
     }
 
     /// Set the agent's model (live session when attached) and
@@ -8110,26 +8436,32 @@ impl AgentsCore {
             }
         }
         {
-            let registry = self.inner.registry.read().await;
-            if registry.get(id).is_none() {
+            let owned_id = id.to_string();
+            if self
+                .registry_read(move |registry| registry.get(&owned_id).is_none())
+                .await
+            {
                 return Err(AgentsError::AgentNotFound(id.to_string()));
             }
         }
         if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
             session.set_model(model_id).await?;
         }
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.config.get_or_insert_with(Default::default).model = model_id.map(str::to_string);
-        if let Some(info) = &mut record.runtime_info {
-            info.model = model_id.map(str::to_string);
-        }
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        Ok(())
+        let owned_id = id.to_string();
+        let owned_model = model_id.map(str::to_string);
+        self.registry_blocking(move |registry| {
+            let record = registry
+                .get_mut(&owned_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+            record.config.get_or_insert_with(Default::default).model = owned_model.clone();
+            if let Some(info) = &mut record.runtime_info {
+                info.model = owned_model;
+            }
+            record.touch();
+            let snapshot = record.clone();
+            registry.save(&snapshot)
+        })
+        .await
     }
 
     /// Fork an agent at its current context (docs/glossary.md,
@@ -8143,14 +8475,12 @@ impl AgentsCore {
     pub async fn fork_agent(&self, id: &str, title: Option<String>) -> Result<AgentRecord> {
         let generation = self.require_started_generation()?;
         self.require_writable("fork_agent")?;
-        let record = self
-            .inner
-            .registry
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+                .await
+        }
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         if record.last_status == AgentStatus::Running {
             return Err(AgentsError::Other(format!(
                 "agent '{id}' is running; fork after the turn settles"
@@ -8212,7 +8542,10 @@ impl AgentsCore {
             return Err(e);
         }
         let forked_id = forked.id.clone();
-        let forked = match self.inner.registry.write().await.insert(forked) {
+        let forked = match self
+            .registry_blocking(move |registry| registry.insert(forked))
+            .await
+        {
             Ok(forked) => forked,
             Err(e) => {
                 self.discard_timeline(&forked_id).await;
@@ -8250,14 +8583,12 @@ impl AgentsCore {
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
         let generation = self.require_started_generation()?;
         self.require_writable("rewind_agent")?;
-        let record = self
-            .inner
-            .registry
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+                .await
+        }
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
         // Capability gate, before touching the turn or the rows.
         let live = self.inner.sessions.lock().await.get(id).cloned();
         let supported = match &live {
@@ -8429,18 +8760,25 @@ impl AgentsCore {
             return Ok(false);
         }
         if let Some(handle) = &intent.handle {
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(agent_id) {
-                if record.persistence.as_ref().map(|h| &h.session_id) != Some(&handle.session_id) {
-                    if let Some(info) = record.runtime_info.as_mut() {
-                        info.session_id = Some(handle.session_id.clone());
+            let owned_id = agent_id.to_string();
+            let owned_handle = handle.clone();
+            self.registry_blocking(move |registry| -> Result<()> {
+                if let Some(record) = registry.get_mut(&owned_id) {
+                    if record.persistence.as_ref().map(|h| &h.session_id)
+                        != Some(&owned_handle.session_id)
+                    {
+                        if let Some(info) = record.runtime_info.as_mut() {
+                            info.session_id = Some(owned_handle.session_id.clone());
+                        }
+                        record.persistence = Some(owned_handle);
+                        record.touch();
+                        let snapshot = record.clone();
+                        registry.save(&snapshot)?;
                     }
-                    record.persistence = Some(handle.clone());
-                    record.touch();
-                    let snapshot = record.clone();
-                    registry.save(&snapshot)?;
                 }
-            }
+                Ok(())
+            })
+            .await?;
         }
         let rows = self.rewind_rows(agent_id).await?;
         if let Some(pos) = rows.iter().position(|r| r.seq >= intent.cut_seq) {
@@ -8515,28 +8853,31 @@ impl AgentsCore {
         // when the registry knows them. Resolved before the
         // provider call so the journal carries them.
         let child_ids = {
-            let registry = self.inner.registry.read().await;
-            let mut ids = Vec::new();
-            let mut stack: Vec<String> = registry
-                .children_of(id)
-                .into_iter()
-                .filter(|c| c.created_at >= cut_at)
-                .map(|c| c.id.clone())
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            while let Some(child) = stack.pop() {
-                if !seen.insert(child.clone()) {
-                    continue;
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                let mut ids = Vec::new();
+                let mut stack: Vec<String> = registry
+                    .children_of(&owned_id)
+                    .into_iter()
+                    .filter(|c| c.created_at >= cut_at)
+                    .map(|c| c.id.clone())
+                    .collect();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(child) = stack.pop() {
+                    if !seen.insert(child.clone()) {
+                        continue;
+                    }
+                    stack.extend(
+                        registry
+                            .children_of(&child)
+                            .into_iter()
+                            .map(|c| c.id.clone()),
+                    );
+                    ids.push(child);
                 }
-                stack.extend(
-                    registry
-                        .children_of(&child)
-                        .into_iter()
-                        .map(|c| c.id.clone()),
-                );
-                ids.push(child);
-            }
-            ids
+                ids
+            })
+            .await
         };
         let mut intent = RewindIntent {
             agent_id: id.to_string(),
@@ -8563,16 +8904,20 @@ impl AgentsCore {
         intent.handle = handle.clone();
         self.write_rewind_intent(&intent)?;
         if let Some(handle) = handle {
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(id) {
-                if let Some(info) = record.runtime_info.as_mut() {
-                    info.session_id = Some(handle.session_id.clone());
+            let owned_id = id.to_string();
+            self.registry_blocking(move |registry| -> Result<()> {
+                if let Some(record) = registry.get_mut(&owned_id) {
+                    if let Some(info) = record.runtime_info.as_mut() {
+                        info.session_id = Some(handle.session_id.clone());
+                    }
+                    record.persistence = Some(handle);
+                    record.touch();
+                    let snapshot = record.clone();
+                    registry.save(&snapshot)?;
                 }
-                record.persistence = Some(handle);
-                record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
-            }
+                Ok(())
+            })
+            .await?;
         }
         let retirement_seq = self
             .retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
@@ -8580,14 +8925,16 @@ impl AgentsCore {
         self.clear_rewind_intent(id);
         // The interrupted turn settled under the lock; do not
         // leave a stale `running` status behind.
-        let running = self
-            .inner
-            .registry
-            .read()
+        let running = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                registry
+                    .get(&owned_id)
+                    .map(|r| r.last_status == AgentStatus::Running)
+                    .unwrap_or(false)
+            })
             .await
-            .get(id)
-            .map(|r| r.last_status == AgentStatus::Running)
-            .unwrap_or(false);
+        };
         if running {
             self.set_status(id, AgentStatus::Idle, None).await?;
         }
@@ -9065,15 +9412,19 @@ impl AgentsCore {
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<AgentRecord> {
         self.require_writable("set_agent_metadata")?;
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        record.metadata = metadata;
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        drop(registry);
+        let owned_id = id.to_string();
+        let snapshot = self
+            .registry_blocking(move |registry| -> Result<AgentRecord> {
+                let record = registry
+                    .get_mut(&owned_id)
+                    .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+                record.metadata = metadata;
+                record.touch();
+                let snapshot = record.clone();
+                registry.save(&snapshot)?;
+                Ok(snapshot)
+            })
+            .await?;
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
@@ -9085,19 +9436,22 @@ impl AgentsCore {
     /// notify (the default); explicit true clears the opt-out.
     pub async fn set_notify_on_finish(&self, id: &str, notify: bool) -> Result<AgentRecord> {
         self.require_writable("set_notify_on_finish")?;
-        let mut registry = self.inner.registry.write().await;
-        let record = registry
-            .get_mut(id)
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        if notify {
-            label_remove_both(&mut record.labels, "notify-on-finish");
-        } else {
-            label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
-        }
-        record.touch();
-        let snapshot = record.clone();
-        registry.save(&snapshot)?;
-        Ok(snapshot)
+        let owned_id = id.to_string();
+        self.registry_blocking(move |registry| {
+            let record = registry
+                .get_mut(&owned_id)
+                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
+            if notify {
+                label_remove_both(&mut record.labels, "notify-on-finish");
+            } else {
+                label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
+            }
+            record.touch();
+            let snapshot = record.clone();
+            registry.save(&snapshot)?;
+            Ok(snapshot)
+        })
+        .await
     }
 
     fn validate_native_worktree(slug: &str, ref_name: Option<&str>, action: &str) -> Result<()> {
@@ -9394,15 +9748,19 @@ impl AgentsCore {
         }
         // Cascade: archive active agents owned by this workspace.
         let agent_ids: Vec<String> = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .list(true, true)
-                .into_iter()
-                .filter(|r| {
-                    r.workspace_id.as_deref() == Some(workspace_id) && r.archived_at.is_none()
-                })
-                .map(|r| r.id.clone())
-                .collect()
+            let owned_workspace = workspace_id.to_string();
+            self.registry_read(move |registry| {
+                registry
+                    .list(true, true)
+                    .into_iter()
+                    .filter(|r| {
+                        r.workspace_id.as_deref() == Some(owned_workspace.as_str())
+                            && r.archived_at.is_none()
+                    })
+                    .map(|r| r.id.clone())
+                    .collect()
+            })
+            .await
         };
         for agent_id in &agent_ids {
             if lane.cancel_requested(seq) {
@@ -9415,17 +9773,22 @@ impl AgentsCore {
             // re-includes it) instead of an archived agent with
             // no provenance restore can never unarchive.
             {
-                let mut registry = self.inner.registry.write().await;
-                if let Some(record) = registry.get_mut(agent_id) {
-                    label_insert_both(
-                        &mut record.labels,
-                        "archived-by-workspace",
-                        workspace_id.to_string(),
-                    );
-                    record.touch();
-                    let snapshot = record.clone();
-                    registry.save(&snapshot)?;
-                }
+                let owned_id = agent_id.clone();
+                let owned_workspace = workspace_id.to_string();
+                self.registry_blocking(move |registry| -> Result<()> {
+                    if let Some(record) = registry.get_mut(&owned_id) {
+                        label_insert_both(
+                            &mut record.labels,
+                            "archived-by-workspace",
+                            owned_workspace,
+                        );
+                        record.touch();
+                        let snapshot = record.clone();
+                        registry.save(&snapshot)?;
+                    }
+                    Ok(())
+                })
+                .await?;
             }
             self.archive_agent(agent_id).await?;
         }
@@ -9534,16 +9897,19 @@ impl AgentsCore {
 
     /// Agents this workspace's archive stamped for recovery.
     async fn stamped_agent_ids(&self, workspace_id: &str) -> Vec<String> {
-        let registry = self.inner.registry.read().await;
-        registry
-            .list(true, true)
-            .into_iter()
-            .filter(|r| {
-                label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                    == Some(workspace_id)
-            })
-            .map(|r| r.id.clone())
-            .collect()
+        let owned_workspace = workspace_id.to_string();
+        self.registry_read(move |registry| {
+            registry
+                .list(true, true)
+                .into_iter()
+                .filter(|r| {
+                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
+                        == Some(owned_workspace.as_str())
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        })
+        .await
     }
 
     /// Read-only recovery state for one workspace
@@ -9568,16 +9934,19 @@ impl AgentsCore {
             _ => "none",
         };
         let recoverable: Vec<String> = {
-            let registry = self.inner.registry.read().await;
-            registry
-                .list(true, true)
-                .into_iter()
-                .filter(|r| {
-                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                        == Some(workspace_id)
-                })
-                .map(|r| r.id.clone())
-                .collect()
+            let owned_workspace = workspace_id.to_string();
+            self.registry_read(move |registry| {
+                registry
+                    .list(true, true)
+                    .into_iter()
+                    .filter(|r| {
+                        label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
+                            == Some(owned_workspace.as_str())
+                    })
+                    .map(|r| r.id.clone())
+                    .collect()
+            })
+            .await
         };
         Ok(serde_json::json!({
             "workspace": crate::workspace::workspace_wire_json(&workspace),
@@ -9689,9 +10058,16 @@ impl AgentsCore {
         for agent_id in self.stamped_agent_ids(workspace_id).await {
             if run_hooks {
                 let (provider, handle) = {
-                    let registry = self.inner.registry.read().await;
-                    match registry.get(&agent_id) {
-                        Some(r) => (r.provider.clone(), r.persistence.clone()),
+                    let owned_id = agent_id.clone();
+                    match self
+                        .registry_read(move |registry| {
+                            registry
+                                .get(&owned_id)
+                                .map(|r| (r.provider.clone(), r.persistence.clone()))
+                        })
+                        .await
+                    {
+                        Some(found) => found,
                         None => continue,
                     }
                 };
@@ -9705,17 +10081,20 @@ impl AgentsCore {
                     }
                 }
             }
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(&agent_id) {
-                record.archived_at = None;
-                label_remove_both(&mut record.labels, "archived-by-workspace");
-                record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
-            }
-            self.inner.bus.publish(CoreEvent::AgentState {
-                agent_id: agent_id.clone(),
-            });
+            let owned_id = agent_id.clone();
+            let bus = self.inner.bus.clone();
+            self.registry_blocking(move |registry| -> Result<()> {
+                if let Some(record) = registry.get_mut(&owned_id) {
+                    record.archived_at = None;
+                    label_remove_both(&mut record.labels, "archived-by-workspace");
+                    record.touch();
+                    let snapshot = record.clone();
+                    registry.save(&snapshot)?;
+                }
+                bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -9992,25 +10371,30 @@ impl AgentsCore {
         // without migration before refusing; the primary's live
         // registry is authoritative and never reloaded.
         if let ScheduleTarget::Agent { agent_id } = &target {
-            let exists = self.inner.registry.read().await.get(agent_id).is_some();
+            let exists = {
+                let owned_id = agent_id.clone();
+                self.registry_read(move |registry| registry.get(&owned_id).is_some())
+                    .await
+            };
             if !exists && !matches!(self.start_mode(), Some(StartMode::Primary)) {
                 let _ = self
-                    .inner
-                    .registry
-                    .write()
-                    .await
-                    .load_from_disk_without_migration();
+                    .registry_blocking(|registry| registry.load_from_disk_without_migration())
+                    .await;
             }
             // A schedule targeting an archived agent could only
             // fail every run (archived agents take no turn), so
             // refuse it at creation like a missing target. A
             // target archived *after* creation fails its runs
             // with `agent_archived` instead of running.
-            let registry = self.inner.registry.read().await;
-            let record = registry
-                .get(agent_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(agent_id.clone()))?;
-            if record.is_archived() {
+            let archived = {
+                let owned_id = agent_id.clone();
+                self.registry_read(move |registry| {
+                    registry.get(&owned_id).map(|record| record.is_archived())
+                })
+                .await
+            }
+            .ok_or_else(|| AgentsError::AgentNotFound(agent_id.clone()))?;
+            if archived {
                 return Err(AgentsError::AgentArchived(agent_id.clone()));
             }
         }
@@ -11429,10 +11813,13 @@ mod idle_collection_tests {
         assert!(core.collect_idle_runtimes(Utc::now()).await.is_empty());
         // Backdate activity past the 1h policy.
         {
-            let mut registry = core.inner.registry.write().await;
-            let r = registry.get_mut(&record.id).unwrap();
-            r.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
-            r.updated_at = Utc::now() - chrono::Duration::hours(2);
+            let owned_id = record.id.clone();
+            core.registry_blocking(move |registry| {
+                let r = registry.get_mut(&owned_id).unwrap();
+                r.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
+                r.updated_at = Utc::now() - chrono::Duration::hours(2);
+            })
+            .await;
         }
         // Toggle off prevents collection.
         std::fs::write(
@@ -11601,10 +11988,13 @@ mod idle_collection_tests {
     }
 
     async fn backdate(core: &AgentsCore, id: &str, hours: i64) {
-        let mut registry = core.inner.registry.write().await;
-        let record = registry.get_mut(id).unwrap();
-        record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(hours));
-        record.updated_at = Utc::now() - chrono::Duration::hours(hours);
+        let owned_id = id.to_string();
+        core.registry_blocking(move |registry| {
+            let record = registry.get_mut(&owned_id).unwrap();
+            record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(hours));
+            record.updated_at = Utc::now() - chrono::Duration::hours(hours);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -11740,16 +12130,22 @@ mod idle_collection_tests {
         // Child idle but fresh; grandchild working. Only the
         // recursive descendant can block the parent.
         {
-            let mut registry = core.inner.registry.write().await;
-            registry.get_mut(&grandchild.id).unwrap().last_status = AgentStatus::Running;
+            let owned_id = grandchild.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+            })
+            .await;
         }
         backdate(&core, &parent, 2).await;
         let now = Utc::now();
         assert!(core.collect_idle_runtimes(now).await.is_empty());
         assert!(!behavior.closed.load(Ordering::SeqCst));
         {
-            let mut registry = core.inner.registry.write().await;
-            registry.get_mut(&grandchild.id).unwrap().last_status = AgentStatus::Idle;
+            let owned_id = grandchild.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Idle;
+            })
+            .await;
         }
         assert!(
             core.collect_idle_runtimes(now + chrono::Duration::minutes(30))
@@ -13320,13 +13716,16 @@ mod start_mode_tests {
             .unwrap();
         // Persist a handle so ensure_session resumes.
         {
-            let mut registry = core.inner.registry.write().await;
-            registry.get_mut(&record.id).unwrap().persistence = Some(crate::PersistenceHandle {
-                provider: "mock".into(),
-                session_id: "old".into(),
-                native_handle: None,
-                metadata: None,
-            });
+            let owned_id = record.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
+                    provider: "mock".into(),
+                    session_id: "old".into(),
+                    native_handle: None,
+                    metadata: None,
+                });
+            })
+            .await;
         }
         // Stale handle: fresh session fallback, turn runs.
         core.run_agent(&record.id, "hello").await.unwrap();
@@ -13376,13 +13775,16 @@ mod start_mode_tests {
             .await
             .unwrap();
         {
-            let mut registry = core.inner.registry.write().await;
-            registry.get_mut(&record.id).unwrap().persistence = Some(crate::PersistenceHandle {
-                provider: "mock".into(),
-                session_id: "old".into(),
-                native_handle: None,
-                metadata: None,
-            });
+            let owned_id = record.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
+                    provider: "mock".into(),
+                    session_id: "old".into(),
+                    native_handle: None,
+                    metadata: None,
+                });
+            })
+            .await;
         }
         assert_eq!(
             core.snapshot(&record.id).unwrap().record.last_status,
@@ -14508,8 +14910,9 @@ mod start_mode_tests {
 
         // Another process rewrites the record: delete must refuse.
         let record_path = {
-            let registry = core.inner.registry.read().await;
-            registry.path_for(registry.get(&record.id).unwrap())
+            let owned_id = record.id.clone();
+            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+                .await
         };
         let mut disk: AgentRecord =
             serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
@@ -16651,5 +17054,220 @@ mod queue_track_tests {
         .unwrap();
         let disk_names: Vec<&str> = on_disk.iter().map(|label| label.name.as_str()).collect();
         assert_eq!(disk_names, ["first", "second"]);
+    }
+
+    /// Agent-registry saves run their per-record flock wait +
+    /// persist on the blocking pool: on a current-thread
+    /// runtime an unrelated timer still ticks while an
+    /// external holder wedges the record's `.lock`. Dropping
+    /// the first save's future releases the tokio guard while
+    /// its blocking operation runs on; the inner std rwlock
+    /// must still serialize the next save (and a read) behind
+    /// it, so the metadata lands in spawn order.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_save_waits_on_record_flock_without_blocking_worker_or_reordering() {
+        let f = fixture().await;
+        let core = f.core.clone();
+        let registry = core.inner.registry.clone();
+        let record_path = {
+            let owned_id = f.agent_id.clone();
+            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+                .await
+        };
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&record_path),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let metadata = |value: &str| {
+            std::collections::HashMap::from([(
+                "k".to_string(),
+                serde_json::Value::String(value.to_string()),
+            )])
+        };
+        let first_core = core.clone();
+        let first_id = f.agent_id.clone();
+        let first = tokio::spawn(async move {
+            first_core
+                .set_agent_metadata(&first_id, metadata("first"))
+                .await
+        });
+        // Wait until the blocking closure holds the std lock
+        // (it is in, or about to enter, the flock wait, which
+        // the external holder makes unwinnable for now).
+        for _ in 0..400 {
+            if registry.try_write().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            registry.try_write().is_err(),
+            "first save never reached the blocking pool"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("timer starved by agent record flock wait");
+        assert!(!first.is_finished(), "first save should wait on the flock");
+        // Drop the future: the tokio guard is released, the
+        // blocking operation is not cancelled.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let second_core = core.clone();
+        let second_id = f.agent_id.clone();
+        let second = tokio::spawn(async move {
+            second_core
+                .set_agent_metadata(&second_id, metadata("second"))
+                .await
+        });
+        for _ in 0..400 {
+            if core.inner.registry_order.try_write().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            core.inner.registry_order.try_write().is_err(),
+            "second save never took the tokio guard"
+        );
+        let read_core = core.clone();
+        let read_id = f.agent_id.clone();
+        let read = tokio::spawn(async move {
+            read_core
+                .registry_read(move |registry| {
+                    registry
+                        .get(&read_id)
+                        .and_then(|r| r.metadata.get("k").cloned())
+                })
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("timer starved behind the dropped save");
+        assert!(
+            !second.is_finished(),
+            "second save must queue behind the dropped first"
+        );
+        assert!(!read.is_finished(), "read must queue behind both saves");
+        drop(external);
+        let second_record = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("second save did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_record.metadata.get("k"),
+            Some(&serde_json::Value::String("second".into()))
+        );
+        let read_value = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("read did not finish after flock release")
+            .unwrap();
+        assert_eq!(
+            read_value,
+            Some(serde_json::Value::String("second".into())),
+            "read observes both saves applied in spawn order"
+        );
+        // Persisted state matches: the second save landed last.
+        let on_disk: AgentRecord =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk.metadata.get("k"),
+            Some(&serde_json::Value::String("second".into()))
+        );
+        core.stop().await.unwrap();
+    }
+
+    /// External-refresh merge runs its full disk rescan on
+    /// the blocking pool: a concurrent registry list waits
+    /// behind the merge's write guard (so it observes the
+    /// externally created record, never a pre-merge list),
+    /// while the current-thread timer keeps ticking. The
+    /// merge is wedged deterministically by holding the
+    /// inner std write lock, standing in for a slow rescan
+    /// behind a dropped mutator (see `registry_blocking`).
+    // The wedged std write guard is held across awaits on
+    // purpose: it stands in for a slow merge rescan.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_merge_blocks_list_ordering_without_blocking_worker() {
+        let f = fixture().await;
+        let core = f.core.clone();
+        // Another process creates an agent record on disk.
+        {
+            let mut external = AgentRegistry::new(f._home.path().to_path_buf());
+            external.load_from_disk_without_migration().unwrap();
+            external
+                .insert(AgentRecord::new(
+                    "external-agent".into(),
+                    "mock".into(),
+                    f._home.path().to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+        }
+        assert!(core.snapshot("external-agent").is_none());
+        let registry = core.inner.registry.clone();
+        let wedged = registry.write().unwrap();
+        let refresh_core = core.clone();
+        let refresh = tokio::spawn(async move {
+            refresh_core.refresh_external_state().await;
+        });
+        // Wait until the merge holds the tokio write guard
+        // (its blocking closure is queued on the std lock).
+        for _ in 0..400 {
+            if core.inner.registry_order.try_write().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            core.inner.registry_order.try_write().is_err(),
+            "merge never took the tokio guard"
+        );
+        let list_core = core.clone();
+        let list = tokio::spawn(async move {
+            list_core
+                .registry_read(|registry| {
+                    registry
+                        .list(true, true)
+                        .iter()
+                        .map(|r| r.id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("timer starved behind the wedged merge");
+        assert!(!refresh.is_finished(), "merge should wait on the std lock");
+        assert!(
+            !list.is_finished(),
+            "list must queue behind the merge, not read pre-merge state"
+        );
+        drop(wedged);
+        tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("merge did not finish after std lock release")
+            .unwrap();
+        let ids = tokio::time::timeout(std::time::Duration::from_secs(5), list)
+            .await
+            .expect("list did not finish after merge")
+            .unwrap();
+        assert!(
+            ids.iter().any(|id| id == "external-agent"),
+            "list after merge sees the external record: {ids:?}"
+        );
+        assert!(ids.iter().any(|id| id == &f.agent_id), "{ids:?}");
+        core.stop().await.unwrap();
     }
 }
