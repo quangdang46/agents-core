@@ -432,6 +432,30 @@ impl PluginSettingsStore {
             }
         })
     }
+
+    /// [`Self::get`] on the blocking pool: settings reads run
+    /// on async paths (initialize, operator RPC, host
+    /// callbacks up to 32 per plugin) and a slow disk must
+    /// not pin async workers.
+    pub async fn get_async(&self, plugin_id: &str) -> Result<Value> {
+        let store = self.clone();
+        let plugin_id = plugin_id.to_string();
+        tokio::task::spawn_blocking(move || store.get(&plugin_id))
+            .await
+            .expect("plugin settings read task panicked")
+    }
+
+    /// [`Self::set`] on the blocking pool (see
+    /// [`Self::get_async`]). Whole-object replace semantics
+    /// are unchanged; the atomic rename keeps concurrent
+    /// readers from seeing a torn file.
+    pub async fn set_async(&self, plugin_id: &str, settings: Value) -> Result<()> {
+        let store = self.clone();
+        let plugin_id = plugin_id.to_string();
+        tokio::task::spawn_blocking(move || store.set(&plugin_id, &settings))
+            .await
+            .expect("plugin settings write task panicked")
+    }
 }
 
 fn install_error(plugin_id: &str, message: String) -> PluginError {
@@ -1518,7 +1542,7 @@ impl PluginManager {
             }
             plugins.insert(process.id.clone(), process.clone());
         }
-        if let Err(e) = self.seed_initial_settings(&process) {
+        if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
@@ -1569,10 +1593,10 @@ impl PluginManager {
 
     /// Seed operator settings once; a stored object (written by
     /// the plugin or operator RPC) is never overwritten by config.
-    fn seed_initial_settings(&self, process: &Arc<PluginProcess>) -> Result<()> {
+    async fn seed_initial_settings(&self, process: &Arc<PluginProcess>) -> Result<()> {
         if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
             if !store.exists(&process.id) {
-                store.set(&process.id, seed)?;
+                store.set_async(&process.id, seed.clone()).await?;
             }
         }
         Ok(())
@@ -1701,7 +1725,7 @@ impl PluginManager {
         // Resolve settings before spawning: a corrupt settings
         // file fails the start (visible `Failed` entry) instead of
         // initializing the plugin with a silent seed/`{}` fallback.
-        let settings_value = match self.current_settings(process) {
+        let settings_value = match self.current_settings(process).await {
             Ok(value) => value,
             Err(e) => {
                 process.mark_failed(&e.to_string()).await;
@@ -2085,9 +2109,9 @@ impl PluginManager {
     /// operator read fails, `host.settings.get` fails) — never a
     /// silent fallback to the seed or `{}`. An operator
     /// `settings.set` replace repairs the file without reading it.
-    fn current_settings(&self, process: &Arc<PluginProcess>) -> Result<Value> {
+    async fn current_settings(&self, process: &Arc<PluginProcess>) -> Result<Value> {
         if let Some(store) = &self.settings {
-            let value = store.get(&process.id)?;
+            let value = store.get_async(&process.id).await?;
             if value.as_object().is_some_and(|o| !o.is_empty()) || store.exists(&process.id) {
                 return Ok(value);
             }
@@ -2102,7 +2126,7 @@ impl PluginManager {
     /// Operator view of a known plugin's settings (daemon RPC).
     pub async fn settings(&self, plugin_id: &str) -> Result<Value> {
         let process = self.get(plugin_id).await?;
-        self.current_settings(&process)
+        self.current_settings(&process).await
     }
 
     /// Operator replace of a known plugin's settings (daemon RPC).
@@ -2114,7 +2138,7 @@ impl PluginManager {
             plugin: plugin_id.to_string(),
             message: "plugin settings storage unavailable (no core home)".to_string(),
         })?;
-        store.set(plugin_id, &settings)?;
+        store.set_async(plugin_id, settings.clone()).await?;
         Ok(settings)
     }
 
@@ -3168,7 +3192,7 @@ impl PluginManager {
         self.clear_exposures_for(&process.id).await;
         shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         // A settings-seed failure is retryable here too.
-        if let Err(e) = self.seed_initial_settings(&process) {
+        if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
@@ -3389,7 +3413,7 @@ impl PluginManager {
             }
             plugins.insert(process.id.clone(), process.clone());
         }
-        if let Err(e) = self.seed_initial_settings(&process) {
+        if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
@@ -4682,12 +4706,14 @@ async fn handle_plugin_line(
                         message: "plugin settings storage unavailable (no core home)".to_string(),
                     }),
                     Some(store) if method == "host.settings.get" => store
-                        .get(&process.id)
+                        .get_async(&process.id)
+                        .await
                         .map(|settings| json!({ "settings": settings })),
                     Some(store) => {
                         let value = params.get("settings").cloned().unwrap_or(Value::Null);
                         store
-                            .set(&process.id, &value)
+                            .set_async(&process.id, value.clone())
+                            .await
                             .map(|()| json!({ "settings": value }))
                     }
                 };
