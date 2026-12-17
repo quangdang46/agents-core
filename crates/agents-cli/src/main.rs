@@ -93,6 +93,10 @@ enum Commands {
         /// `ls --background`); not the same as --detach.
         #[arg(long)]
         background: bool,
+        /// Archive the agent after its first terminal turn
+        /// (daemon `autoArchive` parity).
+        #[arg(long)]
+        auto_archive: bool,
         /// System prompt for the new agent.
         #[arg(long)]
         system_prompt: Option<String>,
@@ -103,7 +107,7 @@ enum Commands {
         #[arg(long)]
         detach: bool,
         /// Run an existing agent instead of creating one.
-        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "provider_options", "feature_values", "title", "workspace_id", "background", "system_prompt", "mcp_servers"])]
+        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "provider_options", "feature_values", "title", "workspace_id", "background", "auto_archive", "system_prompt", "mcp_servers"])]
         agent_id: Option<String>,
         /// Internal: worker mode for --detach.
         #[arg(long, hide = true)]
@@ -138,6 +142,15 @@ enum Commands {
         /// `ls --background`).
         #[arg(long)]
         background: bool,
+        /// Archive the agent after its first terminal turn
+        /// (daemon `autoArchive` parity).
+        #[arg(long)]
+        auto_archive: bool,
+        /// Creation idempotency key (1..=256 bytes): a retry
+        /// with the same key and arguments returns the same
+        /// agent instead of creating a second one.
+        #[arg(long)]
+        idempotency_key: Option<String>,
         /// System prompt for the new agent.
         #[arg(long)]
         system_prompt: Option<String>,
@@ -911,7 +924,9 @@ enum ScheduleCommands {
         every_ms: Option<u64>,
         /// Cron timezone, UTC only (UTC, Etc/UTC, GMT, or
         /// Etc/GMT); any other value is rejected. Omit for UTC.
-        #[arg(long, requires = "cron")]
+        /// Alone (no --cron) it retimes the existing cron
+        /// expression under the new timezone.
+        #[arg(long, conflicts_with = "every_ms")]
         timezone: Option<String>,
         #[arg(long, conflicts_with = "clear_name")]
         name: Option<String>,
@@ -1925,6 +1940,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             title,
             workspace_id,
             background,
+            auto_archive,
             system_prompt,
             mcp_servers,
             detach,
@@ -1969,6 +1985,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "model": model, "modeId": mode, "thinkingOptionId": thinking,
                                 "title": title, "workspaceId": workspace_id,
                                 "background": background.then_some(true),
+                                "autoArchive": auto_archive.then_some(true),
                                 "systemPrompt": system_prompt,
                                 "mcpServers": mcp_servers.clone(),
                                 "providerOptions": provider_options.clone()}),
@@ -2060,6 +2077,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             title,
                             workspace_id,
                             background: background.then_some(true),
+                            auto_archive: auto_archive.then_some(true),
                             system_prompt,
                             mcp_servers,
                             provider_options,
@@ -2248,6 +2266,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             feature_values,
             workspace_id,
             background,
+            auto_archive,
+            idempotency_key,
             system_prompt,
             mcp_servers,
         } => {
@@ -2263,6 +2283,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "modeId": mode, "thinkingOptionId": thinking, "title": title,
                     "workspaceId": workspace_id,
                     "background": background.then_some(true),
+                    "autoArchive": auto_archive.then_some(true),
+                    "idempotencyKey": idempotency_key,
                     "systemPrompt": system_prompt,
                     "mcpServers": mcp_servers.clone(),
                     "providerOptions": provider_options.clone()}),
@@ -2284,23 +2306,25 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Ok(());
             }
             let core = build_core(home, StartMode::Secondary).await?;
-            let record = core
-                .agents()
-                .create(AgentSessionConfig {
-                    provider,
-                    cwd,
-                    model,
-                    mode_id: mode,
-                    thinking_option_id: thinking,
-                    title,
-                    workspace_id,
-                    background: background.then_some(true),
-                    system_prompt,
-                    mcp_servers,
-                    provider_options,
-                    ..Default::default()
-                })
-                .await?;
+            let config = AgentSessionConfig {
+                provider,
+                cwd,
+                model,
+                mode_id: mode,
+                thinking_option_id: thinking,
+                title,
+                workspace_id,
+                background: background.then_some(true),
+                auto_archive: auto_archive.then_some(true),
+                system_prompt,
+                mcp_servers,
+                provider_options,
+                ..Default::default()
+            };
+            let record = match &idempotency_key {
+                Some(key) => core.create_agent_idempotent(config, key).await?.0,
+                None => core.agents().create(config).await?,
+            };
             if json_mode {
                 print_json(true, &agents_core::agent_record_wire_json(&record));
             } else {
@@ -4831,6 +4855,34 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             clear_max_runs,
         }) => {
             let core = build_core(home, StartMode::Secondary).await?;
+            // Timezone alone retimes the existing cron
+            // expression; on an interval schedule it is an
+            // error, never a silent no-op.
+            let cadence = match (cron, every_ms, timezone) {
+                (Some(expression), None, timezone) => Some(ScheduleCadence::Cron {
+                    expression,
+                    timezone,
+                }),
+                (None, Some(every_ms), _) => Some(ScheduleCadence::Every { every_ms }),
+                (None, None, Some(timezone)) => {
+                    let existing = core.get_schedule(&id).await.ok_or_else(|| {
+                        agents_core::AgentsError::Other(format!("schedule not found: {id}"))
+                    })?;
+                    match existing.cadence {
+                        ScheduleCadence::Cron { expression, .. } => Some(ScheduleCadence::Cron {
+                            expression,
+                            timezone: Some(timezone),
+                        }),
+                        ScheduleCadence::Every { .. } => {
+                            return Err(agents_core::AgentsError::InvalidConfig(
+                                "--timezone alone retimes a cron schedule; this schedule                                  uses an interval cadence"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                _ => None,
+            };
             let s = core
                 .update_schedule(
                     &id,
@@ -4841,14 +4893,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             name.map(Some)
                         },
                         prompt,
-                        cadence: match (cron, every_ms) {
-                            (Some(expression), None) => Some(ScheduleCadence::Cron {
-                                expression,
-                                timezone,
-                            }),
-                            (None, Some(every_ms)) => Some(ScheduleCadence::Every { every_ms }),
-                            _ => None,
-                        },
+                        cadence,
                         max_runs: if clear_max_runs {
                             Some(None)
                         } else {

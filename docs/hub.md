@@ -87,9 +87,10 @@ cutting a second checkout, and an interrupted creation finishes by adopting the 
 already cut. Check `server_info.features.workspaceRequestReceipts` before using it.
 Workspace creation keys and agent creation keys have separate namespaces. The app keeps these keys
 for the lifetime of a draft and reuses the first message ID after failures. Every create field is
-part of the key's payload — for agents that includes `systemPrompt`, `thinkingOptionId`,
-`mcpServers`, `internal`, and `notifyOnFinish`; for workspaces `background` (and the MCP caller's
-parent workspace) — so reusing a key with any of them changed conflicts. Map-valued fields hash
+part of the key's payload — for agents: provider, cwd, `systemPrompt`, `modeId`, `model`,
+`thinkingOptionId`, `title`, `providerOptions`, `mcpServers`, `internal`, parent agent,
+`workspaceId`, `background`, `autoArchive`, and `notifyOnFinish`; for workspaces `background`
+(and the MCP caller's parent workspace) — so reusing a key with any of them changed conflicts. Map-valued fields hash
 canonically, so key order inside `providerOptions`, `mcpServers`, or workspace metadata is not a
 difference. The receipt journal is shared by every core on the home: a key first used through the
 daemon answers the same workspace to `agents workspace create --idempotency-key` run locally, and

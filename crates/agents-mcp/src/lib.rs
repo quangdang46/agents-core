@@ -779,6 +779,9 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
                 params["background"] = json!(background);
             }
+            if let Some(auto_archive) = args.get("autoArchive").and_then(|v| v.as_bool()) {
+                params["autoArchive"] = json!(auto_archive);
+            }
             // featureValues fold under providerOptions
             // (explicit options win), matching schedule runs.
             let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
@@ -1645,6 +1648,7 @@ impl ToolExecutor for CoreToolExecutor {
                         .get("background")
                         .and_then(|v| v.as_bool())
                         .or_else(|| caller_record.as_ref().and_then(|r| r.background)),
+                    auto_archive: args.get("autoArchive").and_then(|v| v.as_bool()),
                     notify_on_finish: args.get("notifyOnFinish").and_then(|v| v.as_bool()),
                     ..Default::default()
                 };
@@ -2300,8 +2304,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "modeId": { "type": "string" },
                     "model": { "type": "string" },
                     "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
-                    "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
-                    "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
+                    "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace on local creation only (with serverId, omission does not inherit)" },
+                    "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting on local creation only (with serverId, omission does not inherit)" },
+                    "autoArchive": { "type": "boolean", "description": "Archive the agent after its first terminal turn" },
                     "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
                     "systemPrompt": { "type": "string", "description": "System prompt for the new agent" },
                     "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
