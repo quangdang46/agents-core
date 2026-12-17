@@ -314,3 +314,61 @@ fn plugin_init_scaffold_survives_malformed_frames() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A local plugin failure carries the routed code under
+/// `--json`: `plugin_error` at exit 1, not the generic
+/// `error` the local path used to flatten to.
+#[test]
+fn plugin_cli_local_failure_json_code_is_plugin_error() {
+    let base = std::env::temp_dir().join(format!(
+        "agents-cli-plugin-json-code-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let plugin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin-examples/echo-python")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        serde_json::json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "echo-python": {
+                    "source": "directory",
+                    "path": plugin_dir,
+                    "enabled": true,
+                    "permissions": ["workspace.read"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .args([
+            "--json",
+            "plugin",
+            "provider",
+            "status",
+            "echo-python",
+            "nope",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["code"], "plugin_error", "{doc}");
+    assert!(
+        doc["error"].as_str().unwrap().starts_with("plugin_error: "),
+        "{doc}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

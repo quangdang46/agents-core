@@ -180,3 +180,65 @@ fn forge_pr_view_checks_error_string_or_null() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// A local forge failure carries the routed code under
+/// `--json`: `forge_error` at exit 1, not the generic
+/// `error` the local path used to flatten to. The trust
+/// gate still exits 2 with `invalid_config`.
+#[test]
+fn forge_cli_local_failure_json_code_is_forge_error() {
+    let base =
+        std::env::temp_dir().join(format!("agents-cli-forge-json-code-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("gh");
+    std::fs::write(&fake, "#!/bin/sh\necho 'gh boom' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(base.join("home"))
+            .args(args)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&[
+        "--json", "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["code"], "forge_error", "{doc}");
+    assert!(
+        doc["error"].as_str().unwrap().starts_with("forge_error: "),
+        "{doc}"
+    );
+
+    // Gate refusal keeps its typed code/exit.
+    let output = run(&[
+        "--json",
+        "forge",
+        "github",
+        "pr",
+        "view",
+        "--repo=--evil",
+        "--number",
+        "1",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["code"], "invalid_config", "{doc}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
