@@ -7630,8 +7630,11 @@ impl AgentsCore {
                 provider: record.provider.clone(),
             });
         }
+        // Load rows before forking the provider session: a
+        // timeline load failure must not orphan a forked
+        // provider conversation with no agent record.
+        let rows = self.rewind_rows(id).await?;
         let handle = session.fork_current().await?;
-        let rows = self.rewind_rows(id).await;
         let mut forked =
             AgentRecord::new(new_agent_id(), record.provider.clone(), record.cwd.clone());
         forked.workspace_id = record.workspace_id.clone();
@@ -7723,7 +7726,7 @@ impl AgentsCore {
             });
         }
         // Unknown target fails before interrupting anything.
-        let rows = self.rewind_rows(id).await;
+        let rows = self.rewind_rows(id).await?;
         Self::rewind_cut(&rows, message_id)?;
         let held_before = self
             .inner
@@ -7781,15 +7784,18 @@ impl AgentsCore {
     /// Authoritative active rows for a rewind: SQLite when
     /// present (it holds pre-restart history the mirror lacks),
     /// else the JSONL rows merged with the live mirror by seq.
-    async fn rewind_rows(&self, id: &str) -> Vec<TimelineItem> {
+    async fn rewind_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
         #[cfg(feature = "sqlite")]
         {
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
-                return sqlite.load_items(id).unwrap_or_default();
+                // A load failure is not an empty timeline:
+                // swallowing it fabricated not-found cuts and
+                // partial fork copies.
+                return sqlite.load_items(id);
             }
         }
-        self.merged_jsonl_rows(id).await
+        Ok(self.merged_jsonl_rows(id).await)
     }
 
     // -- rewind intent journal --------------------------------------
@@ -7882,7 +7888,7 @@ impl AgentsCore {
                 }
             }
         }
-        let rows = self.rewind_rows(agent_id).await;
+        let rows = self.rewind_rows(agent_id).await?;
         if let Some(pos) = rows.iter().position(|r| r.seq >= intent.cut_seq) {
             let retirement_seq = self
                 .retire_rows_from(agent_id, &rows, pos, intent.cut_seq, &intent.child_ids)
@@ -7939,7 +7945,7 @@ impl AgentsCore {
         // completes first; its rows are then already retired, so
         // a retry of the same cut answers not-found below.
         self.reconcile_rewind_intent(id).await?;
-        let rows = self.rewind_rows(id).await;
+        let rows = self.rewind_rows(id).await?;
         let (pos, target) = Self::rewind_cut(&rows, message_id)?;
         let cut_seq = rows[pos].seq;
         let cut_at = rows[pos].timestamp;
@@ -8054,7 +8060,12 @@ impl AgentsCore {
             let guard = self.inner.sqlite_timeline.lock().await;
             if let Some(sqlite) = guard.as_ref() {
                 let head = sqlite.retire_from(id, cut_seq, child_ids)?;
-                let remaining = sqlite.load_items(id).unwrap_or_default();
+                // Load failure after the durable retire must
+                // not rebuild the mirror from empty (wiping
+                // it while DB rows remain): propagate before
+                // touching projections; the journal intent
+                // stays provider_done for reconcile/retry.
+                let remaining = sqlite.load_items(id)?;
                 drop(guard);
                 let mut projections = self.inner.projections.lock().await;
                 projections.insert(
@@ -14903,7 +14914,7 @@ mod queue_track_tests {
                 )
                 .await;
         }
-        let rows = f.core.rewind_rows(&f.agent_id).await;
+        let rows = f.core.rewind_rows(&f.agent_id).await.unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
         // Simulate a crash after the provider fork returned its
         // handle but before the record/rows moved.
@@ -14922,7 +14933,7 @@ mod queue_track_tests {
         };
         f.core.write_rewind_intent(&intent).unwrap();
         assert!(f.core.reconcile_rewind_intent(&f.agent_id).await.unwrap());
-        let rows = f.core.rewind_rows(&f.agent_id).await;
+        let rows = f.core.rewind_rows(&f.agent_id).await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         let record = f.core.snapshot(&f.agent_id).unwrap().record;
         assert_eq!(
@@ -14937,7 +14948,7 @@ mod queue_track_tests {
         prepared.handle = None;
         f.core.write_rewind_intent(&prepared).unwrap();
         assert!(!f.core.reconcile_rewind_intent(&f.agent_id).await.unwrap());
-        assert_eq!(f.core.rewind_rows(&f.agent_id).await.len(), 1);
+        assert_eq!(f.core.rewind_rows(&f.agent_id).await.unwrap().len(), 1);
         assert!(f.core.read_rewind_intent(&f.agent_id).is_none());
     }
 
