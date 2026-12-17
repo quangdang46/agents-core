@@ -176,6 +176,9 @@ Notes on individual tools:
   schedule, …) get no defaulted `notifyAgentId` and route
   normally from an agent-scoped server; passing one explicitly
   there is still refused.
+- `list_workspaces` accepts `includeArchived` and
+  `includeBackground` (both excluded by default), local and
+  routed alike.
 - `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
   discovery surface for `serverId` values.
 - `run_script` runs a named `package.json` script in a workspace

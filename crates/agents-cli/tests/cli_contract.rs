@@ -2459,3 +2459,138 @@ fn relative_cwd_absolutized_and_schedule_timezone_unknown_id_exit3() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn workspace_ls_all_create_background_project_and_logs_paging() {
+    let home = TempHome::new();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    // workspace create --background: hidden from default ls,
+    // shown with --background; --project-id reuses project.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "workspace",
+            "create",
+            work.to_str().unwrap(),
+            "--background",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ws["background"], true, "{ws}");
+    let project_id = ws["projectId"].as_str().unwrap().to_string();
+    let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "workspace", "ls"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    let out = agents(home.path(), &["--json", "workspace", "ls", "--background"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&ws_id));
+    let work2 = home.path().join("work2");
+    std::fs::create_dir_all(&work2).unwrap();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "workspace",
+            "create",
+            work2.to_str().unwrap(),
+            "--project-id",
+            &project_id,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws2: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ws2["projectId"], project_id.as_str(), "{ws2}");
+    // Archive ws2: hidden by default, shown with --all.
+    let ws2_id = ws2["workspaceId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["workspace", "archive", &ws2_id]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = agents(home.path(), &["--json", "workspace", "ls"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&ws2_id));
+    let out = agents(home.path(), &["--json", "workspace", "ls", "--all"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&ws2_id));
+    // logs paging: run mock agent, page after/before seq.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hello",
+            "--provider",
+            "mock",
+            "--cwd",
+            work.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = run["agentId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "logs", &agent_id]);
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let seqs: Vec<u64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["seq"].as_u64())
+        .collect();
+    assert!(seqs.len() >= 2, "{rows}");
+    let first = seqs[0];
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "logs",
+            &agent_id,
+            "--after-seq",
+            &first.to_string(),
+        ],
+    );
+    let after: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        after
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["seq"].as_u64().unwrap() > first),
+        "{after}"
+    );
+    let last = *seqs.last().unwrap();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "logs",
+            &agent_id,
+            "--before-seq",
+            &last.to_string(),
+            "--limit",
+            "1",
+        ],
+    );
+    let before: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    assert!(before[0]["seq"].as_u64().unwrap() < last, "{before}");
+    // Conflicting paging flags are a usage error.
+    let out = agents(
+        home.path(),
+        &["logs", &agent_id, "--after-seq", "1", "--before-seq", "2"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
