@@ -48,9 +48,11 @@ and port overrides are found without flags.
 
 The command table is kept honest by a drift test in
 `crates/agents-cli/src/main.rs`: it walks the clap command tree
-and fails if the table's command paths diverge. The routing column
-is maintained by hand against the `routed()` call sites — update
-it in the same change that moves a command between classes.
+and fails if the table's command paths diverge, and it rejects
+routing cells outside the three classes above. Which class a
+command belongs to is maintained by hand against the `routed()`
+call sites — update it in the same change that moves a command
+between classes.
 `agents forge <github|gitlab|gitea> pr|issue ...` takes the forge
 as a positional, so its paths below omit it; see
 [forge-providers.md](forge-providers.md) for the forge matrix.
@@ -148,11 +150,14 @@ MCP `create_agent` fields of the same name, on the local and
 daemon-routed paths alike: `--provider`, `--cwd`, `--model`,
 `--mode`,
 `--thinking`, `--title`, `--workspace-id`, `--background`,
+`--auto-archive` (archive after the first terminal turn),
 `--system-prompt`, `--provider-options '<json object>'`,
 `--feature-values '<json object>'` (legacy feature values,
 folded under `--provider-options`; explicit options win),
 and `--mcp-servers '<json object>'` (MCP server configs for
-the new agent). `--background` marks a background agent,
+the new agent). `create` also accepts `--idempotency-key <key>`
+(1..=256 bytes; a retry with the same key and arguments returns
+the same agent, local and routed alike). `--background` marks a background agent,
 hidden from default listings; it is not `--detach` (which
 only backgrounds the `run` process/turn). `run --agent-id`
 conflicts with every new-agent flag. The JSON-object flags

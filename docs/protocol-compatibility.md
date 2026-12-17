@@ -98,6 +98,65 @@ the user to update the host.
 - Capability flags live in `features` on the `server_info` message
   (`ServerFeatures` in `crates/agents-daemon/src/protocol.rs`).
 
+The advertised flags (kept honest by the drift test in
+`crates/agents-daemon/tests/rpc_index.rs`, which extracts the
+struct fields and `Default` values from `protocol.rs`):
+
+<!-- server-features:begin -->
+| Flag | Advertised |
+| --- | --- |
+| `ownedSubscriptions` | `true` |
+| `dottedRpc` | `true` |
+| `agentStream` | `true` |
+| `rustDaemon` | `true` |
+| `daemonPasswordManagement` | `true` |
+| `daemonPairing` | `true` |
+| `daemonCredentials` | `true` |
+| `daemonConfig` | `true` |
+| `pluginRuntime` | `true` |
+| `skills` | `true` |
+| `hostRegistry` | `true` |
+| `forgeGithub` | `true` |
+| `forgeGitlab` | `true` |
+| `forgeGitea` | `true` |
+| `connectedHosts` | `true` |
+| `hostMultiplexing` | `true` |
+| `workspaceGitStatus` | `true` |
+| `workspaceFileObservation` | `true` |
+| `workspaceTitleSet` | `true` |
+| `workspacePinSet` | `true` |
+| `workspaceLabels` | `true` |
+| `daemonServicePrincipals` | `true` |
+| `autoArchive` | `true` |
+| `metadataUpdate` | `true` |
+| `agentPermissionRespond` | `true` |
+| `timelineFreshnessCheck` | `true` |
+| `providerSwitch` | `true` |
+| `timelineRewind` | `true` |
+| `agentRequestReceipts` | `true` |
+| `workspaceRequestReceipts` | `true` |
+| `timelineRewindOperations` | `true` |
+| `agentLifecycleControls` | `true` |
+| `nativeWorktree` | `true` |
+| `workspaceRecovery` | `true` |
+| `workspaceArchiveLane` | `true` |
+| `agentFork` | `true` |
+| `agentMessageQueue` | `true` |
+| `agentQueueTrack` | `true` |
+| `agentQueueCursorSync` | `true` |
+| `nonAgentMessageQueue` | `true` |
+| `agentActiveTurnBehaviors` | `true` |
+| `backgroundAgents` | `true` |
+| `backgroundWorkspaces` | `true` |
+| `hubAgentRpc` | `true` |
+| `selectiveAgentTimeline` | `true` |
+| `providerCatalog` | `true` |
+| `wholeTurnTimeline` | `true` |
+| `projectedSubagentTimeline` | `false` |
+| `canonicalSubmittedPrompts` | `false` |
+| `cliAgentRouting` | `true` |
+<!-- server-features:end -->
+
 Existing functionality keeps working across versions. Never gate an
 established request on a new enhancement: negotiate the optional
 enhancement at the client boundary and preserve the existing request for

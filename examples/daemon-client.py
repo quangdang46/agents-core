@@ -302,8 +302,10 @@ def main(argv=None):
     )
     parser.add_argument(
         "--home",
-        default=os.environ.get("AGENTS_CORE_HOME") or "~/.agents-core",
-        help="core home holding local-credential (default %(default)s)",
+        default=None,
+        help="core home holding local-credential (default: "
+        "$AGENTS_CORE_HOME, else legacy $PASEO_HOME, else "
+        "~/.agents-core; blank env values do not shadow)",
     )
     parser.add_argument(
         "--timeout",
@@ -318,9 +320,23 @@ def main(argv=None):
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
 
+    # Home resolution mirrors the core (config.rs
+    # resolve_home_from_env): explicit --home wins (blank is an
+    # error), then a non-blank AGENTS_CORE_HOME, then a
+    # non-blank legacy PASEO_HOME, then ~/.agents-core. A blank
+    # primary must not shadow a usable legacy value.
+    if args.home is not None and not args.home.strip():
+        parser.error("--home must not be empty")
+    home = (
+        args.home
+        or (os.environ.get("AGENTS_CORE_HOME") or "").strip()
+        or (os.environ.get("PASEO_HOME") or "").strip()
+        or "~/.agents-core"
+    )
+
     try:
         host, port, path = parse_loopback_ws_url(args.url)
-        token = read_local_credential(os.path.expanduser(args.home))
+        token = read_local_credential(os.path.expanduser(home))
         deadline = time.monotonic() + args.timeout
         ws = WebSocket(host, port, path, deadline)
         try:

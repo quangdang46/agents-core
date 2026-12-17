@@ -277,3 +277,179 @@ fn rpc_index_server_events_match_fanout_frames() {
         "plugin.notification row must name the daemon.read gate"
     );
 }
+
+fn snake_to_camel(name: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in name.split('_').enumerate() {
+        if i == 0 {
+            out.push_str(part);
+        } else {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn server_features_table_matches_protocol_struct() {
+    let proto = read("crates/agents-daemon/src/protocol.rs");
+    let struct_start = proto.find("pub struct ServerFeatures").unwrap();
+    let struct_end = proto[struct_start..]
+        .find("impl Default for ServerFeatures")
+        .unwrap()
+        + struct_start;
+    let fields: Vec<String> = proto[struct_start..struct_end]
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("pub ")
+                .and_then(|rest| rest.strip_suffix(": bool,"))
+                .map(|name| snake_to_camel(name.trim()))
+        })
+        .collect();
+    assert!(!fields.is_empty());
+    let default_start = struct_end;
+    let default_end = proto[default_start..].find("\n}\n").unwrap() + default_start;
+    let defaults: BTreeMap<String, String> = proto[default_start..default_end]
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().trim_end_matches(',').split_once(": ")?;
+            (value == "true" || value == "false")
+                .then(|| (snake_to_camel(name.trim()), value.to_string()))
+        })
+        .collect();
+
+    let doc = read("docs/protocol-compatibility.md");
+    let begin = doc.find("<!-- server-features:begin -->").unwrap();
+    let end = doc.find("<!-- server-features:end -->").unwrap();
+    let rows: Vec<(String, String)> = doc[begin..end]
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+        .map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            (
+                cells[1].trim_matches('`').to_string(),
+                cells[2].trim_matches('`').to_string(),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, String)> = fields
+        .iter()
+        .map(|field| {
+            (
+                field.clone(),
+                defaults
+                    .get(field)
+                    .unwrap_or_else(|| panic!("no Default value for {field}"))
+                    .clone(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, expected, "ServerFeatures table drift");
+}
+
+#[test]
+fn rpc_index_names_every_error_code() {
+    let doc = read("docs/rpc-index.md");
+    let mut codes: BTreeSet<String> = BTreeSet::new();
+    // Dispatch/auth error-code literals.
+    for source in [
+        read("crates/agents-daemon/src/rpc.rs"),
+        read("crates/agents-daemon/src/server.rs"),
+        read("crates/agents-daemon/src/auth.rs"),
+    ] {
+        for literal in dotted_literals(&source) {
+            let _ = literal;
+        }
+        for token in source.split('"') {
+            let code = token;
+            if !code.is_empty()
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && (code.ends_with("_error")
+                    || code.ends_with("_failed")
+                    || code.ends_with("_not_found")
+                    || code.starts_with("invalid_")
+                    || code.starts_with("unknown_")
+                    || code.starts_with("too_many_")
+                    || matches!(
+                        code,
+                        "permission_denied"
+                            | "resource_limit"
+                            | "channel_limit"
+                            | "throttled"
+                            | "unauthorized"
+                            | "incorrect_password"
+                            | "attachments_unsupported"
+                            | "invitation_expired"
+                            | "invitation_used"
+                            | "managed_by_env"
+                            | "message_id_conflict"
+                            | "agent_request_outcome_unknown"
+                            | "rewind_unsupported"
+                            | "fork_unsupported"
+                            | "rate_limited"
+                            | "turn_failed"
+                    ))
+            {
+                codes.insert(code.to_string());
+            }
+        }
+    }
+    // Typed core wire codes.
+    let error_rs = read("crates/agents-core/src/error.rs");
+    let wire_start = error_rs.find("pub fn wire_code(&self)").unwrap();
+    let wire_end = error_rs[wire_start..].find("pub fn wire_code_or").unwrap() + wire_start;
+    for token in error_rs[wire_start..wire_end].split('"') {
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            codes.insert(token.to_string());
+        }
+    }
+    assert!(codes.len() > 40, "error-code extraction broke: {codes:?}");
+    for code in &codes {
+        // Per-operation *_failed codes are covered by the
+        // documented `*_failed` family, not enumerated.
+        if code.ends_with("_failed") {
+            continue;
+        }
+        assert!(
+            doc.contains(&format!("`{code}`")),
+            "docs/rpc-index.md Errors section must name `{code}`"
+        );
+    }
+}
+
+#[test]
+fn rpc_index_permission_cells_name_known_permissions() {
+    let doc = read("docs/rpc-index.md");
+    let auth = read("crates/agents-daemon/src/auth.rs");
+    let known: BTreeSet<String> = auth
+        .lines()
+        .filter(|line| line.contains("pub const PERM_"))
+        .filter_map(|line| line.split('"').nth(1).map(str::to_string))
+        .collect();
+    assert!(known.len() >= 8, "permission extraction broke: {known:?}");
+    for row in index_rows(&doc) {
+        // Every backticked dotted token in the permission cell
+        // must be a real daemon permission (catches renamed /
+        // typo'd grants in the hand-maintained column).
+        for token in row.permission.split('`') {
+            if token.contains('.') && token.bytes().all(|b| b.is_ascii_lowercase() || b == b'.') {
+                assert!(
+                    known.contains(token),
+                    "{}: permission cell names unknown permission `{token}`",
+                    row.method
+                );
+            }
+        }
+    }
+}
