@@ -178,7 +178,12 @@ always prints pretty JSON, and help/version output (`--help`,
 with `--json`. Forge commands print their JSON payload with or
 without `--json`.
 
-Routed and local `--json` shapes match: the daemon's transport
+Routed and local `--json` shapes match: agent documents
+(`create`/`archive`/`fork`/`ls`) are the one core projection
+(`agent_wire_json`) on both paths — local output previously
+printed the raw persisted record, so its keys changed to the
+daemon shape (a published-contract shape change; secret-named
+values are now redacted locally too). The daemon's transport
 `requestId` never appears in CLI output, `delete` prints
 `{agentId}` on both paths, and routed `plugin call`/`settings
 get|set`/`tunnel status|open|close` unwrap to the same value

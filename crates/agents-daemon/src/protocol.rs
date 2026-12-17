@@ -463,58 +463,16 @@ pub fn rpc_error(request_id: Option<&str>, code: &str, message: &str) -> Value {
     })
 }
 
-/// Lowercase wire spelling of an agent status (TS: `"idle"`, `"running"`, …).
+/// Lowercase wire spelling of an agent status (core-owned).
 pub fn status_wire(status: agents_core::AgentStatus) -> &'static str {
-    use agents_core::AgentStatus::*;
-    match status {
-        Initializing => "initializing",
-        Idle => "idle",
-        Running => "running",
-        Error => "error",
-        Closed => "closed",
-    }
+    agents_core::agent_status_wire(status)
 }
 
-/// Public JSON view of an agent snapshot. All fields are optional on read
-/// for old clients; new fields may be added here as optional.
+/// Public JSON view of an agent snapshot: the core projection
+/// (`agents_core::agent_wire_json`), shared with CLI/MCP local
+/// shapes so routed and local output cannot drift.
 pub fn agent_json(snapshot: &agents_core::AgentSnapshot) -> Value {
-    let r = &snapshot.record;
-    // providerOptions/metadata are stored client data and may
-    // carry secret-named values (apiKey, env); a workspace.read
-    // session gets the shape, never the values.
-    let mut payload = json!({
-        "id": r.id,
-        "provider": r.provider,
-        "cwd": r.cwd,
-        "workspaceId": r.workspace_id,
-        "title": r.title,
-        "labels": r.labels,
-        "metadata": r.metadata,
-        "status": status_wire(r.last_status),
-        "createdAt": r.created_at,
-        "updatedAt": r.updated_at,
-        "lastActivityAt": r.last_activity_at,
-        "requiresAttention": r.requires_attention,
-        "attentionReason": r.attention_reason,
-        "lastError": r.last_error,
-        "lastErrorCode": r.last_error_code,
-        "archivedAt": r.archived_at,
-        "autoArchive": r.auto_archive,
-        "background": r.background.unwrap_or(false),
-        "model": snapshot.runtime_info.as_ref().and_then(|i| i.model.clone())
-            .or_else(|| r.config.as_ref().and_then(|c| c.model.clone())),
-        "modeId": r.last_mode_id.clone()
-            .or_else(|| snapshot.runtime_info.as_ref().and_then(|i| i.mode_id.clone()))
-            .or_else(|| r.config.as_ref().and_then(|c| c.mode_id.clone())),
-        "parentAgentId": r.parent_agent_id(),
-        // The agent's own persisted providerOptions (provider
-        // defaults are re-merged at launch, not stored here).
-        "providerOptions": r.config.as_ref().and_then(|c| c.feature_values.clone()),
-        "pendingPermissions": snapshot.pending_permissions,
-        "children": snapshot.children,
-    });
-    agents_core::redact_secret_values(&mut payload);
-    payload
+    agents_core::agent_wire_json(snapshot)
 }
 
 /// Plugin hook payload for an agent event. Additive enrichment:
@@ -710,6 +668,56 @@ mod tests {
         assert_eq!(json["model"], "m1");
         assert_eq!(json["modeId"], "plan");
         assert_eq!(json["parentAgentId"], "parent-1");
+    }
+
+    #[test]
+    fn agent_json_key_set_is_the_published_projection() {
+        let record = agents_core::AgentRecord::new("a1".into(), "mock".into(), "/tmp".into());
+        let snapshot = agents_core::AgentSnapshot {
+            record: record.clone(),
+            runtime_info: None,
+            pending_permissions: 0,
+            children: 0,
+        };
+        let json = agent_json(&snapshot);
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "archivedAt",
+                "attentionReason",
+                "autoArchive",
+                "background",
+                "children",
+                "createdAt",
+                "cwd",
+                "id",
+                "labels",
+                "lastActivityAt",
+                "lastError",
+                "lastErrorCode",
+                "metadata",
+                "modeId",
+                "model",
+                "parentAgentId",
+                "pendingPermissions",
+                "provider",
+                "providerOptions",
+                "requiresAttention",
+                "status",
+                "title",
+                "updatedAt",
+                "workspaceId",
+            ]
+        );
+        // Record-only projection (CLI/MCP local) is identical.
+        assert_eq!(agents_core::agent_record_wire_json(&record), json);
     }
 
     #[test]
