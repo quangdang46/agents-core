@@ -4007,6 +4007,15 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
+            // notifyOnFinish is part of the creation payload
+            // (docs/hub.md): strict-typed and applied, never
+            // silently dropped. internal/parentAgentId stay
+            // unexposed on this surface.
+            let Some(notify_on_finish) =
+                opt_bool_option_or_err(body, "notifyOnFinish", out, request_id)
+            else {
+                return;
+            };
             let config = AgentSessionConfig {
                 provider,
                 cwd,
@@ -4018,6 +4027,7 @@ async fn dispatch_admitted_inner(
                 system_prompt,
                 workspace_id,
                 background,
+                notify_on_finish,
                 provider_options,
                 mcp_servers,
                 ..Default::default()
@@ -6296,6 +6306,7 @@ async fn dispatch_admitted_inner(
                                 ref_name_field.as_deref(),
                                 &action,
                                 background,
+                                None,
                                 key,
                             )
                             .await

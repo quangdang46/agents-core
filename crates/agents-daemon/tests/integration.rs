@@ -6274,3 +6274,41 @@ fn env_home_parity_blank_legacy_and_tilde() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn agent_create_notify_on_finish_strict_and_applied() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    // Wrong-typed notifyOnFinish: invalid_request, no agent.
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "notify-bad",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+            "notifyOnFinish": "no",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    // notifyOnFinish:false applies (opt-out label stamped).
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "notify-off",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+            "notifyOnFinish": false,
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let labels = &created["payload"]["agent"]["labels"];
+    assert_eq!(
+        labels["paseo.notify-on-finish"], "false",
+        "notify opt-out stamped: {created}"
+    );
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}

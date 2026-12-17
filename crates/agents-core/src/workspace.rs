@@ -1209,6 +1209,7 @@ impl WorkspaceRegistry {
             base_branch,
             main_repo_root,
             None,
+            None,
         )
     }
 
@@ -1227,6 +1228,7 @@ impl WorkspaceRegistry {
         base_branch: Option<String>,
         main_repo_root: String,
         background: Option<bool>,
+        parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
         self.begin_write()?;
         let result = self.create_workspace_worktree_locked(
@@ -1238,6 +1240,7 @@ impl WorkspaceRegistry {
             base_branch,
             main_repo_root,
             background,
+            parent_workspace_id,
         );
         self.end_write();
         result
@@ -1254,6 +1257,7 @@ impl WorkspaceRegistry {
         base_branch: Option<String>,
         main_repo_root: String,
         background: Option<bool>,
+        parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         if let Some(existing) = self.get_workspace(&workspace_id) {
@@ -1274,6 +1278,7 @@ impl WorkspaceRegistry {
         ws.main_repo_root = Some(canonical_workspace_path(&main_repo_root));
         ws.is_agents_owned_worktree = true;
         ws.background = background;
+        ws.parent_workspace_id = parent_workspace_id;
         self.workspaces.push(ws.clone());
         self.save()?;
         Ok(ws)
