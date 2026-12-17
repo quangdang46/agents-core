@@ -304,6 +304,7 @@ impl Drop for DrainHandle {
     }
 }
 
+#[cfg(not(unix))]
 fn drain<R: Read + Send + 'static>(reader: R, cap: usize) -> DrainHandle {
     drain_inner(reader, cap, None)
 }
@@ -329,7 +330,7 @@ fn drain_pipe<R: Read + std::os::unix::io::AsRawFd + Send + 'static>(
 }
 
 fn drain_inner<R: Read + Send + 'static>(
-    mut reader: R,
+    reader: R,
     cap: usize,
     poll_fd: Option<i32>,
 ) -> DrainHandle {
@@ -341,6 +342,7 @@ fn drain_inner<R: Read + Send + 'static>(
     let (done_tx, done) = std::sync::mpsc::channel();
     let thread_shared = shared.clone();
     std::thread::spawn(move || {
+        let mut reader = reader;
         let mut buf = [0u8; 8192];
         loop {
             if thread_shared
