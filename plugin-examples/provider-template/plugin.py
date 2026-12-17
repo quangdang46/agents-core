@@ -251,6 +251,13 @@ class ProviderTemplate(Plugin):
         if model not in [m["id"] for m in self.models()]:
             raise PluginError(-32602, f"unknown model {model!r}")
         settings = self.refresh_settings()
+        modes = self._entries(settings, "modes", DEFAULT_MODES)
+        mode = request.get("mode") or modes[0]["id"]
+        if mode not in [m["id"] for m in modes]:
+            raise PluginError(-32602, f"unknown mode {mode!r}")
+        cwd = request.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            raise PluginError(-32602, "session request 'cwd' must be a string")
         prefix = settings.get("replyPrefix", "template reply: ")
         if not isinstance(prefix, str):
             raise PluginError(
@@ -264,8 +271,8 @@ class ProviderTemplate(Plugin):
             "status": "completed",
             "text": prefix + prompt,
             "model": model,
-            "mode": request.get("mode") or "default",
-            "cwd": request.get("cwd"),
+            "mode": mode,
+            "cwd": cwd,
         }
 
 
