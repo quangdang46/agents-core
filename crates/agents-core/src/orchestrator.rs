@@ -1369,7 +1369,7 @@ struct Inner {
     registry: RwLock<AgentRegistry>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
-    sqlite_timeline: Mutex<Option<crate::store::SqliteTimeline>>,
+    sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
@@ -1709,6 +1709,31 @@ impl AgentsCore {
                 worker_shutdown: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    /// Run one synchronous SQLite operation on the blocking
+    /// pool. The outer mutex guard is held across the await,
+    /// so operations keep their previous global serialization
+    /// and ordering; only the async worker is freed. `None`
+    /// when no store is open in this process. The closure
+    /// must not call back into the core (it would deadlock on
+    /// the held guard).
+    #[cfg(feature = "sqlite")]
+    async fn sqlite_blocking<T, F>(&self, op: F) -> Option<T>
+    where
+        F: FnOnce(&crate::store::SqliteTimeline) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.inner.sqlite_timeline.lock().await;
+        let sqlite = guard.as_ref()?.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let sqlite = sqlite.lock().expect("sqlite timeline lock poisoned");
+            op(&sqlite)
+        })
+        .await
+        .expect("sqlite blocking task panicked");
+        drop(guard);
+        Some(result)
     }
 
     pub fn config(&self) -> &CoreConfig {
@@ -2334,8 +2359,9 @@ impl AgentsCore {
                 } else {
                     store.path().map(|path| path.to_path_buf())
                 };
-                *self.inner.sqlite_timeline.lock().await =
-                    Some(crate::store::SqliteTimeline::from_store(store));
+                *self.inner.sqlite_timeline.lock().await = Some(Arc::new(std::sync::Mutex::new(
+                    crate::store::SqliteTimeline::from_store(store),
+                )));
                 // Passive WAL checkpoint worker: writer
                 // connections run wal_autocheckpoint=0 so no
                 // turn pays the checkpoint stall; this worker
@@ -2858,12 +2884,9 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         if !self.is_read_only() {
             let path = self
-                .inner
-                .sqlite_timeline
-                .lock()
+                .sqlite_blocking(|timeline| timeline.store().path().map(|p| p.to_path_buf()))
                 .await
-                .as_ref()
-                .and_then(|timeline| timeline.store().path().map(|p| p.to_path_buf()));
+                .flatten();
             if let Some(path) = path {
                 match tokio::task::spawn_blocking(move || {
                     agents_store::SqliteStore::checkpoint_passive(&path)
@@ -3115,22 +3138,26 @@ impl AgentsCore {
             use agents_store::ReceiptClaim;
             let result_json = serde_json::json!({ result_field: assigned_id }).to_string();
             let now = Utc::now().to_rfc3339();
-            let claim = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                let Some(sqlite) = guard.as_ref() else {
-                    return Err(AgentsError::storage(
-                        "idempotency receipt journal unavailable (paseo.db is not open); creation not attempted",
-                    ));
-                };
-                sqlite.claim_receipt(
-                    namespace,
-                    CREATION_RECEIPT_SCOPE,
-                    key,
-                    hash,
-                    Some(&result_json),
-                    &now,
-                )?
+            let (namespace, key, hash) = (namespace.to_string(), key.to_string(), hash.to_string());
+            let (key_op, hash_op) = (key.clone(), hash.clone());
+            let Some(claim) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.claim_receipt(
+                        &namespace,
+                        CREATION_RECEIPT_SCOPE,
+                        &key_op,
+                        &hash_op,
+                        Some(&result_json),
+                        &now,
+                    )
+                })
+                .await
+            else {
+                return Err(AgentsError::storage(
+                    "idempotency receipt journal unavailable (paseo.db is not open); creation not attempted",
+                ));
             };
+            let claim = claim?;
             match claim {
                 ReceiptClaim::Claimed(_) => Ok((assigned_id.to_string(), false)),
                 ReceiptClaim::Existing(record) => {
@@ -3173,18 +3200,20 @@ impl AgentsCore {
         {
             use agents_store::ReceiptState;
             let now = Utc::now().to_rfc3339();
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let _ = sqlite.transition_receipt(
-                    namespace,
-                    CREATION_RECEIPT_SCOPE,
-                    key,
-                    &[ReceiptState::Admitted],
-                    ReceiptState::Completed,
-                    None,
-                    &now,
-                );
-            }
+            let (namespace, key) = (namespace.to_string(), key.to_string());
+            let _ = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.transition_receipt(
+                        &namespace,
+                        CREATION_RECEIPT_SCOPE,
+                        &key,
+                        &[ReceiptState::Admitted],
+                        ReceiptState::Completed,
+                        None,
+                        &now,
+                    )
+                })
+                .await;
         }
         #[cfg(not(feature = "sqlite"))]
         let _ = (namespace, key);
@@ -3195,10 +3224,12 @@ impl AgentsCore {
     async fn rollback_creation(&self, namespace: &str, key: &str) {
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let _ = sqlite.delete_admitted_receipt(namespace, CREATION_RECEIPT_SCOPE, key);
-            }
+            let (namespace, key) = (namespace.to_string(), key.to_string());
+            let _ = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.delete_admitted_receipt(&namespace, CREATION_RECEIPT_SCOPE, &key)
+                })
+                .await;
         }
         #[cfg(not(feature = "sqlite"))]
         let _ = (namespace, key);
@@ -3213,14 +3244,16 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         {
             use agents_store::ReceiptState;
-            let guard = self.inner.sqlite_timeline.lock().await;
-            guard.as_ref().is_some_and(|sqlite| {
+            let (namespace, key) = (namespace.to_string(), key.to_string());
+            self.sqlite_blocking(move |sqlite| {
                 sqlite
-                    .get_receipt(namespace, CREATION_RECEIPT_SCOPE, key)
+                    .get_receipt(&namespace, CREATION_RECEIPT_SCOPE, &key)
                     .ok()
                     .flatten()
                     .is_some_and(|r| r.state == ReceiptState::Completed)
             })
+            .await
+            .unwrap_or(false)
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -3355,20 +3388,21 @@ impl AgentsCore {
             #[cfg(feature = "sqlite")]
             {
                 use agents_store::ReceiptState;
-                let state = {
-                    let guard = self.inner.sqlite_timeline.lock().await;
-                    guard.as_ref().and_then(|sqlite| {
+                let key_owned = key.to_string();
+                let state = self
+                    .sqlite_blocking(move |sqlite| {
                         sqlite
                             .get_receipt(
                                 AGENT_CREATE_RECEIPT_NAMESPACE,
                                 CREATION_RECEIPT_SCOPE,
-                                key,
+                                &key_owned,
                             )
                             .ok()
                             .flatten()
                             .map(|r| r.state)
                     })
-                };
+                    .await
+                    .flatten();
                 if state == Some(ReceiptState::Completed) {
                     return Err(AgentsError::RequestOutcomeUnknown {
                         message_id: key.to_string(),
@@ -3982,9 +4016,8 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         {
             let grouped = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                match guard.as_ref() {
-                    Some(sqlite) => match sqlite.load_queues() {
+                match self.sqlite_blocking(|sqlite| sqlite.load_queues()).await {
+                    Some(loaded) => match loaded {
                         Ok(grouped) => grouped,
                         Err(e) => {
                             // A corrupt row/db must not read as an
@@ -4019,15 +4052,19 @@ impl AgentsCore {
                 let mut kept = Vec::new();
                 for item in items {
                     if item.has_receipt {
+                        let (agent_owned, message_owned) =
+                            (agent_id.clone(), item.message_id.clone());
                         let state = {
-                            let guard = self.inner.sqlite_timeline.lock().await;
-                            match guard.as_ref().map(|sqlite| {
-                                sqlite.get_receipt(
-                                    PROMPT_RECEIPT_NAMESPACE,
-                                    &agent_id,
-                                    &item.message_id,
-                                )
-                            }) {
+                            match self
+                                .sqlite_blocking(move |sqlite| {
+                                    sqlite.get_receipt(
+                                        PROMPT_RECEIPT_NAMESPACE,
+                                        &agent_owned,
+                                        &message_owned,
+                                    )
+                                })
+                                .await
+                            {
                                 Some(Ok(record)) => record.map(|r| r.state),
                                 Some(Err(e)) => {
                                     // Unknown receipt state: neither
@@ -4125,9 +4162,12 @@ impl AgentsCore {
                     None => (Vec::new(), held_override.unwrap_or(false)),
                 }
             };
-            let guard = self.inner.sqlite_timeline.lock().await;
-            match guard.as_ref() {
-                Some(sqlite) => sqlite.sync_queue(id, &items, held)?,
+            let id_owned = id.to_string();
+            match self
+                .sqlite_blocking(move |sqlite| sqlite.sync_queue(&id_owned, &items, held))
+                .await
+            {
+                Some(result) => result?,
                 // Writable primary with no store open and no
                 // recorded open error should not happen (start
                 // records it); refuse rather than ack volatile.
@@ -5114,7 +5154,7 @@ impl AgentsCore {
         let limit = agents_activity::provider_switch_handoff_context::HANDOFF_TAIL_LIMIT + 1;
         #[cfg(feature = "sqlite")]
         {
-            let has_sqlite = self.inner.sqlite_timeline.lock().await.is_some();
+            let has_sqlite = self.sqlite_blocking(|_| ()).await.is_some();
             if has_sqlite {
                 // `fetch_timeline` with `after_seq` 0 is the tail page.
                 return self.fetch_timeline(id, 0, limit).await;
@@ -5787,10 +5827,10 @@ impl AgentsCore {
     async fn discard_timeline(&self, agent_id: &str) {
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let _ = sqlite.delete_timeline(agent_id);
-            }
+            let agent_owned = agent_id.to_string();
+            let _ = self
+                .sqlite_blocking(move |sqlite| sqlite.delete_timeline(&agent_owned))
+                .await;
         }
         let _ = self.inner.timelines.clear(agent_id);
         self.inner.projections.lock().await.remove(agent_id);
@@ -5831,16 +5871,16 @@ impl AgentsCore {
         let item = crate::timeline::limit_timeline_item(item);
         #[cfg(feature = "sqlite")]
         {
-            let sqlite_result = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                guard.as_ref().map(|sqlite| {
+            let (agent_owned, item_owned) = (agent_id.to_string(), item.clone());
+            let sqlite_result = self
+                .sqlite_blocking(move |sqlite| {
                     if commit_switch {
-                        sqlite.commit_provider_switch_marker(agent_id, &item)
+                        sqlite.commit_provider_switch_marker(&agent_owned, &item_owned)
                     } else {
-                        sqlite.append_item(agent_id, &item)
+                        sqlite.append_item(&agent_owned, &item_owned)
                     }
                 })
-            };
+                .await;
             if let Some(result) = sqlite_result {
                 let mut projections = self.inner.projections.lock().await;
                 let projection = projections
@@ -5909,10 +5949,11 @@ impl AgentsCore {
     pub async fn timeline_head(&self, agent_id: &str) -> Option<TimelineHeadInfo> {
         #[cfg(feature = "sqlite")]
         {
-            let head = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                guard.as_ref()?.head(agent_id).ok()??
-            };
+            let agent_owned = agent_id.to_string();
+            let head = self
+                .sqlite_blocking(move |sqlite| sqlite.head(&agent_owned).ok().flatten())
+                .await
+                .flatten()?;
             let live_session_loaded = self.inner.sessions.lock().await.contains_key(agent_id);
             Some(TimelineHeadInfo {
                 epoch: head.epoch,
@@ -5959,9 +6000,14 @@ impl AgentsCore {
             // including rows from before this process started; the
             // in-memory mirror only has this process's rows. `after_seq`
             // 0 reads the tail page, like the TS `agent.logs` fetch.
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                return match sqlite.fetch_page_with_retirements(agent_id, after_seq, limit) {
+            let agent_owned = agent_id.to_string();
+            if let Some(fetched) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.fetch_page_with_retirements(&agent_owned, after_seq, limit)
+                })
+                .await
+            {
+                return match fetched {
                     Ok(page) => page,
                     Err(e) => {
                         eprintln!("warning: timeline fetch for agent {agent_id} failed: {e}");
@@ -5998,11 +6044,12 @@ impl AgentsCore {
     ) -> serde_json::Value {
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                if let Ok(Some(page)) = sqlite.fetch_wire(agent_id, options.clone()) {
-                    return page;
-                }
+            let (agent_owned, options_owned) = (agent_id.to_string(), options.clone());
+            if let Some(Ok(Some(page))) = self
+                .sqlite_blocking(move |sqlite| sqlite.fetch_wire(&agent_owned, options_owned))
+                .await
+            {
+                return page;
             }
         }
         self.fetch_timeline_wire_fallback(agent_id, &options).await
@@ -6279,27 +6326,32 @@ impl AgentsCore {
                 behavior,
             );
             let now = Utc::now().to_rfc3339();
-            let claim = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                let Some(sqlite) = guard.as_ref() else {
-                    return Err(AgentsError::storage(
-                        "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
-                    ));
-                };
-                sqlite.claim_receipt_in_state(
-                    PROMPT_RECEIPT_NAMESPACE,
-                    agent_id,
-                    message_id,
-                    &hash,
-                    Some(&result_json),
-                    &now,
-                    if dispatching {
-                        ReceiptState::Dispatching
-                    } else {
-                        ReceiptState::Admitted
-                    },
-                )?
+            let state = if dispatching {
+                ReceiptState::Dispatching
+            } else {
+                ReceiptState::Admitted
             };
+            let (agent_owned, message_owned, hash_owned) =
+                (agent_id.to_string(), message_id.to_string(), hash.clone());
+            let Some(claim) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.claim_receipt_in_state(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        &agent_owned,
+                        &message_owned,
+                        &hash_owned,
+                        Some(&result_json),
+                        &now,
+                        state,
+                    )
+                })
+                .await
+            else {
+                return Err(AgentsError::storage(
+                    "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
+                ));
+            };
+            let claim = claim?;
             match claim {
                 ReceiptClaim::Claimed(_) => {
                     self.inner.receipt_claims.lock().await.insert((
@@ -6434,25 +6486,29 @@ impl AgentsCore {
                 behavior,
             );
             let now = Utc::now().to_rfc3339();
-            let claim = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                let Some(sqlite) = guard.as_ref() else {
-                    return Err(AgentsError::storage(
-                        "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
-                    ));
-                };
-                sqlite.claim_receipt_and_sync_queue(
-                    PROMPT_RECEIPT_NAMESPACE,
-                    agent_id,
-                    message_id,
-                    &hash,
-                    Some(&result_json),
-                    &now,
-                    agent_id,
-                    &items,
-                    held,
-                )?
+            let (agent_owned, message_owned, hash_owned) =
+                (agent_id.to_string(), message_id.to_string(), hash.clone());
+            let Some(claim) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.claim_receipt_and_sync_queue(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        &agent_owned,
+                        &message_owned,
+                        &hash_owned,
+                        Some(&result_json),
+                        &now,
+                        &agent_owned,
+                        &items,
+                        held,
+                    )
+                })
+                .await
+            else {
+                return Err(AgentsError::storage(
+                    "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
+                ));
             };
+            let claim = claim?;
             match claim {
                 ReceiptClaim::Claimed(_) => {
                     self.inner.receipt_claims.lock().await.insert((
@@ -6507,20 +6563,24 @@ impl AgentsCore {
                 Self::receipt_result_json(agent_id, message_id, status, behavior)
             });
             let now = Utc::now().to_rfc3339();
-            let outcome = {
-                let guard = self.inner.sqlite_timeline.lock().await;
-                match guard.as_ref() {
-                    Some(sqlite) => sqlite.transition_receipt(
+            let from_states: Vec<ReceiptState> = from_states.to_vec();
+            let (agent_owned, message_owned) = (agent_id.to_string(), message_id.to_string());
+            let outcome = match self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.transition_receipt(
                         PROMPT_RECEIPT_NAMESPACE,
-                        agent_id,
-                        message_id,
-                        from_states,
+                        &agent_owned,
+                        &message_owned,
+                        &from_states,
                         to_state,
                         result_json.as_deref(),
                         &now,
-                    ),
-                    None => Err(AgentsError::storage("paseo.db is not open")),
-                }
+                    )
+                })
+                .await
+            {
+                Some(outcome) => outcome,
+                None => Err(AgentsError::storage("paseo.db is not open")),
             };
             match outcome {
                 Ok(moved) => {
@@ -7736,10 +7796,10 @@ impl AgentsCore {
         self.inner.projections.lock().await.remove(id);
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let _ = sqlite.delete_timeline(id);
-            }
+            let id_owned = id.to_string();
+            let _ = self
+                .sqlite_blocking(move |sqlite| sqlite.delete_timeline(&id_owned))
+                .await;
         }
         let _ = self.inner.timelines.clear(id);
         self.inner.bus.publish(CoreEvent::AgentRemoved {
@@ -8057,12 +8117,15 @@ impl AgentsCore {
     async fn rewind_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
+            let id_owned = id.to_string();
+            if let Some(loaded) = self
+                .sqlite_blocking(move |sqlite| sqlite.load_items(&id_owned))
+                .await
+            {
                 // A load failure is not an empty timeline:
                 // swallowing it fabricated not-found cuts and
                 // partial fork copies.
-                return sqlite.load_items(id);
+                return loaded;
             }
         }
         Ok(self.merged_jsonl_rows(id).await)
@@ -8331,16 +8394,21 @@ impl AgentsCore {
     ) -> Result<Option<u64>> {
         #[cfg(feature = "sqlite")]
         {
-            let guard = self.inner.sqlite_timeline.lock().await;
-            if let Some(sqlite) = guard.as_ref() {
-                let head = sqlite.retire_from(id, cut_seq, child_ids)?;
-                // Load failure after the durable retire must
-                // not rebuild the mirror from empty (wiping
-                // it while DB rows remain): propagate before
-                // touching projections; the journal intent
-                // stays provider_done for reconcile/retry.
-                let remaining = sqlite.load_items(id)?;
-                drop(guard);
+            let (id_owned, child_owned) = (id.to_string(), child_ids.to_vec());
+            if let Some(retired) = self
+                .sqlite_blocking(move |sqlite| {
+                    let head = sqlite.retire_from(&id_owned, cut_seq, &child_owned)?;
+                    // Load failure after the durable retire must
+                    // not rebuild the mirror from empty (wiping
+                    // it while DB rows remain): propagate before
+                    // touching projections; the journal intent
+                    // stays provider_done for reconcile/retry.
+                    let remaining = sqlite.load_items(&id_owned)?;
+                    Ok::<_, AgentsError>((head, remaining))
+                })
+                .await
+            {
+                let (head, remaining) = retired?;
                 let mut projections = self.inner.projections.lock().await;
                 projections.insert(
                     id.to_string(),
@@ -11243,6 +11311,8 @@ mod idle_collection_tests {
                 provider: "mock".into(),
                 cwd: cwd.clone(),
                 parent_agent_id: Some(parent.clone()),
+                // No finish-notification turns racing the sweeps.
+                notify_on_finish: Some(false),
                 ..Default::default()
             })
             .await
@@ -11253,6 +11323,7 @@ mod idle_collection_tests {
                 provider: "mock".into(),
                 cwd,
                 parent_agent_id: Some(child.id.clone()),
+                notify_on_finish: Some(false),
                 ..Default::default()
             })
             .await
