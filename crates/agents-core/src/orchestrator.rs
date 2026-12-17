@@ -1470,7 +1470,13 @@ struct Inner {
     /// In-memory: a restart re-derives eligibility from the
     /// record's activity timestamp.
     idle_collect_not_before: Mutex<HashMap<String, DateTime<Utc>>>,
-    workspaces: Mutex<WorkspaceRegistry>,
+    /// Workspace registry behind two locks: the outer tokio
+    /// mutex serializes async callers (held across the
+    /// `spawn_blocking` await in `workspace_blocking`, so
+    /// ordering is unchanged), the inner std mutex lets the
+    /// registry itself move to a blocking thread by `Arc`
+    /// clone instead of being taken out of the core.
+    workspaces: Mutex<Arc<std::sync::Mutex<WorkspaceRegistry>>>,
     /// Coalesces `refresh_external_state` and remembers the
     /// last disk fingerprint it merged, so repeated
     /// agent/workspace list reads stat the registry files
@@ -1706,7 +1712,9 @@ impl AgentsCore {
                 session_creations: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 pending_permissions: Mutex::new(HashMap::new()),
                 idle_collect_not_before: Mutex::new(HashMap::new()),
-                workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
+                workspaces: Mutex::new(Arc::new(std::sync::Mutex::new(WorkspaceRegistry::new(
+                    home.clone(),
+                )))),
                 external_refresh: Mutex::new(None),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
@@ -1724,6 +1732,74 @@ impl AgentsCore {
                 worker_shutdown: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    /// Run one synchronous workspace-registry operation on
+    /// the blocking pool. Every registry mutator (and load /
+    /// external refresh) does sync file IO inline: the
+    /// cross-process `projects/registry.lock` flock wait
+    /// (up to 10s behind a wedged holder), re-reading up to
+    /// four registry files, and atomic writes with fsync
+    /// (label transactions write up to four files). None of
+    /// that may pin an async worker. The outer tokio guard
+    /// is held across the await, so operations keep their
+    /// previous global serialization and ordering; only the
+    /// worker is freed. The closure must not call back into
+    /// the core (it would deadlock on the held guard).
+    ///
+    /// Cancellation caveat: dropping this future releases
+    /// the tokio guard while the blocking operation still
+    /// runs to completion (`spawn_blocking` cannot be
+    /// cancelled), so the caller loses the result but the
+    /// mutation may still land. The inner std mutex then
+    /// serializes every later registry operation behind the
+    /// dropped one, so data and apply order are preserved.
+    async fn workspace_blocking<T, F>(&self, op: F) -> T
+    where
+        F: FnOnce(&mut WorkspaceRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.inner.workspaces.lock().await;
+        let registry = guard.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut registry = registry.lock().expect("workspace registry lock poisoned");
+            op(&mut registry)
+        })
+        .await
+        .expect("workspace blocking task panicked");
+        drop(guard);
+        result
+    }
+
+    /// In-memory workspace-registry read: the std lock is
+    /// taken briefly under the tokio guard, inline on the
+    /// async worker. Contention on the std lock is only
+    /// possible after a dropped `workspace_blocking` future
+    /// (see its caveat); that case waits on the blocking
+    /// pool instead of pinning the worker behind the
+    /// orphaned operation's flock wait.
+    async fn workspace_read<T, F>(&self, op: F) -> T
+    where
+        F: FnOnce(&WorkspaceRegistry) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.inner.workspaces.lock().await;
+        let registry = guard.clone();
+        match registry.try_lock() {
+            Ok(registry) => return op(&registry),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                panic!("workspace registry lock poisoned")
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            let registry = registry.lock().expect("workspace registry lock poisoned");
+            op(&registry)
+        })
+        .await
+        .expect("workspace read task panicked");
+        drop(guard);
+        result
     }
 
     /// Run one synchronous SQLite operation on the blocking
@@ -2450,27 +2526,27 @@ impl AgentsCore {
         // Only the primary recovers a leftover label transaction;
         // secondary/read-only loads are pure reads that freeze
         // writes instead of racing the daemon's compound commit.
-        {
-            let mut workspaces = self.inner.workspaces.lock().await;
+        self.workspace_blocking(move |workspaces| {
             if mode.is_primary() {
-                workspaces.load()?;
+                workspaces.load()
             } else {
-                workspaces.load_read_only()?;
+                workspaces.load_read_only()
             }
-        }
+        })
+        .await?;
         if mode.is_primary() {
             // File observation: one observer per active workspace
             // (docs/file-observation.md). Baseline snapshots are not
             // published; changes fan out as WorkspaceGitStatus events.
             let active: Vec<Workspace> = self
-                .inner
-                .workspaces
-                .lock()
-                .await
-                .list_workspaces(false)
-                .into_iter()
-                .cloned()
-                .collect();
+                .workspace_read(|workspaces| {
+                    workspaces
+                        .list_workspaces(false)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .await;
             for workspace in active {
                 self.observe_workspace(&workspace).await;
             }
@@ -2689,7 +2765,8 @@ impl AgentsCore {
             .write()
             .await
             .load_from_disk_without_migration()?;
-        self.inner.workspaces.lock().await.load_read_only()?;
+        self.workspace_blocking(|workspaces| workspaces.load_read_only())
+            .await?;
         self.load_schedules().await?;
         // Seed machines for agents that appeared since load;
         // existing machines may hold a live turn in this process
@@ -2790,23 +2867,26 @@ impl AgentsCore {
                     .publish(CoreEvent::AgentRemoved { agent_id: id });
             }
         }
-        let new_workspaces = {
-            let mut store = self.inner.workspaces.lock().await;
-            match store.refresh_external() {
-                Ok(ids) => ids
-                    .iter()
-                    .filter_map(|id| {
-                        store
-                            .list_workspaces(true)
-                            .into_iter()
-                            .find(|w| &w.workspace_id == id)
-                            .cloned()
-                    })
-                    .collect::<Vec<_>>(),
-                Err(_) => {
-                    merged_ok = false;
-                    Vec::new()
-                }
+        let new_workspaces = match self
+            .workspace_blocking(|store| {
+                store.refresh_external().map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| {
+                            store
+                                .list_workspaces(true)
+                                .into_iter()
+                                .find(|w| &w.workspace_id == id)
+                                .cloned()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .await
+        {
+            Ok(new_workspaces) => new_workspaces,
+            Err(_) => {
+                merged_ok = false;
+                Vec::new()
             }
         };
         if merged_ok {
@@ -3292,11 +3372,14 @@ impl AgentsCore {
     /// refresh a completed creation read as outcome-unknown (or
     /// an admitted one pushed a duplicate row).
     async fn lookup_workspace_refreshed(&self, workspace_id: &str) -> Option<Workspace> {
-        let mut registry = self.inner.workspaces.lock().await;
-        if registry.get_workspace(workspace_id).is_none() {
-            let _ = registry.refresh_external();
-        }
-        registry.get_workspace(workspace_id).cloned()
+        let workspace_id = workspace_id.to_string();
+        self.workspace_blocking(move |registry| {
+            if registry.get_workspace(&workspace_id).is_none() {
+                let _ = registry.refresh_external();
+            }
+            registry.get_workspace(&workspace_id).cloned()
+        })
+        .await
     }
 
     /// Idempotent agent creation (`idempotencyKey`, docs/hub.md):
@@ -8565,11 +8648,9 @@ impl AgentsCore {
 
     pub async fn create_project(&self, root_path: &str) -> Result<Project> {
         self.require_writable("create_project")?;
-        self.inner
-            .workspaces
-            .lock()
+        let root_path = root_path.to_string();
+        self.workspace_blocking(move |workspaces| workspaces.find_or_create_project(&root_path))
             .await
-            .find_or_create_project(root_path)
     }
 
     pub async fn create_workspace(
@@ -8579,12 +8660,12 @@ impl AgentsCore {
         kind: WorkspaceKind,
     ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
+        let project_id = project_id.to_string();
         let workspace = self
-            .inner
-            .workspaces
-            .lock()
-            .await
-            .create_workspace(project_id, cwd, kind)?;
+            .workspace_blocking(move |workspaces| {
+                workspaces.create_workspace(&project_id, cwd, kind)
+            })
+            .await?;
         if self.is_started() {
             self.observe_workspace(&workspace).await;
         }
@@ -8628,12 +8709,18 @@ impl AgentsCore {
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
+        let project_id = project_id.to_string();
         let workspace = self
-            .inner
-            .workspaces
-            .lock()
-            .await
-            .create_workspace_detailed(project_id, cwd, kind, worktree_root, metadata)?;
+            .workspace_blocking(move |workspaces| {
+                workspaces.create_workspace_detailed(
+                    &project_id,
+                    cwd,
+                    kind,
+                    worktree_root,
+                    metadata,
+                )
+            })
+            .await?;
         if self.is_started() {
             self.observe_workspace(&workspace).await;
         }
@@ -8732,19 +8819,21 @@ impl AgentsCore {
             // and finish under the assigned id; the registry
             // dedupes on the id if the other process won.
         }
-        let created = {
-            let mut registry = self.inner.workspaces.lock().await;
-            registry.create_workspace_detailed_with_id(
-                assigned_id,
-                project_id,
-                cwd,
-                kind,
-                worktree_root,
-                metadata,
-                background,
-                parent_workspace_id,
-            )
-        };
+        let project_id = project_id.to_string();
+        let created = self
+            .workspace_blocking(move |registry| {
+                registry.create_workspace_detailed_with_id(
+                    assigned_id,
+                    &project_id,
+                    cwd,
+                    kind,
+                    worktree_root,
+                    metadata,
+                    background,
+                    parent_workspace_id,
+                )
+            })
+            .await;
         match created {
             Ok(workspace) => {
                 if self.is_started() {
@@ -8765,14 +8854,14 @@ impl AgentsCore {
     }
 
     pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .list_workspaces(include_archived)
-            .into_iter()
-            .cloned()
-            .collect()
+        self.workspace_read(move |workspaces| {
+            workspaces
+                .list_workspaces(include_archived)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+        .await
     }
 
     pub async fn list_workspaces_filtered(
@@ -8780,14 +8869,14 @@ impl AgentsCore {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<Workspace> {
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .list_workspaces_filtered(include_archived, include_background)
-            .into_iter()
-            .cloned()
-            .collect()
+        self.workspace_read(move |workspaces| {
+            workspaces
+                .list_workspaces_filtered(include_archived, include_background)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+        .await
     }
 
     /// Workspace descriptors for `workspace.list`: the persisted
@@ -8847,11 +8936,11 @@ impl AgentsCore {
         background: bool,
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_background")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_background(workspace_id, background)
+        let workspace_id = workspace_id.to_string();
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_background(&workspace_id, background)
+        })
+        .await
     }
 
     pub async fn set_workspace_parent(
@@ -8860,11 +8949,12 @@ impl AgentsCore {
         parent_workspace_id: &str,
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_parent")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_parent(workspace_id, parent_workspace_id)
+        let workspace_id = workspace_id.to_string();
+        let parent_workspace_id = parent_workspace_id.to_string();
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_parent(&workspace_id, &parent_workspace_id)
+        })
+        .await
     }
 
     pub async fn set_workspace_title(
@@ -8873,11 +8963,12 @@ impl AgentsCore {
         title: Option<&str>,
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_title")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_title(workspace_id, title)
+        let workspace_id = workspace_id.to_string();
+        let title = title.map(str::to_string);
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_title(&workspace_id, title.as_deref())
+        })
+        .await
     }
 
     pub async fn set_workspace_metadata(
@@ -8886,11 +8977,11 @@ impl AgentsCore {
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_metadata")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_metadata(workspace_id, metadata)
+        let workspace_id = workspace_id.to_string();
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_metadata(&workspace_id, metadata)
+        })
+        .await
     }
 
     /// Pin/unpin a workspace (`workspace.pin.set.request`,
@@ -8901,22 +8992,26 @@ impl AgentsCore {
         pinned: bool,
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_pinned")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_pinned(workspace_id, pinned)
+        let workspace_id = workspace_id.to_string();
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_pinned(&workspace_id, pinned)
+        })
+        .await
     }
 
     /// The shared host-local label catalog
     /// (`workspace.labels.list.request`).
     pub async fn list_workspace_labels(&self) -> Vec<WorkspaceLabel> {
-        self.inner.workspaces.lock().await.list_labels()
+        self.workspace_read(|workspaces| workspaces.list_labels())
+            .await
     }
 
     pub async fn create_workspace_label(&self, name: &str, color: &str) -> Result<WorkspaceLabel> {
         self.require_writable("create_workspace_label")?;
-        self.inner.workspaces.lock().await.create_label(name, color)
+        let name = name.to_string();
+        let color = color.to_string();
+        self.workspace_blocking(move |workspaces| workspaces.create_label(&name, &color))
+            .await
     }
 
     /// Edit a label in one commit (rename rewrites assignments
@@ -8928,16 +9023,20 @@ impl AgentsCore {
         new_color: Option<&str>,
     ) -> Result<WorkspaceLabel> {
         self.require_writable("update_workspace_label")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .update_label(name, new_name, new_color)
+        let name = name.to_string();
+        let new_name = new_name.map(str::to_string);
+        let new_color = new_color.map(str::to_string);
+        self.workspace_blocking(move |workspaces| {
+            workspaces.update_label(&name, new_name.as_deref(), new_color.as_deref())
+        })
+        .await
     }
 
     pub async fn delete_workspace_label(&self, name: &str) -> Result<WorkspaceLabel> {
         self.require_writable("delete_workspace_label")?;
-        self.inner.workspaces.lock().await.delete_label(name)
+        let name = name.to_string();
+        self.workspace_blocking(move |workspaces| workspaces.delete_label(&name))
+            .await
     }
 
     /// Replace one workspace's label assignment wholesale
@@ -8949,11 +9048,12 @@ impl AgentsCore {
         names: &[String],
     ) -> Result<Workspace> {
         self.require_writable("set_workspace_labels")?;
-        self.inner
-            .workspaces
-            .lock()
-            .await
-            .set_workspace_labels(workspace_id, names)
+        let workspace_id = workspace_id.to_string();
+        let names = names.to_vec();
+        self.workspace_blocking(move |workspaces| {
+            workspaces.set_workspace_labels(&workspace_id, &names)
+        })
+        .await
     }
 
     /// Replace an agent's plugin-owned metadata object wholesale
@@ -9194,22 +9294,24 @@ impl AgentsCore {
         })
         .await
         .map_err(|e| AgentsError::Other(format!("worktree task: {e}")))??;
+        let project_id = project_id.to_string();
+        let (cwd_path, root_path) = (path.clone(), path.clone());
+        let (branch_owned, main_root_owned) = (branch.clone(), main_root.clone());
         let created = self
-            .inner
-            .workspaces
-            .lock()
-            .await
-            .create_workspace_worktree_with_id(
-                workspace_id,
-                project_id,
-                path.clone(),
-                path.clone(),
-                branch.clone(),
-                base,
-                main_root.clone(),
-                background,
-                parent_workspace_id,
-            );
+            .workspace_blocking(move |workspaces| {
+                workspaces.create_workspace_worktree_with_id(
+                    workspace_id,
+                    &project_id,
+                    cwd_path,
+                    root_path,
+                    branch_owned,
+                    base,
+                    main_root_owned,
+                    background,
+                    parent_workspace_id,
+                )
+            })
+            .await;
         match created {
             Ok(workspace) => {
                 if self.is_started() {
@@ -9250,7 +9352,8 @@ impl AgentsCore {
         self.require_writable("archive_workspace")?;
         // A frozen registry refuses before the agent cascade, so
         // archive cannot half-apply against uncertain label state.
-        self.inner.workspaces.lock().await.ensure_not_frozen()?;
+        self.workspace_read(|workspaces| workspaces.ensure_not_frozen())
+            .await?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.archive_arrived(seq);
@@ -9336,12 +9439,10 @@ impl AgentsCore {
             self.unarchive_stamped_agents(workspace_id).await?;
             return Err(AgentsError::WorkspaceArchiveCanceled);
         }
+        let workspace_id_owned = workspace_id.to_string();
         let archived = self
-            .inner
-            .workspaces
-            .lock()
-            .await
-            .archive_workspace(workspace_id)?;
+            .workspace_blocking(move |workspaces| workspaces.archive_workspace(&workspace_id_owned))
+            .await?;
         if lane.cancel_requested(seq) {
             // Point of no return not yet passed for the worktree;
             // roll the whole archive back.
@@ -9500,7 +9601,8 @@ impl AgentsCore {
     /// reporting success.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
         self.require_writable("restore_workspace")?;
-        self.inner.workspaces.lock().await.ensure_not_frozen()?;
+        self.workspace_read(|workspaces| workspaces.ensure_not_frozen())
+            .await?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.undo_arrived(seq);
@@ -9553,11 +9655,11 @@ impl AgentsCore {
             }
         }
         let restored = if workspace.is_archived() {
-            self.inner
-                .workspaces
-                .lock()
-                .await
-                .unarchive_workspace(workspace_id)?
+            let workspace_id_owned = workspace_id.to_string();
+            self.workspace_blocking(move |workspaces| {
+                workspaces.unarchive_workspace(&workspace_id_owned)
+            })
+            .await?
         } else {
             workspace
         };
@@ -16388,11 +16490,9 @@ mod queue_track_tests {
         assert!(core.snapshot(&agent.id).unwrap().record.is_archived());
         // Simulate a restore that unarchived the workspace
         // record, then failed before the stamped agent.
-        core.inner
-            .workspaces
-            .lock()
+        let workspace_id = workspace.workspace_id.clone();
+        core.workspace_blocking(move |workspaces| workspaces.unarchive_workspace(&workspace_id))
             .await
-            .unarchive_workspace(&workspace.workspace_id)
             .unwrap();
         // Retry must complete the remaining unarchive, not
         // early-return Ok on the active workspace.
@@ -16452,5 +16552,104 @@ mod queue_track_tests {
             .unwrap();
         assert!(!std::path::Path::new(&root).exists());
         core.stop().await.unwrap();
+    }
+
+    /// Registry mutators run their flock wait + file IO on
+    /// the blocking pool: on a current-thread runtime an
+    /// unrelated timer still ticks while an external holder
+    /// wedges `projects/registry.lock`. Dropping the first
+    /// mutator's future releases the tokio guard while its
+    /// blocking operation runs on; the inner std mutex must
+    /// still serialize the next mutator (and a read) behind
+    /// it, so the labels land in spawn order, not
+    /// interleaved or reordered.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_label_create_waits_on_flock_without_blocking_worker_or_reordering() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let registry = core.inner.workspaces.lock().await.clone();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &home.path().join("projects").join("registry.lock"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let first_core = core.clone();
+        let first =
+            tokio::spawn(async move { first_core.create_workspace_label("first", "red").await });
+        // Wait until the blocking closure holds the std mutex
+        // (it is in, or about to enter, the flock wait, which
+        // the external holder makes unwinnable for now).
+        for _ in 0..400 {
+            if registry.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            registry.try_lock().is_err(),
+            "first create never reached the blocking pool"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("timer starved by workspace label flock wait");
+        assert!(
+            !first.is_finished(),
+            "first create should wait on the flock"
+        );
+        // Drop the future: the tokio guard is released, the
+        // blocking operation is not cancelled.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let second_core = core.clone();
+        let second =
+            tokio::spawn(async move { second_core.create_workspace_label("second", "blue").await });
+        for _ in 0..400 {
+            if core.inner.workspaces.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            core.inner.workspaces.try_lock().is_err(),
+            "second create never took the tokio guard"
+        );
+        let read_core = core.clone();
+        let read = tokio::spawn(async move { read_core.list_workspace_labels().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("timer starved behind the dropped mutator");
+        assert!(
+            !second.is_finished(),
+            "second create must queue behind the dropped first"
+        );
+        assert!(!read.is_finished(), "read must queue behind both mutators");
+        drop(external);
+        let second_label = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("second create did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_label.name, "second");
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("read did not finish after flock release")
+            .unwrap();
+        let names: Vec<&str> = listed.iter().map(|label| label.name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        // Persisted in the same order the mutators applied.
+        let on_disk: Vec<WorkspaceLabel> = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("projects").join("workspace-labels.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let disk_names: Vec<&str> = on_disk.iter().map(|label| label.name.as_str()).collect();
+        assert_eq!(disk_names, ["first", "second"]);
     }
 }
