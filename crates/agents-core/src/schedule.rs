@@ -535,6 +535,30 @@ impl Schedule {
     /// records. The counter is seeded from the retained history
     /// first, so a legacy record's first counted run continues
     /// from its retained length instead of restarting at 1.
+    /// Bound a settled run's error text in place (outcome merge
+    /// path: provider errors can be megabytes, and an unbounded
+    /// record fails the state-file cap on persist, leaving the
+    /// on-disk run Running while memory shows Failed).
+    pub fn bound_run_error(error: &mut Option<String>) {
+        bound_run_text(error);
+    }
+
+    /// Normalize history read from disk: seed the durable
+    /// counter from the retained length, bound every run's
+    /// text, and trim to the newest kept runs, so a legacy or
+    /// foreign record near the file cap can persist again.
+    pub fn normalize_loaded_history(&mut self) {
+        self.total_runs = self.run_count();
+        for run in &mut self.runs {
+            bound_run_text(&mut run.error);
+            bound_run_text(&mut run.output);
+        }
+        if self.runs.len() > MAX_SCHEDULE_RUNS_KEPT {
+            let excess = self.runs.len() - MAX_SCHEDULE_RUNS_KEPT;
+            self.runs.drain(..excess);
+        }
+    }
+
     pub fn record_run(&mut self, mut run: ScheduleRun) {
         bound_run_text(&mut run.error);
         bound_run_text(&mut run.output);
@@ -995,6 +1019,28 @@ mod tests {
         assert_eq!(s.status, ScheduleStatus::Completed);
         assert_eq!(s.next_run_at, None);
         assert!(s.next_run_after(t0()).is_none());
+    }
+
+    #[test]
+    fn normalize_loaded_history_bounds_text_and_trims() {
+        let mut s = schedule_at_t0();
+        for i in 0..200 {
+            let mut r = run(&format!("run-{i}"), t0());
+            r.error = Some("x".repeat(100_000));
+            s.runs.push(r);
+        }
+        s.total_runs = 0;
+        s.normalize_loaded_history();
+        assert_eq!(s.total_runs, 200);
+        assert_eq!(s.runs.len(), MAX_SCHEDULE_RUNS_KEPT);
+        assert_eq!(s.runs[0].id, "run-150");
+        assert!(s
+            .runs
+            .iter()
+            .all(|r| r.error.as_ref().unwrap().len() <= MAX_SCHEDULE_RUN_TEXT_BYTES + 64));
+        let mut err = Some("y".repeat(1_000_000));
+        Schedule::bound_run_error(&mut err);
+        assert!(err.unwrap().contains("truncated"));
     }
 
     #[test]
