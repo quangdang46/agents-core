@@ -1265,6 +1265,23 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             }
         }
     }
+    if name == "schedule_update" {
+        // Cadence exclusivity (schema allOf): cron xor
+        // everyMs, timezone only with cron (timezone alone
+        // retimes an existing cron schedule and stays valid).
+        let present = |field: &str| matches!(obj.get(field), Some(v) if !v.is_null());
+        if present("cron") && present("everyMs") {
+            return Err(ToolCallError(
+                "tool 'schedule_update' arguments 'cron' and 'everyMs' are mutually exclusive; provide at most one"
+                    .to_string(),
+            ));
+        }
+        if present("timezone") && present("everyMs") {
+            return Err(ToolCallError(
+                "tool 'schedule_update' argument 'timezone' cannot accompany 'everyMs'".to_string(),
+            ));
+        }
+    }
     if name == "schedule_create" {
         // Conditional required (schema allOf): cadence is
         // cron xor everyMs; target is agentId xor
@@ -2430,19 +2447,26 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["scheduleId"],
         ),
-        "schedule_update" => object(
-            json!({
-                "scheduleId": { "type": "string" },
-                "name": { "type": ["string", "null"], "description": "Display name; null clears" },
-                "prompt": { "type": "string" },
-                "cron": { "type": "string" },
-                "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
-                "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
-                "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
-                "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
-            }),
-            &["scheduleId"],
-        ),
+        "schedule_update" => {
+            let mut schema = object(
+                json!({
+                    "scheduleId": { "type": "string" },
+                    "name": { "type": ["string", "null"], "description": "Display name; null clears" },
+                    "prompt": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                    "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
+                    "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
+                    "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
+                }),
+                &["scheduleId"],
+            );
+            schema["allOf"] = json!([
+                { "not": { "required": ["cron", "everyMs"] } },
+                { "not": { "required": ["timezone", "everyMs"] } }
+            ]);
+            schema
+        }
         "send_agent_message" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -3261,6 +3285,31 @@ mod tests {
             )
             .is_ok());
         }
+        // schedule_update cadence exclusivity is a validator
+        // (-32602) failure, not an executor isError; timezone
+        // alone (retime) stays valid above.
+        assert!(validate_tool_args(
+            "schedule_update",
+            &json!({"scheduleId": "s1", "cron": "0 9 * * *", "everyMs": 60000})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "schedule_update",
+            &json!({"scheduleId": "s1", "timezone": "UTC", "everyMs": 60000})
+        )
+        .is_err());
+        assert!(tool_input_schema("schedule_update")["allOf"].is_array());
+        // respond_to_permission message is deny-only.
+        assert!(validate_tool_args(
+            "respond_to_permission",
+            &json!({"agentId": "a", "requestId": "r", "behavior": "allow", "message": "no"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "respond_to_permission",
+            &json!({"agentId": "a", "requestId": "r", "behavior": "deny", "message": "no"})
+        )
+        .is_ok());
         // Clearing a schedule name is null, not a blank string.
         assert!(validate_tool_args(
             "schedule_update",
