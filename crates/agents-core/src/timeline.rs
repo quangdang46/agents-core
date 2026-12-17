@@ -172,12 +172,17 @@ pub fn limit_timeline_item(item: TimelineItem) -> TimelineItem {
     } else {
         256 * 1024
     };
+    // Measure without allocating: a tool input may be
+    // 100 MiB, and cloning it into a Value plus a String
+    // just to learn it is over a 64 KiB budget doubled the
+    // peak. Only an over-budget item pays the Value clone
+    // the kernel limiter operates on.
+    if crate::provider::serialized_len_capped(&item, budget) <= budget {
+        return item;
+    }
     let Ok(value) = serde_json::to_value(&item) else {
         return item;
     };
-    if value.to_string().len() <= budget {
-        return item;
-    }
     let limited =
         agents_activity::agent_timeline_content::limit_agent_timeline_item_content(&value);
     serde_json::from_value(limited).unwrap_or(item)
@@ -297,12 +302,13 @@ fn approx_item_bytes(item: &TimelineItem) -> usize {
         | TimelineKind::System { text }
         | TimelineKind::Error { text } => text.len(),
         TimelineKind::ToolCall { input, error, .. } => {
-            input.as_ref().map_or(0, |v| v.to_string().len())
-                + error.as_ref().map_or(0, String::len)
+            input.as_ref().map_or(0, |v| {
+                crate::provider::serialized_len_capped(v, MAX_MIRROR_BYTES)
+            }) + error.as_ref().map_or(0, String::len)
         }
-        TimelineKind::ToolResult { output, .. } => {
-            output.as_ref().map_or(0, |v| v.to_string().len())
-        }
+        TimelineKind::ToolResult { output, .. } => output.as_ref().map_or(0, |v| {
+            crate::provider::serialized_len_capped(v, MAX_MIRROR_BYTES)
+        }),
         _ => 0,
     };
     payload + 256
