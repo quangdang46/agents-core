@@ -113,11 +113,8 @@ fn resolved_env_from(
         if env.contains_key(name) {
             continue;
         }
-        match lookup(name) {
-            Some(value) => {
-                env.insert(name.clone(), value);
-            }
-            None => {}
+        if let Some(value) = lookup(name) {
+            env.insert(name.clone(), value);
         }
     }
     env

@@ -1770,7 +1770,7 @@ impl OpenCodeSession {
 
     /// Abort the running turn on serve, bounded: if the abort
     /// itself is unanswered/failed the serve is wedged, so kill
-    /// + reap its child group instead of leaving it running
+    /// and reap its child group instead of leaving it running
     /// the aborted turn unseen (next turn respawns serve).
     async fn abort_turn_bounded(&self, session_id: &str) {
         let aborted = self

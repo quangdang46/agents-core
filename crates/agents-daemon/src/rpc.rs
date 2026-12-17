@@ -183,7 +183,7 @@ impl Drop for InboundGuard {
         let _ = self
             .account
             .used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                 Some(used.saturating_sub(self.bytes))
             });
     }
