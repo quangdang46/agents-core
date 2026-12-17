@@ -1461,6 +1461,12 @@ fn merge_entries<T: Clone + Serialize>(
         baseline.iter().map(|e| (key(e), json(e))).collect();
     let memory_by_key: std::collections::HashMap<String, &T> =
         memory.iter().map(|e| (key(e), e)).collect();
+    // Serialize each memory entry once and index disk keys:
+    // json(local) was recomputed per comparison and the disk
+    // membership test rescanned disk per local entry (O(n^2)).
+    let memory_json_by_key: std::collections::HashMap<String, serde_json::Value> =
+        memory.iter().map(|e| (key(e), json(e))).collect();
+    let disk_keys: std::collections::HashSet<String> = disk.iter().map(&key).collect();
     let mut out = Vec::new();
     for disk_entry in disk {
         let k = key(disk_entry);
@@ -1468,7 +1474,7 @@ fn merge_entries<T: Clone + Serialize>(
             // Deleted here since baseline: stays deleted.
             None if baseline_by_key.contains_key(&k) => {}
             // Changed here since baseline: local edit wins.
-            Some(local) if baseline_by_key.get(&k) != Some(&json(local)) => {
+            Some(local) if baseline_by_key.get(&k) != memory_json_by_key.get(&k) => {
                 out.push((*local).clone());
             }
             // Unchanged here (or unknown locally): disk wins.
@@ -1477,13 +1483,13 @@ fn merge_entries<T: Clone + Serialize>(
     }
     for local in memory {
         let k = key(local);
-        if disk.iter().any(|e| key(e) == k) {
+        if disk_keys.contains(&k) {
             continue;
         }
         // New here, or changed here while deleted on disk:
         // keep. Unchanged here and deleted on disk: deletion
         // by the other process wins.
-        let changed = baseline_by_key.get(&k) != Some(&json(local));
+        let changed = baseline_by_key.get(&k) != memory_json_by_key.get(&k);
         if changed {
             out.push(local.clone());
         }

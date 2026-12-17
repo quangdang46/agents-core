@@ -2507,20 +2507,32 @@ impl AgentsCore {
         let Ok(registry) = self.inner.registry.try_read() else {
             return Vec::new();
         };
+        // Precompute child counts and pending-permission counts
+        // once: children_of per agent was an O(n^2) registry
+        // scan+sort, and the pending lock was taken per row.
+        let mut child_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for record in registry.list(true, true) {
+            if !record.is_archived() {
+                if let Some(parent) = record.parent_agent_id() {
+                    *child_counts.entry(parent.to_string()).or_default() += 1;
+                }
+            }
+        }
+        let pending_counts: std::collections::HashMap<String, usize> = self
+            .inner
+            .pending_permissions
+            .try_lock()
+            .map(|m| m.iter().map(|(id, v)| (id.clone(), v.len())).collect())
+            .unwrap_or_default();
         registry
             .list(include_archived, include_background)
             .iter()
             .map(|r| AgentSnapshot {
                 runtime_info: r.runtime_info.clone(),
                 record: (*r).clone(),
-                pending_permissions: self
-                    .inner
-                    .pending_permissions
-                    .try_lock()
-                    .ok()
-                    .and_then(|m| m.get(&r.id).map(|v| v.len()))
-                    .unwrap_or(0),
-                children: registry.children_of(&r.id).len(),
+                pending_permissions: pending_counts.get(&r.id).copied().unwrap_or(0),
+                children: child_counts.get(&r.id).copied().unwrap_or(0),
             })
             .collect()
     }
