@@ -710,8 +710,13 @@ impl Daemon {
         let bound = listener.local_addr()?;
         self.enforce_bound_addr(bound, &bound.to_string())?;
         if self.auth.local_credential().is_none() {
-            // Embedder supplied its own listener without bind().
-            let _ = self.auth.write_local_credential();
+            // Embedder supplied its own listener without bind():
+            // same contract as bind — a credential write failure
+            // is fatal, never serve with no local credential
+            // file for routed CLI commands to find.
+            self.auth
+                .write_local_credential()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
         if let Err(e) = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id)
         {
@@ -848,9 +853,26 @@ impl Daemon {
         let _ = revalidate.await;
         self.auth.remove_local_credential();
         crate::discovery::remove_discovery_if_own(self.core.home());
-        plugins.shutdown_all().await;
-        host_links.disconnect_all().await;
-        let _ = self.core.stop().await;
+        // Per-phase shutdown deadlines: one wedged plugin/host
+        // link/core stop must not hang daemon shutdown forever.
+        if tokio::time::timeout(Duration::from_secs(15), plugins.shutdown_all())
+            .await
+            .is_err()
+        {
+            eprintln!("daemon: plugin shutdown timed out during shutdown; abandoning");
+        }
+        if tokio::time::timeout(Duration::from_secs(15), host_links.disconnect_all())
+            .await
+            .is_err()
+        {
+            eprintln!("daemon: host-link disconnect timed out during shutdown; abandoning");
+        }
+        if tokio::time::timeout(Duration::from_secs(30), self.core.stop())
+            .await
+            .is_err()
+        {
+            eprintln!("daemon: core stop timed out during shutdown; abandoning");
+        }
         Ok(())
     }
 }

@@ -320,7 +320,7 @@ fn copy_atomic(src: &Path, dst: &Path) -> crate::Result<()> {
             // Windows rename does not replace an existing file.
             std::fs::remove_file(dst)?;
         }
-        std::fs::rename(&temp_path, dst)
+        agents_fs::atomic_file::rename_durable(&temp_path, dst)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp_path);

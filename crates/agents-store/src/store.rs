@@ -198,7 +198,7 @@ impl SqliteStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let _ = conn.pragma_update(None, "journal_size_limit", "67108864");
+        conn.pragma_update(None, "journal_size_limit", "67108864")?;
         let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;

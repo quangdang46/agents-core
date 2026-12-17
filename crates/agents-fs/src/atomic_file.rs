@@ -245,6 +245,20 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Rename and fsync both parent directories (source and
+/// destination may differ): without it an acknowledged move
+/// (quarantine, skill install, plugin checkout, legacy db
+/// migration) can resurrect at the old path or vanish from
+/// the new one after power loss.
+pub fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    sync_parent_dir(to)?;
+    if from.parent() != to.parent() {
+        sync_parent_dir(from)?;
+    }
+    Ok(())
+}
+
 /// Delete a durable state file and fsync its parent directory,
 /// mirroring the atomic-write rename sync: without it an
 /// acknowledged delete (registry record, schedule, credential,

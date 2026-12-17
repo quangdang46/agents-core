@@ -308,20 +308,7 @@ impl SqliteTimelineBackend {
     }
 
     fn setup(conn: &Connection) -> Result<()> {
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        // No autocheckpoint on writer connections: the
-        // checkpoint stall lands on whichever turn crosses the
-        // page threshold. The core's passive-checkpoint worker
-        // (own connection, spawn_blocking) folds the WAL
-        // instead; last-connection close still checkpoints.
-        let _ = conn.pragma_update(None, "wal_autocheckpoint", "0");
-        // Bound WAL file growth between checkpoints: after a
-        // checkpoint folds it, SQLite truncates the WAL back
-        // to this size instead of keeping the high-water mark.
-        let _ = conn.pragma_update(None, "journal_size_limit", "67108864");
+        crate::apply_writer_pragmas(conn)?;
         // One IMMEDIATE transaction for check -> DDL -> stamp: a crash
         // mid-migration must not leave partial DDL with the old version
         // stamp (the next open would re-run DDL and brick the DB), and
