@@ -192,32 +192,17 @@ pub const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// nature.
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+/// Open a regular file without ever blocking on a FIFO/device
+/// (`agents_fs::regular_file`): `O_NONBLOCK` makes the open
+/// itself return immediately, then `fstat` rejects anything
+/// that is not a regular file (a symlink to a regular file
+/// still works; a symlink to a FIFO is refused fast instead of
+/// hanging the caller forever).
+pub use agents_fs::regular_file::open_regular_file;
+
 /// `read_to_string` with a hard cap enforced before allocation
 /// grows past it: reads at most `cap + 1` bytes and errors
 /// `InvalidData` when the file is larger.
-/// Open a regular file without ever blocking on a FIFO/device:
-/// `O_NONBLOCK` makes the open itself return immediately, then
-/// `fstat` rejects anything that is not a regular file (a
-/// symlink to a regular file still works; a symlink to a FIFO
-/// is refused fast instead of hanging the caller forever).
-pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    Ok(file)
-}
-
 pub fn read_to_string_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
     let file = open_regular_file(path)?;

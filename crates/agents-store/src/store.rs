@@ -36,6 +36,15 @@ fn preflight_schema_versions(path: &Path, writable: bool) -> Result<(), StoreErr
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    if !metadata.is_file() {
+        // A FIFO/device at the DB path: SQLite's open would
+        // block on it (or read a device) instead of failing.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        )
+        .into());
+    }
     if metadata.len() == 0 {
         return Ok(());
     }

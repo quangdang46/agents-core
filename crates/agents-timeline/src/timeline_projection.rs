@@ -177,7 +177,7 @@ fn collapse_by_identity(entries: Vec<Value>) -> Vec<Value> {
                 output.push(entry);
             }
             Some(&index) => {
-                let merged = merge_identity_entries(&output[index].clone(), &entry);
+                let merged = merge_identity_entries(&output[index], &entry);
                 match merged {
                     Some(merged) => output[index] = merged,
                     None => {
@@ -315,10 +315,8 @@ fn merge_assistant_chunks(entries: Vec<Value>) -> Vec<Value> {
         match assistant_continuation_index(&output, &entry) {
             None => output.push(entry),
             Some(index) => {
-                let merged = crate::assistant_entry_merge::merge_assistant_entries(
-                    &output[index].clone(),
-                    &entry,
-                );
+                let merged =
+                    crate::assistant_entry_merge::merge_assistant_entries(&output[index], &entry);
                 output[index] = merged;
             }
         }
@@ -371,6 +369,129 @@ pub fn fold_timeline_row(
         return fold_result("adjacent", &adjacent[0]);
     }
     fold_result("new", &entry)
+}
+
+/// By-value [`make_canonical_entry`]: fields move into the
+/// entry instead of deep-cloning (the migration seed path owns
+/// its source rows, so cloning each item just to drop the
+/// source was a full extra copy of the history). Same field
+/// selection and insertion order as the borrowed version.
+fn make_canonical_entry_owned(row: Value) -> Value {
+    let Value::Object(obj) = row else {
+        return row;
+    };
+    if obj.contains_key("seqStart") {
+        return Value::Object(obj);
+    }
+    let (mut item, mut timestamp, mut provider, mut turn_id) = (None, None, None, None);
+    let (mut provider_message_id, mut provider_prompt_text) = (None, None);
+    let (mut rejected, mut turn_metrics, mut seq) = (None, None, None);
+    for (key, value) in obj {
+        match key.as_str() {
+            "item" => item = Some(value),
+            "timestamp" => timestamp = Some(value),
+            "provider" => provider = Some(value),
+            "turnId" => turn_id = Some(value),
+            "providerMessageId" => provider_message_id = Some(value),
+            "providerPromptText" => provider_prompt_text = Some(value),
+            "rejected" => rejected = Some(value),
+            "turnMetrics" => turn_metrics = Some(value),
+            "seq" => seq = Some(value),
+            _ => {}
+        }
+    }
+    let mut entry = JsonObject::new();
+    if let Some(item) = item {
+        entry.insert("item".to_string(), item);
+    }
+    if let Some(timestamp) = timestamp {
+        entry.insert("timestamp".to_string(), timestamp);
+    }
+    if is_truthy(provider.as_ref()) {
+        entry.insert("provider".to_string(), provider.expect("truthy"));
+    }
+    if is_truthy(turn_id.as_ref()) {
+        entry.insert("turnId".to_string(), turn_id.expect("truthy"));
+    }
+    if is_truthy(provider_message_id.as_ref()) {
+        entry.insert(
+            "providerMessageId".to_string(),
+            provider_message_id.expect("truthy"),
+        );
+    }
+    if let Some(text) = provider_prompt_text {
+        entry.insert("providerPromptText".to_string(), text);
+    }
+    if is_truthy(rejected.as_ref()) {
+        entry.insert("rejected".to_string(), Value::Bool(true));
+    }
+    if is_truthy(turn_metrics.as_ref()) {
+        entry.insert("turnMetrics".to_string(), turn_metrics.expect("truthy"));
+    }
+    if let Some(seq) = seq {
+        entry.insert("seqStart".to_string(), seq.clone());
+        entry.insert("seqEnd".to_string(), seq.clone());
+        let mut range = JsonObject::new();
+        range.insert("startSeq".to_string(), seq.clone());
+        range.insert("endSeq".to_string(), seq);
+        entry.insert(
+            "sourceSeqRanges".to_string(),
+            Value::Array(vec![Value::Object(range)]),
+        );
+    } else {
+        entry.insert("sourceSeqRanges".to_string(), Value::Array(vec![]));
+    }
+    entry.insert("collapsed".to_string(), Value::Array(vec![]));
+    Value::Object(entry)
+}
+
+/// By-value [`fold_timeline_row`]: consumes the source row and
+/// returns `(kind, row)` directly instead of wrapping the row
+/// in a `{kind, row}` object that the caller then clones back
+/// out. The adjacent-merge probe only clones when the pair
+/// could merge at all (assistant/assistant or
+/// reasoning/reasoning — the only pairs either chunk merge
+/// joins); every other row moves through untouched.
+fn fold_timeline_row_owned(
+    row: Value,
+    identity_row: Option<&Value>,
+    last_row: Option<&Value>,
+) -> (&'static str, Value) {
+    let entry = make_canonical_entry_owned(row);
+    if let Some(identity_row) = identity_row {
+        if let Some(merged) = merge_identity_entries(identity_row, &entry) {
+            return ("identity", stamp_seq(merged));
+        }
+    }
+    if let Some(previous) = last_row {
+        let could_merge = matches!(
+            (item_type(previous), item_type(&entry)),
+            (Some("assistant_message"), Some("assistant_message"))
+                | (Some("reasoning"), Some("reasoning"))
+        );
+        if could_merge {
+            let adjacent = merge_reasoning_chunks(merge_assistant_chunks(vec![
+                previous.clone(),
+                entry.clone(),
+            ]));
+            if adjacent.len() == 1 {
+                let merged = adjacent.into_iter().next().expect("len checked");
+                return ("adjacent", stamp_seq(merged));
+            }
+        }
+    }
+    ("new", stamp_seq(entry))
+}
+
+/// `{ ...row, seq: row.seqEnd }` on an owned row.
+fn stamp_seq(row: Value) -> Value {
+    let mut row = match row {
+        Value::Object(obj) => obj,
+        _ => JsonObject::new(),
+    };
+    let seq_end = row.get("seqEnd").cloned();
+    set_or_remove(&mut row, "seq", seq_end.as_ref());
+    Value::Object(row)
 }
 
 fn fold_result(kind: &str, row: &Value) -> Value {
@@ -837,11 +958,8 @@ pub struct TimelineProjection {
 }
 
 impl TimelineProjection {
-    /// `new TimelineProjection(rows = [])`: seed through `appendProjected`
-    /// (no source-range extension per row), then stamp each row's coverage
-    /// ranges and sort them by start.
-    pub fn new(rows: &[Value]) -> Self {
-        let mut projection = Self {
+    fn empty() -> Self {
+        Self {
             rows: Vec::new(),
             identities: Vec::new(),
             spans: Vec::new(),
@@ -850,22 +968,46 @@ impl TimelineProjection {
             retired_identities: Vec::new(),
             retired_turn_ids: Vec::new(),
             active_segment_start_seq: 0,
-        };
-        for row in rows {
-            projection.append_projected(row);
         }
-        for (row_index, row) in projection.rows.iter().enumerate() {
+    }
+
+    /// Stamp each seeded row's coverage ranges and sort them
+    /// by start (the tail of the TS constructor).
+    fn finish_seed(&mut self) {
+        for (row_index, row) in self.rows.iter().enumerate() {
             for (start_seq, end_seq) in seq_ranges_of(row) {
-                projection.source_ranges.push(SourceRange {
+                self.source_ranges.push(SourceRange {
                     start_seq,
                     end_seq,
                     row_index: row_index as i64,
                 });
             }
         }
+        self.source_ranges.sort_by_key(|range| range.start_seq);
+    }
+
+    /// `new TimelineProjection(rows = [])`: seed through `appendProjected`
+    /// (no source-range extension per row), then stamp each row's coverage
+    /// ranges and sort them by start.
+    pub fn new(rows: &[Value]) -> Self {
+        let mut projection = Self::empty();
+        for row in rows {
+            projection.append_projected(row);
+        }
+        projection.finish_seed();
         projection
-            .source_ranges
-            .sort_by_key(|range| range.start_seq);
+    }
+
+    /// [`Self::new`] consuming the source rows: each row moves
+    /// into the projection (or is dropped as it folds) instead
+    /// of the caller retaining the whole source history beside
+    /// the projected copy. Same rows out as `new(&rows)`.
+    pub fn from_owned_rows(rows: Vec<Value>) -> Self {
+        let mut projection = Self::empty();
+        for row in rows {
+            projection.append_projected_owned(row);
+        }
+        projection.finish_seed();
         projection
     }
 
@@ -906,12 +1048,50 @@ impl TimelineProjection {
         let identity_index = identity
             .as_ref()
             .and_then(|identity| self.identity_row_index(identity));
-        let identity_row = identity_index.and_then(|index| self.rows.get(index).cloned());
-        let last_row = self.rows.last().cloned();
-        let folded = fold_timeline_row(row, identity_row.as_ref(), last_row.as_ref());
-        let kind = folded["kind"].as_str().unwrap_or_default().to_string();
-        let folded_row = folded["row"].clone();
+        // Borrow the identity/last rows for the fold instead of
+        // deep-cloning both on every append; the folded row is
+        // owned, so the borrows end before any mutation.
+        let folded = fold_timeline_row(
+            row,
+            identity_index.and_then(|index| self.rows.get(index)),
+            self.rows.last(),
+        );
+        let (kind, folded_row) = match folded {
+            Value::Object(mut obj) => (
+                obj.remove("kind")
+                    .and_then(|kind| kind.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                obj.remove("row").unwrap_or(Value::Null),
+            ),
+            _ => (String::new(), Value::Null),
+        };
+        self.land_folded(identity, identity_index, &kind, folded_row)
+    }
 
+    /// By-value `appendProjected` for the owned seed path.
+    fn append_projected_owned(&mut self, row: Value) -> usize {
+        let identity = crate::timeline_identity::timeline_item_identity(&row["item"]);
+        let identity_index = identity
+            .as_ref()
+            .and_then(|identity| self.identity_row_index(identity));
+        let (kind, folded_row) = fold_timeline_row_owned(
+            row,
+            identity_index.and_then(|index| self.rows.get(index)),
+            self.rows.last(),
+        );
+        self.land_folded(identity, identity_index, kind, folded_row)
+    }
+
+    /// Land a folded row: identity/adjacent replacement,
+    /// assistant continuation, provider-switch reset, then a
+    /// fresh push that extends or opens a coverage span.
+    fn land_folded(
+        &mut self,
+        identity: Option<String>,
+        identity_index: Option<usize>,
+        kind: &str,
+        folded_row: Value,
+    ) -> usize {
         if kind == "identity" {
             if let Some(index) = identity_index {
                 self.rows[index] = folded_row;
@@ -946,10 +1126,10 @@ impl TimelineProjection {
         if let Some(identity) = identity {
             self.identities.push((identity, self.rows.len()));
         }
-        self.rows.push(entry.clone());
-        let row_index = self.rows.len() - 1;
         let entry_start = seq_i64(&entry, "seqStart").unwrap_or(0);
         let entry_end = seq_i64(&entry, "seqEnd").unwrap_or(0);
+        self.rows.push(entry);
+        let row_index = self.rows.len() - 1;
         match self.spans.last_mut() {
             Some(last) if last.end_seq >= entry_start => {
                 last.end_seq = last.end_seq.max(entry_end);
@@ -1009,6 +1189,13 @@ impl TimelineProjection {
     /// TS `getRows()`: shallow copies of the active rows.
     pub fn get_rows(&self) -> Vec<Value> {
         self.rows.clone()
+    }
+
+    /// Consume the projection, moving the active rows out
+    /// instead of cloning them (`get_rows` on a projection the
+    /// caller is about to drop was a full extra copy).
+    pub fn into_rows(self) -> Vec<Value> {
+        self.rows
     }
 
     /// TS `isRetired({ item, turnId })`: a late update to a retired tool call,
@@ -1602,5 +1789,80 @@ fn last_assistant_message_text(rows: &[Value]) -> Option<String> {
     } else {
         chunks.reverse();
         Some(chunks.join(""))
+    }
+}
+
+#[cfg(test)]
+mod owned_seed_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(seq: i64, item: Value) -> Value {
+        json!({"seq": seq, "timestamp": format!("t{seq}"), "turnId": "turn-1", "item": item})
+    }
+
+    #[test]
+    fn from_owned_rows_matches_borrowed_seed() {
+        // The owned seed path (migration) must land exactly
+        // where the borrowed constructor does: assistant and
+        // reasoning continuation folds, tool/plugin identity
+        // folds, a provider-switch reset, pre-projected rows,
+        // and odd field shapes (falsy provider, present-null
+        // providerPromptText, turnMetrics) included.
+        let rows = vec![
+            row(
+                1,
+                json!({"type": "user_message", "text": "hi", "clientMessageId": "m1"}),
+            ),
+            row(
+                2,
+                json!({"type": "assistant_message", "text": "Hel", "messageId": "a1"}),
+            ),
+            row(
+                3,
+                json!({"type": "assistant_message", "text": "lo", "messageId": "a1"}),
+            ),
+            row(4, json!({"type": "reasoning", "text": "think "})),
+            row(5, json!({"type": "reasoning", "text": "more"})),
+            row(
+                6,
+                json!({"type": "tool_call", "callId": "c1", "name": "shell", "status": "running"}),
+            ),
+            row(
+                7,
+                json!({"type": "tool_call", "callId": "c1", "name": "shell", "status": "completed"}),
+            ),
+            row(8, json!({"type": "plugin", "pluginId": "p1", "text": "v1"})),
+            row(9, json!({"type": "plugin", "pluginId": "p1", "text": "v2"})),
+            json!({
+                "seq": 10, "timestamp": "t10", "turnId": "turn-1",
+                "provider": "", "providerPromptText": null,
+                "rejected": true, "turnMetrics": {"tokens": 3},
+                "item": {"type": "system", "text": "note"},
+            }),
+            row(
+                11,
+                json!({"type": "provider_switch", "fromProvider": "a", "toProvider": "b"}),
+            ),
+            row(
+                12,
+                json!({"type": "tool_call", "callId": "c1", "name": "shell", "status": "running"}),
+            ),
+            json!({
+                "seqStart": 13, "seqEnd": 13, "timestamp": "t13",
+                "sourceSeqRanges": [{"startSeq": 13, "endSeq": 13}],
+                "collapsed": [],
+                "item": {"type": "system", "text": "pre-projected"},
+            }),
+        ];
+        let borrowed = TimelineProjection::new(&rows);
+        let owned = TimelineProjection::from_owned_rows(rows);
+        assert_eq!(owned.size(), borrowed.size());
+        assert_eq!(
+            owned.get_active_segment_start_seq(),
+            borrowed.get_active_segment_start_seq()
+        );
+        assert_eq!(owned.get_rows(), borrowed.get_rows());
+        assert_eq!(owned.into_rows(), borrowed.get_rows());
     }
 }

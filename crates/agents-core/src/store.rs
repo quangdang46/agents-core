@@ -199,7 +199,7 @@ pub fn timeline_item_to_entry(item: &TimelineItem) -> Result<TimelineEntry> {
         .and_then(Value::as_str)
         .map(str::to_string);
     Ok(TimelineEntry {
-        item: agents_core_item_to_kernel_item(&value),
+        item: agents_core_item_to_kernel_item(value),
         provider: None,
         timestamp,
         turn_id,
