@@ -1,6 +1,6 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 32 stacked on main `511ba03`
+Resumed 2026-12-17; loop 33 stacked on main `34b1a6e`
 (9 units + docs, see Current state). Loop 31 is merged to
 main (`511ba03`, PR #456-462).
 Check this file and `PORTING_STATUS.md` before re-auditing
@@ -8,7 +8,24 @@ from scratch.
 
 ## Current state
 
-- Loop 32 (2026-12-17, stacked on main `511ba03`, 9 units
+- Loop 33 (2026-12-17, stacked on main `34b1a6e`, 5 units
+  + docs): plugin-examples strict settings `98c02b1`
+  (wrong-typed settings fail closed, dead plugin.ping
+  handlers removed); routed bad-model `e7a7ed0`
+  (session-open failure settles error turn_failed routed
+  and local, no stuck initializing); MCP validator
+  `3b40f8c` (UTC-only timezone, blank optional strings,
+  byte-length keys); examples/DX `73c368c` (runnable
+  embedded + daemon-client examples, install/pairing/MCP/
+  docker guides, publish hygiene); core drop + CLI help
+  `6160494` (dropping AgentsCore stops background workers,
+  help truth). Clippy workspace clean measured on main
+  and stack head. Tests 1233 passed / 0 failed / 2 ignored
+  measured workspace stack head. Real dogfood: routed
+  bad-model retest settles turn_failed; embedded example
+  and daemon-client exercised against scratch daemon;
+  4-provider file-edit gate run by parent dogfood slice.
+- Loop 32 (2026-12-17, merged to main `34b1a6e` PR #463-472, 9 units
   + docs): security `31ffb5c` (worktree slug containment,
   Bearer/sk- redaction, secret-env denylist, read-view
   redaction, git URL scheme, gh repo pinning); rpc strict
