@@ -1639,6 +1639,66 @@ fn provider_doctor_missing_env_pass_through_not_ok() {
     assert_eq!(doc[0]["missingEnv"], serde_json::json!([]), "{doc}");
 }
 
+/// Doctor must not mask a broken custom-mock/muse config
+/// (diagnostic present, never registered) as ok/catalog-only,
+/// and ls/catalog human output must not claim a missing
+/// binary for a diagnostic entry or plain "available" for
+/// catalog-only muse.
+#[test]
+fn provider_doctor_broken_custom_mock_not_ok() {
+    let home = TempHome::new();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({ "agents": { "providers": {
+            "mocky": { "extends": "mock", "envPassthrough": ["X"] },
+            "musey": { "extends": "muse", "envPassthrough": ["X"] },
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+    for id in ["mocky", "musey"] {
+        let out = agents(home.path(), &["--json", "provider", "doctor", id]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{id}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc[0]["status"], "broken-config", "{id}: {doc}");
+        assert!(doc[0]["error"].is_string(), "{id}: {doc}");
+        // Catalog human output: unavailable, no binary claim.
+        let out = agents(home.path(), &["provider", "catalog", id]);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            !stdout.contains("binary not installed"),
+            "{id} catalog: {stdout}"
+        );
+    }
+    // A valid custom mock is still ok.
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({ "agents": { "providers": {
+            "mocky": { "extends": "mock" },
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+    let out = agents(home.path(), &["--json", "provider", "doctor", "mocky"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc[0]["status"], "ok", "{doc}");
+    // Muse ls row is catalog-only, never plain available.
+    let out = agents(home.path(), &["provider", "ls"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let muse_line = stdout
+        .lines()
+        .find(|line| line.starts_with("muse"))
+        .unwrap_or("");
+    assert!(muse_line.contains("catalog-only"), "ls: {stdout}");
+}
+
 fn spawn_daemon(home: &std::path::Path) -> (std::process::Child, String) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
