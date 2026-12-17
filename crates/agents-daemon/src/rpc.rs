@@ -650,9 +650,10 @@ pub struct SessionState {
     /// Eviction aborts them: a long RPC that already passed
     /// its permission gate and is awaiting (op lock, provider,
     /// plugin resolve) must not complete its mutation after
-    /// the session's authority is revoked. Inline RPCs need
-    /// no handle — they run on the reader, and the gate
-    /// re-reads cleared permissions if eviction lands first.
+    /// the session's authority is revoked. Mutating inline
+    /// RPCs register here too (awaited on the reader, so
+    /// ordering is preserved): eviction landing after their
+    /// gate, during an await, must abort them the same way.
     pub long_rpc_tasks: Vec<tokio::task::AbortHandle>,
 }
 
@@ -1242,6 +1243,35 @@ async fn require_all(
             request_id,
             "permission_denied",
             &format!("requires all of: {}", all_of.join(", ")),
+        );
+    }
+    allowed
+}
+
+/// Commit-point authority recheck for auth mutations whose
+/// commit runs on a blocking thread (abort cannot recall a
+/// started `spawn_blocking` closure): the session must still
+/// be admitted, still hold every required grant, and still
+/// be the same principal that passed the gate. Sends
+/// `permission_denied` and returns false otherwise.
+async fn recheck_authority(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    principal_id: &Option<String>,
+    all_of: &[&str],
+) -> bool {
+    let s = session.lock().await;
+    let allowed = s.authenticated
+        && &s.principal_id == principal_id
+        && all_of.iter().all(|p| s.has_permission(p));
+    drop(s);
+    if !allowed {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            "session authority changed before the mutation committed",
         );
     }
     allowed
@@ -2870,7 +2900,24 @@ async fn handle_pairing_create(
             return;
         }
     }
-    let issuer: Vec<String> = session.lock().await.permissions.iter().cloned().collect();
+    let (issuer, issuer_principal): (Vec<String>, Option<String>) = {
+        let s = session.lock().await;
+        (
+            s.permissions.iter().cloned().collect(),
+            s.principal_id.clone(),
+        )
+    };
+    if !recheck_authority(
+        session,
+        out,
+        request_id,
+        &issuer_principal,
+        &[PERM_ACCESS_MANAGE],
+    )
+    .await
+    {
+        return;
+    }
     match auth_store_blocking(ctx, move |auth| {
         auth.create_invitation_typed(
             &issuer,
@@ -2951,6 +2998,10 @@ async fn handle_credential_revoke(
     if !is_self && !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
+    let required: &[&str] = if is_self { &[] } else { &[PERM_ACCESS_MANAGE] };
+    if !recheck_authority(session, out, request_id, &caller_principal, required).await {
+        return;
+    }
     match auth_store_blocking(ctx, {
         let credential_id = credential_id.clone();
         move |auth| auth.revoke_credential(&credential_id)
@@ -3021,6 +3072,18 @@ async fn handle_principal_revoke(
             );
             return;
         }
+    }
+    let caller_principal = session.lock().await.principal_id.clone();
+    if !recheck_authority(
+        session,
+        out,
+        request_id,
+        &caller_principal,
+        &[PERM_ACCESS_MANAGE],
+    )
+    .await
+    {
+        return;
     }
     match auth_store_blocking(ctx, {
         let principal_id = principal_id.clone();
@@ -3144,9 +3207,9 @@ async fn handle_password_set(
     // Changing/removing an existing stored password requires proving the
     // current one — except from a local-credential session, which already
     // proved same-user filesystem access to the daemon home.
-    let (auth_kind, conn_id) = {
+    let (auth_kind, conn_id, caller_principal) = {
         let s = session.lock().await;
-        (s.auth_kind.clone(), s.conn_id)
+        (s.auth_kind.clone(), s.conn_id, s.principal_id.clone())
     };
     let password_epoch = ctx.auth.password_epoch();
     if ctx.auth.password_configured() && auth_kind.as_deref() != Some("localCredential") {
@@ -3193,6 +3256,17 @@ async fn handle_password_set(
         }
         None => None,
     };
+    if !recheck_authority(
+        session,
+        out,
+        request_id,
+        &caller_principal,
+        &[PERM_DAEMON_MANAGE, PERM_ACCESS_MANAGE],
+    )
+    .await
+    {
+        return;
+    }
     if let Err(e) = auth_store_blocking(ctx, move |auth| {
         auth.set_password_hash_cas(&password_epoch, hash)
     })
@@ -3568,6 +3642,48 @@ async fn try_admit_long_rpc(
     Ok((session_permit, global_permit))
 }
 
+/// Inline RPCs that mutate durable/core state. They stay
+/// awaited on the reader (wire ordering preserved) but run
+/// through the abort-registered spawn: eviction or
+/// attenuation landing after the permission gate, while the
+/// handler awaits a lock/provider/flock, aborts the handler
+/// instead of letting the mutation commit under revoked
+/// authority. Read-only and session-local RPCs stay plain
+/// inline. Long RPCs already spawn detached (is_long_rpc).
+fn is_mutating_inline_rpc(msg_type: &str) -> bool {
+    matches!(
+        msg_type,
+        "agent.attention.acknowledge.request"
+            | "agent.detach.request"
+            | "agent.metadata.update.request"
+            | "agent.mode.set.request"
+            | "agent.model.set.request"
+            | "agent.permission.respond.request"
+            | "agent.prompt.request"
+            | "agent.queue.withdraw.request"
+            | "agent.stop.request"
+            | "daemon.auth.credential.revoke.request"
+            | "daemon.auth.pairing.create.request"
+            | "daemon.auth.password.set.request"
+            | "daemon.auth.principal.revoke.request"
+            | "host.add.request"
+            | "host.remove.request"
+            | "host.update.request"
+            | "schedule.create.request"
+            | "schedule.delete.request"
+            | "schedule.pause.request"
+            | "schedule.resume.request"
+            | "schedule.update.request"
+            | "workspace.labels.create.request"
+            | "workspace.labels.delete.request"
+            | "workspace.labels.set.request"
+            | "workspace.labels.update.request"
+            | "workspace.metadata.update.request"
+            | "workspace.pin.set.request"
+            | "workspace.title.set.request"
+    )
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -3634,6 +3750,34 @@ async fn dispatch_admitted(
             .await;
         })
         .await;
+        return;
+    }
+    if is_mutating_inline_rpc(msg_type) {
+        let (ctx, session, out, msg_type, request_id, body) = (
+            ctx.clone(),
+            session.clone(),
+            out.clone(),
+            msg_type.to_string(),
+            request_id.map(str::to_string),
+            body.clone(),
+        );
+        let handle = spawn_long_rpc(&session.clone(), async move {
+            dispatch_admitted_inner(
+                &ctx,
+                &session,
+                &out,
+                &msg_type,
+                request_id.as_deref(),
+                &body,
+            )
+            .await;
+        })
+        .await;
+        // Awaited inline: ordering on this connection is
+        // unchanged; an abort (evict/attenuate) simply ends
+        // the handler without a response, as the socket is
+        // being closed or re-admitted under new grants.
+        let _ = handle.await;
         return;
     }
     dispatch_admitted_inner(ctx, session, out, msg_type, request_id, body).await;
@@ -8458,6 +8602,55 @@ mod bounds_tests {
         release.notify_one();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         assert!(!mutated.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mutating_inline_rpcs_are_abort_registered_reads_are_not() {
+        for msg in [
+            "agent.prompt.request",
+            "agent.permission.respond.request",
+            "daemon.auth.password.set.request",
+            "daemon.auth.pairing.create.request",
+            "schedule.create.request",
+            "host.update.request",
+            "workspace.title.set.request",
+        ] {
+            assert!(is_mutating_inline_rpc(msg), "{msg}");
+            assert!(!is_long_rpc(msg), "{msg} stays awaited inline");
+        }
+        for msg in [
+            "agent.list.request",
+            "schedule.list.request",
+            "daemon.auth.principal.list.request",
+            "agent.subscribe.request",
+            "server.info.request",
+        ] {
+            assert!(!is_mutating_inline_rpc(msg), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_authority_refuses_after_evict_or_attenuate() {
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            principal_id: Some("principal-1".into()),
+            permissions: [PERM_ACCESS_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let out = Out::channel(1 << 20).out;
+        let principal = Some("principal-1".to_string());
+        assert!(
+            recheck_authority(&session, &out, Some("r"), &principal, &[PERM_ACCESS_MANAGE]).await
+        );
+        // Attenuation dropping the grant refuses the commit.
+        session.lock().await.permissions.clear();
+        assert!(
+            !recheck_authority(&session, &out, Some("r"), &principal, &[PERM_ACCESS_MANAGE]).await
+        );
+        // Eviction (identity cleared) refuses even with no
+        // specific grant required (self-revoke shape).
+        evict_session_state(&session).await;
+        assert!(!recheck_authority(&session, &out, Some("r"), &principal, &[]).await);
     }
 
     #[test]
