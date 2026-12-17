@@ -423,18 +423,94 @@ fn check_store_unique_ids(store: &AuthStore, path: &Path) -> AuthResult<()> {
 /// operation scan/echo unbounded rows. Counts and grant-list
 /// lengths only — unknown permission names pass (see
 /// [`MAX_PERMISSIONS_PER_GRANT`]).
+/// Per-field caps for stored rows: ids/hashes/labels/subjects/
+/// permission names are short minted values; a hand-edited or
+/// hostile store with megabyte fields would otherwise be echoed
+/// in principal views and scanned on every auth operation.
+/// `extra` (forward-compat fields) is bounded by entry count
+/// and estimated serialized size per row.
+const MAX_STORE_ID_BYTES: usize = 256;
+const MAX_STORE_HASH_BYTES: usize = 256;
+const MAX_STORE_PERMISSION_BYTES: usize = 128;
+const MAX_STORE_EXTRA_ENTRIES: usize = 32;
+const MAX_STORE_EXTRA_BYTES: usize = 4096;
+// External subjects load-cap at the extra bound, not the
+// 256-byte issuance cap: redeem revalidation drops an
+// oversized planted subject instead of failing the store.
+
+fn extra_over_cap(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fn estimate(value: &serde_json::Value, budget: &mut usize, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let cost = match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => 5,
+            serde_json::Value::Number(_) => 24,
+            serde_json::Value::String(s) => s.len() + 2,
+            serde_json::Value::Array(items) => {
+                return items.iter().any(|v| estimate(v, budget, depth + 1));
+            }
+            serde_json::Value::Object(map) => {
+                return map.iter().any(|(k, v)| {
+                    *budget = budget.saturating_sub(k.len() + 3);
+                    *budget == 0 || estimate(v, budget, depth + 1)
+                });
+            }
+        };
+        *budget = budget.saturating_sub(cost);
+        *budget == 0
+    }
+    if extra.len() > MAX_STORE_EXTRA_ENTRIES {
+        return true;
+    }
+    let mut budget = MAX_STORE_EXTRA_BYTES;
+    extra.iter().any(|(k, v)| {
+        budget = budget.saturating_sub(k.len() + 3);
+        budget == 0 || estimate(v, &mut budget, 0)
+    })
+}
+
+fn field_over(value: &str, cap: usize) -> bool {
+    value.len() > cap
+}
+
+fn opt_field_over(value: &Option<String>, cap: usize) -> bool {
+    value.as_deref().is_some_and(|v| v.len() > cap)
+}
+
 fn check_store_caps(store: &AuthStore, path: &Path) -> AuthResult<()> {
     let over = store.principals.len() > MAX_PRINCIPALS
         || store.credentials.len() > MAX_CREDENTIALS
         || store.invitations.len() > MAX_STORED_INVITATIONS
-        || store
-            .principals
-            .iter()
-            .any(|p| p.permissions.len() > MAX_PERMISSIONS_PER_GRANT)
-        || store
-            .invitations
-            .iter()
-            .any(|i| i.permissions.len() > MAX_PERMISSIONS_PER_GRANT);
+        || store.principals.iter().any(|p| {
+            p.permissions.len() > MAX_PERMISSIONS_PER_GRANT
+                || field_over(&p.id, MAX_STORE_ID_BYTES)
+                || opt_field_over(&p.label, MAX_LABEL_BYTES)
+                || opt_field_over(&p.external_subject, MAX_STORE_EXTRA_BYTES)
+                || p.permissions
+                    .iter()
+                    .any(|perm| field_over(perm, MAX_STORE_PERMISSION_BYTES))
+                || extra_over_cap(&p.extra)
+        })
+        || store.credentials.iter().any(|c| {
+            field_over(&c.id, MAX_STORE_ID_BYTES)
+                || field_over(&c.principal_id, MAX_STORE_ID_BYTES)
+                || field_over(&c.token_hash, MAX_STORE_HASH_BYTES)
+                || opt_field_over(&c.label, MAX_LABEL_BYTES)
+                || extra_over_cap(&c.extra)
+        })
+        || store.invitations.iter().any(|i| {
+            i.permissions.len() > MAX_PERMISSIONS_PER_GRANT
+                || field_over(&i.id, MAX_STORE_ID_BYTES)
+                || field_over(&i.code_hash, MAX_STORE_HASH_BYTES)
+                || opt_field_over(&i.label, MAX_LABEL_BYTES)
+                || opt_field_over(&i.external_subject, MAX_STORE_EXTRA_BYTES)
+                || opt_field_over(&i.used_by_principal_id, MAX_STORE_ID_BYTES)
+                || i.permissions
+                    .iter()
+                    .any(|perm| field_over(perm, MAX_STORE_PERMISSION_BYTES))
+                || extra_over_cap(&i.extra)
+        });
     if over {
         return Err(AuthError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -669,7 +745,17 @@ pub struct AttemptLimiter {
     semaphore: Arc<Semaphore>,
     waiting: AtomicUsize,
     state: Mutex<LimiterState>,
+    /// Per-source-IP failure history, in addition to (never
+    /// instead of) the global state: the global concurrency,
+    /// queue, and backoff caps are unchanged, and a source
+    /// with its own failure streak waits out its own backoff
+    /// even if another source's success reset the global one.
+    /// Bounded map; stale entries prune, and past the cap new
+    /// sources simply ride the global limiter alone.
+    per_ip: Mutex<std::collections::HashMap<std::net::IpAddr, LimiterState>>,
 }
+
+pub const MAX_LIMITER_SOURCE_IPS: usize = 1024;
 
 #[derive(Default)]
 struct LimiterState {
@@ -702,6 +788,7 @@ impl AttemptLimiter {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
             waiting: AtomicUsize::new(0),
             state: Mutex::new(LimiterState::default()),
+            per_ip: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -710,8 +797,7 @@ impl AttemptLimiter {
     /// attempt arriving partway through the window waits only
     /// the remainder. Resets the failure history once 60s have
     /// passed without a failure.
-    fn backoff_remaining(&self) -> Option<Duration> {
-        let mut state = self.state.lock().expect("limiter lock");
+    fn state_backoff_remaining(state: &mut LimiterState) -> Option<Duration> {
         let last_failure = state.last_failure?;
         let since = last_failure.elapsed();
         if since >= Duration::from_secs(60) {
@@ -721,6 +807,29 @@ impl AttemptLimiter {
         }
         let delay = backoff_delay(state.consecutive_failures, Some(since));
         (last_failure + delay).checked_duration_since(Instant::now())
+    }
+
+    fn backoff_remaining(&self) -> Option<Duration> {
+        self.backoff_remaining_from(None)
+    }
+
+    fn backoff_remaining_from(&self, peer_ip: Option<std::net::IpAddr>) -> Option<Duration> {
+        let global = {
+            let mut state = self.state.lock().expect("limiter lock");
+            Self::state_backoff_remaining(&mut state)
+        };
+        let per_ip = peer_ip.and_then(|ip| {
+            let mut map = self.per_ip.lock().expect("limiter lock");
+            let remaining = map.get_mut(&ip).and_then(Self::state_backoff_remaining);
+            if map.get(&ip).is_some_and(|s| s.last_failure.is_none()) {
+                map.remove(&ip);
+            }
+            remaining
+        });
+        match (global, per_ip) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Acquire a verify slot, sleeping out any failure backoff
@@ -740,6 +849,13 @@ impl AttemptLimiter {
     /// backoff two verifies at a time.
     #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
+        self.acquire_from(None).await
+    }
+
+    pub async fn acquire_from(
+        &self,
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Result<SemaphorePermit<'_>, ()> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return Err(());
@@ -755,20 +871,19 @@ impl AttemptLimiter {
         }
         let _waiting = WaitingGuard(&self.waiting);
         loop {
-            if let Some(remaining) = self.backoff_remaining() {
+            if let Some(remaining) = self.backoff_remaining_from(peer_ip) {
                 tokio::time::sleep(remaining).await;
                 continue;
             }
             let permit = self.semaphore.acquire().await.map_err(|_| ())?;
-            if self.backoff_remaining().is_none() {
+            if self.backoff_remaining_from(peer_ip).is_none() {
                 return Ok(permit);
             }
             drop(permit);
         }
     }
 
-    pub fn record_failure(&self) {
-        let mut state = self.state.lock().expect("limiter lock");
+    fn record_failure_state(state: &mut LimiterState) {
         if state
             .last_failure
             .map(|t| t.elapsed() >= Duration::from_secs(60))
@@ -780,10 +895,42 @@ impl AttemptLimiter {
         state.last_failure = Some(Instant::now());
     }
 
+    pub fn record_failure(&self) {
+        self.record_failure_from(None);
+    }
+
+    pub fn record_failure_from(&self, peer_ip: Option<std::net::IpAddr>) {
+        {
+            let mut state = self.state.lock().expect("limiter lock");
+            Self::record_failure_state(&mut state);
+        }
+        if let Some(ip) = peer_ip {
+            let mut map = self.per_ip.lock().expect("limiter lock");
+            if !map.contains_key(&ip) && map.len() >= MAX_LIMITER_SOURCE_IPS {
+                map.retain(|_, s| {
+                    s.last_failure
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                });
+            }
+            if map.contains_key(&ip) || map.len() < MAX_LIMITER_SOURCE_IPS {
+                Self::record_failure_state(map.entry(ip).or_default());
+            }
+        }
+    }
+
     pub fn record_success(&self) {
-        let mut state = self.state.lock().expect("limiter lock");
-        state.consecutive_failures = 0;
-        state.last_failure = None;
+        self.record_success_from(None);
+    }
+
+    pub fn record_success_from(&self, peer_ip: Option<std::net::IpAddr>) {
+        {
+            let mut state = self.state.lock().expect("limiter lock");
+            state.consecutive_failures = 0;
+            state.last_failure = None;
+        }
+        if let Some(ip) = peer_ip {
+            self.per_ip.lock().expect("limiter lock").remove(&ip);
+        }
     }
 }
 
@@ -2308,5 +2455,89 @@ mod tests {
         .expect("password acquire must not wait out pairing backoff")
         .expect("password limiter not throttled");
         drop(permit);
+    }
+
+    #[tokio::test]
+    async fn per_ip_limiter_backoff_survives_other_source_success() {
+        let limiter = AttemptLimiter::new();
+        let attacker: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let owner: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..FREE_FAILURES {
+            limiter.record_failure_from(Some(attacker));
+        }
+        // Another source succeeds: global history resets, but
+        // the attacker's own streak still backs off.
+        limiter.record_success_from(Some(owner));
+        let start = Instant::now();
+        let _permit = limiter.acquire_from(Some(owner)).await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "owner not delayed"
+        );
+        drop(_permit);
+        let start = Instant::now();
+        let _permit = limiter.acquire_from(Some(attacker)).await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(400),
+            "attacker waits out per-IP backoff: {:?}",
+            start.elapsed()
+        );
+        // Bounded map: flooding distinct sources caps entries.
+        for i in 0..(MAX_LIMITER_SOURCE_IPS + 100) {
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(i as u32));
+            limiter.record_failure_from(Some(ip));
+        }
+        assert!(limiter.per_ip.lock().unwrap().len() <= MAX_LIMITER_SOURCE_IPS);
+    }
+
+    #[test]
+    fn store_per_field_caps_fail_closed() {
+        let (auth, home) = manager();
+        let store = AuthStore {
+            version: 1,
+            principals: vec![Principal {
+                id: "x".repeat(MAX_STORE_ID_BYTES + 1),
+                kind: PrincipalKind::Device,
+                external_subject: None,
+                label: None,
+                permissions: vec![],
+                created_at: 0,
+                revoked_at: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_err(), "oversized id field refused");
+        // Oversized extra payload also refused.
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "blob".into(),
+            serde_json::Value::String("y".repeat(MAX_STORE_EXTRA_BYTES + 1)),
+        );
+        let store = AuthStore {
+            version: 1,
+            principals: vec![Principal {
+                id: "prin-1".into(),
+                kind: PrincipalKind::Device,
+                external_subject: None,
+                label: None,
+                permissions: vec![],
+                created_at: 0,
+                revoked_at: None,
+                extra,
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_err(), "oversized extra refused");
     }
 }
