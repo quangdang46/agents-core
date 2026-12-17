@@ -69,6 +69,20 @@ pub(crate) const TRANSPORT_INCOMING_CAPACITY: usize = 1024;
 /// runtime's pending cap.
 pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
 
+/// Cap on detached (spawned) respond/notify/send frames queued
+/// behind one transport's stdin lock. Each detached frame pins
+/// a task + its payload; a child flooding server requests (or a
+/// caller flooding notifications) while a large write holds the
+/// lock otherwise grows tasks without bound. Policy on excess
+/// is explicit and fail-closed: the frame is dropped AND the
+/// child group is killed — a dropped respond would otherwise
+/// leave the child waiting forever on a permission answer, so
+/// the transport dies visibly instead of hanging silently.
+/// Sized at 2x `agents_core::MAX_PENDING_PERMISSIONS` (64):
+/// turn-end answers the whole pending cap cancelled at once,
+/// and that legitimate burst must never trip the excess kill.
+pub(crate) const MAX_DETACHED_SENDS: usize = 128;
+
 /// Queued-byte budget for the same incoming channels, charged on
 /// the raw line / serialized event size. 64 MiB is the scale the
 /// daemon outbound budget and the turn-event budget already use;

@@ -1242,12 +1242,13 @@ impl ClaudeSession {
             // turn to a broken pipe / stdout EOF ("ended
             // mid-turn"); fall through and respawn with
             // --resume before the prompt is sent instead.
-            let exited = self
-                .child
-                .lock()
-                .unwrap()
-                .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+            let exited = match self.child.lock().unwrap().as_mut() {
+                // No child (killed while a writer held the stdin
+                // lock, so the slot could not be cleared): the
+                // stdin slot is stale, respawn.
+                None => true,
+                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            };
             if !exited {
                 return Ok(());
             }
@@ -1320,9 +1321,18 @@ impl ClaudeSession {
     }
 
     async fn kill_child(&self) {
-        *self.stdin.lock().await = None;
+        // Kill the group FIRST: a wedged writer holding the
+        // stdin lock (large write, child not reading, up to the
+        // 30s progress deadline) must not stall kill/close
+        // behind it. Clearing stdin is then try-lock only; if a
+        // writer still holds it, its write errors against the
+        // dead pipe and the next ensure_process overwrites the
+        // stale slot (it treats a missing child as exited).
         if let Some(mut child) = self.child.lock().unwrap().take() {
             crate::process::kill_child_group(&mut child);
+        }
+        if let Ok(mut guard) = self.stdin.try_lock() {
+            *guard = None;
         }
         *self.lines.lock().unwrap() = None;
         if let Some(path) = self.mcp_config_file.lock().unwrap().take() {
