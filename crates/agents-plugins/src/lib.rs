@@ -1826,8 +1826,30 @@ impl PluginManager {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_plugin_line(&p, generation, host.clone(), settings.clone(), &line)
+                        // Host callbacks run on their own task:
+                        // a slow host handler (or a full stdin
+                        // pipe on the response write) must not
+                        // block tool responses queued behind it
+                        // in stdout. Responses/notifications stay
+                        // inline and ordered.
+                        let is_host_callback = serde_json::from_str::<Value>(&line)
+                            .map(|v| v.get("method").is_some() && v.get("id").is_some())
+                            .unwrap_or(false);
+                        if is_host_callback {
+                            let (p, host, settings) = (p.clone(), host.clone(), settings.clone());
+                            tokio::spawn(async move {
+                                handle_plugin_line(&p, generation, host, settings, &line).await;
+                            });
+                        } else {
+                            handle_plugin_line(
+                                &p,
+                                generation,
+                                host.clone(),
+                                settings.clone(),
+                                &line,
+                            )
                             .await;
+                        }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         too_long = true;
@@ -4163,7 +4185,11 @@ async fn shutdown_process_inner_locked(
             .tx
             .send(Err((-32000, "plugin shutting down".to_string())));
     }
-    if let Some(mut stdin) = stdin {
+    // A poisoned stream may hold a partial frame; appending the
+    // shutdown frame would corrupt both. Skip the write and go
+    // straight to drop/kill.
+    let poisoned = process.write_poisoned_generation.load(Ordering::SeqCst) == generation - 1;
+    if let Some(mut stdin) = stdin.filter(|_| !poisoned) {
         // Bounded: a plugin that stopped reading stdin (pipe full)
         // must not wedge shutdown behind this write.
         let deadline = write_timeout.min(Duration::from_secs(1));
