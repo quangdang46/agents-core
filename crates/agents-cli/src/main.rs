@@ -118,8 +118,10 @@ enum Commands {
     Logs {
         agent_id: String,
         /// Most-recent rows to show, oldest first (default 200,
-        /// the daemon's fetch page; must be at least 1).
-        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..))]
+        /// the daemon's fetch page; 1..=1000, the same bound
+        /// `agent.logs` enforces — larger is a usage error,
+        /// never a silently clamped page).
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=1000))]
         limit: u64,
     },
     /// Stop an agent's running turn: routed to the daemon first
@@ -1315,42 +1317,85 @@ for line in sys.stdin:
 /// `cli_code` / `cli_exit_code` (single source; docs/cli.md
 /// matrix) — this only adds the routed-string parsing:
 /// daemon errors arrive flattened as `code: message`, the
-/// routed wrapper embeds it as `routing <rpc> failed (code:
-/// message)`. Parse only those positions — a message that
-/// merely mentions a code in prose is not that error.
-fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
+/// routed wrapper embeds it as `daemon holds this home but
+/// routing <rpc> failed (code: message); ...`. Parse only
+/// those two positions — a message that merely mentions a
+/// code in prose (even `failed (code: ...)`) is not that
+/// error. Typed wire codes keep their exit; the daemon's
+/// per-operation fallbacks (`*_failed`, `*_error`, and
+/// `unknown_rpc`) are preserved verbatim at exit 1 instead of
+/// flattening to `error`, bounded to a short lowercase
+/// snake_case token so a hostile/buggy daemon cannot inject
+/// an arbitrary `--json` code.
+fn error_code_exit(e: &agents_core::AgentsError) -> (String, i32) {
     use agents_core::AgentsError as E;
     if let E::Other(message) = e {
-        let wire = message
-            .split_once("failed (")
-            .map(|(_, rest)| rest)
-            .unwrap_or(message.as_str())
-            .split_once(": ")
-            .map(|(code, _)| code)
-            .unwrap_or("");
+        let rest = if message.starts_with("daemon holds this home but routing ") {
+            message
+                .split_once(" failed (")
+                .map(|(_, rest)| rest)
+                .unwrap_or(message.as_str())
+        } else {
+            message.as_str()
+        };
+        let wire = rest.split_once(": ").map(|(code, _)| code).unwrap_or("");
         // An older/host-linked daemon answers a settled
         // session-open failure as RPC `agent_run_failed`;
         // the turn still settled in error, so the CLI
         // code is `turn_failed` like the local path.
         if wire == "agent_run_failed" {
-            return ("turn_failed", 1);
+            return ("turn_failed".to_string(), 1);
         }
         if let Some((code, exit)) = E::from_wire_code(wire) {
             // Canonical wire `invalid_request` presents as
             // the documented CLI alias, routed and local
             // alike (`AgentsError::cli_code`).
             if code == "invalid_request" {
-                return (agents_core::INVALID_CONFIG_CLI_ALIAS, exit);
+                return (agents_core::INVALID_CONFIG_CLI_ALIAS.to_string(), exit);
             }
             // `error` is the generic bucket, not a typed
             // routed code worth preserving over the fallback.
             if code != "error" {
-                return (code, exit);
+                return (code.to_string(), exit);
             }
         }
-        return ("error", 1);
+        if is_bounded_daemon_code(wire) {
+            return (wire.to_string(), 1);
+        }
+        return ("error".to_string(), 1);
     }
-    (e.cli_code(), e.cli_exit_code())
+    (e.cli_code().to_string(), e.cli_exit_code())
+}
+
+/// A daemon per-operation fallback code worth preserving:
+/// `unknown_rpc`, or a `*_failed` / `*_error` token, at most
+/// 64 bytes of lowercase snake_case starting with a letter.
+fn is_bounded_daemon_code(code: &str) -> bool {
+    (code == "unknown_rpc" || code.ends_with("_failed") || code.ends_with("_error"))
+        && code.len() <= 64
+        && code.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The one `stop --json` success shape, every path (routed,
+/// detached-worker signal, stale pid file, in-process):
+/// `{agentId, interrupted, stalePidFile, pid}` with `pid`
+/// null unless a worker pid was signalled. Documented in
+/// docs/cli.md; the contract test pins the key set.
+fn stop_json(
+    agent_id: &str,
+    interrupted: bool,
+    stale_pid_file: bool,
+    pid: Option<u32>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "agentId": agent_id,
+        "interrupted": interrupted,
+        "stalePidFile": stale_pid_file,
+        "pid": pid,
+    })
 }
 
 /// Normalize a routed plugin payload to the local CLI shape:
@@ -2140,10 +2185,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             {
                 let interrupted = payload["interrupted"].as_bool() == Some(true);
                 if json_mode {
-                    outln!(
-                        "{}",
-                        serde_json::json!({"agentId": agent_id, "interrupted": interrupted})
-                    );
+                    outln!("{}", stop_json(&agent_id, interrupted, false, None));
                 } else if interrupted {
                     outln!("interrupted agent {}", display_field(&agent_id));
                 } else {
@@ -2151,7 +2193,6 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 return Ok(());
             }
-            // Detached worker:        Commands::Stop { agent_id } => {
             // Detached worker: signal it by pid file, after
             // validating the id, the pid, and (on Linux) that the
             // pid is still this agent's worker.
@@ -2161,28 +2202,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .ok()
                     .and_then(|text| parse_worker_pid(&text));
                 let Some(pid) = pid.filter(|pid| pid_is_worker(*pid, &agent_id)) else {
+                    // A stale pid file is not proof the agent
+                    // exists: an unknown id is exit 3
+                    // (`agent_not_found`) like every other stop
+                    // path, not a stale-file success. The stale
+                    // file is reclaimed either way.
+                    let core = build_core(home.clone(), StartMode::ReadOnly).await?;
+                    let exists = core.snapshot(&agent_id).is_some();
+                    let _ = std::fs::remove_file(&pid_file);
+                    if !exists {
+                        return Err(agents_core::AgentsError::AgentNotFound(agent_id));
+                    }
                     if json_mode {
-                        outln!(
-                            "{}",
-                            serde_json::json!({"agentId": agent_id, "interrupted": false, "stalePidFile": true})
-                        );
+                        outln!("{}", stop_json(&agent_id, false, true, None));
                     } else {
                         outln!(
                             "stale worker pid file for agent {}; not signalling",
                             display_field(&agent_id)
                         );
                     }
-                    let _ = std::fs::remove_file(&pid_file);
                     return Ok(());
                 };
                 // Signal directly, never by spawning a bare
                 // `kill` resolved through PATH/cwd.
                 let signaled = signal_worker(pid);
                 if json_mode {
-                    outln!(
-                        "{}",
-                        serde_json::json!({"agentId": agent_id, "interrupted": signaled, "pid": pid})
-                    );
+                    outln!("{}", stop_json(&agent_id, signaled, false, Some(pid)));
                 } else if signaled {
                     outln!(
                         "stopped worker {pid} for agent {}",
@@ -2201,10 +2246,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::Secondary).await?;
             let stopped = core.interrupt_agent(&agent_id).await?;
             if json_mode {
-                outln!(
-                    "{}",
-                    serde_json::json!({"agentId": agent_id, "interrupted": stopped})
-                );
+                outln!("{}", stop_json(&agent_id, stopped, false, None));
             } else if stopped {
                 outln!("interrupted agent {}", display_field(&agent_id));
             } else {
@@ -4726,49 +4768,54 @@ async fn run_forge(
     }
     let payload: serde_json::Value = tokio::task::spawn_blocking(move || {
         use serde_json::json;
-    let gate = |repo: &str, number: Option<u64>, host: &Option<String>| {
-        agents_core::forge::validate_forge_repo(&forge, repo)
-            .map_err(agents_core::AgentsError::InvalidConfig)?;
-        if number == Some(0) {
-            return Err(agents_core::AgentsError::InvalidConfig(
-                "forge 'number' must be a positive integer".into(),
-            ));
-        }
-        if let Some(host) = host {
-            agents_core::forge::validate_forge_host(&forge, host)
+        let gate = |repo: &str, number: Option<u64>, host: &Option<String>| {
+            agents_core::forge::validate_forge_repo(&forge, repo)
                 .map_err(agents_core::AgentsError::InvalidConfig)?;
-        }
-        Ok::<(), agents_core::AgentsError>(())
-    };
+            if number == Some(0) {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "forge 'number' must be a positive integer".into(),
+                ));
+            }
+            if let Some(host) = host {
+                agents_core::forge::validate_forge_host(&forge, host)
+                    .map_err(agents_core::AgentsError::InvalidConfig)?;
+            }
+            Ok::<(), agents_core::AgentsError>(())
+        };
         match command {
             ForgeCommands::Pr(ForgePrCommands::View { repo, number, host }) => {
                 gate(&repo, Some(number), &host)?;
                 match forge.as_str() {
                     "github" => {
                         let c = match &host {
-                            Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                            Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                                &agents_core::forge::normalize_host(h),
+                            ),
                             None => agents_core::forge_github::GitHubClient::new(),
                         };
-                        let pr = c.pull_request(&repo, number)?;
-                        let checks = c.pull_request_checks(&repo, number).unwrap_or_default();
-                        Ok(json!({"number": pr.number, "title": pr.title, "state": pr.state,
-                            "url": pr.url, "headRefName": pr.head_ref_name,
-                            "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
-                            "checks": checks.iter().map(|ch| json!({"name": ch.name, "state": ch.state, "bucket": ch.bucket})).collect::<Vec<_>>()}))
+                        // Shared with the daemon RPC: a failed
+                        // checks read is `checksError: "<msg>"`
+                        // with `checks: []`, success is
+                        // `checksError: null` — never silent.
+                        c.pull_request_view(&repo, number)
                     }
                     "gitlab" => {
                         let mr = agents_core::forge_gitlab::GitLabClient::new()
                             .merge_request(&repo, number)?;
-                        Ok(json!({"number": mr.iid, "title": mr.title, "state": mr.state,
+                        Ok(
+                            json!({"number": mr.iid, "title": mr.title, "state": mr.state,
                             "url": mr.web_url, "sourceBranch": mr.source_branch,
-                            "targetBranch": mr.target_branch}))
+                            "targetBranch": mr.target_branch}),
+                        )
                     }
                     _ => {
                         let pr = agents_core::forge_gitea::GiteaClient::new()
                             .pull_request(&repo, number)?;
-                        Ok(json!({"number": pr.index, "title": pr.title, "state": pr.state,
+                        Ok(
+                            json!({"number": pr.index, "title": pr.title, "state": pr.state,
                             "url": pr.html_url, "headRefName": pr.head.name,
-                            "baseRefName": pr.base.name}))
+                            "baseRefName": pr.base.name}),
+                        )
                     }
                 }
             }
@@ -4776,7 +4823,9 @@ async fn run_forge(
                 gate(&repo, Some(number), &host)?;
                 let facts = match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                            &agents_core::forge::normalize_host(h),
+                        ),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .pull_request_facts(&repo, number)?,
@@ -4802,14 +4851,25 @@ async fn run_forge(
                 }
                 match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                            &agents_core::forge::normalize_host(h),
+                        ),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
-                    .merge_pull_request(&repo, number, &method, delete_branch)?,
+                    .merge_pull_request(
+                        &repo,
+                        number,
+                        &method,
+                        delete_branch,
+                    )?,
                     "gitlab" => agents_core::forge_gitlab::GitLabClient::new()
                         .merge_merge_request(&repo, number, method == "squash", delete_branch)?,
-                    _ => agents_core::forge_gitea::GiteaClient::new()
-                        .merge_pull_request(&repo, number, &method, delete_branch)?,
+                    _ => agents_core::forge_gitea::GiteaClient::new().merge_pull_request(
+                        &repo,
+                        number,
+                        &method,
+                        delete_branch,
+                    )?,
                 }
                 Ok(json!({ "merged": true, "number": number }))
             }
@@ -4823,7 +4883,9 @@ async fn run_forge(
                 let path = std::path::Path::new(&cwd);
                 match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                            &agents_core::forge::normalize_host(h),
+                        ),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .checkout_pull_request(&repo, number, path)?,
@@ -4866,7 +4928,9 @@ async fn run_forge(
                     });
                 }
                 let client = match &host {
-                    Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                        &agents_core::forge::normalize_host(h),
+                    ),
                     None => agents_core::forge_github::GitHubClient::new(),
                 };
                 let mut budget = agents_core::forge_github::PollBudget::default();
@@ -4897,7 +4961,9 @@ async fn run_forge(
                 .map_err(agents_core::AgentsError::InvalidConfig)?;
                 let url = match forge.as_str() {
                     "github" => match &host {
-                        Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                        Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                            &agents_core::forge::normalize_host(h),
+                        ),
                         None => agents_core::forge_github::GitHubClient::new(),
                     }
                     .create_issue(&repo, &title, &body)?,
@@ -4929,7 +4995,9 @@ async fn run_forge(
                     ));
                 }
                 match &host {
-                    Some(h) => agents_core::forge_github::GitHubClient::with_host(&agents_core::forge::normalize_host(h)),
+                    Some(h) => agents_core::forge_github::GitHubClient::with_host(
+                        &agents_core::forge::normalize_host(h),
+                    ),
                     None => agents_core::forge_github::GitHubClient::new(),
                 }
                 .close_issue(&repo, number, comment.as_deref())?;
@@ -5117,7 +5185,7 @@ mod cli_taxonomy_tests {
             (E::WorkspaceNotFound("w".into()), "workspace_not_found"),
             (E::ScheduleNotFound("s".into()), "schedule_not_found"),
         ] {
-            assert_eq!(error_code_exit(&error), (code, 3));
+            assert_eq!(error_code_exit(&error), (code.to_string(), 3));
         }
         // Routed wrapper and direct daemon flattening both parse.
         for message in [
@@ -5140,30 +5208,30 @@ mod cli_taxonomy_tests {
         }
         assert_eq!(
             error_code_exit(&E::AgentArchived("a".into())),
-            ("agent_archived", 1)
+            ("agent_archived".to_string(), 1)
         );
         assert_eq!(
             error_code_exit(&E::Other("agent_archived: agent a is archived".into())),
-            ("agent_archived", 1)
+            ("agent_archived".to_string(), 1)
         );
         // Routed canonical `invalid_request` presents as the
         // documented CLI alias, same as local InvalidConfig.
         assert_eq!(
             error_code_exit(&E::Other("invalid_request: bad".into())),
-            ("invalid_config", 2)
+            ("invalid_config".to_string(), 2)
         );
         assert_eq!(
             error_code_exit(&E::InvalidConfig("bad".into())),
-            ("invalid_config", 2)
+            ("invalid_config".to_string(), 2)
         );
         assert_eq!(
             error_code_exit(&E::ProviderUnavailable("mock".into())),
-            ("provider_unavailable", 1)
+            ("provider_unavailable".to_string(), 1)
         );
         // Prose mentioning a code is not that error.
         assert_eq!(
             error_code_exit(&E::Other("provider said agent_not_found: nope".into())),
-            ("error", 1)
+            ("error".to_string(), 1)
         );
         // Routed session-open failure from an older/host-linked
         // daemon (`agent_run_failed` RPC error) is the settled
@@ -5173,8 +5241,51 @@ mod cli_taxonomy_tests {
                 "daemon holds this home but routing agent.run failed (agent_run_failed: provider unavailable: bad model); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback"
                     .into()
             )),
-            ("turn_failed", 1)
+            ("turn_failed".to_string(), 1)
         );
+        // Daemon per-operation fallbacks are preserved, not
+        // flattened to `error`: `*_failed`, `*_error`, and
+        // `unknown_rpc`, in both parse positions, exit 1.
+        for (message, code) in [
+            (
+                "daemon holds this home but routing agent.create failed (agent_create_failed: boom); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+                "agent_create_failed",
+            ),
+            ("workspace_create_failed: boom", "workspace_create_failed"),
+            ("plugin_error: boom", "plugin_error"),
+            ("host_error: boom", "host_error"),
+            ("rpc_error: boom", "rpc_error"),
+            (
+                "daemon holds this home but routing agent.nope failed (unknown_rpc: unknown rpc agent.nope); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+                "unknown_rpc",
+            ),
+            ("unknown_rpc: unknown rpc agent.nope", "unknown_rpc"),
+        ] {
+            assert_eq!(
+                error_code_exit(&E::Other(message.into())),
+                (code.to_string(), 1),
+                "{message}"
+            );
+        }
+        // Bounded + parse-position only: prose embedding a
+        // fallback, an over-long token, and non-snake_case
+        // tokens all stay the generic bucket.
+        for message in [
+            "provider said failed (agent_create_failed: boom)",
+            "provider said agent_create_failed: boom",
+            "Agent_Create_Failed: boom",
+            "agent-create-failed: boom",
+            "9lives_failed: boom",
+            "unknown_rpc_extra: boom",
+        ] {
+            assert_eq!(
+                error_code_exit(&E::Other(message.into())),
+                ("error".to_string(), 1),
+                "{message}"
+            );
+        }
+        let long = format!("{}_failed: boom", "a".repeat(64));
+        assert_eq!(error_code_exit(&E::Other(long)), ("error".to_string(), 1));
     }
 
     #[test]

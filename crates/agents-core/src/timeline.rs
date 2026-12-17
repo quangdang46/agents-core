@@ -17,6 +17,12 @@ use std::path::PathBuf;
 /// Default timeline fetch page size.
 pub const DEFAULT_FETCH_PAGE: usize = 200;
 
+/// Maximum timeline fetch page size on the operator surfaces
+/// (`agents logs --limit`, daemon `agent.logs` `limit`): both
+/// reject values outside `1..=MAX_FETCH_PAGE` instead of one
+/// clamping silently and the other accepting unbounded.
+pub const MAX_FETCH_PAGE: usize = 1000;
+
 /// Highest valid stored timeline seq. Seqs are 1-based and the
 /// wire/SQLite shape is `i64` with `nextSeq = maxSeq + 1`, so a
 /// stored seq must leave room for its successor: anything at or

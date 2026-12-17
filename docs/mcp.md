@@ -11,7 +11,12 @@ HTTP/SSE transport. Usage:
 The daemon injects one per agent session with `--caller-agent`, so
 agent-scoped identity (parent stamping, message attribution, finish
 notifications) comes from the injection argv, never from
-model-supplied arguments. The injected server starts secondary
+model-supplied arguments. Startup validates that identity:
+`--provider` must name a known provider (registered, or an exact
+`agents.providers` config key) and `--caller-agent` must be
+non-blank and name an existing agent in the home; either refusal
+exits `2` before serving, never a silent fall-back to the global
+tool policy or an unscoped caller. The injected server starts secondary
 against the home (see [architecture.md](architecture.md)); it never
 owns the home the way the daemon does.
 

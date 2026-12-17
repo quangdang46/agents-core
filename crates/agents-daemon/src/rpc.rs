@@ -53,7 +53,7 @@ use crate::protocol::{
     ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
-use agents_core::timeline::DEFAULT_FETCH_PAGE;
+use agents_core::timeline::{DEFAULT_FETCH_PAGE, MAX_FETCH_PAGE};
 use agents_core::AgentsCore;
 use serde::Deserialize as _;
 use serde_json::{json, Value};
@@ -4644,7 +4644,20 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
-            let limit = limit.clamp(1, 1000) as usize;
+            // Same bound as `agents logs --limit`: reject
+            // outside 1..=1000, never clamp silently (a caller
+            // asking for 5000 must not read a 1000-row page as
+            // the whole answer).
+            if limit == 0 || limit > MAX_FETCH_PAGE as u64 {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    &format!("agent.logs 'limit' must be between 1 and {MAX_FETCH_PAGE}"),
+                );
+                return;
+            }
+            let limit = limit as usize;
             if ctx.core.snapshot(&agent_id).is_none() {
                 err(
                     out,
@@ -6639,16 +6652,17 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            forge_rpc(out, request_id, "forge.github.pull_request", req_str(body, "host"), move |c| {
-                let pr = c.pull_request(&repo, number)?;
-                let checks = c.pull_request_checks(&repo, number).unwrap_or_default();
-                Ok(json!({
-                    "number": pr.number, "title": pr.title, "state": pr.state,
-                    "url": pr.url, "headRefName": pr.head_ref_name,
-                    "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
-                    "checks": checks.iter().map(|ch| json!({"name": ch.name, "state": ch.state, "bucket": ch.bucket})).collect::<Vec<_>>(),
-                }))
-            }).await;
+            // Shared with the CLI `forge pr view`: a failed
+            // checks read is `checksError: "<msg>"` with
+            // `checks: []`, success is `checksError: null`.
+            forge_rpc(
+                out,
+                request_id,
+                "forge.github.pull_request",
+                req_str(body, "host"),
+                move |c| c.pull_request_view(&repo, number),
+            )
+            .await;
         }
         "forge.github.pull_request.facts.request" => {
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_READ]).await {

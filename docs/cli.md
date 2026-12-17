@@ -198,7 +198,13 @@ config/request is `invalid_request` (daemon/MCP); the CLI
 `--json` surface reports it as `invalid_config`, local and
 daemon-routed alike. Provider failures keep distinct codes
 (`provider_error`, `provider_unavailable`,
-`stale_session_handle`), all exit `1`.
+`stale_session_handle`), all exit `1`. A routed daemon error
+keeps its per-operation fallback code (`agent_create_failed`,
+`plugin_error`, `unknown_rpc`, …) in the CLI `--json` `code`
+at exit `1`, parsed only from the daemon-error position (the
+flattened `code: message` or the routing wrapper) and bounded
+to a short lowercase snake_case token; a code merely mentioned
+in prose is not preserved.
 
 The matrix in detail:
 
@@ -254,7 +260,15 @@ The matrix in detail:
   is reported in the row's `missingEnv` and makes the status
   `missing-env`, never `ok`; auth itself is not checked.
 - `stop` on a known idle agent is idempotent success
-  (`interrupted: false`); an unknown agent is `3`.
+  (`interrupted: false`); an unknown agent is `3` — including
+  when a stale detached-worker pid file names it (the file is
+  reclaimed, but it is not proof the agent exists). Every
+  `stop --json` success has the same shape,
+  `{agentId, interrupted, stalePidFile, pid}`: routed,
+  in-process, and signalled-worker paths report
+  `stalePidFile: false` (`pid` is the signalled worker pid,
+  else `null`); a stale pid file for a known agent reports
+  `interrupted: false, stalePidFile: true, pid: null`.
 - Child-spawning commands (`run`, `create`, `switch`, `fork`,
   `rewind`, `forge`, `workspace`, `host`, `provider`,
   `plugin`, `daemon`) ignore SIGPIPE: a provider/plugin/git/

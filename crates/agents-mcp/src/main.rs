@@ -25,12 +25,18 @@ struct Cli {
     /// else ~/.agents-core (core resolution, same as CLI).
     #[arg(long)]
     home: Option<PathBuf>,
-    /// Provider id whose `agentsTools` policy applies (exact
-    /// `agents.providers` key); absent means global policy only.
+    /// Provider id whose `agentsTools` policy applies; must be
+    /// a known provider (registered, or an exact
+    /// `agents.providers` config key) — an unknown or blank id
+    /// is a startup error (exit 2), never a silent fall-back to
+    /// the global policy. Absent means global policy only.
     #[arg(long)]
     provider: Option<String>,
     /// Agent this server was injected for; agent-scoped tools
-    /// stamp/default to this caller identity.
+    /// stamp/default to this caller identity. Must be non-blank
+    /// and name an existing agent in the home — otherwise
+    /// startup fails (exit 2) instead of serving tools stamped
+    /// with a caller that does not exist.
     #[arg(long)]
     caller_agent: Option<String>,
 }
@@ -55,6 +61,32 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // Startup identity validation (exit 2, the invalid-config
+    // class): a `--provider` typo must not silently drop the
+    // provider's `agentsTools` policy to the global one, and a
+    // blank `--caller-agent` must not silently serve unscoped.
+    // Known = registered in the registry built from config
+    // (incl. diagnostic-only entries) or an exact
+    // `agents.providers` key.
+    if let Some(caller) = &cli.caller_agent {
+        if caller.trim().is_empty() {
+            eprintln!("agents-mcp: --caller-agent must not be blank");
+            std::process::exit(2);
+        }
+    }
+    let overrides = config.agents.providers.clone();
+    let registry = registry_with_overrides(&overrides);
+    if let Some(provider) = &cli.provider {
+        let known = !provider.trim().is_empty()
+            && (config.agents.providers.contains_key(provider)
+                || registry.listing_ids().iter().any(|id| id == provider));
+        if !known {
+            eprintln!(
+                "agents-mcp: unknown --provider {provider:?} (not a registered provider or agents.providers config key); refusing to serve with the global tool policy"
+            );
+            std::process::exit(2);
+        }
+    }
     let policy = agents_core::tools::ToolPolicy::resolve_daemon(
         &config.daemon,
         cli.provider
@@ -62,8 +94,6 @@ async fn main() {
             .and_then(|id| config.agents.providers.get(id))
             .and_then(|p| p.agents_tools.as_ref()),
     );
-    let overrides = config.agents.providers;
-    let registry = registry_with_overrides(&overrides);
     for diagnostic in registry.diagnostics() {
         eprintln!(
             "agents-mcp: warning: agents.providers.{}: {}",
@@ -77,6 +107,19 @@ async fn main() {
     if let Err(e) = core.start_with_mode(StartMode::Secondary).await {
         eprintln!("agents-mcp: core start failed: {e}");
         std::process::exit(1);
+    }
+    // The caller identity stamps parent/attribution/finish
+    // notifications: it must name an agent that exists in this
+    // home (archived counts — the record is still the caller),
+    // checked against the loaded secondary snapshot before any
+    // tool is served.
+    if let Some(caller) = &cli.caller_agent {
+        if core.snapshot(caller).is_none() {
+            eprintln!(
+                "agents-mcp: --caller-agent {caller:?} does not name an existing agent in this home; refusing to serve tools stamped with an unknown caller"
+            );
+            std::process::exit(2);
+        }
     }
     let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);
     // Prefixed stderr + exit 1 on a stdio serve failure,

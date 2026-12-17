@@ -532,6 +532,31 @@ impl GitHubClient {
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
 
+    /// The `forge pr view` / `forge.github.pull_request`
+    /// payload, shared by the CLI and daemon RPC so the two
+    /// surfaces cannot drift. A checks read failure degrades to
+    /// `checks: []` plus the error in `checksError` (a string;
+    /// `null` when the checks read succeeded, including a PR
+    /// with no checks) — never an empty list that reads as
+    /// "no checks" when the read itself failed. The PR read
+    /// itself still errors.
+    pub fn pull_request_view(&self, repo: &str, number: u64) -> crate::Result<Value> {
+        let pr = self.pull_request(repo, number)?;
+        let (checks, checks_error) = match self.pull_request_checks(repo, number) {
+            Ok(rows) => (rows, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        Ok(serde_json::json!({
+            "number": pr.number, "title": pr.title, "state": pr.state,
+            "url": pr.url, "headRefName": pr.head_ref_name,
+            "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
+            "checks": checks.iter().map(|ch| serde_json::json!({
+                "name": ch.name, "state": ch.state, "bucket": ch.bucket,
+            })).collect::<Vec<_>>(),
+            "checksError": checks_error,
+        }))
+    }
+
     /// Change-request facts as the open `forgeSpecific` envelope
     /// (docs/forge-providers.md): `forge` facts-family tag plus
     /// adapter-owned fields. Shared code promises only the envelope;
@@ -949,6 +974,43 @@ mod tests {
         assert_eq!(manual.status, "failure");
         assert_eq!(manual.traits, vec!["action_required".to_string()]);
         assert_eq!(aggregate_checks(&[]), "none");
+    }
+
+    #[test]
+    fn pull_request_view_checks_error_is_string_or_null_never_silent() {
+        // Success (incl. rows present): checksError is null.
+        let (client, _) = mock_client();
+        let view = client.pull_request_view("o/r", 9).unwrap();
+        assert_eq!(view["number"], 9);
+        assert_eq!(view["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(view["checksError"], Value::Null);
+        // Checks read fails: the PR still returns, checks is
+        // empty, and checksError carries the failure instead of
+        // an empty list reading as "no checks".
+        let runner: GhRunner = Arc::new(move |args: &[String]| {
+            let joined = args.join(" ");
+            if joined.starts_with("pr view") {
+                Ok(r#"{"number":9,"title":"auth","state":"OPEN","url":"u","headRefName":"feat","baseRefName":"main","mergeable":null,"mergedAt":null}"#.to_string())
+            } else if joined.starts_with("pr checks") {
+                Err(crate::AgentsError::Io(std::io::Error::other("checks boom")))
+            } else {
+                Err(crate::AgentsError::Io(std::io::Error::other(format!(
+                    "unexpected gh args: {joined}"
+                ))))
+            }
+        });
+        let view = GitHubClient::with_runner(runner)
+            .pull_request_view("o/r", 9)
+            .unwrap();
+        assert_eq!(view["title"], "auth");
+        assert_eq!(view["checks"], serde_json::json!([]));
+        assert!(
+            view["checksError"]
+                .as_str()
+                .unwrap()
+                .contains("checks boom"),
+            "{view}"
+        );
     }
 
     #[test]

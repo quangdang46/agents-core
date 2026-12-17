@@ -3835,6 +3835,29 @@ async fn agent_logs_fetch_wire_paging_stale_and_whole_turns() {
     let err = client.next_of_type("rpc_error").await;
     assert_eq!(err["error"]["code"], "invalid_request", "{err}");
 
+    // Limit outside 1..=1000 is rejected, not clamped (same
+    // bound as `agents logs --limit`); the cap itself works.
+    for limit in [0, 1001] {
+        client
+            .send(json!({
+                "type": "agent.logs.request", "requestId": format!("r-logs-limit-{limit}"),
+                "agentId": agent_id, "limit": limit,
+            }))
+            .await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert!(
+            err["error"]["message"].as_str().unwrap().contains("1000"),
+            "{err}"
+        );
+    }
+    let capped = logs_page(
+        &mut client,
+        json!({ "agentId": agent_id, "direction": "tail", "limit": 1000 }),
+    )
+    .await;
+    assert!(!capped["rows"].as_array().unwrap().is_empty(), "{capped}");
+
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
