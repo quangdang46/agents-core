@@ -704,13 +704,11 @@ fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) {
     }
     let home = extra_env
         .get("HOME")
-        .cloned()
-        .or_else(|| std::env::var("HOME").ok());
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
     if let Some(home) = home {
         for name in ["opencode.json", "opencode.jsonc", "config.json"] {
-            let path = std::path::Path::new(&home)
-                .join(".config/opencode")
-                .join(name);
+            let path = home.join(".config/opencode").join(name);
             if let Ok(text) = agents_core::read_to_string_capped(&path, 1024 * 1024) {
                 sources.push((path.display().to_string(), text));
             }

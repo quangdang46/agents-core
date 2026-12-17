@@ -114,7 +114,11 @@ impl AgentRegistry {
                             path.display(),
                             reason
                         );
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if let Some(stem) = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|stem| !stem.is_empty())
+                        {
                             corrupt_ids.insert(stem.to_string());
                         }
                     }
@@ -237,7 +241,10 @@ impl AgentRegistry {
             // not match its filename is quarantined as corrupt
             // (never loaded, never overwritten, never tombstoned)
             // instead of resurrecting under a second identity.
-            Ok(record) if file.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str()) => {
+            Ok(record)
+                if record.id.is_empty()
+                    || file.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str()) =>
+            {
                 Ok(DiskRecord::Corrupt {
                     path: file.to_path_buf(),
                     reason: format!(
@@ -569,10 +576,23 @@ fn legacy_project_dir_name_from_cwd(cwd: &str) -> String {
     }
     let name = s.replace('/', "-");
     if name.is_empty() {
-        "root".to_string()
-    } else {
-        name
+        return "root".to_string();
     }
+    // The legacy derivation returned "."/".." for dot cwds, so
+    // the legacy path escaped the agents root (read, migrate,
+    // and delete all followed it). A dot-unsafe or over-cap
+    // legacy name can only be that trap — no record was ever
+    // legitimately stored under it inside the root — so fall
+    // back to the canonical (capped, dot-safe) name, making the
+    // legacy path identical to the canonical one.
+    if name.bytes().all(|b| b == b'.')
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.len() > agents_fs::project_dir_name::MAX_PROJECT_DIR_NAME_BYTES
+    {
+        return project_dir_name_from_cwd(cwd);
+    }
+    name
 }
 
 /// Write JSON atomically: temp file in the target directory, then rename.
@@ -1007,5 +1027,34 @@ mod tests {
         assert_eq!(reg2.load_from_disk_without_migration().unwrap(), 1);
         assert!(reg2.get("a1").is_some());
         assert!(reg2.corrupt_ids.contains("bad"));
+    }
+
+    #[test]
+    fn dot_cwd_records_stay_inside_agents_root_and_empty_id_never_loads() {
+        let dir = tmp_home();
+        let mut reg = AgentRegistry::new(dir.path());
+        // cwd ".." previously derived the directory name "..":
+        // the record landed in the home root, outside agents/.
+        let rec = reg
+            .insert(AgentRecord::new("a1".into(), "codex".into(), "..".into()))
+            .unwrap();
+        let path = reg.path_for(&rec);
+        assert!(path.starts_with(dir.path().join("agents")), "{path:?}");
+        assert!(path.exists());
+        assert!(!dir.path().join("a1.json").exists());
+        // An empty-id record file is quarantined, never loaded
+        // under "" (and "" never enters corrupt_ids either).
+        let agents = dir.path().join("agents").join("tmp-w");
+        std::fs::create_dir_all(&agents).unwrap();
+        let empty = AgentRecord::new(String::new(), "codex".into(), "/tmp/w".into());
+        std::fs::write(
+            agents.join("empty.json"),
+            serde_json::to_string(&empty).unwrap(),
+        )
+        .unwrap();
+        let mut reg2 = AgentRegistry::new(dir.path());
+        assert_eq!(reg2.load_from_disk_without_migration().unwrap(), 1);
+        assert!(reg2.get("").is_none());
+        assert!(!reg2.corrupt_ids.contains(""));
     }
 }

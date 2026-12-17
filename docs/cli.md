@@ -8,9 +8,17 @@ in the CLI, daemon, and MCP binaries — a blank
 `AGENTS_CORE_HOME` falls back to a usable `PASEO_HOME` and
 is otherwise a usage error, and a `~/...` value from any
 source is rejected rather than creating a literal `~`
-directory),
+directory; home values are paths, so a non-UTF-8 home is
+honored byte-for-byte, while a non-UTF-8 daemon password
+variable is an error rather than reading as unset),
 `--json`, and `--daemon-url <ws-url>` (or `$AGENTS_DAEMON_URL`,
 loopback only — the local credential it uses is owner-equivalent).
+Human (non-`--json`) output escapes control characters —
+including ESC, CR, and bidi overrides — in every stored or
+remote field (title, label, prompt, cwd, plugin/host/provider
+fields, errors), shown as visible `\x1b`-style escapes so a
+hostile field cannot inject terminal sequences or forge rows;
+body text keeps its newlines. `--json` output is unchanged.
 No command starts the core primary: reads load read-only, mutations
 load secondary, so the CLI never repairs, resumes, or dispatches
 against a running daemon (see

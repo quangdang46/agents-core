@@ -111,9 +111,14 @@ fn has_jsonl_timelines(home: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(home.join("timeline")) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl"))
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|id| !id.is_empty())
+    })
 }
 
 /// Open the home's `paseo.db`; when the file is newly created, import any

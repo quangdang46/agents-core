@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 agents-forge = { path = "../agents-forge" }
+agents-fs = { path = "../agents-fs" }
 agents-js = { path = "../agents-js" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

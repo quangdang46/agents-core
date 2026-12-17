@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 /// Runtime configuration for [`crate::AgentsCore`].
@@ -86,13 +87,17 @@ impl CoreConfig {
     /// becomes a literal `~`/cwd home here either; binaries
     /// use [`Self::resolve_home_arg`], which reports it.
     pub fn default_home() -> PathBuf {
+        // `var_os`, not `var`: a home path need not be UTF-8,
+        // and reading a non-UTF-8 `AGENTS_CORE_HOME`/`HOME` as
+        // unset silently relocated all state to the fallback
+        // home (or the cwd). Paths stay `PathBuf` end to end.
         resolve_home_from_env(
             None,
-            std::env::var("AGENTS_CORE_HOME").ok(),
-            std::env::var("PASEO_HOME").ok(),
-            std::env::var("HOME").ok(),
+            std::env::var_os("AGENTS_CORE_HOME"),
+            std::env::var_os("PASEO_HOME"),
+            std::env::var_os("HOME"),
         )
-        .unwrap_or_else(|_| home_from_env(None, std::env::var("HOME").ok()))
+        .unwrap_or_else(|_| home_from_env(None, std::env::var_os("HOME")))
     }
 
     /// Resolve the home for every binary from the `--home`
@@ -113,9 +118,9 @@ impl CoreConfig {
     pub fn resolve_home_arg(home: Option<PathBuf>) -> Result<PathBuf, String> {
         resolve_home_from_env(
             home,
-            std::env::var("AGENTS_CORE_HOME").ok(),
-            std::env::var("PASEO_HOME").ok(),
-            std::env::var("HOME").ok(),
+            std::env::var_os("AGENTS_CORE_HOME"),
+            std::env::var_os("PASEO_HOME"),
+            std::env::var_os("HOME"),
         )
     }
 
@@ -184,23 +189,48 @@ pub fn ensure_core_home(home: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-fn is_tilde_home(text: &str) -> bool {
-    text == "~" || text.starts_with("~/") || text.starts_with("~\\")
+/// Byte view of an env/path value for the blank/tilde checks.
+/// Unix paths are bytes; on other platforms a non-UTF-8 value
+/// simply has no byte view and is neither blank nor tilde
+/// (it is still carried through as a `PathBuf` untouched).
+#[cfg(unix)]
+fn os_bytes(value: &OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes()
 }
 
-fn check_home_value(source: &str, text: &str) -> Result<PathBuf, String> {
-    if text.trim().is_empty() {
+#[cfg(not(unix))]
+fn os_bytes(value: &OsStr) -> &[u8] {
+    value.to_str().map(str::as_bytes).unwrap_or(&[])
+}
+
+fn is_blank_home(value: &OsStr) -> bool {
+    // ASCII-whitespace-only, matching the old `trim().is_empty()`
+    // for every value a shell script plausibly produces; a
+    // non-UTF-8 value is never blank.
+    let bytes = os_bytes(value);
+    value.is_empty() || (!bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+fn is_tilde_home(value: &OsStr) -> bool {
+    let bytes = os_bytes(value);
+    bytes == b"~" || bytes.starts_with(b"~/") || bytes.starts_with(b"~\\")
+}
+
+fn check_home_value(source: &str, value: OsString) -> Result<PathBuf, String> {
+    if is_blank_home(&value) {
         return Err(format!(
             "{source} must not be empty; omit it for the default ~/.agents-core"
         ));
     }
-    if is_tilde_home(text) {
+    if is_tilde_home(&value) {
         return Err(format!(
-            "{source} {text:?} is not expanded by agents; \
-             pass an absolute path or omit it for ~/.agents-core"
+            "{source} {:?} is not expanded by agents; \
+             pass an absolute path or omit it for ~/.agents-core",
+            value.to_string_lossy()
         ));
     }
-    Ok(PathBuf::from(text))
+    Ok(PathBuf::from(value))
 }
 
 /// Pure home resolution (env values as parameters so tests do
@@ -210,35 +240,38 @@ fn check_home_value(source: &str, text: &str) -> Result<PathBuf, String> {
 /// no usable legacy value is an error (see
 /// [`CoreConfig::resolve_home_arg`]); a blank legacy value
 /// alone is unset. Tilde values error from every source.
+/// Values are `OsString`/`PathBuf` throughout: a non-UTF-8
+/// home is a valid path and must be honored byte-for-byte,
+/// never read as unset.
 fn resolve_home_from_env(
     explicit: Option<PathBuf>,
-    primary: Option<String>,
-    legacy: Option<String>,
-    home: Option<String>,
+    primary: Option<OsString>,
+    legacy: Option<OsString>,
+    home: Option<OsString>,
 ) -> Result<PathBuf, String> {
     if let Some(home) = explicit {
         // Keep the historical flag wording: scripts and tests
         // branch on `--home` appearing in the message.
-        let text = home.to_string_lossy();
-        if text.trim().is_empty() {
+        if is_blank_home(home.as_os_str()) {
             return Err("--home must not be empty (check AGENTS_CORE_HOME); \
                  omit it for the default ~/.agents-core"
                 .to_string());
         }
-        if is_tilde_home(&text) {
+        if is_tilde_home(home.as_os_str()) {
             return Err(format!(
-                "--home {text:?} is not expanded by agents; \
-                 pass an absolute path or omit --home for ~/.agents-core"
+                "--home {:?} is not expanded by agents; \
+                 pass an absolute path or omit --home for ~/.agents-core",
+                home.to_string_lossy()
             ));
         }
         return Ok(home);
     }
-    let legacy = legacy.filter(|v| !v.trim().is_empty());
+    let legacy = legacy.filter(|v| !is_blank_home(v));
     match primary {
-        Some(value) if !value.trim().is_empty() => check_home_value("AGENTS_CORE_HOME", &value),
+        Some(value) if !is_blank_home(&value) => check_home_value("AGENTS_CORE_HOME", value),
         Some(_) => match legacy {
             // Blank primary does not shadow the legacy alias.
-            Some(value) => check_home_value("PASEO_HOME", &value),
+            Some(value) => check_home_value("PASEO_HOME", value),
             None => Err(
                 "AGENTS_CORE_HOME must not be empty; unset it or set PASEO_HOME, \
                  or omit both for the default ~/.agents-core"
@@ -246,16 +279,16 @@ fn resolve_home_from_env(
             ),
         },
         None => match legacy {
-            Some(value) => check_home_value("PASEO_HOME", &value),
+            Some(value) => check_home_value("PASEO_HOME", value),
             None => Ok(home_from_env(None, home)),
         },
     }
 }
 
-/// Pure home resolution (env values as parameters so tests do not
-/// mutate process env).
-fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> PathBuf {
-    if let Some(dir) = agents_core_home.filter(|v| !v.trim().is_empty() && !is_tilde_home(v)) {
+/// Pure home resolution (env values as parameters so tests do
+/// not mutate process env).
+fn home_from_env(agents_core_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    if let Some(dir) = agents_core_home.filter(|v| !is_blank_home(v) && !is_tilde_home(v)) {
         return PathBuf::from(dir);
     }
     match home.filter(|v| !v.is_empty()) {
@@ -266,7 +299,7 @@ fn home_from_env(agents_core_home: Option<String>, home: Option<String>) -> Path
 
 #[cfg(test)]
 mod home_tests {
-    use super::{ensure_core_home, home_from_env, resolve_home_from_env, CoreConfig};
+    use super::{ensure_core_home, home_from_env, resolve_home_from_env, CoreConfig, OsString};
     use std::path::PathBuf;
 
     #[test]
@@ -281,7 +314,7 @@ mod home_tests {
         );
         assert_eq!(home_from_env(None, None), PathBuf::from(".agents-core"));
         assert_eq!(
-            home_from_env(Some(String::new()), Some("/home/u".into())),
+            home_from_env(Some(OsString::new()), Some("/home/u".into())),
             PathBuf::from("/home/u/.agents-core")
         );
     }
@@ -309,8 +342,8 @@ mod home_tests {
         let resolve = |primary: Option<&str>, legacy: Option<&str>| {
             resolve_home_from_env(
                 None,
-                primary.map(str::to_string),
-                legacy.map(str::to_string),
+                primary.map(OsString::from),
+                legacy.map(OsString::from),
                 Some("/home/u".into()),
             )
         };
@@ -370,6 +403,32 @@ mod home_tests {
             .unwrap(),
             PathBuf::from("/explicit")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_home_is_honored_not_read_as_unset() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(vec![b'/', b'h', 0xff, b'/', b'x']);
+        // Primary, legacy, $HOME, and explicit --home all carry
+        // the bytes through as a PathBuf.
+        assert_eq!(
+            resolve_home_from_env(None, Some(raw.clone()), None, None).unwrap(),
+            PathBuf::from(&raw)
+        );
+        assert_eq!(
+            resolve_home_from_env(None, None, Some(raw.clone()), None).unwrap(),
+            PathBuf::from(&raw)
+        );
+        assert_eq!(
+            resolve_home_from_env(None, None, None, Some(raw.clone())).unwrap(),
+            PathBuf::from(&raw).join(".agents-core")
+        );
+        assert_eq!(
+            CoreConfig::resolve_home_arg(Some(PathBuf::from(&raw))).unwrap(),
+            PathBuf::from(&raw)
+        );
+        assert_eq!(home_from_env(Some(raw.clone()), None), PathBuf::from(&raw));
     }
 
     #[cfg(unix)]

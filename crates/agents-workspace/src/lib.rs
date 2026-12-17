@@ -4,7 +4,7 @@
 //! behavior change. `agents-protocol` re-exports these
 //! modules so contract tests keep compiling.
 
-pub mod sha256;
+pub use agents_fs::sha256;
 pub mod workspace_automation_gate;
 pub mod workspace_bootstrap_dedupe;
 pub mod workspace_git_metadata;

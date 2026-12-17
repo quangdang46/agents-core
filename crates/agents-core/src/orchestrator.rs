@@ -7320,8 +7320,13 @@ impl AgentsCore {
             return;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(agent_id) = name.strip_suffix(".json") else {
+            // Exact UTF-8 name only: a lossy conversion invents
+            // a replacement-char id, and `.json` alone is the
+            // empty id — neither names an agent.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(agent_id) = name.strip_suffix(".json").filter(|id| !id.is_empty()) else {
                 continue;
             };
             if let Err(e) = self.reconcile_rewind_intent(agent_id).await {
@@ -8635,13 +8640,23 @@ impl AgentsCore {
                         // skip, file left in place), never fire at
                         // the wrong time, spin due-immediately, or
                         // silently never fire.
-                        let stem = entry
-                            .path()
+                        // A non-UTF-8 stem previously read as ""
+                        // and matched an empty-id record, loading
+                        // a schedule under the empty id. Neither
+                        // side may be empty/non-UTF-8.
+                        let entry_path = entry.path();
+                        let Some(stem) = entry_path
                             .file_stem()
                             .and_then(|s| s.to_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        if stem != schedule.id {
+                            .filter(|stem| !stem.is_empty())
+                        else {
+                            eprintln!(
+                                "warning: skipping schedule file {}: file name is not a valid schedule id",
+                                entry.path().display()
+                            );
+                            continue;
+                        };
+                        if stem != schedule.id || schedule.id.is_empty() {
                             eprintln!(
                                 "warning: skipping schedule file {}: record id '{}' does not match file name",
                                 entry.path().display(),
@@ -10848,6 +10863,21 @@ mod schedule_safety_tests {
         assert_eq!(loaded[0].id, good.id);
         assert!(dir.join("broken.json").exists());
         assert!(dir.join("badtarget.json").exists());
+        // An empty-id record under a non-UTF-8 file name must
+        // not load under the empty id (the stem previously read
+        // as "" and matched it).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut empty = good.clone();
+            empty.id = String::new();
+            let name = std::ffi::OsString::from_vec(vec![0xff, b'.', b'j', b's', b'o', b'n']);
+            std::fs::write(dir.join(name), serde_json::to_string(&empty).unwrap()).unwrap();
+            core.load_schedules().await.unwrap();
+            let loaded = core.list_schedules().await;
+            assert_eq!(loaded.len(), 1);
+            assert!(loaded.iter().all(|s| !s.id.is_empty()));
+        }
     }
 
     #[tokio::test]
