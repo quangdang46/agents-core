@@ -50,8 +50,10 @@ operator grant; the effective grant is its intersection with the
 manifest's requested permissions. **Omitting `permissions` grants
 everything the manifest requests** — including permissions a future
 manifest version adds. Pin the list (the `validate` snippet does)
-unless grant-all is intended; `"permissions": []` grants nothing. Restart the daemon to pick up config
-changes. A plugin that fails to start never blocks the daemon, and it
+unless grant-all is intended; `"permissions": []` grants nothing. Run
+`agents plugin reload <id>` to pick up config changes for one
+plugin (it re-reads config, manifest, and grants, and can start
+a newly added entry), or restart the daemon. A plugin that fails to start never blocks the daemon, and it
 does not vanish either: it stays in `plugin.list` / `agents plugin ls`
 as a `failed` entry with `lastError`, and `plugin.logs` carries the
 failure line.

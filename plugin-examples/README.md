@@ -45,8 +45,9 @@ its own snippet; the shape is:
 `permissions` in config is the operator grant; the effective
 grant is its intersection with the manifest's requested
 permissions. A `settings` object in the config entry seeds the
-plugin's settings on first start only. Restart the daemon to
-pick up config changes.
+plugin's settings on first start only. Run
+`agents plugin reload <id>` to pick up config changes (or
+restart the daemon).
 
 ## CLI vs daemon
 

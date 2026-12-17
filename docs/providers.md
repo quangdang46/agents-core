@@ -25,10 +25,12 @@ changing an adapter in code.
 | `msp.rs` | Muse Session Protocol (`muse serve`, one host per session) | Muse Code |
 | `jsonrpc.rs` / `process.rs` | Shared newline-delimited JSON-RPC transport; spawn and binary-resolution helpers | — |
 
-`registry.rs` builds the built-in registry (`builtin_registry()`): mock,
-the CLI specs, and the ACP specs. Interactive clients that are not yet
-proven against the real CLIs stay out of `builtin_registry` until they
-are.
+`registry.rs` builds the built-in registry (`builtin_registry()`):
+mock, the proven interactive drivers (Claude Code, Codex, OpenCode,
+Pi), the CLI one-shot specs, and the ACP specs (registered last, so
+an ACP spec wins over a one-shot spec for the same id — Copilot and
+Antigravity run over ACP, their one-shot forms unavailable). Muse
+Code stays catalog/library only until its live proof unblocks.
 
 ## The contract
 

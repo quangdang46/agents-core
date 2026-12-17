@@ -1,13 +1,53 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 43 stacked on main `4cf5a43`
-(11 units + docs, see Current state). Loop 42 is merged to
-main (`4cf5a43`, PR through #566).
+Resumed 2026-12-17; loop 44 stacked on main `1513fed`
+(14 units + docs, see Current state). Loop 43 is merged to
+main (`1513fed`, PR through #578).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 44 (2026-12-17, stacked on main `1513fed`, 14 units
+  + docs): loop-43 leftovers done — every SQLite operation
+  runs on the blocking pool under the existing global
+  serialization guard (async workers never pin on sync
+  SQLite; idle-test finish-notification race synchronized
+  by opting the fixture children out of notify-on-finish);
+  JSONL-fallback `agent.logs`/fetch/handoff load a bounded
+  window (tail/after/before) streamed off the async worker
+  with true min/max bounds for gap/hasOlder/hasNewer,
+  wholeTurns alone loads all by documented contract, and
+  fallback tail semantics fixed (was first page). New
+  audit units: physical-session eviction evicts virtual
+  channels and unregisters them (no orphaned authority /
+  registry growth); MSP backfill retained pending+collected
+  bytes bounded at 64 MiB, not just counts; capped
+  serialized-length measure (no clone-to-measure in
+  timeline limiter/mirror, OpenCode charge, CLI updates);
+  file-observer tree walk iterative; plugin settings IO on
+  the blocking pool; auth revalidation off the executor +
+  forge poll budget not held across the `gh` subprocess;
+  plugin crash reader reaps the child (no zombie until
+  list/restart); stale MCP config temp files of dead pids
+  swept once per process; `agent.fork` returns the wire
+  projection, not the raw record (systemPrompt/nativeHandle
+  leak + routed/local shape parity); host-link envelope
+  identity validated locally with digest channel ids past
+  the destination cap (no uncorrelated-reject hang);
+  free-text redaction covers JSON/colon secret assignments;
+  plugin error messages bounded + redacted with
+  host-callback error codes preserved; docs truth pass
+  (plugin reload wording, providers registry, example
+  READMEs). Tests 1415 passed / 0 failed / 2 ignored
+  measured workspace stack head (loop 43 baseline 1412).
+  Real 4-provider dogfood PASS
+  4/4 outside `.dogfood` (model `xxx`, sibling slice on
+  main `1513fed`; parent re-runs the gate on the stack
+  head before shipping). Owner/design/external list
+  unchanged; registry/workspace/schedule/config sync-IO
+  under locks and streaming JSONL migration remain
+  audit backlog for later loops.
 - Loop 43 (2026-12-17, stacked on main `4cf5a43`, 11 units
   + docs): mutating inline RPCs abort-registered (evict/
   attenuate mid-await cannot commit) + auth commit-point
@@ -49,7 +89,7 @@ from scratch.
   real Claude/Codex/OpenCode/Pi file-edit gate with the
   key before shipping.
 
-- Loop 42 (2026-12-17, stacked on main `2cd446f`, 9 units
+- Loop 42 (2026-12-17, stacked on main `2cd446f`, 10 units
   + docs): finish-subscription polls include
   background/archived, consumed watch re-registers on
   acceptance, pending readings capped; admission generation
@@ -106,7 +146,7 @@ from scratch.
   exit 1, unknown workspaceId exit 3, plugin validate
   missing exit 3, inspect JSON shape, MCP `-32600`).
   Owner/design/external list unchanged.
-- Loop 40 (2026-12-17, merged to main `4559508` through PR #543, 9 units
+- Loop 40 (2026-12-17, merged to main `4559508` through PR #543, 10 units
   + dogfood unit + docs): provider one-shot stdout errors
   fail the turn, ACP/Codex/MSP setup RPCs bounded (30s,
   kill on timeout), Claude task/OpenCode children maps
@@ -146,7 +186,7 @@ from scratch.
   absent from coordinator env); parent must run the real
   Claude/Codex/OpenCode/Pi `xxx` gate outside `.dogfood`
   before shipping. Owner/design/external list unchanged.
-- Loop 39 (2026-12-17, merged to main `fdf74f8` through PR #533, 9 units
+- Loop 39 (2026-12-17, merged to main `fdf74f8` through PR #533, 10 units
   + docs): daemon outbound rollback exact + WAL
   journal_size_limit/checkpoint busy surfacing + EventBus
   clone outside lock; provider kill-group-before-stdin-lock,
@@ -278,7 +318,7 @@ from scratch.
   bad-model retest settles turn_failed; embedded example
   and daemon-client exercised against scratch daemon;
   4-provider file-edit gate run by parent dogfood slice.
-- Loop 32 (2026-12-17, merged to main `34b1a6e` PR #463-472, 9 units
+- Loop 32 (2026-12-17, merged to main `34b1a6e` PR #463-472, 10 units
   + docs): security `31ffb5c` (worktree slug containment,
   Bearer/sk- redaction, secret-env denylist, read-view
   redaction, git URL scheme, gh repo pinning); rpc strict
@@ -466,18 +506,17 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-43 since loop 32 (1412 tests at loop 43 head;
+   Loops 33-44 since loop 32 (1412 tests at loop 43 head;
    real 4-provider dogfood PASS on main `c35b7d0`, loop 43
    real gate still owed by parent with provider key).
-2. Loop-43 audit leftovers, if still real on re-check:
-   SQLite sync calls under the global timeline mutex on
-   async workers (spawn_blocking/dedicated thread slice);
-   JSONL-fallback `agent.logs` loads full history inline
-   when SQLite is unavailable (bounded tail/page or
-   spawn_blocking + cache). Timeline wholeTurns has no
-   per-turn cap by documented contract
-   (docs/timeline-sync.md); do not cap it without an
-   owner decision.
+2. Loop-44 audit backlog, if still real on re-check:
+   registry/workspace/schedule/config/host sync IO
+   (flock + read + fsync) inline under global locks on
+   async workers; JSONL-to-SQLite migration retains every
+   parsed row in RAM (stream into the store instead).
+   Timeline wholeTurns has no per-turn cap by documented
+   contract (docs/timeline-sync.md); do not cap it
+   without an owner decision.
 
 ## Owner / design decisions (do not invent)
 
