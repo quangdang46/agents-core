@@ -7409,7 +7409,7 @@ impl AgentsCore {
         let bus = self.inner.bus.clone();
         let plain: Vec<serde_json::Value> = workspaces
             .iter()
-            .map(|workspace| serde_json::to_value(workspace).unwrap_or(serde_json::Value::Null))
+            .map(crate::workspace::workspace_wire_json)
             .collect();
         let fallback = plain.clone();
         tokio::task::spawn_blocking(move || {
@@ -8058,7 +8058,7 @@ impl AgentsCore {
                 .collect()
         };
         Ok(serde_json::json!({
-            "workspace": workspace,
+            "workspace": crate::workspace::workspace_wire_json(&workspace),
             "state": if workspace.is_archived() { "archived" } else { "active" },
             "cwdExists": cwd_exists,
             "worktree": worktree,
@@ -9087,6 +9087,44 @@ fn resolve_worktrees_root(
     }
 }
 
+/// Path for `slug` under the worktrees `root`, contained:
+/// the slug is re-validated (a leading slash must never make
+/// the join absolute), every component must be a plain name,
+/// and any existing ancestor symlink must still resolve
+/// inside the canonical root — `root/a` symlinked outside
+/// must not let slug `a/b` escape.
+fn contained_worktree_path(root: &std::path::Path, slug: &str) -> Result<PathBuf> {
+    if !crate::workspace::is_valid_branch_slug(slug) {
+        return Err(AgentsError::InvalidConfig(format!(
+            "invalid worktree slug '{slug}'"
+        )));
+    }
+    let path = root.join(slug);
+    if !path.starts_with(root) || path == root {
+        return Err(AgentsError::InvalidConfig(format!(
+            "worktree slug '{slug}' escapes the worktrees root"
+        )));
+    }
+    if let Ok(canonical_root) = std::fs::canonicalize(root) {
+        let mut ancestor = path.as_path();
+        while let Some(parent) = ancestor.parent() {
+            if parent == root {
+                break;
+            }
+            ancestor = parent;
+            if let Ok(resolved) = std::fs::canonicalize(ancestor) {
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "worktree slug '{slug}' escapes the worktrees root through a symlink"
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    Ok(path)
+}
+
 fn native_worktree_add(
     cwd: &str,
     root: &std::path::Path,
@@ -9152,10 +9190,10 @@ fn native_worktree_add(
         {
             // Our branch, no worktree yet: check it out at the
             // first free slug path below via the checkout arm.
-            let mut path = root.join(slug);
+            let mut path = contained_worktree_path(root, slug)?;
             let mut suffix = 2;
             while path.exists() {
-                path = root.join(format!("{slug}-{suffix}"));
+                path = contained_worktree_path(root, &format!("{slug}-{suffix}"))?;
                 suffix += 1;
             }
             let path_str = path.to_string_lossy().into_owned();
@@ -9169,10 +9207,10 @@ fn native_worktree_add(
             ));
         }
     }
-    let mut path = root.join(slug);
+    let mut path = contained_worktree_path(root, slug)?;
     let mut suffix = 2;
     while path.exists() {
-        path = root.join(format!("{slug}-{suffix}"));
+        path = contained_worktree_path(root, &format!("{slug}-{suffix}"))?;
         suffix += 1;
     }
     let path_str = path.to_string_lossy().into_owned();

@@ -385,9 +385,13 @@ fn validate_git_url(plugin_id: &str, url: &str) -> Result<()> {
     let bad = url.is_empty()
         || url.starts_with('-')
         || url.chars().any(|c| c.is_whitespace() || c.is_control());
+    // URL schemes are case-insensitive: `HTTPS://token@host`
+    // must not slip past the credential check below (it also
+    // contains `@`/`:` so the scp-like arm would admit it).
+    let lower_url = url.to_ascii_lowercase();
     let scheme_ok = ["https://", "http://", "ssh://", "git://", "file://"]
         .iter()
-        .any(|scheme| url.starts_with(scheme))
+        .any(|scheme| lower_url.starts_with(scheme))
         // scp-like `git@host:path` or a local path (tests, mirrors).
         || url.contains('@') && url.contains(':')
         || url.starts_with('/') || url.starts_with("./") || url.starts_with("../");
@@ -406,7 +410,7 @@ fn validate_git_url(plugin_id: &str, url: &str) -> Result<()> {
         .unwrap_or("");
     let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
     let embedded_credentials = match userinfo {
-        Some(_) if url.starts_with("https://") || url.starts_with("http://") => true,
+        Some(_) if lower_url.starts_with("https://") || lower_url.starts_with("http://") => true,
         Some(user) => user.contains(':'),
         None => {
             !url.contains("://")
@@ -696,10 +700,12 @@ fn install_git_plugin(
             &["-C", &checkout_str, "remote", "get-url", "origin"],
         )?;
         if origin != url {
+            // Never echo the origin: an existing checkout's
+            // origin may embed credentials.
             return Err(install_error(
                 plugin_id,
                 format!(
-                    "installed plugin origin '{origin}' does not match configured url; \
+                    "installed plugin origin does not match configured url; \
                      remove {} to reinstall",
                     checkout.display()
                 ),
@@ -4487,6 +4493,8 @@ for line in sys.stdin:
             "git://user:pw123@example.com/r.git",
             "file://user:pw123@example.com/r.git",
             "user:pw123@example.com:r.git",
+            "HTTPS://token123@example.com/r.git",
+            "Https://user:pw123@example.com/r.git",
         ] {
             let err = validate_git_url("p", url).unwrap_err().to_string();
             assert!(!err.contains("pw123"), "password echoed: {err}");

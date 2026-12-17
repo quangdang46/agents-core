@@ -47,6 +47,21 @@ pub fn validate_branch_slug(slug: &str) -> BranchSlugValidation {
     if slug.contains("--") {
         return invalid("Branch name cannot have consecutive hyphens");
     }
+    // A slug also names a worktree path under a root: a leading
+    // slash would make `root.join(slug)` absolute and escape the
+    // root, a trailing slash / empty segment (`a//b`) is not a
+    // valid git ref component either, and a segment may not
+    // start or end with a hyphen. Reject all of them here so
+    // every consumer (branch name and path alike) is safe.
+    if slug.starts_with('/') || slug.ends_with('/') || slug.contains("//") {
+        return invalid("Branch name cannot start or end with a slash or contain empty segments");
+    }
+    if slug
+        .split('/')
+        .any(|segment| segment.starts_with('-') || segment.ends_with('-'))
+    {
+        return invalid("Branch name segments cannot start or end with a hyphen");
+    }
     BranchSlugValidation {
         valid: true,
         error: None,

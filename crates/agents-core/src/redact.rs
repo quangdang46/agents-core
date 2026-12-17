@@ -97,6 +97,63 @@ fn redact_url_secrets(text: &str) -> String {
     out
 }
 
+/// Redact credential-shaped substrings inside free text
+/// (error messages, stderr, log lines): `Bearer <token>`
+/// (any case) and `sk-`/`sk_`-style API keys, wherever they
+/// appear — not only under a secret-named JSON key. A bare
+/// word `bearer` with no token after it is left alone.
+pub fn redact_secret_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let lower_rest = rest.get(..7).map(|s| s.to_ascii_lowercase());
+        // Bearer <token>: word boundary before, whitespace, token.
+        if lower_rest.as_deref() == Some("bearer ") || lower_rest.as_deref() == Some("bearer\t") {
+            let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            if boundary {
+                let after = &rest[7..];
+                let token_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+                    })
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if token_len >= 4 {
+                    out.push_str(&rest[..7]);
+                    out.push_str(REDACTED);
+                    i += 7 + token_len;
+                    continue;
+                }
+            }
+        }
+        // sk-... / sk_... API keys at a word boundary.
+        if (rest.starts_with("sk-") || rest.starts_with("sk_"))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let token_len = rest
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .map(|(idx, c)| idx + c.len_utf8())
+                .last()
+                .unwrap_or(0);
+            if token_len >= 11 {
+                out.push_str(REDACTED);
+                i += token_len;
+                continue;
+            }
+        }
+        let ch_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&rest[..ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Redact every secret-named value in `value`, recursively.
 /// Keys stay visible; values become [`REDACTED`]. `null`
 /// stays `null` (unset is not a secret).
@@ -133,7 +190,7 @@ pub fn redact_secret_values(value: &mut Value) {
             }
         }
         Value::String(text) => {
-            *text = redact_url_secrets(text);
+            *text = redact_secret_text(&redact_url_secrets(text));
         }
         _ => {}
     }
@@ -195,5 +252,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mode=fast"));
+    }
+    #[test]
+    fn bearer_and_sk_keys_redacted_in_free_text() {
+        let tok = "abcdef123456";
+        let key = format!("sk-{}", "1234567890abcdef");
+        let input = format!(
+            "Authorization: Bearer {tok} failed; key {key} and {} {}, {} {}, task-1234567890 stays",
+            "BEARER", "xyz987654", "bear", "er,"
+        );
+        let out = redact_secret_text(&input);
+        assert!(!out.contains(tok), "{out}");
+        assert!(!out.contains(&key), "{out}");
+        assert!(!out.contains("xyz987654"), "{out}");
+        assert!(out.contains("er,"), "{out}");
+        assert!(out.contains("task-1234567890"), "{out}");
+        let mut value = json!({"note": format!("use Bearer {tok} or {key}")});
+        redact_secret_values(&mut value);
+        assert!(!value.to_string().contains(tok), "{value}");
     }
 }

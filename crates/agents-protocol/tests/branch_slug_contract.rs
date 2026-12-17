@@ -63,6 +63,16 @@ fn validate_messages_match_ts() {
 }
 
 #[test]
+fn validate_rejects_path_escaping_slugs() {
+    // A slug names a worktree path: absolute/empty-segment
+    // forms must never validate (root.join would escape).
+    for slug in ["/etc/passwd", "/abs", "trail/", "a//b", "//", "a/-b", "a/b-", "-/a"] {
+        assert!(!validate_branch_slug(slug).valid, "{slug}");
+    }
+    assert!(validate_branch_slug("feature/add-login").valid);
+}
+
+#[test]
 fn validate_length_boundary_is_inclusive() {
     assert!(validate_branch_slug(&"a".repeat(100)).valid);
     assert!(!validate_branch_slug(&"a".repeat(101)).valid);
