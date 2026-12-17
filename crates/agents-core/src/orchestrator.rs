@@ -1373,6 +1373,14 @@ struct Inner {
     projections: Mutex<HashMap<String, TimelineProjection>>,
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    /// Client instance that created each live session, by
+    /// agent id: retired-client pruning is per instance, not
+    /// per provider id — a long-lived session from the newest
+    /// client must not keep every older retired instance (and
+    /// its serve child) alive across repeated reloads.
+    /// Entries for ids no longer in `sessions` are ignored
+    /// and cleaned by prune.
+    session_clients: Mutex<HashMap<String, Arc<dyn AgentClient>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
     /// Serializes queue snapshot+persist so a stale snapshot taken
     /// before a concurrent admission cannot overwrite the newer
@@ -1668,6 +1676,7 @@ impl AgentsCore {
                 projections: Mutex::new(HashMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                session_clients: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 queue_persist_lock: Mutex::new(()),
                 queue_store_error: Mutex::new(None),
@@ -1880,14 +1889,23 @@ impl AgentsCore {
     /// as a current client). Duplicates from repeated replaces
     /// collapse to one shutdown / one kept entry.
     async fn prune_retired_clients(&self) {
-        let live_session_providers: HashSet<String> = self
-            .inner
-            .sessions
-            .lock()
-            .await
-            .values()
-            .map(|session| session.provider().to_string())
-            .collect();
+        let live_ids: HashSet<String> = self.inner.sessions.lock().await.keys().cloned().collect();
+        let backed_clients: Vec<Arc<dyn AgentClient>> = {
+            let mut map = self.inner.session_clients.lock().await;
+            map.retain(|id, _| live_ids.contains(id));
+            map.values().cloned().collect()
+        };
+        // Sessions with no recorded client instance still
+        // back their provider's retired clients.
+        let untracked_providers: HashSet<String> = {
+            let sessions = self.inner.sessions.lock().await;
+            let map = self.inner.session_clients.lock().await;
+            sessions
+                .iter()
+                .filter(|(id, _)| !map.contains_key(*id))
+                .map(|(_, session)| session.provider().to_string())
+                .collect()
+        };
         let creating_providers: HashSet<String> = self
             .inner
             .session_creations
@@ -1910,7 +1928,8 @@ impl AgentsCore {
             let mut keep: Vec<Arc<dyn AgentClient>> = Vec::new();
             let mut prune: Vec<Arc<dyn AgentClient>> = Vec::new();
             for client in retired.drain(..) {
-                let backed = live_session_providers.contains(client.provider())
+                let backed = backed_clients.iter().any(|c| Arc::ptr_eq(c, &client))
+                    || untracked_providers.contains(client.provider())
                     || creating_providers.contains(client.provider())
                     || current.iter().any(|c| Arc::ptr_eq(c, &client));
                 let bucket = if backed { &mut keep } else { &mut prune };
@@ -3683,6 +3702,11 @@ impl AgentsCore {
             .lock()
             .await
             .insert(id.to_string(), session.clone());
+        self.inner
+            .session_clients
+            .lock()
+            .await
+            .insert(id.to_string(), client);
         Ok(session)
     }
 
@@ -4974,6 +4998,11 @@ impl AgentsCore {
             .lock()
             .await
             .insert(id.to_string(), new_session.clone());
+        self.inner
+            .session_clients
+            .lock()
+            .await
+            .insert(id.to_string(), client);
         let from_session_id = old_session
             .as_ref()
             .and_then(|s| s.id())
@@ -7453,7 +7482,17 @@ impl AgentsCore {
                 }
             };
             let Some(session) = removed else { continue };
-            if session.close().await.is_err() {
+            // Bounded close: a wedged provider close must not
+            // serialize the sweep (and the op lock) behind it.
+            // Past the deadline the close future is abandoned
+            // (child kill-on-drop) and the agent still counts
+            // collected — retaining it would repeat the same
+            // wedge every sweep.
+            let close_result = tokio::time::timeout(STOP_TASK_DEADLINE, session.close()).await;
+            if close_result.is_err() {
+                eprintln!("warning: idle session close timed out for agent {id}; abandoning");
+            }
+            if matches!(close_result, Ok(Err(_))) {
                 self.inner
                     .sessions
                     .lock()
@@ -7484,8 +7523,14 @@ impl AgentsCore {
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
-            session.close().await?;
+            match tokio::time::timeout(STOP_TASK_DEADLINE, session.close()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    eprintln!("warning: session close timed out for agent {id}; abandoning");
+                }
+            }
         }
+        self.prune_retired_clients().await;
         {
             let mut machines = self.inner.machines.lock().await;
             if let Some(m) = machines.get_mut(id) {
@@ -11475,7 +11520,7 @@ mod idle_collection_tests {
         }
         assert!(recorded <= 4, "claimed {recorded} runs past the permit cap");
         assert!(recorded < 5, "an unpermitted schedule was claimed");
-        core.stop().await;
+        let _ = core.stop().await;
     }
 
     #[tokio::test]
@@ -12956,6 +13001,48 @@ mod start_mode_tests {
             new_shutdown.load(Ordering::SeqCst),
             "current client shuts at stop"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_replace_twice_prunes_unbacked_retired_instance() {
+        // Session backed by client2; replacing client2->client3
+        // keeps client2, replacing client3->client4 prunes
+        // client3 immediately (no session ever used it) even
+        // though a live session for the provider exists.
+        // Provider-id pruning kept every retired instance.
+        let home = tempfile::tempdir().unwrap();
+        let flags: Vec<Arc<AtomicBool>> =
+            (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let make = |flag: Arc<AtomicBool>| {
+            counting_client(
+                flag,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            )
+        };
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(make(flags[0].clone())))
+            .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        for flag in &flags[1..] {
+            let mut registry = ProviderRegistry::new();
+            registry.register(Arc::new(make(flag.clone())));
+            core.replace_provider_registry(registry).await;
+        }
+        assert!(
+            !flags[0].load(Ordering::SeqCst),
+            "client1 backs the live session"
+        );
+        assert!(
+            flags[1].load(Ordering::SeqCst) && flags[2].load(Ordering::SeqCst),
+            "unbacked retired instances pruned across replaces"
+        );
+        assert!(!flags[3].load(Ordering::SeqCst), "current client live");
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
