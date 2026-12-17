@@ -16,9 +16,14 @@ EOF
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" daemon start --port "$PORT" &
 DAEMON_PID=$!
 # Poll readiness instead of a fixed sleep: slow CI made the
-# fixed 2s flaky, fast machines wasted it.
+# fixed 2s flaky, fast machines wasted it. `status` alone is
+# not readiness — it falls back to a local read and exits 0
+# with no daemon at all, so the poll raced the daemon's
+# local-credential write and the client step flaked. Wait
+# for the credential file only a running daemon writes.
 i=0
-until AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" \
+until [ -s "$HOME_DIR/local-credential" ] && \
+    AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" \
     "$BIN" --json status >/dev/null 2>&1; do
   i=$((i + 1))
   if [ "$i" -ge 100 ]; then
