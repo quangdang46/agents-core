@@ -79,9 +79,10 @@ agents plugin settings get reference-python
 Under the daemon, `daemon-info`, `list-agents`, and `notify`
 tools work through `plugin.tool.call.request`, and hooks log
 one enriched summary line each (`agents plugin logs
-reference-python`). Calling those tools via the local CLI
-returns error `-32601` "host services unavailable" — the CLI
-manager has no daemon host. That is expected, not a bug in the
+reference-python`). `agents plugin call` routes through the
+daemon when it holds the home, so those tools work via the CLI
+then; only a no-daemon local CLI manager returns `-32601`
+"host services unavailable". That is expected, not a bug in the
 plugin.
 
 ## Limits

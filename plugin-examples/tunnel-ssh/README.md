@@ -74,8 +74,8 @@ agents plugin tunnel status tunnel-ssh ssh
 agents plugin tunnel open tunnel-ssh ssh --id web --host 127.0.0.1 --port 3000 --label "Web dev" --slug web
 ```
 
-Expected output, compacted (the CLI pretty-prints this inside a
-`result` envelope; the host stamps
+Expected output, compacted (the CLI prints this value directly,
+no wrapper envelope; the host stamps
 `pluginId`/`providerId`/`exposureId`, the port varies):
 
 ```json
