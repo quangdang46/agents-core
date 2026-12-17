@@ -8321,6 +8321,7 @@ impl AgentsCore {
         // Canonical sorted metadata: HashMap iteration order
         // must not turn the same payload into a conflict.
         let metadata_json = canonical_map_json(&metadata);
+        let cwd = crate::workspace::canonical_workspace_path(&cwd);
         let hash = creation_request_hash(&[
             "workspace-record",
             project_id,
@@ -8718,6 +8719,8 @@ impl AgentsCore {
         // leaves no receipt and the key stays retryable.
         Self::validate_native_worktree(slug, ref_name, action)?;
         let _guard = self.inner.creation_lock.lock().await;
+        let cwd_owned = crate::workspace::canonical_workspace_path(cwd);
+        let cwd = cwd_owned.as_str();
         let hash = creation_request_hash(&[
             "workspace-native-worktree",
             project_id,

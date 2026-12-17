@@ -18,6 +18,38 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Canonical absolute form of a workspace/project path: a
+/// relative path ("." from `workspace create .`) must never be
+/// stored as-is — later status/git reads would resolve it
+/// against whatever process cwd happens to be current.
+/// Existing paths canonicalize (symlinks resolved); missing
+/// paths still absolutize lexically against the caller's cwd.
+pub fn canonical_workspace_path(path: &str) -> String {
+    let raw = PathBuf::from(path);
+    if let Ok(canonical) = std::fs::canonicalize(&raw) {
+        return canonical.to_string_lossy().into_owned();
+    }
+    let absolute = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(raw)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component::*;
+        match component {
+            CurDir => {}
+            ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
+}
+
 /// Project kind: git observation about `rootPath`, never a membership key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1036,15 +1068,16 @@ impl WorkspaceRegistry {
     }
 
     fn find_or_create_project_locked(&mut self, root_path: &str) -> Result<Project> {
+        let root_path = &canonical_workspace_path(root_path);
         if let Some(p) = self
             .projects
             .iter()
-            .find(|p| p.root_path == root_path && p.archived_at.is_none())
+            .find(|p| &p.root_path == root_path && p.archived_at.is_none())
         {
             return Ok(p.clone());
         }
         self.ensure_not_frozen()?;
-        let project = Project::new(root_path.to_string());
+        let project = Project::new(root_path.clone());
         self.projects.push(project.clone());
         self.save()?;
         Ok(project)
@@ -1139,8 +1172,13 @@ impl WorkspaceRegistry {
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
-        let mut ws = Workspace::with_id(workspace_id, project_id.to_string(), cwd, kind);
-        ws.worktree_root = worktree_root;
+        let mut ws = Workspace::with_id(
+            workspace_id,
+            project_id.to_string(),
+            canonical_workspace_path(&cwd),
+            kind,
+        );
+        ws.worktree_root = worktree_root.map(|root| canonical_workspace_path(&root));
         ws.metadata = metadata;
         ws.background = background;
         ws.parent_workspace_id = parent_workspace_id;
@@ -1227,13 +1265,13 @@ impl WorkspaceRegistry {
         let mut ws = Workspace::with_id(
             workspace_id,
             project_id.to_string(),
-            cwd,
+            canonical_workspace_path(&cwd),
             WorkspaceKind::Worktree,
         );
-        ws.worktree_root = Some(worktree_root);
+        ws.worktree_root = Some(canonical_workspace_path(&worktree_root));
         ws.branch = Some(branch);
         ws.base_branch = base_branch;
-        ws.main_repo_root = Some(main_repo_root);
+        ws.main_repo_root = Some(canonical_workspace_path(&main_repo_root));
         ws.is_agents_owned_worktree = true;
         ws.background = background;
         self.workspaces.push(ws.clone());
@@ -1595,6 +1633,30 @@ mod tests {
                 .map(|r| (r.host, r.owner, r.repo)),
             Some(("git.example.com".into(), "team".into(), "app".into()))
         );
+    }
+
+    #[test]
+    fn workspace_create_canonicalizes_relative_path() {
+        // Dogfood39: `workspace create .` stored cwd="." and
+        // later status resolved against the reader's cwd.
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = WorkspaceRegistry::new(dir.path());
+        let project = reg.find_or_create_project(".").unwrap();
+        assert!(
+            Path::new(&project.root_path).is_absolute(),
+            "{}",
+            project.root_path
+        );
+        assert_eq!(project.root_path, canonical_workspace_path("."),);
+        let ws = reg
+            .create_workspace(&project.project_id, ".".into(), WorkspaceKind::Directory)
+            .unwrap();
+        assert_eq!(ws.cwd, project.root_path);
+        assert_ne!(ws.cwd, ".");
+        // Relative subpath absolutizes lexically when missing.
+        let missing = canonical_workspace_path("no-such-dir-xyz/sub");
+        assert!(Path::new(&missing).is_absolute(), "{missing}");
+        assert!(missing.ends_with("no-such-dir-xyz/sub"), "{missing}");
     }
 
     #[test]

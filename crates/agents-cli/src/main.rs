@@ -4569,6 +4569,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             action,
             idempotency_key,
         }) => {
+            // Resolve relative paths against the CLI caller's
+            // cwd before routing: the daemon would otherwise
+            // store "." (or resolve it against its own cwd),
+            // and later status reads would follow the reader's
+            // cwd instead of the workspace's.
+            let path = agents_core::canonical_workspace_path(&path);
             if kind != "worktree" && (slug.is_some() || ref_name.is_some()) {
                 return Err(agents_core::AgentsError::InvalidConfig(
                     "--slug/--ref-name require --kind worktree".into(),

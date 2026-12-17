@@ -2238,11 +2238,24 @@ async fn workspace_list_and_create_rpc() {
         .unwrap()
         .is_empty());
     assert_eq!(created["payload"]["workspace"]["cwd"], cwd);
+    // Relative cwd (dogfood39 `workspace create .` shape) is
+    // stored canonical absolute, never ".".
+    client
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "w2rel",
+            "cwd": ".",
+        }))
+        .await;
+    let rel = client.next_of_type("workspace.create.response").await;
+    let rel_cwd = rel["payload"]["workspace"]["cwd"].as_str().unwrap();
+    assert_ne!(rel_cwd, ".");
+    assert!(std::path::Path::new(rel_cwd).is_absolute(), "{rel_cwd}");
     client
         .send(json!({ "type": "workspace.list.request", "requestId": "w3" }))
         .await;
     let list = client.next_of_type("workspace.list.response").await;
-    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 2);
     // background workspace: persisted, hidden by default,
     // visible with includeBackground; non-bool is rejected.
     client
@@ -2259,7 +2272,7 @@ async fn workspace_list_and_create_rpc() {
         .send(json!({ "type": "workspace.list.request", "requestId": "wbg2" }))
         .await;
     let list = client.next_of_type("workspace.list.response").await;
-    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 2);
     client
         .send(json!({
             "type": "workspace.list.request",
@@ -2268,7 +2281,7 @@ async fn workspace_list_and_create_rpc() {
         }))
         .await;
     let list = client.next_of_type("workspace.list.response").await;
-    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 2);
+    assert_eq!(list["payload"]["workspaces"].as_array().unwrap().len(), 3);
     client
         .send(json!({
             "type": "workspace.create.request",
