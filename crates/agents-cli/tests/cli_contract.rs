@@ -755,7 +755,7 @@ fn json_exit_matrix_schedule_doctor_revoke_validation() {
     assert_eq!(out.status.code(), Some(1));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("exactly one JSON doc");
     assert_eq!(doc[0]["provider"], "nope-xyz", "{doc}");
-    assert_eq!(doc[0]["status"], "unknown-binary", "{doc}");
+    assert_eq!(doc[0]["status"], "not-registered", "{doc}");
     let out = agents(home.path(), &["--json", "provider", "doctor", "mock"]);
     assert_eq!(out.status.code(), Some(0));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
