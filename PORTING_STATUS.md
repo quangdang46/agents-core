@@ -6,7 +6,28 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 34 (2026-12-17, stacked on main `972d198`, 6 units
+- Loop 35 (2026-12-17, stacked on main `42e6858`, 6 units
+  + docs): OpenCode HTTP error bodies surfaced (500 excerpt
+  incl. upstream 410) + Claude denial-then-recovery no longer
+  fails turn; outbound min-frame charge (empty Pong flood)
+  + global long-RPC cap 64; turn abort guard on drop +
+  provider pending cap/RAII/duplicate-id + Codex
+  request_timeout; host-link channel-close fails pending +
+  idle-only eviction, trusted ssh/kill, git env strip,
+  truncated-stdout fail-closed; state preservation
+  (hosts/finish-subscriptions unknown fields + version/cap
+  guards, auth duplicate-id fail-closed, sqlite no-create
+  checkpoint + zero-byte migration, atomic temp create_new);
+  wire-code taxonomy on skills/forge/config RPCs, CLI stdout
+  EPIPE exit 141, daemon/MCP prefixed exits, examples
+  hardening. Tests 1300 passed / 0 failed / 2 ignored
+  measured workspace stack head. Real dogfood model `xxx`,
+  cwd outside `.dogfood`: Claude/Codex/OpenCode/Pi file-edit
+  exact CLAUDE35/CODEX35/OC35/PI35 exit 0; Claude
+  Bash-denied then Write recovery REC35 exit 0, denial-only
+  still permission_blocked exit 1; OpenCode 500 now carries
+  body excerpt.
+- Loop 34 (2026-12-17, merged to main `42e6858` PR #479-485, 6 units
   + docs): host-link pending-after-close + RAII Drop panic;
   cron Feb29/impossible-date, wait cap, deterministic lists;
   project-dir cap, terminal sanitize, non-UTF8 env fail-closed;
@@ -15,8 +36,7 @@ this file keeps only facts that are still load-bearing.
   per-id maps, checked timeline seq, collision-free ids;
   wire_code taxonomy single source + CI/Docker pins.
   Tests 1273 passed / 0 failed / 2 ignored measured workspace
-  stack head. Real 4-provider dogfood: key absent in child env,
-  parent rerun required before claiming proven.
+  stack head. Real 4-provider dogfood rerun in loop 35 (below).
 - Loop 33 (2026-12-17, merged to main `972d198` PR #474-478, 5 units
   + docs): plugin-examples strict settings `98c02b1`
   (wrong-typed settings fail closed, dead plugin.ping
@@ -361,7 +381,7 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1213 passed / 0 failed / 2 ignored** measured loop 31
+- Tests: **1300 passed / 0 failed / 2 ignored** measured loop 35
   (`cargo test --workspace` on the stacked loop-31 units). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
