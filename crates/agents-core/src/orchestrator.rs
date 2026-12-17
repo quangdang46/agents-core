@@ -262,6 +262,71 @@ pub struct AgentSnapshot {
     pub children: usize,
 }
 
+/// Lowercase wire spelling of an agent status.
+pub fn agent_status_wire(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Initializing => "initializing",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Running => "running",
+        AgentStatus::Error => "error",
+        AgentStatus::Closed => "closed",
+    }
+}
+
+/// The one public JSON projection of an agent, shared by the
+/// daemon RPC, CLI local `--json`, and MCP local tools: routed
+/// and local shapes must not drift (local paths used to print
+/// the raw persisted record — different keys, unredacted
+/// providerOptions/metadata). Secret-named values are redacted;
+/// keys stay visible. All fields are optional on read for old
+/// clients; new fields may be added here as optional.
+pub fn agent_wire_json(snapshot: &AgentSnapshot) -> serde_json::Value {
+    let r = &snapshot.record;
+    let mut payload = serde_json::json!({
+        "id": r.id,
+        "provider": r.provider,
+        "cwd": r.cwd,
+        "workspaceId": r.workspace_id,
+        "title": r.title,
+        "labels": r.labels,
+        "metadata": r.metadata,
+        "status": agent_status_wire(r.last_status),
+        "createdAt": r.created_at,
+        "updatedAt": r.updated_at,
+        "lastActivityAt": r.last_activity_at,
+        "requiresAttention": r.requires_attention,
+        "attentionReason": r.attention_reason,
+        "lastError": r.last_error,
+        "lastErrorCode": r.last_error_code,
+        "archivedAt": r.archived_at,
+        "autoArchive": r.auto_archive,
+        "background": r.background.unwrap_or(false),
+        "model": snapshot.runtime_info.as_ref().and_then(|i| i.model.clone())
+            .or_else(|| r.config.as_ref().and_then(|c| c.model.clone())),
+        "modeId": r.last_mode_id.clone()
+            .or_else(|| snapshot.runtime_info.as_ref().and_then(|i| i.mode_id.clone()))
+            .or_else(|| r.config.as_ref().and_then(|c| c.mode_id.clone())),
+        "parentAgentId": r.parent_agent_id(),
+        "providerOptions": r.config.as_ref().and_then(|c| c.feature_values.clone()),
+        "pendingPermissions": snapshot.pending_permissions,
+        "children": snapshot.children,
+    });
+    crate::redact::redact_secret_values(&mut payload);
+    payload
+}
+
+/// [`agent_wire_json`] for a bare record (local create/archive/
+/// fork results): live counts are zero, runtime info comes from
+/// the record itself.
+pub fn agent_record_wire_json(record: &AgentRecord) -> serde_json::Value {
+    agent_wire_json(&AgentSnapshot {
+        runtime_info: record.runtime_info.clone(),
+        record: record.clone(),
+        pending_permissions: 0,
+        children: 0,
+    })
+}
+
 /// SQLite timeline head plus live-session state, for the daemon's
 /// timeline freshness check (`docs/timeline-sync.md`). `seq` is the
 /// head source sequence (`next_seq - 1`); `min_seq` is 0 while the

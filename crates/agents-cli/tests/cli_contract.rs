@@ -1999,20 +1999,13 @@ fn create_run_flags_and_background_ls_local() {
     assert_eq!(created["workspaceId"], workspace_id, "{created}");
     assert_eq!(created["background"], true, "{created}");
     assert_eq!(created["title"], "Bg agent", "{created}");
-    assert_eq!(created["config"]["systemPrompt"], "be terse", "{created}");
-    // Feature values fold under provider options: explicit wins.
-    assert_eq!(
-        created["config"]["featureValues"]["fast"], true,
-        "{created}"
-    );
-    assert_eq!(
-        created["config"]["featureValues"]["theme"], "explicit",
-        "{created}"
-    );
-    assert_eq!(
-        created["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
-        "{created}"
-    );
+    // Local create prints the daemon agent projection
+    // (agent_wire_json), not the raw persisted record:
+    // providerOptions carries the folded feature values and
+    // there is no `config` object.
+    assert!(created.get("config").is_none(), "{created}");
+    assert_eq!(created["providerOptions"]["fast"], true, "{created}");
+    assert_eq!(created["providerOptions"]["theme"], "explicit", "{created}");
 
     // Default ls and --all (archived only) hide it; --background shows it.
     for args in [vec!["--json", "ls"], vec!["--json", "ls", "--all"]] {
@@ -2073,15 +2066,8 @@ fn create_run_flags_and_background_ls_local() {
     assert_eq!(run_row["title"], "Run title", "{run_row}");
     assert_eq!(run_row["workspaceId"], workspace_id, "{run_row}");
     assert_eq!(run_row["background"], true, "{run_row}");
-    assert_eq!(run_row["config"]["systemPrompt"], "run prompt", "{run_row}");
-    assert_eq!(
-        run_row["config"]["featureValues"]["fast"], false,
-        "{run_row}"
-    );
-    assert_eq!(
-        run_row["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
-        "{run_row}"
-    );
+    assert!(run_row.get("config").is_none(), "{run_row}");
+    assert_eq!(run_row["providerOptions"]["fast"], false, "{run_row}");
 
     // Invalid creation flags: exit 2, no agent created.
     let before = rows.as_array().unwrap().len();
@@ -2281,9 +2267,8 @@ fn routed_create_run_flags_match_local() {
         assert_eq!(doc["code"], "invalid_config", "{doc}");
     }
 
-    // Persisted records (read back in-process) carry the
-    // system prompt / MCP servers the routed agent view omits,
-    // and exactly the two valid agents exist.
+    // Local ls prints the same agent projection as routed
+    // create; exactly the two valid agents exist.
     let out = agents(home.path(), &["--json", "ls", "--background"]);
     assert!(out.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -2294,20 +2279,17 @@ fn routed_create_run_flags_match_local() {
         .find(|row| row["id"] == created_doc["id"])
         .unwrap();
     assert_eq!(
-        created_row["config"]["systemPrompt"], "be terse",
+        created_row["providerOptions"]["fast"], true,
         "{created_row}"
     );
-    assert_eq!(
-        created_row["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
-        "{created_row}"
-    );
+    assert!(created_row.get("config").is_none(), "{created_row}");
     let run_row = rows
         .iter()
         .find(|row| row["id"] == ran_doc["agentId"])
         .unwrap();
     assert_eq!(run_row["title"], "Routed run", "{run_row}");
     assert_eq!(run_row["background"], true, "{run_row}");
-    assert_eq!(run_row["config"]["systemPrompt"], "run prompt", "{run_row}");
+    assert!(run_row.get("config").is_none(), "{run_row}");
 }
 
 #[test]

@@ -1897,7 +1897,7 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({
                     "agentId": forked.id,
                     "sourceAgentId": agent_id,
-                    "agent": forked,
+                    "agent": agents_core::agent_record_wire_json(&forked),
                 }))
             }
             "create_workspace" => {

@@ -2302,7 +2302,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 })
                 .await?;
             if json_mode {
-                print_json(true, &record);
+                print_json(true, &agents_core::agent_record_wire_json(&record));
             } else {
                 outln!(
                     "{}  {}  {}",
@@ -2317,7 +2317,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::ReadOnly).await?;
             let agents = core.list_snapshots(all, background);
             if json_mode {
-                let rows: Vec<_> = agents.iter().map(|s| &s.record).collect();
+                let rows: Vec<_> = agents.iter().map(agents_core::agent_wire_json).collect();
                 print_json(true, &rows);
             } else if agents.is_empty() {
                 outln!("No agents. Run `agents run \"Fix the failing test\"` to create one.");
@@ -2484,7 +2484,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::Secondary).await?;
             let record = core.archive_agent(&agent_id).await?;
             if json_mode {
-                print_json(true, &record);
+                print_json(true, &agents_core::agent_record_wire_json(&record));
             } else {
                 outln!("archived {}", display_field(&record.id));
             }
@@ -2810,7 +2810,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &serde_json::json!({
                         "agentId": forked.id,
                         "sourceAgentId": agent_id,
-                        "agent": forked,
+                        "agent": agents_core::agent_record_wire_json(&forked),
                     }),
                 );
             } else {
