@@ -1675,7 +1675,7 @@ impl ToolExecutor for CoreToolExecutor {
             "list_agents" => {
                 let agents: Vec<Value> = self
                     .core
-                    .list_snapshots(
+                    .list_snapshots_async(
                         args.get("includeArchived")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
@@ -1683,6 +1683,7 @@ impl ToolExecutor for CoreToolExecutor {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                     )
+                    .await
                     .iter()
                     .map(|s| {
                         json!({
@@ -1706,11 +1707,10 @@ impl ToolExecutor for CoreToolExecutor {
                 // Agent-scoped creation stamps the caller as
                 // parent and inherits its workspace when the
                 // caller did not pick one (docs/agent-lifecycle.md).
-                let caller_record = self
-                    .caller_agent_id
-                    .as_deref()
-                    .and_then(|id| self.core.snapshot(id))
-                    .map(|s| s.record);
+                let caller_record = match self.caller_agent_id.as_deref() {
+                    Some(id) => self.core.snapshot_async(id).await.map(|s| s.record),
+                    None => None,
+                };
                 let caller_workspace = caller_record.as_ref().and_then(|r| r.workspace_id.clone());
                 let config = AgentSessionConfig {
                     provider: required_arg(&args, "provider")?.to_string(),
@@ -2028,11 +2028,14 @@ impl ToolExecutor for CoreToolExecutor {
                 // (set at creation, hashed); a retry with
                 // different values conflicts instead of mutating
                 // the first workspace.
-                let parent = self
-                    .caller_agent_id
-                    .as_deref()
-                    .and_then(|caller| self.core.snapshot(caller))
-                    .and_then(|snapshot| snapshot.record.workspace_id);
+                let parent = match self.caller_agent_id.as_deref() {
+                    Some(caller) => self
+                        .core
+                        .snapshot_async(caller)
+                        .await
+                        .and_then(|snapshot| snapshot.record.workspace_id),
+                    None => None,
+                };
                 let background = args.get("background").and_then(|v| v.as_bool());
                 let key = arg(&args, "idempotencyKey");
                 let ws = if let Some(slug) = arg(&args, "worktreeSlug") {

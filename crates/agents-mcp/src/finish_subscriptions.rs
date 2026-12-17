@@ -405,7 +405,7 @@ async fn dispatch(
     subscription: &FinishSubscription,
     outcome: &str,
 ) -> Result<(), String> {
-    match core.snapshot(&subscription.caller_agent_id) {
+    match core.snapshot_async(&subscription.caller_agent_id).await {
         None => return Ok(()),
         Some(snapshot) if snapshot.record.archived_at.is_some() => return Ok(()),
         Some(_) => {}
