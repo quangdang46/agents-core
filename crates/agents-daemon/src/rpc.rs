@@ -1440,7 +1440,14 @@ pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
             return 0;
         }
     }
-    let (principals, credentials) = match ctx.auth.live_ids() {
+    // The 1s revalidation tick reads/parses the auth store
+    // (up to the state-file cap) under its store lock; keep
+    // that off the async worker.
+    let auth = ctx.auth.clone();
+    let live = tokio::task::spawn_blocking(move || auth.live_ids())
+        .await
+        .expect("auth revalidation task panicked");
+    let (principals, credentials) = match live {
         Ok(ids) => ids,
         Err(e) => {
             // Rate-limit the log: a corrupt store would
@@ -7414,8 +7421,22 @@ async fn dispatch_admitted_inner(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let mut guard = budget.lock().unwrap_or_else(|e| e.into_inner());
-                    c.poll_pull_requests(&targets, &mut guard, now_unix)
+                    // Snapshot the budget, poll without holding
+                    // the mutex across the `gh` subprocess (a
+                    // slow poll blocked every other wave and
+                    // pinned forge slots waiting on the lock),
+                    // then merge the observed rate limit back.
+                    // Concurrent waves can each spend one
+                    // GraphQL request past a stale snapshot;
+                    // the forge concurrency caps bound that to
+                    // a handful against the reserve.
+                    let mut local = budget.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let result = c.poll_pull_requests(&targets, &mut local, now_unix);
+                    budget
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(local.remaining, local.reset_at_unix);
+                    result
                 },
             )
             .await;
