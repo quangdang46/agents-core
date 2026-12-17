@@ -11,6 +11,9 @@
 pub mod atomic_file;
 pub mod file_lock;
 pub mod path_utils;
+pub mod private_dir;
 pub mod project_dir_name;
 pub mod regular_file;
 pub mod sha256;
+
+pub use private_dir::{ensure_private_dir, ensure_private_parents};

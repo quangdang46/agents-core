@@ -194,7 +194,14 @@ fn write_file_atomic_inner(
 ) -> io::Result<()> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            if private {
+                // Missing components are created 0700 and a
+                // symlinked immediate parent is refused;
+                // pre-existing parents are never chmodded.
+                crate::private_dir::ensure_private_parents(parent)?;
+            } else {
+                fs::create_dir_all(parent)?;
+            }
         }
     }
     // Creation failure (including exhausted collision retries)
@@ -301,8 +308,10 @@ pub fn write_file_atomic(file_path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Private variant for credential-bearing files: the temp file is created
 /// mode `0600` on Unix before writing, synced, then renamed over the
-/// target. Parent directories are created; on failure the temp file is
-/// removed best-effort and previous contents are preserved.
+/// target. Missing parent components are created mode `0700`, a
+/// symlinked immediate parent is refused, and pre-existing parents
+/// are never chmodded; on failure the temp file is removed
+/// best-effort and previous contents are preserved.
 pub fn write_file_atomic_private_with(
     file_path: &Path,
     data: &[u8],
@@ -366,6 +375,75 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_creates_private_parents_and_refuses_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let base = std::env::temp_dir().join(format!(
+            "agents-fs-private-parents-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        // Fresh nested path: missing parents 0700, file 0600.
+        let path = base.join("a").join("b").join("secret.json");
+        write_file_atomic_private(&path, b"one").unwrap();
+        assert_eq!(mode(&base.join("a")), 0o700);
+        assert_eq!(mode(&base.join("a").join("b")), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        // Pre-existing loose parent is never chmodded.
+        let loose = base.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        let loose_path = loose.join("secret.json");
+        write_file_atomic_private(&loose_path, b"two").unwrap();
+        assert_eq!(mode(&loose), 0o755);
+        assert_eq!(mode(&loose_path), 0o600);
+        // Symlinked immediate parent: refused, target untouched.
+        let target = base.join("shared");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = write_file_atomic_private(&link.join("secret.json"), b"three").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!target.join("secret.json").exists());
+        assert_eq!(mode(&target), 0o755);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_write_keeps_default_parent_and_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let base = std::env::temp_dir().join(format!(
+            "agents-fs-plain-parents-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        // Reference defaults under the process umask: the
+        // plain path must match them exactly, whatever the
+        // umask is — it never tightens parents or the file.
+        let reference_dir = base.join("reference");
+        fs::create_dir_all(&reference_dir).unwrap();
+        let reference_file = reference_dir.join("plain.txt");
+        fs::write(&reference_file, b"ref").unwrap();
+        let path = base.join("nested").join("plain.txt");
+        write_file_atomic(&path, b"data").unwrap();
+        assert_eq!(mode(&base.join("nested")), mode(&reference_dir));
+        assert_eq!(mode(&path), mode(&reference_file));
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

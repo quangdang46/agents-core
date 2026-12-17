@@ -30,7 +30,7 @@
 //! second-daemon guard. This is a documented limitation, not a
 //! silent one: no lock is claimed where none is held.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -52,7 +52,10 @@ impl std::fmt::Debug for FileLock {
 
 impl FileLock {
     /// Try to take the exclusive lock on `path` without blocking,
-    /// creating parent directories and the file if needed.
+    /// creating the file (mode `0600` on Unix) and any missing
+    /// parent components (mode `0700`; a symlinked immediate
+    /// parent is refused, pre-existing parents are never
+    /// chmodded) if needed.
     /// `Ok(None)` means another open file description (in this or
     /// another process) already holds it. Existing contents are
     /// left untouched until the holder calls
@@ -61,7 +64,7 @@ impl FileLock {
     pub fn try_acquire(path: &Path) -> io::Result<Option<FileLock>> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                crate::private_dir::ensure_private_parents(parent)?;
             }
         }
         let mut options = OpenOptions::new();
@@ -69,6 +72,9 @@ impl FileLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only from creation: the pid record and
+            // store lock files sit beside private state.
+            options.mode(0o600);
             // A planted FIFO at the lock path must refuse fast,
             // not block the open (or flock a pipe).
             options.custom_flags(libc::O_NONBLOCK);
@@ -275,6 +281,7 @@ where
 mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -314,6 +321,41 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"{\"pid\":2}");
         drop(second);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_creates_private_parents_and_file_and_refuses_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let base = temp_dir("lock-parents");
+        // Fresh nested path: missing parents 0700, file 0600.
+        let path = base.join("a").join("b").join("store.json.lock");
+        let lock = FileLock::try_acquire(&path).unwrap().unwrap();
+        assert_eq!(mode(&base.join("a")), 0o700);
+        assert_eq!(mode(&base.join("a").join("b")), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        drop(lock);
+        // Pre-existing loose parent is never chmodded.
+        let loose = base.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        let loose_path = loose.join("store.json.lock");
+        let lock = FileLock::try_acquire(&loose_path).unwrap().unwrap();
+        assert_eq!(mode(&loose), 0o755);
+        assert_eq!(mode(&loose_path), 0o600);
+        drop(lock);
+        // Symlinked immediate parent: refused, target untouched.
+        let target = base.join("shared");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = FileLock::try_acquire(&link.join("store.json.lock")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!target.join("store.json.lock").exists());
+        assert_eq!(mode(&target), 0o755);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[derive(Debug, Default, Serialize, Deserialize)]

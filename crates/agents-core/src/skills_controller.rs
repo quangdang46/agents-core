@@ -188,7 +188,9 @@ impl Transaction {
             managed: managed.clone(),
             selection: selection.clone(),
         };
-        std::fs::create_dir_all(dir.join("backup")).map_err(|e| io("create transaction", e))?;
+        agents_fs::ensure_private_dir(&dir).map_err(|e| io("create transaction", e))?;
+        agents_fs::ensure_private_dir(&dir.join("backup"))
+            .map_err(|e| io("create transaction", e))?;
         let txn = Transaction {
             dir,
             manifest: TransactionManifest {

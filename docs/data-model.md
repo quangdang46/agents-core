@@ -45,7 +45,15 @@ Environment variables use `AGENTS_CORE_*` names; legacy `PASEO_*` spellings rema
 
 All core stores live under the core home (`$AGENTS_CORE_HOME`, defaults to `~/.agents-core`).
 On Unix the home is mode `0700`; an existing home with group/other access
-is tightened to `0700` on writable start. Skill sync writes each file
+is tightened to `0700` on writable start. The state subdirectories under
+it (`agents/`, `projects/`, `schedules/`, `timeline/`, `rewind-intents/`,
+`plugin-settings/`, `plugin-installs/`, the skills transaction dir, and
+nested `agents/{sanitized-cwd}/`) get the same treatment when created or
+written through: created `0700`, tightened when loose, and a symlinked
+subdirectory is refused instead of followed. The user worktrees root is
+excluded. Generic private writes (atomic state files, lock files, the
+database) create only their missing parent components `0700` and refuse
+a symlinked immediate parent; pre-existing parents are never chmodded. Skill sync writes each file
 via a temp file in the destination directory plus rename (manifest
 included), so a crash mid-sync never leaves a torn skill file.
 

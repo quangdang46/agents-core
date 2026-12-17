@@ -2715,7 +2715,7 @@ impl AgentsCore {
                 let home = home.clone();
                 tokio::task::spawn_blocking(move || {
                     for dir in ["agents", "projects", "schedules", "timeline"] {
-                        std::fs::create_dir_all(home.join(dir))?;
+                        agents_fs::ensure_private_dir(&home.join(dir))?;
                     }
                     Ok::<(), std::io::Error>(())
                 })
@@ -9130,7 +9130,7 @@ impl AgentsCore {
             ))
         })?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            agents_fs::ensure_private_dir(parent)?;
         }
         write_json_atomic(&path, intent)
     }
@@ -11241,7 +11241,12 @@ impl AgentsCore {
                         return ScheduleBlockingOutcome::Refresh(fresh);
                     }
                     let claims = dir.join(".claims");
-                    let _ = std::fs::create_dir_all(&claims);
+                    // A symlinked or uncreatable claims dir
+                    // skips this tick like a failed claim
+                    // create did; never claim through a link.
+                    if agents_fs::ensure_private_dir(&claims).is_err() {
+                        return ScheduleBlockingOutcome::Skip;
+                    }
                     let claim =
                         claims.join(format!("{}-{}.lock", fresh.id, scheduled_for.timestamp()));
                     let try_claim = |claim: &Path| {

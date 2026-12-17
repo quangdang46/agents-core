@@ -450,7 +450,7 @@ impl PluginSettingsStore {
             });
         }
         let path = self.path_for(plugin_id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| PluginError::Io {
+        agents_fs::ensure_private_dir(&self.dir).map_err(|e| PluginError::Io {
             plugin: plugin_id.to_string(),
             message: format!("create settings dir: {e}"),
         })?;
@@ -935,6 +935,11 @@ fn install_git_plugin(
     }
 
     let installs = core_home.join("plugin-installs");
+    // Private before the sweep or any git work touches it: a
+    // symlinked installs dir is refused instead of sweeping
+    // or cloning into its target, and a loose one tightens.
+    agents_fs::ensure_private_dir(&installs)
+        .map_err(|e| install_error(plugin_id, format!("create plugin-installs: {e}")))?;
     sweep_orphan_clone_staging(&installs);
     let checkout = installs.join(plugin_id);
     let checkout_str = checkout.display().to_string();
@@ -980,8 +985,6 @@ fn install_git_plugin(
             ),
         ));
     } else {
-        std::fs::create_dir_all(&installs)
-            .map_err(|e| install_error(plugin_id, format!("create plugin-installs: {e}")))?;
         // Clone beside the target, then rename, so a failed clone
         // never leaves a half-install that blocks the next start.
         let staging = installs.join(format!(".{plugin_id}.clone-{}", std::process::id()));
@@ -5169,6 +5172,13 @@ for line in sys.stdin:
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+            // The settings directory itself is private too.
+            let dir_mode = std::fs::metadata(home.path().join("plugin-settings"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
         }
         // Restart: stored settings win over a different config seed.
         manager.shutdown_all().await;
