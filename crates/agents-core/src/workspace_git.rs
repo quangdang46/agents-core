@@ -138,7 +138,26 @@ pub fn origin_remote_url(cwd: &str) -> Option<String> {
     if !Path::new(cwd).is_dir() {
         return None;
     }
+    // The git child keeps no secret env (`keep_secret_keys`
+    // stays empty): reading a remote URL is local, and the
+    // forgeWeb lookup this feeds must not inherit the
+    // operator's forge tokens into a remote-derived host.
     git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+}
+
+/// Browsable forge host of `cwd`'s `origin` (SSH alias
+/// resolved, `ssh.github.com` mapped to `github.com`,
+/// self-hosted passed through), or `None` with no recognized
+/// origin. Checkout uses this to decide whether the
+/// github.com token may ride along: an unpinned `gh pr
+/// checkout` in a self-hosted checkout would otherwise infer
+/// that host from the remote and could route the cloud token
+/// to it.
+pub(crate) fn origin_remote_host(cwd: &str) -> Option<String> {
+    let remote_url = origin_remote_url(cwd)?;
+    crate::forge_web::global()
+        .resolve_remote(&remote_url)
+        .map(|resolution| resolution.host)
 }
 
 pub fn workspace_git_status_for(
@@ -304,6 +323,33 @@ mod tests {
         assert!(!marker.exists(), "repo-configured fsmonitor executed");
         let _ = workspace_ignored_roots(&cwd);
         assert!(!marker.exists(), "repo-configured fsmonitor executed");
+    }
+
+    #[test]
+    fn origin_remote_host_cloud_self_hosted_and_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        assert_eq!(origin_remote_host(&cwd), None, "non-git dir");
+        git(dir.path(), &["init", "-b", "main"]);
+        assert_eq!(origin_remote_host(&cwd), None, "no origin");
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@ssh.github.com:me/fork.git"],
+        );
+        assert_eq!(origin_remote_host(&cwd).as_deref(), Some("github.com"));
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://ghe.corp.example/me/fork.git",
+            ],
+        );
+        assert_eq!(
+            origin_remote_host(&cwd).as_deref(),
+            Some("ghe.corp.example")
+        );
     }
 
     #[test]

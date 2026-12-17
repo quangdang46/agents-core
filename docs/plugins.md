@@ -88,9 +88,12 @@ tag/commit. Omitting `ref` tracks the remote default branch
 `subdir` names the plugin directory inside the repository (relative,
 no `..`).
 
-Accepted URLs: `https://`, `http://`, `ssh://`, `git://`, and
-`file://`, scp-like `user@host:path`, and local paths (`/…`, `./…`,
-`../…`). Embedded credentials are rejected in every scheme: any
+Accepted URLs: `https://`, `ssh://`, and `file://`, scp-like
+`user@host:path`, and local paths (`/…`, `./…`, `../…`).
+`http://` and `git://` are plaintext and unauthenticated, so they
+are accepted only for loopback hosts (`localhost`, `127.0.0.0/8`,
+`::1`) for local development; a remote plugin must arrive over an
+authenticated transport, since its code runs as the daemon user. Embedded credentials are rejected in every scheme: any
 userinfo in an http(s) URL, and a password in the userinfo of any
 other scheme or scp-like form (`ssh://git@host` is fine,
 `ssh://git:password@host` is not). Use the operator's git credential

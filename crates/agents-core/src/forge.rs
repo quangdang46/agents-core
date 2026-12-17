@@ -59,9 +59,139 @@ pub type ForgeCliRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send 
 pub type ForgeCliCwdRunner =
     Arc<dyn Fn(&[String], &std::path::Path) -> crate::Result<String> + Send + Sync>;
 
+/// Env keys carrying the operator's github.com token for `gh`.
+/// These authenticate to github.com only (GHES uses the
+/// enterprise token vars / `gh`'s own login config), so they
+/// are preserved for a `gh` child only when its target host is
+/// github.com — never for a self-hosted/GHES probe or lookup,
+/// where the host is remote-derived and the cloud token must
+/// not be routed to it (nor satisfy its auth probe).
+pub const GH_CLOUD_TOKEN_KEYS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
+/// Token keys to preserve for a `gh` operation pinned to
+/// `host`: the cloud keys for github.com, none for any other
+/// host.
+pub fn gh_token_keys_for_host(host: &str) -> &'static [&'static str] {
+    if normalize_host(host) == "github.com" {
+        GH_CLOUD_TOKEN_KEYS
+    } else {
+        &[]
+    }
+}
+
+/// Host part of a possibly port-qualified host pin
+/// (`github.com:443`, `[::1]:8443`), normalized.
+fn host_without_port(host: &str) -> String {
+    let host = host.trim();
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if let Some((name, port)) = host.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    } else {
+        host
+    };
+    normalize_host(host)
+}
+
+/// Explicit host pins in a `gh` argv: `--hostname HOST`,
+/// host-qualified `--repo HOST/owner/repo`, and the
+/// `repo view HOST/owner/repo` positional (the shapes
+/// `forge_github::pin_gh_args` produces, plus the auth probe).
+fn explicit_gh_hosts(args: &[String]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--hostname" && i + 1 < args.len() {
+            hosts.push(host_without_port(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(host) = arg.strip_prefix("--hostname=") {
+            hosts.push(host_without_port(host));
+        } else if arg == "--repo" && i + 1 < args.len() {
+            if let Some(host) = repo_arg_host(&args[i + 1]) {
+                hosts.push(host);
+            }
+            i += 1;
+        } else if let Some(repo) = arg.strip_prefix("--repo=") {
+            if let Some(host) = repo_arg_host(repo) {
+                hosts.push(host);
+            }
+        } else if arg == "view" && i >= 1 && args[i - 1] == "repo" && i + 1 < args.len() {
+            if let Some(host) = repo_arg_host(&args[i + 1]) {
+                hosts.push(host);
+            }
+        }
+        i += 1;
+    }
+    hosts
+}
+
+/// Host of a host-qualified repo value (`HOST/owner/repo`), or
+/// `None` for a plain `owner/repo`.
+fn repo_arg_host(repo: &str) -> Option<String> {
+    let mut segments = repo.split('/');
+    let first = segments.next()?;
+    // Three or more segments is gh's host-qualified grammar;
+    // owner/repo is exactly two.
+    if segments.count() >= 2 && !first.is_empty() && !first.starts_with('-') {
+        Some(host_without_port(first))
+    } else {
+        None
+    }
+}
+
+/// `preserve_env` filtered for one `gh` invocation: the cloud
+/// token keys survive only when every explicit host pin in
+/// the argv is github.com, or — with no pin — the operator's
+/// `GH_HOST` default (when set) is github.com. An unpinned
+/// invocation with no `GH_HOST` is the operator-configured
+/// default (not remote-derived; the operator chose both the
+/// default and the token), so the keys survive there; a
+/// remote-derived self-hosted target always arrives pinned
+/// (probe `--hostname`, lookup `--repo HOST/…`) and strips.
+/// Non-`gh` binaries and non-token keys pass through.
+fn preserve_env_for(
+    binary: &str,
+    preserve_env: &[&'static str],
+    args: &[String],
+    gh_host_env: Option<&str>,
+) -> Vec<&'static str> {
+    if binary != "gh" {
+        return preserve_env.to_vec();
+    }
+    let explicit = explicit_gh_hosts(args);
+    let cloud_target = if !explicit.is_empty() {
+        explicit.iter().all(|host| host == "github.com")
+    } else {
+        match gh_host_env.map(str::trim).filter(|host| !host.is_empty()) {
+            Some(host) => host_without_port(host) == "github.com",
+            None => true,
+        }
+    };
+    preserve_env
+        .iter()
+        .copied()
+        .filter(|key| cloud_target || !GH_CLOUD_TOKEN_KEYS.contains(key))
+        .collect()
+}
+
+fn gh_host_env() -> Option<String> {
+    ["GH_HOST", "GH_ENTERPRISE_HOST"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+}
+
 /// Default runner for a forge CLI: 60s bound, secret env stripped
-/// except `preserve_env` (gh needs its token vars to authenticate;
-/// glab/tea keep auth in their own config, so they preserve none).
+/// except `preserve_env` (gh needs its token vars to authenticate
+/// to github.com — see [`GH_CLOUD_TOKEN_KEYS`] for the host
+/// scoping applied per invocation; glab/tea keep auth in their
+/// own config, so they preserve none).
 ///
 /// Non-checkout operations run in a neutral directory
 /// (`std::env::temp_dir`), never the daemon/CLI process cwd: every
@@ -76,12 +206,13 @@ pub fn default_cli_runner(
     preserve_env: &'static [&'static str],
 ) -> ForgeCliRunner {
     Arc::new(move |args: &[String]| {
+        let preserve = preserve_env_for(binary, preserve_env, args, gh_host_env().as_deref());
         crate::subprocess::run_cli_text(
             binary,
             args,
             Some(std::env::temp_dir()),
             std::time::Duration::from_secs(60),
-            preserve_env,
+            &preserve,
         )
     })
 }
@@ -92,12 +223,13 @@ pub fn default_cli_cwd_runner(
     preserve_env: &'static [&'static str],
 ) -> ForgeCliCwdRunner {
     Arc::new(move |args: &[String], cwd: &std::path::Path| {
+        let preserve = preserve_env_for(binary, preserve_env, args, gh_host_env().as_deref());
         crate::subprocess::run_cli_text(
             binary,
             args,
             Some(cwd.to_path_buf()),
             std::time::Duration::from_secs(300),
-            preserve_env,
+            &preserve,
         )
     })
 }
@@ -639,5 +771,56 @@ mod tests {
             assert!(!err.contains(&long) && err.len() < 160, "{err}");
             assert!(validate_forge_enum_field(field, "a\nb").is_err());
         }
+    }
+
+    #[test]
+    fn gh_cloud_token_preserved_only_for_github_com_target() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let preserve = GH_CLOUD_TOKEN_KEYS;
+        let kept = |args: &[String], gh_host: Option<&str>| {
+            preserve_env_for("gh", preserve, args, gh_host)
+        };
+        // Pinned to github.com (every pin shape): preserved.
+        for args in [
+            v(&["auth", "status", "--hostname", "github.com"]),
+            v(&["api", "--hostname=GitHub.COM.", "graphql"]),
+            v(&["pr", "view", "9", "--repo", "github.com/o/r"]),
+            v(&["pr", "view", "9", "--repo=github.com/o/r"]),
+            v(&["repo", "view", "github.com/o/r", "--json", "url"]),
+        ] {
+            assert_eq!(kept(&args, None), preserve, "{args:?}");
+            // An explicit github.com pin wins over a GHES GH_HOST.
+            assert_eq!(kept(&args, Some("ghe.corp.example")), preserve, "{args:?}");
+        }
+        // Self-hosted/GHES probe and lookup shapes: stripped.
+        for args in [
+            v(&["auth", "status", "--hostname", "ghe.corp.example"]),
+            v(&["api", "--hostname", "git.example.com", "graphql"]),
+            v(&["pr", "checkout", "9", "--repo", "ghe.corp.example/o/r"]),
+            v(&["repo", "view", "git.example.com/o/r", "--json", "url"]),
+            // A mixed pin set fails closed.
+            v(&[
+                "api",
+                "--hostname",
+                "github.com",
+                "--repo",
+                "ghe.corp.example/o/r",
+            ]),
+        ] {
+            assert!(kept(&args, None).is_empty(), "{args:?}");
+        }
+        // Unpinned: the operator default. A GH_HOST naming a
+        // self-hosted instance strips; github.com or unset keeps.
+        let unpinned = v(&["pr", "view", "9", "--repo", "o/r"]);
+        assert_eq!(kept(&unpinned, None), preserve);
+        assert_eq!(kept(&unpinned, Some("github.com")), preserve);
+        assert!(kept(&unpinned, Some("ghe.corp.example")).is_empty());
+        // Non-gh binaries and the host helper itself.
+        assert_eq!(
+            preserve_env_for("glab", preserve, &unpinned, Some("ghe.corp.example")),
+            preserve
+        );
+        assert_eq!(gh_token_keys_for_host("GitHub.com."), preserve);
+        assert!(gh_token_keys_for_host("ghe.corp.example").is_empty());
     }
 }

@@ -438,6 +438,39 @@ fn validate_git_url(plugin_id: &str, url: &str) -> Result<()> {
             "invalid git plugin url (unsupported scheme or embedded credentials)".to_string(),
         ));
     }
+    // `http://` and `git://` are plaintext and unauthenticated:
+    // a network attacker can substitute the plugin code that
+    // will run as the daemon user. Loopback stays allowed for
+    // local development/tests; anything else must use
+    // https/ssh (or a local path).
+    if lower_url.starts_with("http://") || lower_url.starts_with("git://") {
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let host = if let Some(rest) = host.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else {
+            host.split(':').next().unwrap_or("")
+        };
+        let host = host.trim_end_matches('.');
+        let loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                ip.is_loopback()
+                    || matches!(ip, std::net::IpAddr::V6(v6)
+                            if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+            });
+        if !loopback {
+            return Err(install_error(
+                plugin_id,
+                "invalid git plugin url (http:// and git:// are plaintext; \
+                 use https:// or ssh://, or a loopback host for local development)"
+                    .to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1495,7 +1528,18 @@ impl PluginManager {
         let plugin_id = process.id.clone();
         let manifest_env = manifest.env.clone();
         let core_home = self.core_home.clone();
-        let program = resolve_program(&directory, &command[0]);
+        // Fail closed on a bare program name no trusted PATH
+        // entry provides: falling back to the bare name would
+        // let the spawn search (child PATH / plugin cwd) pick
+        // a shim the trusted resolution refused.
+        let Some(program) = resolve_program(&directory, &command[0]) else {
+            let error = PluginError::Io {
+                plugin: process.id.clone(),
+                message: format!("spawn '{}': program not found in trusted PATH", command[0]),
+            };
+            process.mark_failed(&error.to_string()).await;
+            return Err(error);
+        };
         let args: Vec<String> = command[1..].to_vec();
         let mut child = match agents_core::subprocess::spawn_retrying_etxtbsy(|| {
             let mut cmd = Command::new(&program);
@@ -4054,15 +4098,22 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: 
     }
 }
 
-fn resolve_program(directory: &Path, program: &str) -> PathBuf {
+/// Resolve a manifest command program. An explicit path
+/// (absolute, or relative to the plugin directory) is the
+/// plugin's own executable and passes through — spawn fails
+/// visibly if it is missing/non-executable. A bare name must
+/// resolve through the trusted PATH (absolute entries only);
+/// `None` fails the start instead of falling back to a
+/// bare-name search the plugin cwd or a relative PATH entry
+/// could steer.
+fn resolve_program(directory: &Path, program: &str) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.is_absolute() {
-        path.to_path_buf()
+        Some(path.to_path_buf())
     } else if program.contains('/') {
-        directory.join(path)
+        Some(directory.join(path))
     } else {
         agents_core::subprocess::resolve_trusted_program(program)
-            .unwrap_or_else(|| path.to_path_buf())
     }
 }
 
@@ -4722,6 +4773,64 @@ for line in sys.stdin:
             "./r.git",
         ] {
             assert!(validate_git_url("p", url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn git_url_plaintext_rejected_off_loopback() {
+        // http:// and git:// substitute plugin code under a
+        // network attacker; only loopback (local dev) survives.
+        for url in [
+            "http://example.com/r.git",
+            "HTTP://example.com/r.git",
+            "git://example.com/r.git",
+            "http://192.168.1.10/r.git",
+            "http://10.0.0.5:8080/r.git",
+            "git://[2001:db8::1]/r.git",
+            // Userinfo/host confusion must not read as loopback.
+            "git://localhost@example.com/r.git",
+            "http://localhost.evil.example/r.git",
+            "http://127.0.0.1.evil.example/r.git",
+        ] {
+            let err = validate_git_url("p", url).unwrap_err().to_string();
+            assert!(err.contains("plaintext"), "{url}: {err}");
+        }
+        for url in [
+            "http://localhost/r.git",
+            "http://localhost:8080/r.git",
+            "http://dev.localhost/r.git",
+            "http://127.0.0.1/r.git",
+            "http://127.5.0.9:9418/r.git",
+            "git://[::1]/r.git",
+            "git://localhost/r.git",
+            "https://example.com/r.git",
+            "ssh://git@example.com/r.git",
+        ] {
+            assert!(validate_git_url("p", url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn resolve_program_bare_name_fails_closed() {
+        let dir = Path::new("/plugins/example");
+        // Bare name no trusted PATH entry provides: None, never
+        // the bare name for a cwd/PATH search to steer.
+        assert_eq!(
+            resolve_program(dir, "definitely-not-a-real-binary-xyz"),
+            None
+        );
+        // Explicit paths are the plugin's own executable.
+        assert_eq!(
+            resolve_program(dir, "./plugin-bin"),
+            Some(dir.join("./plugin-bin"))
+        );
+        assert_eq!(
+            resolve_program(dir, "/opt/plugin/bin"),
+            Some(PathBuf::from("/opt/plugin/bin"))
+        );
+        // A bare name that does resolve is absolute.
+        if let Some(sh) = resolve_program(dir, "sh") {
+            assert!(sh.is_absolute(), "{sh:?}");
         }
     }
 
