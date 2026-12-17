@@ -82,6 +82,57 @@ pub fn coerce_skill_selection(value: &Value) -> SkillSelection {
     }
 }
 
+/// Strict parse for the RPC surface (`agent.skills.save_selection`):
+/// unlike [`coerce_skill_selection`] (legacy disk data, where a
+/// malformed record falls back to `all`), a live request with a
+/// wrong-typed or unknown field must error — coercing it to
+/// `all` would silently widen the selection the caller asked
+/// to narrow.
+pub fn parse_skill_selection_strict(value: &Value) -> Result<SkillSelection, String> {
+    let obj = value
+        .as_object()
+        .ok_or("selection must be an object {mode: \"all\"|\"custom\", skills?: [...]}")?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "mode" | "skills") {
+            return Err(format!("selection does not accept field '{key}'"));
+        }
+    }
+    match obj.get("mode").and_then(Value::as_str) {
+        Some("all") => {
+            if obj.contains_key("skills") {
+                return Err("selection mode 'all' does not accept 'skills'".into());
+            }
+            Ok(SkillSelection::All)
+        }
+        Some("custom") => {
+            let skills = obj
+                .get("skills")
+                .and_then(Value::as_array)
+                .ok_or("selection mode 'custom' requires 'skills' array")?;
+            if skills.len() > 256 {
+                return Err("selection 'skills' must contain at most 256 names".into());
+            }
+            let mut names = Vec::with_capacity(skills.len());
+            for skill in skills {
+                let name = skill
+                    .as_str()
+                    .ok_or("selection 'skills' entries must be strings")?;
+                let name = name.trim();
+                if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                    return Err(
+                        "selection 'skills' entries must be 1..=256 bytes, no controls".into(),
+                    );
+                }
+                names.push(name.to_string());
+            }
+            names.sort_by(|a, b| compare_utf16(a, b));
+            names.dedup();
+            Ok(SkillSelection::Custom { skills: names })
+        }
+        _ => Err("selection 'mode' must be \"all\" or \"custom\"".into()),
+    }
+}
+
 /// The managed-files manifest written into each skill install directory.
 ///
 /// TS `ManagedFilesManifest` in `sync.ts`: `{ version: 1, files: { rel: sha256 } }`.
@@ -950,6 +1001,34 @@ mod tests {
             coerce_skill_names(&json!(["�", "😀", "z"])),
             vec!["z", "😀", "�"]
         );
+    }
+
+    #[test]
+    fn strict_skill_selection_rejects_widening_coercions() {
+        use serde_json::json;
+        assert_eq!(
+            parse_skill_selection_strict(&json!({"mode": "all"})).unwrap(),
+            SkillSelection::All
+        );
+        assert_eq!(
+            parse_skill_selection_strict(&json!({"mode": "custom", "skills": ["b", "a", "b"]}))
+                .unwrap(),
+            SkillSelection::Custom {
+                skills: vec!["a".into(), "b".into()]
+            }
+        );
+        for bad in [
+            json!(null),
+            json!("custom"),
+            json!({"mode": "some"}),
+            json!({"mode": "custom"}),
+            json!({"mode": "custom", "skills": ["a", 3]}),
+            json!({"mode": "custom", "skills": [""]}),
+            json!({"mode": "all", "skills": ["a"]}),
+            json!({"mode": "all", "extra": true}),
+        ] {
+            assert!(parse_skill_selection_strict(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

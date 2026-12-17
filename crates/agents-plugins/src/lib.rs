@@ -3987,15 +3987,49 @@ async fn handle_plugin_line(
             return;
         }
     };
+    // Strict envelope types: a non-object frame, a wrong-typed
+    // method/id/params, or a jsonrpc version this host does not
+    // speak is malformed — never reinterpreted as a response or
+    // a notification by falling through the type checks.
+    let malformed = |process: &Arc<PluginProcess>| {
+        let process = process.clone();
+        async move {
+            let mut inner = process.inner.lock().await;
+            if process.generation.load(Ordering::SeqCst) == generation {
+                inner.malformed_lines += 1;
+            }
+            drop(inner);
+            process.log("malformed stdout line ignored: invalid JSON-RPC envelope".to_string());
+        }
+    };
+    if !value.is_object()
+        || value
+            .get("jsonrpc")
+            .is_some_and(|v| v.as_str() != Some("2.0"))
+        || value.get("method").is_some_and(|m| !m.is_string())
+        || value
+            .get("id")
+            .is_some_and(|id| !(id.is_string() || id.is_number()))
+        || value
+            .get("params")
+            .is_some_and(|p| !(p.is_object() || p.is_array()))
+    {
+        malformed(process).await;
+        return;
+    }
     let id = value.get("id").cloned();
     if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
         // Plugin → host request or notification.
         let params = value.get("params").cloned().unwrap_or(Value::Null);
         if id.is_none() {
-            if (method == "plugin.log" || method == "plugin.event")
-                && process.generation.load(Ordering::SeqCst) == generation
-            {
-                process.log(format!("{method}: {params}"));
+            if method == "plugin.log" || method == "plugin.event" {
+                if !params.is_object() {
+                    malformed(process).await;
+                    return;
+                }
+                if process.generation.load(Ordering::SeqCst) == generation {
+                    process.log(format!("{method}: {params}"));
+                }
             }
             return;
         }
