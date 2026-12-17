@@ -4605,11 +4605,7 @@ impl AgentsCore {
                 return Err(AgentsError::AgentArchived(id.to_string()));
             }
         }
-        let message_id = format!(
-            "switch-{}-{}",
-            id,
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        );
+        let message_id = format!("switch-{id}-{}", uuid::Uuid::new_v4().simple());
         let message = QueuedMessage {
             message_id: message_id.clone(),
             text: prompt.to_string(),
@@ -6541,16 +6537,14 @@ impl AgentsCore {
     /// A direct human prompt runs immediately by itself and does
     /// not sweep the queue; agent messages default to `steer`.
     /// Spawn the queue drain for `id` under the agent op lock.
-    fn spawn_queue_drain(&self, id: &str) -> tokio::task::JoinHandle<Result<()>> {
+    fn spawn_queue_drain(&self, id: &str, generation: u64) -> tokio::task::JoinHandle<Result<()>> {
         let core = self.clone();
         let agent_id = id.to_string();
         // Capture the admission epoch: a drain spawned before
         // stop must not dispatch after stop (or in a later
         // epoch after restart — restored-queue dispatch owns
         // that), even if it waits on the op lock meanwhile.
-        let generation = self.current_generation();
         tokio::spawn(async move {
-            let generation = generation.ok_or(AgentsError::NotStarted)?;
             let lock = core.agent_op_lock(&agent_id).await;
             let _guard = lock.lock().await;
             core.drain_queue_locked(&agent_id, generation)
@@ -6643,6 +6637,7 @@ impl AgentsCore {
         // duplicate ack for a prompt that never ran.
         let direct = status == AgentStatus::Running && behavior == ActiveTurnBehavior::Interrupt;
         if direct {
+            self.require_generation(generation)?;
             if let Some(message_id) = message_id {
                 if let Some(receipt) = self
                     .claim_prompt_receipt(id, message_id, text, sender, behavior, true)
@@ -6677,13 +6672,10 @@ impl AgentsCore {
         message_id: Option<&str>,
         generation: u64,
     ) -> Result<MessageAdmission> {
-        let effective_id = message_id.map(str::to_string).unwrap_or_else(|| {
-            format!(
-                "msg-{}-{}",
-                id,
-                Utc::now().timestamp_nanos_opt().unwrap_or(0)
-            )
-        });
+        self.require_generation(generation)?;
+        let effective_id = message_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("msg-{id}-{}", uuid::Uuid::new_v4().simple()));
         let message = QueuedMessage {
             message_id: effective_id.clone(),
             text: text.to_string(),
@@ -6786,7 +6778,7 @@ impl AgentsCore {
                     )
                     .await;
             }
-            let dispatch = self.spawn_queue_drain(id);
+            let dispatch = self.spawn_queue_drain(id, generation);
             return Ok(MessageAdmission {
                 receipt: receipt(SendMessageStatus::Dispatched),
                 dispatch: Some(dispatch),
@@ -6907,19 +6899,26 @@ impl AgentsCore {
                         )
                         .await;
                 }
-                let steered = match self.inner.sessions.lock().await.get(id).cloned() {
-                    Some(session) => {
-                        let turn_id = self
-                            .inner
-                            .machines
-                            .lock()
-                            .await
-                            .get(id)
-                            .and_then(|m| m.active_turn_id.clone())
-                            .unwrap_or_default();
-                        session.steer_active_turn(text, &turn_id).await
+                // Epoch may have rolled while persisting: never
+                // steer a prior epoch's prompt into a new
+                // epoch's session; it stays queued instead.
+                let steered = if self.require_generation(generation).is_err() {
+                    Ok(false)
+                } else {
+                    match self.inner.sessions.lock().await.get(id).cloned() {
+                        Some(session) => {
+                            let turn_id = self
+                                .inner
+                                .machines
+                                .lock()
+                                .await
+                                .get(id)
+                                .and_then(|m| m.active_turn_id.clone())
+                                .unwrap_or_default();
+                            session.steer_active_turn(text, &turn_id).await
+                        }
+                        None => Ok(false),
                     }
-                    None => Ok(false),
                 };
                 cleanup.disarm();
                 match steered {
@@ -6977,7 +6976,7 @@ impl AgentsCore {
                         if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
                             return Ok(MessageAdmission {
                                 receipt: receipt(SendMessageStatus::Dispatched),
-                                dispatch: Some(self.spawn_queue_drain(id)),
+                                dispatch: Some(self.spawn_queue_drain(id, generation)),
                             });
                         }
                         Ok(MessageAdmission {
@@ -7068,7 +7067,7 @@ impl AgentsCore {
                 if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
                     return Ok(MessageAdmission {
                         receipt: receipt(SendMessageStatus::Dispatched),
-                        dispatch: Some(self.spawn_queue_drain(id)),
+                        dispatch: Some(self.spawn_queue_drain(id, generation)),
                     });
                 }
                 Ok(MessageAdmission {
