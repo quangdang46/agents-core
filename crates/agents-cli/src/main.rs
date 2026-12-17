@@ -71,6 +71,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        /// Thinking option id for the new agent.
+        #[arg(long)]
+        thinking: Option<String>,
         /// Provider options as a JSON object (docs/custom-providers.md).
         #[arg(long)]
         provider_options: Option<String>,
@@ -78,7 +81,7 @@ enum Commands {
         #[arg(long)]
         detach: bool,
         /// Run an existing agent instead of creating one.
-        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "provider_options"])]
+        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "provider_options"])]
         agent_id: Option<String>,
         /// Internal: worker mode for --detach.
         #[arg(long, hide = true)]
@@ -94,6 +97,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        /// Thinking option id for the new agent.
+        #[arg(long)]
+        thinking: Option<String>,
         #[arg(long)]
         title: Option<String>,
         /// Provider options as a JSON object (docs/custom-providers.md).
@@ -1596,6 +1602,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             cwd,
             model,
             mode,
+            thinking,
             provider_options,
             detach,
             agent_id,
@@ -1625,7 +1632,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             &daemon_url,
                             "agent.create",
                             serde_json::json!({"provider": provider, "cwd": cwd,
-                                "model": model, "modeId": mode,
+                                "model": model, "modeId": mode, "thinkingOptionId": thinking,
                                 "providerOptions": parse_provider_options(provider_options.clone())?}),
                             40,
                         )
@@ -1706,6 +1713,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             cwd: cwd.clone(),
                             model,
                             mode_id: mode,
+                            thinking_option_id: thinking,
                             provider_options: parse_provider_options(provider_options.clone())?,
                             ..Default::default()
                         })
@@ -1853,6 +1861,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             cwd,
             model,
             mode,
+            thinking,
             title,
             provider_options,
         } => {
@@ -1861,7 +1870,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 &daemon_url,
                 "agent.create",
                 serde_json::json!({"provider": provider, "cwd": cwd, "model": model,
-                    "modeId": mode, "title": title,
+                    "modeId": mode, "thinkingOptionId": thinking, "title": title,
                     "providerOptions": parse_provider_options(provider_options.clone())?}),
                 40,
             )
@@ -1888,6 +1897,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     cwd,
                     model,
                     mode_id: mode,
+                    thinking_option_id: thinking,
                     title,
                     provider_options: parse_provider_options(provider_options)?,
                     ..Default::default()
