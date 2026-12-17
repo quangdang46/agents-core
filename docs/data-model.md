@@ -527,6 +527,14 @@ then background, FIFO within a lane:
   background fetch/poll lane today; work that is not listed above is
   normal-lane, however periodic it is.
 
+Either limit clamps to `1..=4096`: a zero, negative, or huge
+configured value (including one past `u32` range) never disables
+or wraps the limiter. Queueing counts against the command's own
+timeout — a command that cannot start within it times out in the
+queue instead of getting a fresh timeout once it starts — and at
+most 1024 commands queue; past that, new commands fail fast
+instead of piling up waiter threads.
+
 Only a direct `git` program through the shared bounded runner takes a
 permit. Forge CLIs (`gh`/`glab`/`tea`) do not count against either
 limit — including any `git` they spawn as a grandchild, which the

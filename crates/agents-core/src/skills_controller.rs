@@ -19,8 +19,8 @@ use crate::config::DaemonConfig;
 use crate::config_store::DaemonConfigStore;
 use crate::skills::{
     auto_update_installed_skills, coerce_skill_selection, get_skills_status, install_skills,
-    list_managed_skill_names, resolve_skill_targets, uninstall_skills, SkillSelection,
-    SkillTargets, SkillsStatus,
+    list_managed_skill_names, resolve_skill_targets, scan_skill_tree, uninstall_skills,
+    SkillSelection, SkillTargets, SkillsStatus, SKILL_TREE_CAPS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,21 +94,52 @@ fn io(context: &str, e: std::io::Error) -> crate::AgentsError {
     crate::AgentsError::Io(std::io::Error::new(e.kind(), format!("{context}: {e}")))
 }
 
+/// Copy one skill tree (transaction backup capture and
+/// rollback restore). The whole tree is scanned against
+/// [`SKILL_TREE_CAPS`] before the destination is created, so
+/// an over-cap tree — sparse multi-GB file, extreme depth,
+/// entry flood — fails closed with nothing copied instead of
+/// filling the backup first. Each file copy is then bounded
+/// to its scanned length: a file that grows between scan and
+/// copy errors instead of exceeding the budget.
 fn copy_dir(src: &Path, dst: &Path) -> crate::Result<()> {
+    use std::io::Read;
+    let mut entries = scan_skill_tree(src, SKILL_TREE_CAPS)?;
+    // Parents before children, deterministic order.
+    entries.sort_by(|a, b| (a.depth, &a.rel).cmp(&(b.depth, &b.rel)));
     std::fs::create_dir_all(dst).map_err(|e| io("create backup dir", e))?;
-    for entry in std::fs::read_dir(src).map_err(|e| io("read skill dir", e))? {
-        let entry = entry.map_err(|e| io("read skill entry", e))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let kind = entry.file_type().map_err(|e| io("stat skill entry", e))?;
-        if kind.is_dir() {
-            copy_dir(&from, &to)?;
-        } else if kind.is_file() {
-            std::fs::copy(&from, &to).map_err(|e| io("copy skill file", e))?;
+    for entry in &entries {
+        let from = src.join(&entry.rel);
+        let to = dst.join(&entry.rel);
+        if entry.is_dir {
+            std::fs::create_dir_all(&to).map_err(|e| io("create backup dir", e))?;
+            continue;
         }
-        // Symlinks are not followed or copied: managed skills are plain
-        // files, and following links could escape the skill directory.
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io("create backup dir", e))?;
+        }
+        let mut source = std::fs::File::open(&from).map_err(|e| io("copy skill file", e))?;
+        let permissions = source
+            .metadata()
+            .map_err(|e| io("copy skill file", e))?
+            .permissions();
+        let mut dest = std::fs::File::create(&to).map_err(|e| io("copy skill file", e))?;
+        // One byte past the scanned length detects growth.
+        let copied = std::io::copy(&mut source.by_ref().take(entry.len + 1), &mut dest)
+            .map_err(|e| io("copy skill file", e))?;
+        if copied != entry.len {
+            let _ = std::fs::remove_file(&to);
+            return Err(crate::AgentsError::Other(format!(
+                "skill file {} changed size during backup copy",
+                from.display()
+            )));
+        }
+        dest.set_permissions(permissions)
+            .map_err(|e| io("copy skill file", e))?;
     }
+    // Symlinks/special files were counted by the scan but are
+    // not copied or followed: managed skills are plain files,
+    // and following links could escape the skill directory.
     Ok(())
 }
 
@@ -241,6 +272,11 @@ impl Transaction {
                 )));
             }
         }
+        let captured: std::collections::HashSet<(usize, &str)> = manifest
+            .entries
+            .iter()
+            .map(|(index, name)| (*index, name.as_str()))
+            .collect();
         for (index, root) in manifest.roots.iter().enumerate() {
             for name in &manifest.managed {
                 let skill_dir = Path::new(root).join(name);
@@ -251,7 +287,7 @@ impl Transaction {
                     agents_fs::atomic_file::remove_file_durable(&skill_dir)
                         .map_err(|e| io("rollback remove skill file", e))?;
                 }
-                if manifest.entries.contains(&(index, name.clone())) {
+                if captured.contains(&(index, name.as_str())) {
                     let backup = dir.join("backup").join(index.to_string()).join(name);
                     if backup.is_dir() {
                         copy_dir(&backup, &skill_dir)?;
@@ -866,6 +902,25 @@ mod tests {
         .unwrap();
         assert!(controller.status().is_err());
         assert!(dir.exists());
+    }
+
+    #[test]
+    fn backup_copy_fails_closed_before_copying_over_cap_tree() {
+        // Sparse file past the byte cap: capture must refuse
+        // before creating the backup destination, not copy
+        // gigabytes (or a partial tree) first.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("alpha");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("SKILL.md"), "x").unwrap();
+        std::fs::File::create(src.join("big.bin"))
+            .unwrap()
+            .set_len(crate::skills::SKILL_TREE_CAPS.max_total_bytes + 1)
+            .unwrap();
+        let dst = dir.path().join("backup/0/alpha");
+        let err = copy_dir(&src, &dst).unwrap_err();
+        assert!(err.to_string().contains("maximum total size"), "{err}");
+        assert!(!dst.exists(), "nothing copied before the cap check");
     }
 
     #[test]

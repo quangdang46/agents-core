@@ -2245,6 +2245,9 @@ fn run_workspace_script_timeout(
         agents_core::subprocess::BoundedError::Spawn(e) => {
             ToolCallError(format!("spawn script: {e}"))
         }
+        agents_core::subprocess::BoundedError::Overloaded(message) => {
+            ToolCallError(format!("script '{script}': {message}"))
+        }
         agents_core::subprocess::BoundedError::Io(e) => ToolCallError(format!("wait script: {e}")),
     })?;
     let status = output.status;
@@ -2545,6 +2548,22 @@ pub struct McpServer {
     executor: Arc<dyn ToolExecutor>,
 }
 
+/// At most this many stdio requests dispatched at once.
+const MAX_STDIO_IN_FLIGHT: usize = 32;
+/// Byte budget for dispatched stdio request lines, in
+/// 1 MiB units ([`stdio_byte_weight`]): 128 MiB of request
+/// lines in flight, however they are split across requests.
+/// One maximum-size (100 MiB) line still fits alone.
+const MAX_STDIO_IN_FLIGHT_BYTE_UNITS: u32 = 128;
+
+/// Weight of one request line against the byte budget:
+/// whole MiB, rounded up, at least 1, never more than the
+/// whole budget (a single line must always be dispatchable).
+fn stdio_byte_weight(line_len: usize, budget_units: u32) -> u32 {
+    let units = (line_len as u64).div_ceil(1024 * 1024).max(1);
+    units.min(budget_units.max(1) as u64) as u32
+}
+
 impl McpServer {
     pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
         McpServer {
@@ -2663,7 +2682,27 @@ impl McpServer {
         self.serve_stdio_inner(reader, tokio::io::stdout()).await
     }
 
-    async fn serve_stdio_inner<R, W>(&self, mut reader: R, mut stdout: W) -> std::io::Result<()>
+    async fn serve_stdio_inner<R, W>(&self, reader: R, stdout: W) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.serve_stdio_bounded(
+            reader,
+            stdout,
+            MAX_STDIO_IN_FLIGHT,
+            MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+        )
+        .await
+    }
+
+    async fn serve_stdio_bounded<R, W>(
+        &self,
+        mut reader: R,
+        mut stdout: W,
+        max_in_flight: usize,
+        byte_budget_units: u32,
+    ) -> std::io::Result<()>
     where
         R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -2672,9 +2711,11 @@ impl McpServer {
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
-        // request order. Bounded in-flight (32) so a flooding
-        // client cannot spawn unbounded tasks; the reader
-        // backpressures on the semaphore.
+        // request order. Bounded in-flight by count and by
+        // request bytes (see the byte semaphore below) so a
+        // flooding client cannot spawn unbounded tasks or pin
+        // 32 x 100 MiB of request lines; the reader
+        // backpressures on the semaphores.
         let server = std::sync::Arc::new(McpServer {
             catalog: self.catalog.clone(),
             executor: self.executor.clone(),
@@ -2696,7 +2737,15 @@ impl McpServer {
                 }
             }
         });
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+        // Byte-weighted budget over dispatched request lines,
+        // in 1 MiB units. A line's weight is only known once
+        // read, so the reader may hold one extra line (at most
+        // the 100 MiB line cap) while waiting for budget; the
+        // dispatched set — line + parsed value + response work
+        // in each task — stays within the budget.
+        let byte_semaphore =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(byte_budget_units as usize));
         let mut tasks = tokio::task::JoinSet::new();
         let mut client_closed = false;
         loop {
@@ -2758,10 +2807,23 @@ impl McpServer {
             }
             trimmed.drain(..start);
             trimmed.truncate(end - start);
+            let byte_permit = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    client_closed = true;
+                    break;
+                }
+                permit = byte_semaphore
+                    .clone()
+                    .acquire_many_owned(stdio_byte_weight(trimmed.len(), byte_budget_units)) => {
+                    permit.expect("semaphore open")
+                }
+            };
             let server = server.clone();
             let tx = tx.clone();
             tasks.spawn(async move {
                 let _permit = permit;
+                let _byte_permit = byte_permit;
                 if let Some(response) = server.handle_request(&trimmed).await {
                     let _ = tx.send(response).await;
                 }
@@ -2938,6 +3000,87 @@ mod tests {
             }
         }
         assert_eq!(responses, 40);
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_byte_budget_bounds_dispatched_request_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        assert_eq!(stdio_byte_weight(0, 128), 1);
+        assert_eq!(stdio_byte_weight(1024 * 1024, 128), 1);
+        assert_eq!(stdio_byte_weight(1024 * 1024 + 1, 128), 2);
+        assert_eq!(stdio_byte_weight(100 * 1024 * 1024, 128), 100);
+        assert_eq!(stdio_byte_weight(100 * 1024 * 1024, 4), 4, "one line fits");
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        // 4 MiB byte budget; each line is ~1.5 MiB (weight 2),
+        // so exactly two dispatch while the executor blocks,
+        // far under the 32 count bound.
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(BufReader::new(server_in), server_out, 32, 4)
+                .await
+        });
+        let pad = "x".repeat(3 * 1024 * 1024 / 2);
+        let writer = tokio::spawn(async move {
+            for id in 0..6 {
+                let line = json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "list_agents", "arguments": {}, "pad": pad }
+                })
+                .to_string();
+                client_in
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            client_in.shutdown().await.unwrap();
+        });
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            2,
+            "byte budget dispatched more"
+        );
+        release_tx.send(true).unwrap();
+        writer.await.unwrap();
+        let mut lines = BufReader::new(client_out).lines();
+        let mut responses = 0;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if !line.trim().is_empty() {
+                responses += 1;
+            }
+        }
+        assert_eq!(responses, 6);
         serve.await.unwrap().unwrap();
     }
 

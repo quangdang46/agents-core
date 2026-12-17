@@ -64,7 +64,10 @@ known, otherwise the newest supported is negotiated), `ping`,
 stdio cap is refused with a parse error and discarded to the next
 newline. At most 32 requests are in flight: the permit is taken
 before a line is read, so the line being read counts against the
-bound instead of buffering unboundedly behind it.
+bound instead of buffering unboundedly behind it. Dispatched
+request lines also share a 128 MiB byte budget (whole-MiB
+weights), so 32 near-cap lines cannot pin gigabytes; the reader
+backpressures until in-flight requests settle.
 
 Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
 method, `-32602` invalid params (unknown tool, or arguments that
