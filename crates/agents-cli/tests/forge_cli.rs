@@ -116,3 +116,67 @@ fn forge_cli_runs_in_neutral_cwd() {
     assert_ne!(recorded, work.canonicalize().unwrap());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `forge github pr view`: a failed checks read is not a
+/// silent empty list — the PR returns with `checks: []` and
+/// `checksError: "<msg>"`; a successful read (even no checks)
+/// is `checksError: null`. Same payload as the daemon
+/// `forge.github.pull_request` RPC (shared core helper).
+#[test]
+fn forge_pr_view_checks_error_string_or_null() {
+    for (checks_script, expect_error) in [
+        ("echo '[]'", false),
+        ("echo 'checks boom' >&2; exit 1", true),
+    ] {
+        let base = std::env::temp_dir().join(format!(
+            "agents-cli-forge-checks-{}-{expect_error}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("gh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"checks\" ]; then {checks_script}; else echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"url\":\"https://example.invalid/1\",\"headRefName\":\"h\",\"baseRefName\":\"main\"}}'; fi\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(base.join("home"))
+            .args([
+                "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
+            ])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "checks_error={expect_error}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["checks"], serde_json::json!([]), "{doc}");
+        if expect_error {
+            assert!(
+                doc["checksError"].as_str().unwrap().contains("checks boom"),
+                "{doc}"
+            );
+        } else {
+            assert_eq!(doc["checksError"], serde_json::Value::Null, "{doc}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

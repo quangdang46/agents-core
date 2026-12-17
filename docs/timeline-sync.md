@@ -120,7 +120,10 @@ does not change the collapse state of a turn already displayed.
 
 `agent.logs.request` carries the fetch directly: `direction`
 (`tail`/`after`/`before`), `cursor` (`{epoch, seq, retirementCount?}`),
-`limit`, and `wholeTurns`. The response keeps legacy `items`/`retirements`
+`limit`, and `wholeTurns`. `limit` defaults to 200 and must be
+in `1..=1000` — outside that is `invalid_request`, never a
+silently clamped page; `agents logs --limit` enforces the same
+bound as a usage error. The response keeps legacy `items`/`retirements`
 and adds the store fetch page (`rows`, `epoch`, `reset`, `staleCursor`,
 `gap`, `window`, `hasOlder`/`hasNewer`, `startSeq`/`endSeq`,
 `retirementCount`); a stale or gapped cursor answers `reset: true` with a

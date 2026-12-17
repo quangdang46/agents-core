@@ -45,6 +45,14 @@ combinations:
 | `issue create` | yes | yes | yes |
 | `issue close` | yes | no — GitHub-only | no — GitHub-only |
 
+GitHub `pr view` (CLI and `forge.github.pull_request` RPC, one
+shared core payload) carries `checks` plus `checksError`:
+`null` when the checks read succeeded (including a PR with no
+checks), otherwise the failure message as a string with
+`checks: []` — an empty list never silently means both. The PR
+read itself still errors. GitLab/Gitea `pr view` carry no
+checks fields; their checks live in `pr facts`.
+
 Merge methods: `merge|squash|rebase` on GitHub and Gitea; GitLab
 accepts `merge|squash` only and `rebase` is refused before any CLI
 spawns. `--delete-branch` works on all three (GitLab maps it to

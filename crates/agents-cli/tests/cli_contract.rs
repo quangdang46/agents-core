@@ -115,6 +115,20 @@ fn help_text_matches_home_daemon_stop_logs_and_schedule_semantics() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Over the stated max (1000, same as agent.logs RPC) is
+    // also a usage error, never a silently clamped page; the
+    // help states the bound.
+    assert!(logs.contains("1..=1000"), "{logs}");
+    let out = agents(home.path(), &["logs", "some-agent", "--limit", "1001"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The cap itself parses (unknown agent is then exit 3).
+    let out = agents(home.path(), &["logs", "some-agent", "--limit", "1000"]);
+    assert_eq!(out.status.code(), Some(3));
 
     // Schedule create: one cadence (--cron or --every-ms), cron
     // is UTC-only and a non-UTC timezone is rejected, not stored.
@@ -269,6 +283,48 @@ fn exit_codes_and_json_error_surface() {
     assert_eq!(out.status.code(), Some(0));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["interrupted"], false);
+    // One stop --json shape on every path (docs/cli.md):
+    // {agentId, interrupted, stalePidFile, pid}.
+    let keys: Vec<&str> = doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["agentId", "interrupted", "stalePidFile", "pid"],
+        "{doc}"
+    );
+    assert_eq!(doc["stalePidFile"], false);
+    assert_eq!(doc["pid"], serde_json::Value::Null);
+    // Stale pid file for a known agent: same shape,
+    // stalePidFile true, file reclaimed, exit 0.
+    let workers = home.path().join("workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let stale = workers.join(format!("{id}.pid"));
+    std::fs::write(&stale, "not-a-pid").unwrap();
+    let out = agents(home.path(), &["--json", "stop", &id]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["interrupted"], false, "{doc}");
+    assert_eq!(doc["stalePidFile"], true, "{doc}");
+    assert_eq!(doc["pid"], serde_json::Value::Null, "{doc}");
+    assert!(!stale.exists(), "stale pid file reclaimed");
+    // Stale pid file for an unknown agent is not a success:
+    // exit 3 agent_not_found, file still reclaimed.
+    let stale_unknown = workers.join("nope.pid");
+    std::fs::write(&stale_unknown, "not-a-pid").unwrap();
+    let out = agents(home.path(), &["--json", "stop", "nope"]);
+    assert_eq!(out.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+    assert!(!stale_unknown.exists(), "stale pid file reclaimed");
     let out = agents(home.path(), &["--json", "wait", &id, "--timeout-secs", "5"]);
     assert_eq!(out.status.code(), Some(0));
 }
