@@ -67,22 +67,43 @@ cargo build --workspace --locked
 ./target/debug/agents --help
 ```
 
-Install all three binaries together (`agents`, `agents-daemon`,
-`agents-mcp`): `agents daemon start` execs the sibling `agents-daemon`
-binary, so installing `agents` alone breaks that command.
+### Install
+
+There is no prebuilt release and nothing is published to crates.io
+yet, so install from a checkout. Install all three binaries
+together (`agents`, `agents-daemon`, `agents-mcp`):
+`agents daemon start` execs the `agents-daemon` binary sitting
+next to `agents`, falling back to `agents-daemon` on `PATH`, so
+installing `agents` alone breaks that command unless the daemon
+binary is reachable one of those two ways.
 
 ```bash
-./target/debug/agents daemon start          # WebSocket daemon, 127.0.0.1:6767
-./target/debug/agents-mcp                   # MCP server on stdio
+cargo install --path crates/agents-cli --locked     # agents
+cargo install --path crates/agents-daemon --locked  # agents-daemon
+cargo install --path crates/agents-mcp --locked     # agents-mcp
+
+agents daemon start          # WebSocket daemon, 127.0.0.1:6767
+agents-mcp                   # MCP server on stdio (see docs/mcp.md)
+# From a build tree instead: ./target/debug/agents daemon start
 ```
 
 State lives in `~/.agents-core` by default (`--home` / `$AGENTS_CORE_HOME`
 to override).
 
+Warning: a bare `agents daemon pair` (no `--permissions`) grants
+the full **owner** preset — every permission, including
+`access.manage` and `daemon.manage` — to whoever redeems the
+code. Pass `--permissions viewer` or `--permissions operator`
+(or an explicit list) unless the paired client really needs full
+control. See [docs/permissions.md](docs/permissions.md#pairing-grants-and-defaults).
+
 ### Provider status
 
-What `builtin_registry()` (used by the CLI, daemon, and MCP server)
-actually wires today:
+What the provider registry actually wires today. The CLI, daemon,
+and MCP server build it with `registry_with_overrides(...)` from
+`agents.providers` in `config.json` (built-ins plus custom
+providers, display metadata, and config diagnostics);
+`builtin_registry()` is the same registry with no overrides:
 
 | Provider | Path today |
 | --- | --- |
@@ -112,7 +133,7 @@ crates.io yet), plus a Tokio runtime:
 [dependencies]
 agents-core = { git = "https://github.com/quangdang46/agents-core" }
 agents-providers = { git = "https://github.com/quangdang46/agents-core" }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
@@ -121,14 +142,15 @@ use agents_core::{AgentsCore, CoreConfig, AgentSessionConfig};
 #[tokio::main]
 async fn main() -> agents_core::Result<()> {
     let core = AgentsCore::new(CoreConfig::new(".agents-core-home"));
-    // The core starts with an empty provider registry: register the
-    // built-in clients (or your own AgentClient) before creating agents.
-    let registry = agents_providers::builtin_registry();
-    for id in registry.providers() {
-        if let Some(client) = registry.get(&id) {
-            core.register_provider(client).await;
-        }
-    }
+    // The core starts with an empty provider registry. Register the
+    // whole registry built from `agents.providers` in the home's
+    // `config.json` (built-ins plus custom providers, display
+    // metadata, and config diagnostics), the way the CLI, daemon,
+    // and MCP server do. Registering clients one by one with
+    // `register_provider` drops that metadata.
+    let overrides = core.load_daemon_config()?.agents.providers;
+    let registry = agents_providers::registry_with_overrides(&overrides);
+    core.register_provider_registry(registry).await;
     core.start().await?;
     let agent = core.agents().create(AgentSessionConfig {
         provider: "mock".into(),
@@ -149,6 +171,40 @@ ones that take effect. `listen`, `providers`, and the former feature gates
 compatibility — nothing reads them, and setting them changes nothing
 (provider overrides come from `agents.providers` in `config.json`; the
 daemon bind from `daemon.listen`/CLI flags).
+
+## Examples
+
+Two runnable examples, both exercised by `scripts/smoke.sh` / CI:
+
+- **Embedded (in-process, Rust)** —
+  [`crates/agents-core/examples/embedded.rs`](crates/agents-core/examples/embedded.rs)
+  builds a core, registers the provider registry from
+  `agents.providers`, runs one mock agent, and prints its reply.
+  No provider CLI or network needed:
+
+  ```bash
+  cargo run -p agents-core --example embedded
+  # Mock reply to: Say hello
+  ```
+
+  With no argument it uses a throwaway home under the system temp
+  directory and removes it afterwards; pass a home directory
+  (`-- /path/to/home`) to keep the state.
+
+- **Daemon client (WebSocket, Python stdlib only)** —
+  [`examples/daemon-client.py`](examples/daemon-client.py) connects
+  to a running daemon, authenticates with the per-run
+  `local-credential` from the core home, sends one
+  `agent.list.request`, and prints the response payload as JSON.
+  It refuses to send that owner-equivalent credential to a
+  non-loopback host; remote clients pair instead (see the pairing
+  warning above).
+
+  ```bash
+  agents daemon start &   # or a scratch --home/--port
+  python3 examples/daemon-client.py ws://127.0.0.1:6767 --home ~/.agents-core
+  # {"agents": [...], "requestId": "..."}
+  ```
 
 ## Layout
 

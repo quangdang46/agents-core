@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Minimal daemon client example: list agents over WebSocket.
+
+Standard library only -- the WebSocket framing below is the whole
+client, so this file doubles as a readable sketch of the wire
+protocol (see docs/rpc-namespacing.md and docs/rpc-index.md).
+
+It connects to a running daemon, authenticates with the per-run
+local credential from ``<home>/local-credential`` (the same file
+the ``agents`` CLI reads), sends one ``agent.list.request``, and
+prints the response payload as JSON.
+
+Usage:
+
+    # start a daemon first (scratch home/port shown; the defaults
+    # are ~/.agents-core and ws://127.0.0.1:6767)
+    agents daemon start --home /tmp/agents-home --port 6767 &
+    python3 examples/daemon-client.py ws://127.0.0.1:6767 --home /tmp/agents-home
+
+The local credential is owner-equivalent, so -- like the CLI --
+this example refuses to send it to a non-loopback host. Remote
+clients pair instead (``agents daemon pair --permissions viewer``;
+see docs/permissions.md) and hello with the issued credential.
+"""
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import socket
+import struct
+import sys
+import time
+from urllib.parse import urlparse
+
+# The daemon accepts messages/frames up to 100 MiB; mirror that as
+# the receive cap instead of buffering without bound.
+MAX_MESSAGE_BYTES = 100 * 1024 * 1024
+MAX_CREDENTIAL_BYTES = 4096
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class ClientError(Exception):
+    pass
+
+
+def parse_loopback_ws_url(url):
+    """Validate ws:// + loopback host before any credential is read."""
+    parsed = urlparse(url)
+    if parsed.scheme != "ws":
+        raise ClientError("daemon URL must be ws:// (loopback only)")
+    if parsed.username or parsed.password:
+        raise ClientError("daemon URL must not contain userinfo")
+    host = parsed.hostname
+    if not host:
+        raise ClientError("daemon URL has no host")
+    if host.lower() == "localhost":
+        ip = ipaddress.ip_address("127.0.0.1")
+    else:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            raise ClientError(
+                f"refusing to send the local credential to non-loopback host {host!r}"
+            )
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_loopback:
+            raise ClientError(
+                f"refusing to send the local credential to non-loopback host {host!r}"
+            )
+    return host, parsed.port or 80, parsed.path or "/"
+
+
+def read_local_credential(home):
+    path = os.path.join(home, "local-credential")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_CREDENTIAL_BYTES + 1)
+    except FileNotFoundError:
+        raise ClientError(
+            f"no running daemon for home {home} (missing local-credential); "
+            "start `agents daemon start`"
+        )
+    if len(raw) > MAX_CREDENTIAL_BYTES:
+        raise ClientError("local-credential file is oversized or invalid")
+    token = raw.decode("utf-8", "strict").strip()
+    if not token:
+        raise ClientError("local-credential file is empty")
+    return token
+
+
+class WebSocket:
+    """Just enough RFC 6455 for text messages: masked client
+    frames, fragmented server messages, ping/pong, close."""
+
+    def __init__(self, host, port, path, deadline):
+        self.deadline = deadline
+        self.buf = b""
+        timeout = self._remaining()
+        try:
+            self.sock = socket.create_connection((host, port), timeout=timeout)
+        except OSError as e:
+            raise ClientError(f"cannot connect to daemon at {host}:{port}: {e}")
+        self._handshake(host, port, path)
+
+    def _remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ClientError("timed out waiting for daemon")
+        return remaining
+
+    def _read_exactly(self, count):
+        while len(self.buf) < count:
+            self.sock.settimeout(self._remaining())
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                raise ClientError("timed out waiting for daemon frame")
+            except OSError as e:
+                raise ClientError(f"daemon connection error: {e}")
+            if not chunk:
+                raise ClientError("daemon closed the connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:count], self.buf[count:]
+        return out
+
+    def _handshake(self, host, port, path):
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {authority}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        )
+        self.sock.settimeout(self._remaining())
+        self.sock.sendall(request.encode("ascii"))
+        # Read the response headers; anything past the blank line is
+        # already WebSocket framing and stays in self.buf.
+        while b"\r\n\r\n" not in self.buf:
+            if len(self.buf) > 65536:
+                raise ClientError("daemon handshake response is oversized")
+            self.sock.settimeout(self._remaining())
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                raise ClientError("timed out waiting for daemon handshake")
+            if not chunk:
+                raise ClientError("daemon closed the connection during handshake")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("iso-8859-1").split("\r\n")
+        if " 101 " not in f" {lines[0]} ":
+            raise ClientError(f"daemon refused the WebSocket upgrade: {lines[0]}")
+        expected = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        accept = None
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "sec-websocket-accept":
+                accept = value.strip()
+        if accept != expected:
+            raise ClientError("daemon handshake accept key mismatch")
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length <= 0xFFFF:
+            header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.settimeout(self._remaining())
+        self.sock.sendall(header + mask + masked)
+
+    def recv_text(self):
+        """Return the next complete text message, answering pings."""
+        fragments = []
+        total = 0
+        while True:
+            first, second = self._read_exactly(2)
+            fin = bool(first & 0x80)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            length = second & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._read_exactly(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._read_exactly(8))
+            if length > MAX_MESSAGE_BYTES or total + length > MAX_MESSAGE_BYTES:
+                raise ClientError("daemon message exceeds the 100 MiB cap")
+            mask = self._read_exactly(4) if masked else None
+            payload = self._read_exactly(length)
+            if mask is not None:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping -> pong, same payload
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0x8:  # close
+                raise ClientError("daemon closed the connection")
+            if opcode in (0x1, 0x2, 0x0):  # text / binary / continuation
+                fragments.append(payload)
+                total += len(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", "strict")
+                continue
+            # Pongs and anything else need no reply.
+
+    def close(self):
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        self.sock.close()
+
+
+def recv_json(ws):
+    try:
+        return json.loads(ws.recv_text())
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ClientError(f"daemon sent invalid JSON: {e}")
+
+
+def unwrap(frame):
+    """Daemon messages arrive session-wrapped: {type: session,
+    message: {...}}; hello.rejected is top-level."""
+    if isinstance(frame, dict) and frame.get("type") == "session":
+        inner = frame.get("message")
+        if isinstance(inner, dict):
+            return inner
+    return frame
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="List agents from a running agents-core daemon."
+    )
+    parser.add_argument(
+        "url",
+        nargs="?",
+        default="ws://127.0.0.1:6767",
+        help="daemon WebSocket URL, loopback only (default %(default)s)",
+    )
+    parser.add_argument(
+        "--home",
+        default=os.environ.get("AGENTS_CORE_HOME") or "~/.agents-core",
+        help="core home holding local-credential (default %(default)s)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="overall deadline in seconds (default %(default)s)",
+    )
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    try:
+        host, port, path = parse_loopback_ws_url(args.url)
+        token = read_local_credential(os.path.expanduser(args.home))
+        deadline = time.monotonic() + args.timeout
+        ws = WebSocket(host, port, path, deadline)
+        try:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "clientId": "daemon-client-example",
+                        "clientType": "cli",
+                        "protocolVersion": 1,
+                        "capabilities": [
+                            "evolvable_hello_rejection",
+                            "background_agents",
+                        ],
+                        "auth": {"kind": "localCredential", "token": token},
+                    }
+                )
+            )
+            # Read until the session-wrapped server_info (auth
+            # accepted) or a hello.rejected.
+            while True:
+                frame = recv_json(ws)
+                if frame.get("type") == "hello.rejected":
+                    raise ClientError(
+                        "daemon rejected the local credential "
+                        f"(stale credential file?): {frame.get('reason', 'unknown')}"
+                    )
+                inner = unwrap(frame)
+                payload = inner.get("payload") or {}
+                if payload.get("status") == "server_info":
+                    break
+
+            request_id = f"daemon-client-example-{os.getpid()}"
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "agent.list.request",
+                        "requestId": request_id,
+                        "includeArchived": False,
+                    }
+                )
+            )
+            while True:
+                inner = unwrap(recv_json(ws))
+                if inner.get("requestId") != request_id:
+                    continue  # unrelated broadcast/update frame
+                if inner.get("type") == "rpc_error":
+                    error = inner.get("error") or {}
+                    raise ClientError(
+                        f"{error.get('code', 'rpc_error')}: {error.get('message', '')}"
+                    )
+                if inner.get("type") == "agent.list.response":
+                    print(json.dumps(inner.get("payload"), indent=2, sort_keys=True))
+                    return 0
+        finally:
+            ws.close()
+    except ClientError as e:
+        print(f"daemon-client: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

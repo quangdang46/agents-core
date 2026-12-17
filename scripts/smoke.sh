@@ -1,6 +1,7 @@
 #!/bin/sh
 # Reproducible smoke: daemon (scratch home/port) + mock agent +
-# echo plugin + MCP tools/list. No network, no real providers.
+# echo plugin + MCP tools/list + both runnable examples (embedded
+# Rust, daemon-client Python). No network, no real providers.
 set -eu
 cd "$(dirname "$0")/.."
 HOME_DIR="$(mktemp -d)"
@@ -27,6 +28,11 @@ until AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" \
   sleep 0.2
 done
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
+# Daemon-client example (Python stdlib): hello with the local
+# credential + agent.list.request against the smoke daemon.
+"${PYTHON:-python3}" examples/daemon-client.py "ws://127.0.0.1:$PORT" --home "$HOME_DIR" | grep -q '"agents"'
+# Embedded example: in-process core + mock agent, exact reply.
+"${CARGO:-cargo}" run -q -p agents-core --example embedded | grep -qx 'Mock reply to: Say hello'
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json plugin ls
 AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" run "smoke" --provider mock --cwd "$PWD"

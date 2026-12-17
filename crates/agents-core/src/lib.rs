@@ -14,14 +14,15 @@
 //!
 //! # async fn run() -> agents_core::Result<()> {
 //! let core = AgentsCore::new(CoreConfig::new(".agents-core-home"));
-//! // The core starts with an empty provider registry: register the
-//! // built-in clients (mock, CLI, ACP) or your own AgentClient first.
-//! let registry = agents_providers::builtin_registry();
-//! for id in registry.providers() {
-//!     if let Some(client) = registry.get(&id) {
-//!         core.register_provider(client).await;
-//!     }
-//! }
+//! // The core starts with an empty provider registry. Register the
+//! // whole registry built from `agents.providers` in the home's
+//! // `config.json` (built-ins plus custom providers, display
+//! // metadata, and config diagnostics), the way the CLI, daemon,
+//! // and MCP server do. Registering clients one by one with
+//! // `register_provider` drops that metadata.
+//! let overrides = core.load_daemon_config()?.agents.providers;
+//! let registry = agents_providers::registry_with_overrides(&overrides);
+//! core.register_provider_registry(registry).await;
 //! core.start().await?;
 //! let agent = core.agents().create(AgentSessionConfig {
 //!     provider: "mock".into(),

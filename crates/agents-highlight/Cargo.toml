@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 description = "Highlight kernel helpers: colors/parsers/themes (split from agents-protocol, issue #4)"
 
 [lib]

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 description = "Agent kernel helpers: archive, attention, configuration, deep link, hook state, message, metrics, state bucket, title, create-agent, lifecycle (split from agents-protocol, issue #4)"
 
 [lib]

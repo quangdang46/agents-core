@@ -19,6 +19,7 @@ on:
       - "docs/mcp.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
+      - "examples/**"
   pull_request:
     branches: [main]
     paths:
@@ -32,6 +33,7 @@ on:
       - "docs/mcp.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
+      - "examples/**"
   workflow_dispatch:
 
 permissions:
@@ -84,3 +86,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Core builds without the sqlite feature
         run: cargo check -p agents-core --no-default-features --locked
+      # Runnable examples, end to end: the embedded example's exact
+      # mock reply, and scripts/smoke.sh (scratch daemon + mock
+      # agent + echo plugin + MCP tools/list + the Python
+      # daemon-client example against that daemon). Building the
+      # example is also covered by clippy --all-targets; this runs it.
+      - name: Examples and smoke
+        run: |
+          cargo run -p agents-core --example embedded --locked | grep -qx 'Mock reply to: Say hello'
+          ./scripts/smoke.sh

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 description = "Legacy-compat and test-util kernel helpers: legacy rewind epoch, send-while-running stuck test utils, temp GitHub repo, test-utils platform (split from agents-protocol, issue #4)"
 
 [lib]

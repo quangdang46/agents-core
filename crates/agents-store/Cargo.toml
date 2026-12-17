@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 description = "SQLite timeline + message-queue store for the headless Rust core (byte-compatible with the TS legacy db schema)"
 
 [dependencies]

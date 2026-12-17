@@ -44,6 +44,17 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/quangdang46/agents-core"
+documentation = "https://github.com/quangdang46/agents-core/tree/main/docs"
+readme = "../../README.md"
+keywords = ["agents", "orchestration", "coding-agents", "headless", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+# No homepage: it would duplicate repository (cargo warns
+# redundant_homepage) and there is no separate project site.
+# Nothing is published to crates.io yet and no release channel has
+# been chosen: every crate inherits publish = false so a stray
+# `cargo publish` cannot claim the names half-configured. Removing
+# this is part of whatever release decision comes later.
+publish = false
 
 [workspace.dependencies]
 agents-plugins = { path = "crates/agents-plugins" }

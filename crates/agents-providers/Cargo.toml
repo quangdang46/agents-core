@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 description = "Provider adapters for agents-core: Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, Muse, generic ACP, and a mock provider for tests"
 
 [lib]

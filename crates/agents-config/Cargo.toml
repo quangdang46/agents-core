@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 description = "Config/environment kernel helpers: config environment, hook settings, launch wrap, listen, npm source, option controls, pairing format, physical socket, runtime MCP config, server path utils, skill selection (split from agents-protocol, issue #4)"
 
 [lib]

@@ -55,3 +55,99 @@ Provider CLIs are not in the image. Providers handle their own auth
 through their own CLI login, so mount or install the provider CLIs
 your deployment uses, or run the daemon on the host where they are
 already authenticated.
+
+## Lifecycle
+
+Stop and restart keep the volume, so state (agents, schedules,
+paired credentials, config) survives; only the container goes
+away. `docker stop` sends SIGTERM, which the daemon handles as a
+clean shutdown.
+
+```bash
+docker stop agents-core        # clean shutdown (SIGTERM)
+docker start agents-core       # same container, same volume
+docker restart agents-core     # stop + start
+docker rm agents-core          # remove the container, keep the volume
+```
+
+Add `--restart unless-stopped` to the `docker run` above if the
+daemon should come back after a host reboot; it is not set by
+default. Removing the volume (`docker volume rm
+agents-core-data`) is the destructive operation: it deletes the
+whole core home, including paired credentials and the persisted
+password hash.
+
+Logs go to the container's stderr:
+
+```bash
+docker logs --tail 100 agents-core
+docker logs -f agents-core
+```
+
+The image carries a `HEALTHCHECK` that probes whether port 6767
+accepts a TCP connection (every 30s, 3 retries). It proves the
+daemon process is listening, not that auth or any RPC works:
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' agents-core
+```
+
+## Upgrade
+
+There is no published image or release channel yet, so an upgrade
+is a rebuild from a newer checkout, then a new container on the
+same volume and env file:
+
+```bash
+git pull
+docker build -t agents-core .
+docker stop agents-core
+docker rm agents-core
+docker run -d --name agents-core \
+  -p 127.0.0.1:6767:6767 \
+  -v agents-core-data:/data \
+  --env-file agents-core.env \
+  agents-core
+```
+
+Tag the previous image before rebuilding (`docker tag agents-core
+agents-core:prev`) if you want a rollback target; rolling back is
+the same stop/rm/run sequence with the old tag. State-format
+changes, when they happen, are called out in the repo docs for
+that change — do not assume an older binary can read a newer
+home.
+
+## Backup and restore
+
+Back up the `/data` volume, not the container. Stop the daemon
+first so the SQLite timeline store and agent records are
+consistent in the archive. The archive contains credentials
+(`daemon-auth.json`, the persisted password hash,
+`local-credential`) and prompts, so store it like a secret:
+
+```bash
+docker stop agents-core
+docker run --rm \
+  -v agents-core-data:/data:ro \
+  -v "$PWD":/backup \
+  alpine tar czf /backup/agents-core-data.tar.gz -C /data .
+docker start agents-core
+```
+
+Restore into an empty volume (the tar image above is any image
+with `tar`; it is pulled from its registry, unlike agents-core
+itself, which is built locally):
+
+```bash
+docker volume create agents-core-data
+docker run --rm \
+  -v agents-core-data:/data \
+  -v "$PWD":/backup:ro \
+  alpine tar xzf /backup/agents-core-data.tar.gz -C /data
+# then docker run the daemon as in the quick start above
+```
+
+The restored `local-credential` is per-run: the daemon rewrites
+it on startup, so clients should read the current file rather
+than one captured in a backup. Paired credentials and the
+password hash do carry over.
