@@ -1377,10 +1377,10 @@ async fn password_set_evicts_others_and_remove_broadcasts() {
         .await;
     let err = by_password.next_of_type("rpc_error").await;
     assert_eq!(err["error"]["code"], "incorrect_password");
-    by_password.close().await;
 
-    // Remove from the local-credential session: broadcast server_info,
-    // nobody disconnected.
+    // Remove from the local-credential session: the password
+    // session is evicted (its authority came from the removed
+    // password), remaining sessions get fresh server_info.
     owner
         .send(json!({
             "type": "daemon.auth.password.set.request",
@@ -1401,13 +1401,14 @@ async fn password_set_evicts_others_and_remove_broadcasts() {
             }
             Some("daemon.auth.password.set.response") => {
                 assert_eq!(frame["payload"]["passwordConfigured"], false);
-                assert_eq!(frame["payload"]["disconnectedSessionCount"], 0);
+                assert_eq!(frame["payload"]["disconnectedSessionCount"], 1);
                 break;
             }
             other => panic!("unexpected frame {other:?}: {frame}"),
         }
     }
     assert!(saw_broadcast, "fresh server_info broadcast on remove");
+    by_password.expect_close(4401).await;
 
     owner.close().await;
     let _ = daemon.shutdown.send(());

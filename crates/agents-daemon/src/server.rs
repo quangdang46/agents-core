@@ -1273,6 +1273,7 @@ async fn serve_connection(
     let conn_id = Uuid::new_v4();
     let mut initial = SessionState {
         conn_id: Some(conn_id),
+        peer_ip: Some(addr.ip()),
         pending_bearer: bearer,
         ..Default::default()
     };

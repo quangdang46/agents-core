@@ -498,6 +498,9 @@ pub struct SessionState {
     /// Subscribed agent ids; `None` means "all agents".
     pub subscriptions: HashSet<Option<String>>,
     pub conn_id: Option<Uuid>,
+    /// Peer IP of the physical socket (attempt-limiter
+    /// per-source accounting); `None` for virtual channels.
+    pub peer_ip: Option<std::net::IpAddr>,
     /// Admission completed (hello accepted, or auth disabled).
     pub authenticated: bool,
     pub principal_id: Option<String>,
@@ -670,6 +673,16 @@ impl SessionState {
     fn evict(&mut self) {
         self.closed = true;
         self.authenticated = false;
+        // Identity fields clear with authority: a stale
+        // principal/credential/auth-kind on an evicted session
+        // must not leak into server_info, producer attribution,
+        // or a later re-admission's leftovers.
+        self.principal_id = None;
+        self.credential_id = None;
+        self.principal_kind = None;
+        self.auth_kind = None;
+        self.client_id = None;
+        self.client_type = None;
         self.source_id = None;
         self.capabilities.clear();
         self.permissions.clear();
@@ -1209,10 +1222,53 @@ pub(crate) async fn close_admitted_sessions(
 /// Store load error keeps sessions: new admissions already fail
 /// closed on a corrupt store, mass-evict on transient IO is worse.
 pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
+    // Skip the store load entirely when no live session carries
+    // a credential/principal id to revalidate (the common
+    // owner-only daemon): polling the file every second was
+    // pure IO + flock contention.
+    {
+        let handles: Vec<ConnHandle> = {
+            let registry = ctx.registry.lock().await;
+            registry.values().cloned().collect()
+        };
+        let mut any = false;
+        for handle in handles {
+            let session = handle.session.lock().await;
+            if session.authenticated
+                && (session.credential_id.is_some() || session.principal_id.is_some())
+            {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return 0;
+        }
+    }
     let (principals, credentials) = match ctx.auth.live_ids() {
         Ok(ids) => ids,
         Err(e) => {
-            eprintln!("daemon: auth revalidation skipped: {e}");
+            // Rate-limit the log: a corrupt store would
+            // otherwise spam stderr once a second forever.
+            static LAST_LOG_SECS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let last = LAST_LOG_SECS.load(std::sync::atomic::Ordering::SeqCst);
+            if now.saturating_sub(last) >= 60
+                && LAST_LOG_SECS
+                    .compare_exchange(
+                        last,
+                        now,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                eprintln!("daemon: auth revalidation skipped: {e}");
+            }
             return 0;
         }
     };
@@ -2027,18 +2083,26 @@ fn owner_identity(kind: &'static str) -> Authenticated {
 
 /// Verify a password under the attempt limiter (bcrypt on a blocking
 /// thread). `Err(())` means throttled.
-async fn verify_password_limited(ctx: &RpcContext, candidate: String) -> Result<bool, ()> {
-    let _permit = ctx.auth.password_limiter.acquire().await?;
+async fn verify_password_limited(
+    ctx: &RpcContext,
+    candidate: String,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Result<bool, ()> {
+    let _permit = ctx.auth.password_limiter.acquire_from(peer_ip).await?;
     let auth = ctx.auth.clone();
     let ok = tokio::task::spawn_blocking(move || auth.verify_password(&candidate))
         .await
         .unwrap_or(false);
     if ok {
-        ctx.auth.password_limiter.record_success();
+        ctx.auth.password_limiter.record_success_from(peer_ip);
     } else {
-        ctx.auth.password_limiter.record_failure();
+        ctx.auth.password_limiter.record_failure_from(peer_ip);
     }
     Ok(ok)
+}
+
+async fn session_peer_ip(session: &Arc<Mutex<SessionState>>) -> Option<std::net::IpAddr> {
+    session.lock().await.peer_ip
 }
 
 /// Credential authentication off the async workers, bounded
@@ -2269,7 +2333,9 @@ async fn handle_hello(
                 .await;
                 return;
             };
-            match verify_password_limited(ctx, password.to_string()).await {
+            match verify_password_limited(ctx, password.to_string(), session_peer_ip(session).await)
+                .await
+            {
                 Err(()) => {
                     close_session(
                         session,
@@ -2375,7 +2441,7 @@ async fn handle_hello(
             {
                 admit_and_greet(ctx, session, out, who, session_permissions).await;
             } else {
-                match verify_password_limited(ctx, token).await {
+                match verify_password_limited(ctx, token, session_peer_ip(session).await).await {
                     Err(()) => {
                         close_session(
                             session,
@@ -2435,7 +2501,8 @@ async fn handle_pairing_redeem(
         );
         return;
     };
-    let _permit = match ctx.auth.pairing_limiter.acquire().await {
+    let peer_ip = session_peer_ip(session).await;
+    let _permit = match ctx.auth.pairing_limiter.acquire_from(peer_ip).await {
         Ok(permit) => permit,
         Err(()) => {
             close_session(
@@ -2460,7 +2527,7 @@ async fn handle_pairing_redeem(
         ))));
     match redeemed {
         Ok(redeemed) => {
-            ctx.auth.pairing_limiter.record_success();
+            ctx.auth.pairing_limiter.record_success_from(peer_ip);
             // The token is returned exactly once; only its hash is stored.
             // The session is not admitted yet — hello with the credential.
             send(
@@ -2483,7 +2550,7 @@ async fn handle_pairing_redeem(
             );
         }
         Err(e) => {
-            ctx.auth.pairing_limiter.record_failure();
+            ctx.auth.pairing_limiter.record_failure_from(peer_ip);
             err(out, request_id, e.code(), &e.to_string());
         }
     }
@@ -2907,7 +2974,7 @@ async fn handle_password_set(
             );
             return;
         };
-        match verify_password_limited(ctx, current).await {
+        match verify_password_limited(ctx, current, session_peer_ip(session).await).await {
             Err(()) => {
                 err(out, request_id, "throttled", "too many auth attempts");
                 return;
@@ -2949,9 +3016,15 @@ async fn handle_password_set(
         // Set/change evicts every other session; they must re-admit.
         evict_sessions(ctx, conn_id, |_| true).await
     } else {
-        // Removal keeps sessions and broadcasts fresh server_info.
+        // Removal evicts sessions admitted by that password:
+        // their authority came from a credential that no
+        // longer exists. Other sessions (local credential,
+        // pairing credential, the caller) stay and get fresh
+        // server_info.
+        let evicted =
+            evict_sessions(ctx, conn_id, |s| s.auth_kind.as_deref() == Some("password")).await;
         broadcast_server_info(ctx).await;
-        0
+        evicted
     };
     send(
         out,
@@ -8811,5 +8884,29 @@ mod hostlink_daemon_tests {
         assert!(!registry.contains_key(&admitted_id));
         assert!(registry.contains_key(&pending_id));
         assert!(pending_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn evict_clears_identity_fields() {
+        let mut session = SessionState {
+            authenticated: true,
+            principal_id: Some("prin-1".into()),
+            credential_id: Some("cred-1".into()),
+            principal_kind: Some(crate::auth::PrincipalKind::Service),
+            auth_kind: Some("credential".into()),
+            client_id: Some("client-1".into()),
+            client_type: Some("cli".into()),
+            source_id: Some("host-1".into()),
+            ..Default::default()
+        };
+        session.evict();
+        assert!(!session.authenticated);
+        assert!(session.principal_id.is_none());
+        assert!(session.credential_id.is_none());
+        assert!(session.principal_kind.is_none());
+        assert!(session.auth_kind.is_none());
+        assert!(session.client_id.is_none());
+        assert!(session.client_type.is_none());
+        assert!(session.source_id.is_none());
     }
 }
