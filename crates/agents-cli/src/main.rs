@@ -1549,6 +1549,8 @@ if __name__ == "__main__":
 /// those two positions — a message that merely mentions a
 /// code in prose (even `failed (code: ...)`) is not that
 /// error. Typed wire codes keep their exit; the daemon's
+/// documented non-typed codes (auth/admission/channel, see
+/// [`routed_daemon_code_exit`]) keep theirs; the daemon's
 /// per-operation fallbacks (`*_failed`, `*_error`, and
 /// `unknown_rpc`) are preserved verbatim at exit 1 instead of
 /// flattening to `error`, bounded to a short lowercase
@@ -1586,12 +1588,117 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (String, i32) {
                 return (code.to_string(), exit);
             }
         }
+        if let Some(exit) = routed_daemon_code_exit(wire) {
+            return (wire.to_string(), exit);
+        }
         if is_bounded_daemon_code(wire) {
             return (wire.to_string(), 1);
         }
         return ("error".to_string(), 1);
     }
     (e.cli_code().to_string(), e.cli_exit_code())
+}
+
+/// Exit for a documented daemon code that is neither a typed
+/// core wire code ([`agents_core::AgentsError::from_wire_code`])
+/// nor a `*_failed`/`*_error` fallback (docs/rpc-index.md
+/// Errors): auth, admission, and channel codes a routed call
+/// can carry back. An explicit allowlist, so a hostile/buggy
+/// daemon still cannot inject an arbitrary `--json` code.
+/// Exits match the local path / docs/cli.md matrix:
+/// - `2` usage/invalid: `managed_by_env` and
+///   `invalid_password` are local `InvalidConfig` (env-managed
+///   password refusal, password shape pre-validation);
+///   `current_password_required` is a missing required proof,
+///   `invalid_permission`/`invalid_label`/
+///   `invalid_external_subject` are the local `daemon pair`
+///   `invalid_*` -> `InvalidConfig` mapping, and
+///   `invalid_channel`/`invalid_json`/`invalid_hello`/
+///   `attachments_unsupported` refuse the request shape before
+///   admission, like `invalid_request`.
+/// - `3` not found: bare `not_found` is the auth store's
+///   unknown principal/credential, the same outcome local
+///   `daemon revoke` exits `3` for.
+/// - `1` otherwise: credential/password refusals
+///   (`incorrect_password`, `invalid_credential`,
+///   `invitation_expired`, `invitation_used`, `unauthorized`,
+///   `password_required`, `credential_required`) follow
+///   `permission_denied`; capacity/backoff (`throttled`,
+///   `rate_limited`, `channel_limit`, `too_many_invitations`,
+///   `too_many_principals`) follows `resource_limit`; and
+///   `password_changed` is a rotation conflict, like
+///   `message_id_conflict`. (`rate_limited` is a webhook /
+///   plugin-callback status today, not an `rpc_error` code;
+///   it is listed so a daemon that does send it preserves it
+///   at the same exit as `throttled`.)
+fn routed_daemon_code_exit(code: &str) -> Option<i32> {
+    Some(match code {
+        "managed_by_env"
+        | "invalid_password"
+        | "current_password_required"
+        | "invalid_permission"
+        | "invalid_label"
+        | "invalid_external_subject"
+        | "invalid_channel"
+        | "invalid_json"
+        | "invalid_hello"
+        | "attachments_unsupported" => 2,
+        "not_found" => 3,
+        "incorrect_password"
+        | "invalid_credential"
+        | "invitation_expired"
+        | "invitation_used"
+        | "unauthorized"
+        | "password_required"
+        | "credential_required"
+        | "throttled"
+        | "rate_limited"
+        | "channel_limit"
+        | "too_many_invitations"
+        | "too_many_principals"
+        | "password_changed" => 1,
+        _ => return None,
+    })
+}
+
+/// Local plugin failure in the routed shape: the daemon maps
+/// a plugin manager error to `plugin_not_found` (exit 3),
+/// `permission_denied`, `invalid_request` for `-32602`
+/// invalid params (CLI `invalid_config`, exit 2), and
+/// `plugin_error` for everything else (daemon
+/// `plugin_rpc_error`). Mirror it locally instead of
+/// flattening to `error`: the `plugin_error: ` prefix is the
+/// flattened routed form, so `--json` code and the human
+/// message read the same on both paths.
+fn local_plugin_error(error: agents_plugins::PluginError) -> agents_core::AgentsError {
+    use agents_plugins::PluginError;
+    match error {
+        PluginError::NotFound(id) => agents_core::AgentsError::PluginNotFound(id),
+        PluginError::PermissionDenied { message, .. } => {
+            agents_core::AgentsError::PermissionDenied(message)
+        }
+        PluginError::Rpc {
+            code: -32602,
+            message,
+            ..
+        } => agents_core::AgentsError::InvalidConfig(message),
+        other => agents_core::AgentsError::Other(format!("plugin_error: {other}")),
+    }
+}
+
+/// Local forge failure in the routed shape: the daemon keeps
+/// typed core codes and maps the generic bucket to
+/// `forge_error` (`wire_code_or("forge_error")`); mirror it
+/// locally instead of flattening to `error`. The
+/// `forge_error: ` prefix is the flattened routed form, so
+/// `--json` code and the human message read the same on both
+/// paths. Gate refusals stay `InvalidConfig` (exit 2).
+fn local_forge_error(error: agents_core::AgentsError) -> agents_core::AgentsError {
+    if error.wire_code_or("forge_error") == "forge_error" {
+        agents_core::AgentsError::Other(format!("forge_error: {error}"))
+    } else {
+        error
+    }
 }
 
 /// A daemon per-operation fallback code worth preserving:
@@ -3888,15 +3995,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             print_json_always(&result);
                             Ok(())
                         }
-                        Err(agents_plugins::PluginError::Rpc {
-                            code: -32602,
-                            message,
-                            ..
-                        }) => Err(agents_core::AgentsError::InvalidConfig(message)),
-                        Err(agents_plugins::PluginError::NotFound(id)) => {
-                            Err(agents_core::AgentsError::PluginNotFound(id))
-                        }
-                        Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
+                        Err(e) => Err(local_plugin_error(e)),
                     }
                 }
                 other => {
@@ -4017,17 +4116,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             Ok(())
                         }
                         // JSON-argument parse failures ride a
-                        // -32602 wrapper above; they are CLI
-                        // validation (exit 2), not plugin failure.
-                        Err(agents_plugins::PluginError::Rpc {
-                            code: -32602,
-                            message,
-                            ..
-                        }) => Err(agents_core::AgentsError::InvalidConfig(message)),
-                        Err(agents_plugins::PluginError::NotFound(id)) => {
-                            Err(agents_core::AgentsError::PluginNotFound(id))
-                        }
-                        Err(e) => Err(agents_core::AgentsError::Other(e.to_string())),
+                        // -32602 wrapper above; local_plugin_error
+                        // keeps them CLI validation (exit 2), not
+                        // plugin failure.
+                        Err(e) => Err(local_plugin_error(e)),
                     }
                 }
             };
@@ -5654,7 +5746,8 @@ async fn run_forge(
         }
     })
     .await
-    .map_err(|e| agents_core::AgentsError::Other(format!("forge task: {e}")))??;
+    .map_err(|e| local_forge_error(agents_core::AgentsError::Other(format!("forge task: {e}"))))
+    .and_then(|result| result.map_err(local_forge_error))?;
     if json_mode {
         print_json(true, &payload);
     } else {
@@ -5945,6 +6038,135 @@ mod cli_taxonomy_tests {
         }
         let long = format!("{}_failed: boom", "a".repeat(64));
         assert_eq!(error_code_exit(&E::Other(long)), ("error".to_string(), 1));
+    }
+
+    #[test]
+    fn routed_daemon_auth_codes_keep_code_and_local_exit() {
+        use agents_core::AgentsError as E;
+        // Contract: `daemon password set|clear` against an
+        // env-managed password. Local refuses as
+        // InvalidConfig (`invalid_config`, exit 2); routed,
+        // the daemon's `managed_by_env` is preserved at the
+        // same exit, not flattened to `error`/1.
+        assert_eq!(
+            error_code_exit(&E::InvalidConfig(
+                "password is managed by environment and cannot be changed here".into()
+            )),
+            ("invalid_config".to_string(), 2)
+        );
+        assert_eq!(
+            error_code_exit(&E::Other(
+                "daemon holds this home but routing daemon.auth.password.set failed \
+                 (managed_by_env: password is managed by environment and cannot be \
+                 changed here); check --daemon-url (ws://127.0.0.1:9) — refusing \
+                 secondary fallback"
+                    .into()
+            )),
+            ("managed_by_env".to_string(), 2)
+        );
+        // Every documented non-typed daemon code
+        // (docs/rpc-index.md) survives routing at its mapped
+        // exit, in both parse positions.
+        for (code, exit) in [
+            ("managed_by_env", 2),
+            ("invalid_password", 2),
+            ("current_password_required", 2),
+            ("invalid_permission", 2),
+            ("invalid_label", 2),
+            ("invalid_external_subject", 2),
+            ("invalid_channel", 2),
+            ("invalid_json", 2),
+            ("invalid_hello", 2),
+            ("attachments_unsupported", 2),
+            ("not_found", 3),
+            ("incorrect_password", 1),
+            ("invalid_credential", 1),
+            ("invitation_expired", 1),
+            ("invitation_used", 1),
+            ("unauthorized", 1),
+            ("password_required", 1),
+            ("credential_required", 1),
+            ("throttled", 1),
+            ("rate_limited", 1),
+            ("channel_limit", 1),
+            ("too_many_invitations", 1),
+            ("too_many_principals", 1),
+            ("password_changed", 1),
+        ] {
+            assert_eq!(
+                error_code_exit(&E::Other(format!("{code}: boom"))),
+                (code.to_string(), exit),
+                "{code}"
+            );
+            assert_eq!(
+                error_code_exit(&E::Other(format!(
+                    "daemon holds this home but routing x failed ({code}: boom); \
+                     check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback"
+                ))),
+                (code.to_string(), exit),
+                "routed {code}"
+            );
+        }
+        // Allowlist only: an undocumented daemon code and
+        // prose mentioning a listed code stay generic.
+        for message in [
+            "some_new_code: boom",
+            "provider said managed_by_env: nope",
+            "managed_by_env_extra: boom",
+        ] {
+            assert_eq!(
+                error_code_exit(&E::Other(message.into())),
+                ("error".to_string(), 1),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_plugin_and_forge_errors_carry_routed_codes() {
+        use agents_core::AgentsError as E;
+        use agents_plugins::PluginError;
+        // Generic plugin failure: `plugin_error`/1 like the
+        // routed path, message in flattened routed form.
+        let error = local_plugin_error(PluginError::Io {
+            plugin: "p".into(),
+            message: "boom".into(),
+        });
+        assert_eq!(error.to_string(), "plugin_error: plugin 'p' io error: boom");
+        assert_eq!(error_code_exit(&error), ("plugin_error".to_string(), 1));
+        // Typed plugin refusals keep their taxonomy.
+        assert_eq!(
+            error_code_exit(&local_plugin_error(PluginError::NotFound("p".into()))),
+            ("plugin_not_found".to_string(), 3)
+        );
+        assert_eq!(
+            error_code_exit(&local_plugin_error(PluginError::PermissionDenied {
+                plugin: "p".into(),
+                message: "no".into(),
+            })),
+            ("permission_denied".to_string(), 1)
+        );
+        assert_eq!(
+            error_code_exit(&local_plugin_error(PluginError::Rpc {
+                plugin: "p".into(),
+                code: -32602,
+                message: "bad params".into(),
+            })),
+            ("invalid_config".to_string(), 2)
+        );
+        // Generic forge failure: `forge_error`/1 like the
+        // routed path; gate refusals stay exit 2.
+        let error = local_forge_error(E::Other("gh exploded".into()));
+        assert_eq!(error.to_string(), "forge_error: gh exploded");
+        assert_eq!(error_code_exit(&error), ("forge_error".to_string(), 1));
+        assert_eq!(
+            error_code_exit(&local_forge_error(E::Io(std::io::Error::other("io")))),
+            ("forge_error".to_string(), 1)
+        );
+        assert_eq!(
+            error_code_exit(&local_forge_error(E::InvalidConfig("bad repo".into()))),
+            ("invalid_config".to_string(), 2)
+        );
     }
 
     #[test]

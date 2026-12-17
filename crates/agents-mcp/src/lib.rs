@@ -835,6 +835,14 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             if let Some(auto_archive) = args.get("autoArchive").and_then(|v| v.as_bool()) {
                 params["autoArchive"] = json!(auto_archive);
             }
+            // The destination stamps the finish-notification
+            // opt-out from the creation payload (daemon
+            // `agent.create` `notifyOnFinish`, local
+            // `create_agent` parity); dropping it here made a
+            // routed `notifyOnFinish: false` notify anyway.
+            if let Some(notify) = args.get("notifyOnFinish").and_then(|v| v.as_bool()) {
+                params["notifyOnFinish"] = json!(notify);
+            }
             // featureValues fold under providerOptions
             // (explicit options win), matching schedule runs.
             let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
@@ -4686,6 +4694,7 @@ mod tests {
                 "cwd": "/tmp",
                 "workspaceId": "ws-remote-1",
                 "background": true,
+                "notifyOnFinish": false,
                 "serverId": "dest",
             }),
         )
@@ -4693,6 +4702,22 @@ mod tests {
         assert_eq!(rpc, "agent.create");
         assert_eq!(params["workspaceId"], "ws-remote-1");
         assert_eq!(params["background"], true);
+        // The finish-notification opt-out reaches the
+        // destination creation payload (local parity); an
+        // absent flag stays absent, never defaulted.
+        assert_eq!(params["notifyOnFinish"], false);
+        let (_, params) = routed_params(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "notifyOnFinish": true }),
+        )
+        .unwrap();
+        assert_eq!(params["notifyOnFinish"], true);
+        let (_, params) = routed_params(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp" }),
+        )
+        .unwrap();
+        assert!(params.get("notifyOnFinish").is_none(), "{params}");
         let (rpc, params) = routed_params(
             "create_workspace",
             &json!({ "cwd": "/tmp", "background": true }),

@@ -172,9 +172,12 @@ Background agents and workspaces are excluded from `ls` /
 `workspace ls --background` include them. Archived agents and
 workspaces are excluded by default; `ls --all` and
 `workspace ls --all` include them (daemon `includeArchived`
-parity). `workspace create` accepts `--background` and
+parity). `workspace create` accepts `--background`,
 `--project-id <id>` (existing project; omission opens the
-project rooted at the path), local and routed alike.
+project rooted at the path), and `--idempotency-key <key>`
+(1..=256 bytes; a retry with the same key and arguments
+returns the same workspace, a different payload conflicts),
+local and routed alike.
 `logs --after-seq <seq>` pages forward and
 `logs --before-seq <seq>` pages backward (daemon `agent.logs`
 direction parity; the two conflict).
@@ -191,7 +194,14 @@ instead of the text line. `schedule list` is an alias for
 always prints pretty JSON, and help/version output (`--help`,
 `--version`, bare/group commands) is plain text exiting `0` even
 with `--json`. Forge commands print their JSON payload with or
-without `--json`.
+without `--json`, and so do the plugin payload commands:
+`plugin call`, `plugin settings get|set`,
+`plugin usage check|reports`,
+`plugin provider status|catalog|session-run`,
+`plugin worktree create|remove|restore`, and
+`plugin tunnel status|open|close`, local and routed alike
+(`plugin ls|logs|restart|reload|stop` and
+`plugin validate|init` have human text without the flag).
 
 Routed and local `--json` shapes match: agent documents
 (`create`/`archive`/`fork`/`ls`/`inspect`) are the one core projection
@@ -255,7 +265,27 @@ keeps its per-operation fallback code (`agent_create_failed`,
 at exit `1`, parsed only from the daemon-error position (the
 flattened `code: message` or the routing wrapper) and bounded
 to a short lowercase snake_case token; a code merely mentioned
-in prose is not preserved.
+in prose is not preserved. The daemon's documented
+auth/admission/channel codes (docs/rpc-index.md) are preserved
+the same way at the exit the local path gives that outcome:
+`managed_by_env`, `invalid_password`,
+`current_password_required`, `invalid_permission`,
+`invalid_label`, `invalid_external_subject`,
+`invalid_channel`, `invalid_json`, `invalid_hello`, and
+`attachments_unsupported` exit `2` (so routed
+`daemon password set|clear` against an env-managed password
+exits `2` with code `managed_by_env`, matching the local
+`invalid_config` refusal), bare `not_found` exits `3`, and
+`incorrect_password`, `invalid_credential`,
+`invitation_expired`, `invitation_used`, `unauthorized`,
+`password_required`, `credential_required`, `throttled`,
+`rate_limited`, `channel_limit`, `too_many_invitations`,
+`too_many_principals`, and `password_changed` exit `1`.
+Local plugin and forge failures carry the routed codes too:
+`plugin_error` / `forge_error` at exit `1` (typed refusals
+keep their code: `plugin_not_found` `3`, `permission_denied`
+`1`, invalid-params and forge trust-gate `invalid_config`
+`2`), never the generic `error`.
 
 The matrix in detail:
 
