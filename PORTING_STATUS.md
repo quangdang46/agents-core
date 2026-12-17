@@ -6,7 +6,27 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 36 (2026-12-17, stacked on main `7912ada`, 5 units
+- Loop 37 (2026-12-17, stacked on main `c35b7d0`, 13 units
+  + docs): loop-36 backlog done — registry refresh
+  fingerprint skip + coalesce, timeline mirror row/byte
+  cap, global outbound budget (256 MiB daemon-wide),
+  workspace.list parallel forgeWeb derivation, finish
+  observers grouped per host, `workspace status` CLI;
+  plus audit units: unborn git repo status + porcelain
+  honesty, redaction gaps (secretKey-class, all-URL
+  userinfo/params, Basic/env-assignment/token prefixes)
+  + provider error redaction, provider child PATH
+  sanitize + trusted daemon exec, bounded doctor probe,
+  hosts.json semantic load validation, rewind/fork
+  sqlite load-error propagation, smoke readiness
+  waits for local-credential (status fallback raced it). Tests 1347 passed /
+  0 failed / 2 ignored measured workspace stack head;
+  clippy workspace clean after the status-CLI doc fix.
+  Real dogfood on main `c35b7d0` (scratch outside
+  `.dogfood`, model `xxx`): Claude/Codex/OpenCode/Pi
+  file-edit PASS 4/4 — this also covers the loop-36
+  real gate left unproven then.
+- Loop 36 (2026-12-17, merged to main `c35b7d0` PR #493-498, 5 units
   + docs): forge trusted-exec `e413408` (gh cloud token
   scoped to github.com, self-hosted/GHES secret-stripped,
   untrusted exec fail-closed, plugin git plaintext
@@ -807,14 +827,15 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop 36 audit backlog (non-owner, not yet shipped):
-  registry refresh throttle, timeline mirror cap, global
-  outbound budget, workspace.list parallel derivation,
-  finish observers grouping, workspace status CLI, plus
-  further new-angle audit finds. Owner/design list below
-  is unchanged in loop 36. Loop 36 real 4-provider
-  dogfood is NOT proven (provider key absent; mock/smoke
-  pass only).
+- Loop 37 audit backlog (non-owner, not yet shipped):
+  provider registry `Box::leak` reload growth, file
+  observer non-UTF8 names + watcher hot-path quadratic,
+  OpenCode error excerpt quadratic, byte-budget
+  serialize-to-measure, daemon/core log sanitize,
+  schedule id collision retry, plus further new-angle
+  audit finds. Owner/design list below is unchanged in
+  loop 37. Real 4-provider dogfood PASS on main
+  `c35b7d0`.
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet

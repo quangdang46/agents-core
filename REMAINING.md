@@ -1,14 +1,34 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 36 stacked on main `7912ada`
-(5 units + docs, see Current state). Loop 35 is merged to
-main (`7912ada`, PR #486-492).
+Resumed 2026-12-17; loop 37 stacked on main `c35b7d0`
+(13 units + docs, see Current state). Loop 36 is merged to
+main (`c35b7d0`, PR #493-498).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 36 (2026-12-17, stacked on main `7912ada`, 5 units
+- Loop 37 (2026-12-17, stacked on main `c35b7d0`, 13 units
+  + docs): loop-36 backlog done — registry refresh
+  fingerprint skip + coalesce, timeline mirror row/byte
+  cap, global outbound budget (256 MiB daemon-wide),
+  workspace.list parallel forgeWeb derivation, finish
+  observers grouped per host, `workspace status` CLI;
+  plus audit units: unborn git repo status + porcelain
+  honesty, redaction gaps (secretKey-class, all-URL
+  userinfo/params, Basic/env-assignment/token prefixes)
+  + provider error redaction, provider child PATH
+  sanitize + trusted daemon exec, bounded doctor probe,
+  hosts.json semantic load validation, rewind/fork
+  sqlite load-error propagation, smoke readiness
+  waits for local-credential (status fallback raced it). Tests 1347 passed /
+  0 failed / 2 ignored measured workspace stack head;
+  clippy workspace clean after the status-CLI doc fix.
+  Real dogfood on main `c35b7d0` (scratch outside
+  `.dogfood`, model `xxx`): Claude/Codex/OpenCode/Pi
+  file-edit PASS 4/4 — this also covers the loop-36
+  real gate left unproven then.
+- Loop 36 (2026-12-17, merged to main `c35b7d0` PR #493-498, 5 units
   + docs): forge trusted-exec `e413408` (gh cloud token
   scoped to github.com, self-hosted/GHES secret-stripped,
   untrusted exec fail-closed, plugin git plaintext
@@ -227,8 +247,8 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1336 passed / 0 failed / 2 ignored (measured workspace,
-  loop 36 stack).
+- Tests: 1347 passed / 0 failed / 2 ignored (measured workspace,
+  loop 37 stack).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy workspace 0 at last full run; clippy is advisory in CI,
   not a required gate (owner decision below).
@@ -267,18 +287,19 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-36 since loop 32 (1336 tests; loop 36 real
-   4-provider dogfood NOT proven, key absent, mock/smoke
-   pass — rerun that gate with a key before claiming it).
-2. Remaining audit backlog from loop 36 (non-owner, not yet
-   shipped): registry refresh throttle; timeline mirror
-   cap; global outbound budget; workspace.list parallel
-   derivation; finish observers grouping; workspace
-   status CLI; plus further new-angle audit finds.
+   Loops 33-37 since loop 32 (1347 tests; real
+   4-provider dogfood PASS on main `c35b7d0`).
+2. Remaining audit backlog from loop 37 (non-owner, not yet
+   shipped): provider registry `Box::leak` reload growth
+   (Cow specs); file observer non-UTF8 names + watcher
+   hot-path quadratic; OpenCode error excerpt quadratic;
+   byte-budget serialize-to-measure; daemon/core log
+   terminal-injection sanitize; schedule id collision
+   retry; plus further new-angle audit finds.
 
 ## Owner / design decisions (do not invent)
 
-Summarized to maintainer 2026-12-13, still open (unchanged in loop 36):
+Summarized to maintainer 2026-12-13, still open (unchanged in loop 37):
 
 - Relay/registry hosting and enrollment wire (#3); current
   direct/SSH/`wss://` paths work, relay flag stored fail-closed.
