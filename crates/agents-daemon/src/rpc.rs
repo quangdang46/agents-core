@@ -761,7 +761,7 @@ impl SessionState {
             // visible elsewhere: authority (and its in-flight
             // long RPCs) ends here, not when the caller gets
             // around to unregistering/reporting the close.
-            channel_session.evict();
+            let _ = channel_session.evict();
             drop(channel_session);
             if let Some(removed) = self.channels.remove(&channel_id) {
                 // Only report the incarnation we evicted; a
@@ -776,7 +776,12 @@ impl SessionState {
         closed
     }
 
-    fn evict(&mut self) {
+    /// End this session's authority, returning its virtual
+    /// channels: the caller must evict each channel session
+    /// and unregister its registry id — clearing the map
+    /// alone orphaned authenticated channel sessions (and
+    /// their in-flight long RPCs) in the registry.
+    fn evict(&mut self) -> Vec<VirtualChannel> {
         self.closed = true;
         self.authenticated = false;
         // Identity fields clear with authority: a stale
@@ -793,7 +798,8 @@ impl SessionState {
         self.capabilities.clear();
         self.permissions.clear();
         self.subscriptions.clear();
-        self.channels.clear();
+        let channels: Vec<VirtualChannel> =
+            std::mem::take(&mut self.channels).into_values().collect();
         self.pending_bearer = None;
         self.admission_generation = self.admission_generation.wrapping_add(1);
         // Abort in-flight long RPCs: they passed their gate
@@ -805,6 +811,7 @@ impl SessionState {
         for task in self.long_rpc_tasks.drain(..) {
             task.abort();
         }
+        channels
     }
 }
 
@@ -873,15 +880,39 @@ fn close(out: &Out, code: u16, reason: &str) {
 
 /// Queue a close frame and end the session's authority
 /// (reader stops; in-flight long RPCs abort via eviction).
-async fn close_session(session: &Arc<Mutex<SessionState>>, out: &Out, code: u16, reason: &str) {
-    session.lock().await.evict();
+async fn close_session(
+    registry: &SessionRegistry,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    code: u16,
+    reason: &str,
+) {
+    let channel_ids = evict_session_state(session).await;
+    if !channel_ids.is_empty() {
+        let mut registry = registry.lock().await;
+        for id in channel_ids {
+            registry.remove(&id);
+        }
+    }
     close(out, code, reason);
 }
 
 /// End one session's authority (channel close, physical
-/// disconnect): clear grants and abort its long RPCs.
-pub(crate) async fn evict_session_state(session: &Arc<Mutex<SessionState>>) {
-    session.lock().await.evict();
+/// disconnect): clear grants, abort its long RPCs, and do
+/// the same for every virtual channel admitted on it.
+/// Returns the channel registry ids for the caller to
+/// unregister (the physical entry is the caller's own).
+pub(crate) async fn evict_session_state(session: &Arc<Mutex<SessionState>>) -> Vec<Uuid> {
+    let channels = session.lock().await.evict();
+    let mut ids = Vec::new();
+    for channel in channels {
+        ids.push(channel.registry_id);
+        // Channels do not admit sub-channels today; recurse
+        // anyway so a future nesting cannot orphan authority.
+        let nested = Box::pin(evict_session_state(&channel.session)).await;
+        ids.extend(nested);
+    }
+    ids
 }
 
 fn req_str(body: &Value, field: &str) -> Option<String> {
@@ -1305,10 +1336,19 @@ async fn evict_sessions(
         if Some(id) == exclude {
             continue;
         }
-        let mut session = handle.session.lock().await;
-        if session.authenticated && pred(&session) {
-            session.evict();
-            drop(session);
+        let channels = {
+            let mut session = handle.session.lock().await;
+            if session.authenticated && pred(&session) {
+                Some(session.evict())
+            } else {
+                None
+            }
+        };
+        if let Some(channels) = channels {
+            for channel in channels {
+                evicted.push(channel.registry_id);
+                evicted.extend(evict_session_state(&channel.session).await);
+            }
             close(&handle.tx, close_code::AUTH_FAILED, "session evicted");
             evicted.push(id);
         }
@@ -1345,10 +1385,19 @@ pub(crate) async fn close_admitted_sessions(
     };
     let mut closed = Vec::new();
     for (id, handle) in handles {
-        let mut session = handle.session.lock().await;
-        if session.authenticated {
-            session.evict();
-            drop(session);
+        let channels = {
+            let mut session = handle.session.lock().await;
+            if session.authenticated {
+                Some(session.evict())
+            } else {
+                None
+            }
+        };
+        if let Some(channels) = channels {
+            for channel in channels {
+                closed.push(channel.registry_id);
+                closed.extend(evict_session_state(&channel.session).await);
+            }
             close(&handle.tx, code, reason);
             closed.push(id);
         }
@@ -1465,6 +1514,7 @@ pub async fn handle_inbound(
     let authenticated = is_authenticated(session).await;
     if raw.len() > MAX_PRE_AUTH_FRAME_BYTES && !authenticated {
         close_session(
+            &ctx.registry,
             session,
             out,
             close_code::INVALID_HELLO,
@@ -1483,6 +1533,7 @@ pub async fn handle_inbound(
             Some(guard) => Some(guard),
             None => {
                 close_session(
+                    &ctx.registry,
                     session,
                     out,
                     close_code::THROTTLED,
@@ -1508,6 +1559,7 @@ pub async fn handle_inbound(
                 );
             } else {
                 close_session(
+                    &ctx.registry,
                     session,
                     out,
                     close_code::INVALID_HELLO,
@@ -1530,6 +1582,7 @@ const MAX_SESSION_ENVELOPE_DEPTH: usize = 2;
 /// Reject a malformed/too-deep session envelope the same way in
 /// both cases: `invalid_json` after admission, close 4002 before.
 async fn reject_session_envelope(
+    ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
     request_id: Option<&str>,
@@ -1539,6 +1592,7 @@ async fn reject_session_envelope(
         err(out, request_id, "invalid_json", reason);
     } else {
         close_session(
+            &ctx.registry,
             session,
             out,
             close_code::INVALID_HELLO,
@@ -1598,6 +1652,7 @@ async fn dispatch(
         "session" if body.get("channelId").is_some() => {
             if envelope_depth >= MAX_SESSION_ENVELOPE_DEPTH {
                 reject_session_envelope(
+                    ctx,
                     session,
                     out,
                     request_id.as_deref(),
@@ -1611,6 +1666,7 @@ async fn dispatch(
         "session" => {
             if envelope_depth >= MAX_SESSION_ENVELOPE_DEPTH {
                 reject_session_envelope(
+                    ctx,
                     session,
                     out,
                     request_id.as_deref(),
@@ -1626,6 +1682,7 @@ async fn dispatch(
                     }
                     Err(_) => {
                         reject_session_envelope(
+                            ctx,
                             session,
                             out,
                             request_id.as_deref(),
@@ -1637,6 +1694,7 @@ async fn dispatch(
                 None => {
                     if !is_authenticated(session).await {
                         close_session(
+                            &ctx.registry,
                             session,
                             out,
                             close_code::INVALID_HELLO,
@@ -1658,6 +1716,7 @@ async fn dispatch(
                     "hello with valid auth is required before any other message",
                 );
                 close_session(
+                    &ctx.registry,
                     session,
                     out,
                     close_code::INVALID_HELLO,
@@ -1825,6 +1884,7 @@ async fn handle_channel_envelope(
 ) {
     if !is_authenticated(session).await {
         close_session(
+            &ctx.registry,
             session,
             out,
             close_code::INVALID_HELLO,
@@ -2229,7 +2289,7 @@ async fn reject_hello_close(
     }
     // Clients with neither capability nor hello.auth get only the close
     // code, so their validator never sees an unknown envelope.
-    close_session(session, out, close, "authentication failed").await;
+    close_session(&ctx.registry, session, out, close, "authentication failed").await;
 }
 
 async fn admit_and_greet(
@@ -2412,6 +2472,7 @@ async fn handle_hello(
         })
     {
         close_session(
+            &ctx.registry,
             session,
             out,
             close_code::INVALID_HELLO,
@@ -2427,6 +2488,7 @@ async fn handle_hello(
             Ok(valid) => Some(valid),
             Err(_) => {
                 close_session(
+                    &ctx.registry,
                     session,
                     out,
                     close_code::INVALID_HELLO,
@@ -2543,6 +2605,7 @@ async fn handle_hello(
             {
                 Err(()) => {
                     close_session(
+                        &ctx.registry,
                         session,
                         out,
                         close_code::THROTTLED,
@@ -2614,6 +2677,7 @@ async fn handle_hello(
                 Some(Err(_)) => reject_hello(ctx, session, out, &hello, "invalid_credential").await,
                 None => {
                     close_session(
+                        &ctx.registry,
                         session,
                         out,
                         close_code::THROTTLED,
@@ -2649,6 +2713,7 @@ async fn handle_hello(
                 match verify_password_limited(ctx, token, session_peer_ip(session).await).await {
                     Err(()) => {
                         close_session(
+                            &ctx.registry,
                             session,
                             out,
                             close_code::THROTTLED,
@@ -2711,6 +2776,7 @@ async fn handle_pairing_redeem(
         Ok(permit) => permit,
         Err(()) => {
             close_session(
+                &ctx.registry,
                 session,
                 out,
                 close_code::THROTTLED,
@@ -8619,6 +8685,40 @@ mod bounds_tests {
     }
 
     #[tokio::test]
+    async fn physical_eviction_evicts_virtual_channels() {
+        // Physical eviction (invalid re-hello, inbound budget,
+        // revocation) must end channel authority too and hand
+        // back the registry ids to unregister; clearing the
+        // channel map alone orphaned authenticated channels.
+        let channel_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: ["workspace.read".to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let registry_id = Uuid::new_v4();
+        let mut channels = HashMap::new();
+        channels.insert(
+            "chan-1".to_string(),
+            VirtualChannel {
+                session: channel_session.clone(),
+                registry_id,
+                out: Out::channel(1 << 20).out,
+            },
+        );
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            channels,
+            ..Default::default()
+        }));
+        let ids = evict_session_state(&session).await;
+        assert_eq!(ids, vec![registry_id]);
+        assert!(!session.lock().await.authenticated);
+        let channel = channel_session.lock().await;
+        assert!(!channel.authenticated);
+        assert!(channel.permissions.is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_admission_generation_long_rpc_never_runs() {
         // Evict + re-admit before the spawned task first polls:
         // the old admission's work must not run under the new
@@ -9359,7 +9459,7 @@ mod hostlink_daemon_tests {
             source_id: Some("host-1".into()),
             ..Default::default()
         };
-        session.evict();
+        let _ = session.evict();
         assert!(!session.authenticated);
         assert!(session.principal_id.is_none());
         assert!(session.credential_id.is_none());
