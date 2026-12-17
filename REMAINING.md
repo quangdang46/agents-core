@@ -1,14 +1,41 @@
 # Remaining work
 
-Resumed 2026-12-16; loop 31 stacked on main `6701215`
-(6 units, see Current state). Loop 30 is merged to main
-(`6701215`).
+Resumed 2026-12-17; loop 32 stacked on main `511ba03`
+(9 units + docs, see Current state). Loop 31 is merged to
+main (`511ba03`, PR #456-462).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 31 (2026-12-16, stacked on main `6701215`, 6 units):
+- Loop 32 (2026-12-17, stacked on main `511ba03`, 9 units
+  + docs): security `31ffb5c` (worktree slug containment,
+  Bearer/sk- redaction, secret-env denylist, read-view
+  redaction, git URL scheme, gh repo pinning); rpc strict
+  `3dbad88` (skills selection strict, re-hello attenuation,
+  plugin envelope types, MCP config unknown fields);
+  durability `2d1e30f` (fail-closed queue dispatch/receipts,
+  timeline persist surfacing, IMMEDIATE sqlite tx); state
+  `a3abac0` (unknown-field preserve for agent/schedule/auth,
+  identity quarantine, downgrade version guards, DB
+  migration preflight, save rollback); cancellation
+  `bc69d11` (RAII pending/waiting guards, plugin write
+  poison, single host-link close path); schedule `4038167`
+  (load cadence/identity validation, admission headroom,
+  bounded run text); mcp/cli parity `c808456` (create_agent
+  thinking/system/mcp/feature fields, create_workspace
+  worktree fields, secondary reload coverage, schedule
+  validator sync, clean EPIPE exit, CLI --thinking);
+  examples `7123db6` (bounded capture, dedupe-after-success,
+  settings RMW locks, tunnel probe/close, webhook headers);
+  perf `c3c9b97` (precomputed list counts, indexed merge).
+  Tests 1227 passed / 0 failed / 2 ignored measured
+  workspace; clippy workspace clean after fixes.
+  Real dogfood: 4 providers Claude/Codex/OpenCode/Pi
+  file-edit exact `CLAUDE32`/`CODEX32`/`OC32`/`PI32`,
+  model `xxx`, exit 0 PASS; CLI --thinking create/run
+  exit 0 and worktree slug escape rejected exit 2 PASS.
+- Loop 31 (2026-12-16, merged to main `511ba03` via PR #456-462; stacked on `6701215`, 6 units):
   schedule maxRuns `d82bf82` (durable counter and settle
   transitions); archived/timeline `b17aaa1` (archived agents
   refuse prompts, timeline fallback merges and skips unknown
@@ -162,17 +189,15 @@ from scratch.
 Plugin reload is done (explicit `plugin.reload` RPC+CLI in
 loop 29, config/manifest re-read + source re-resolve;
 concurrent reloads serialized in loop 30) and is no longer
-listed here. Remaining, in roughly this order:
+listed here. The `workspace.create` gate and connected-host
+producer enforcement items need owner confirmation and live
+in the owner section below, not here. Remaining:
 
-1. `workspace.create` gate vs permissions table — needs owner
-   confirmation of intent before changing (see below).
-2. Connected-host producer enforcement for host.update/remove
-   (documented known gap loop 27; owner-confirm intent).
-3. Continue new-angle audits (docs-vs-code, security, dogfood)
+1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 31 closed the schedule/archived-timeline/workspace/
-   cli-parity/daemon-bounds/rpc-honesty units above (1213
-   tests, real 4-provider file-edit dogfood PASS).
+   Loop 32 closed the security/rpc-strict/durability/state/
+   cancellation/schedule/mcp-parity/examples/perf units
+   above (1227 tests, real 4-provider file-edit dogfood PASS).
 
 ## Owner / design decisions (do not invent)
 
