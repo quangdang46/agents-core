@@ -2245,6 +2245,27 @@ async fn session_peer_ip(session: &Arc<Mutex<SessionState>>) -> Option<std::net:
 /// reloads the auth store from disk (file IO + flock-adjacent
 /// reads), which must not pin a runtime thread per hello.
 /// `None` = throttled (all slots busy); caller closes 1013.
+/// Auth-store operation off the async workers: store mutations
+/// wait on the file flock (up to 10s) and reload from disk, so
+/// running them inline pins runtime threads when an external
+/// process holds the lock.
+async fn auth_store_blocking<T, F>(
+    ctx: &RpcContext,
+    operation: F,
+) -> Result<T, crate::auth::AuthError>
+where
+    T: Send + 'static,
+    F: FnOnce(&crate::auth::AuthManager) -> Result<T, crate::auth::AuthError> + Send + 'static,
+{
+    let auth = ctx.auth.clone();
+    match tokio::task::spawn_blocking(move || operation(&auth)).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::auth::AuthError::Io(std::io::Error::other(
+            "auth store task failed",
+        ))),
+    }
+}
+
 async fn authenticate_credential_blocking(
     ctx: &RpcContext,
     token: String,
@@ -2850,14 +2871,18 @@ async fn handle_pairing_create(
         }
     }
     let issuer: Vec<String> = session.lock().await.permissions.iter().cloned().collect();
-    match ctx.auth.create_invitation_typed(
-        &issuer,
-        requested,
-        ttl_secs,
-        label,
-        principal_kind,
-        external_subject,
-    ) {
+    match auth_store_blocking(ctx, move |auth| {
+        auth.create_invitation_typed(
+            &issuer,
+            requested,
+            ttl_secs,
+            label,
+            principal_kind,
+            external_subject,
+        )
+    })
+    .await
+    {
         Ok(created) => send(
             out,
             rpc_response(
@@ -2904,7 +2929,14 @@ async fn handle_credential_revoke(
         )
     };
     if is_service {
-        if let Some((owner, kind)) = ctx.auth.credential_owner(&credential_id) {
+        let credential_owner = {
+            let credential_id = credential_id.clone();
+            auth_store_blocking(ctx, move |auth| Ok(auth.credential_owner(&credential_id)))
+                .await
+                .ok()
+                .flatten()
+        };
+        if let Some((owner, kind)) = credential_owner {
             if kind == PrincipalKind::Service || Some(&owner) == caller_principal.as_ref() {
                 err(
                     out,
@@ -2919,7 +2951,12 @@ async fn handle_credential_revoke(
     if !is_self && !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
-    match ctx.auth.revoke_credential(&credential_id) {
+    match auth_store_blocking(ctx, {
+        let credential_id = credential_id.clone();
+        move |auth| auth.revoke_credential(&credential_id)
+    })
+    .await
+    {
         Ok(revoked) => {
             // Response first, then evict live sessions on the credential
             // (including the caller on self-revoke; the writer is FIFO).
@@ -2966,9 +3003,16 @@ async fn handle_principal_revoke(
     // stays allowed.
     {
         let s = session.lock().await;
-        if s.principal_kind == Some(PrincipalKind::Service)
-            && ctx.auth.principal_kind_of(&principal_id) == Some(PrincipalKind::Service)
-        {
+        let target_is_service = s.principal_kind == Some(PrincipalKind::Service)
+            && auth_store_blocking(ctx, {
+                let principal_id = principal_id.clone();
+                move |auth| Ok(auth.principal_kind_of(&principal_id))
+            })
+            .await
+            .ok()
+            .flatten()
+                == Some(PrincipalKind::Service);
+        if target_is_service {
             err(
                 out,
                 request_id,
@@ -2978,7 +3022,12 @@ async fn handle_principal_revoke(
             return;
         }
     }
-    match ctx.auth.revoke_principal(&principal_id) {
+    match auth_store_blocking(ctx, {
+        let principal_id = principal_id.clone();
+        move |auth| auth.revoke_principal(&principal_id)
+    })
+    .await
+    {
         Ok(revoked) => {
             send(
                 out,
@@ -3008,7 +3057,7 @@ async fn handle_principal_list(
     if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
-    match ctx.auth.list_principals() {
+    match auth_store_blocking(ctx, |auth| auth.list_principals()).await {
         Ok(principals) => send(
             out,
             rpc_response(
@@ -3144,7 +3193,11 @@ async fn handle_password_set(
         }
         None => None,
     };
-    if let Err(e) = ctx.auth.set_password_hash_cas(&password_epoch, hash) {
+    if let Err(e) = auth_store_blocking(ctx, move |auth| {
+        auth.set_password_hash_cas(&password_epoch, hash)
+    })
+    .await
+    {
         err(out, request_id, e.code(), &e.to_string());
         return;
     }

@@ -194,9 +194,32 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// `read_to_string` with a hard cap enforced before allocation
 /// grows past it: reads at most `cap + 1` bytes and errors
 /// `InvalidData` when the file is larger.
+/// Open a regular file without ever blocking on a FIFO/device:
+/// `O_NONBLOCK` makes the open itself return immediately, then
+/// `fstat` rejects anything that is not a regular file (a
+/// symlink to a regular file still works; a symlink to a FIFO
+/// is refused fast instead of hanging the caller forever).
+pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 pub fn read_to_string_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
@@ -320,5 +343,30 @@ mod secret_env_tests {
         assert!(!super::is_secret_env_key("MONKEY"));
         assert!(!super::is_secret_env_key("PATH"));
         assert_eq!(env["PATH"], "/bin");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod regular_file_tests {
+    #[test]
+    fn fifo_and_symlink_to_fifo_refused_fast_regular_ok() {
+        let dir = std::env::temp_dir().join(format!("agents-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Would block forever on a plain File::open.
+        assert!(super::read_to_string_capped(&fifo, 1024).is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert!(super::open_regular_file(&link).is_err());
+        let regular = dir.join("config.json");
+        std::fs::write(&regular, "{}").unwrap();
+        assert_eq!(super::read_to_string_capped(&regular, 1024).unwrap(), "{}");
+        let reg_link = dir.join("reg-link");
+        std::os::unix::fs::symlink(&regular, &reg_link).unwrap();
+        assert_eq!(super::read_to_string_capped(&reg_link, 1024).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
