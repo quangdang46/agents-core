@@ -407,11 +407,76 @@ struct TaskInfo {
     track: bool,
 }
 
+/// Caps for the session-scoped task tables: a provider (or a
+/// prompt-injected stream) declaring tasks forever otherwise
+/// grows them without bound for the session's life, and every
+/// task frame rebuilds the background-work list over all of
+/// them (quadratic). Terminal tasks prune first; past the cap
+/// with everything running, new declarations are refused
+/// (undeclared tasks already get no descriptor).
+const MAX_CLAUDE_TASKS: usize = 512;
+const MAX_CLAUDE_TASK_ALIASES: usize = 1024;
+const MAX_TASK_ID_BYTES: usize = 256;
+const MAX_TASK_TEXT_BYTES: usize = 4096;
+
+fn truncate_task_text(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 impl ClaudeTaskState {
     /// Any declared task still running (background wakeup /
     /// idle-collection veto).
     pub fn has_running(&self) -> bool {
         self.tasks.values().any(|t| t.status == "running")
+    }
+
+    /// Make room for one new task: prune terminal tasks (and
+    /// aliases/owners pointing at them). False when the cap is
+    /// full of running tasks.
+    fn admit_task(&mut self) -> bool {
+        if self.tasks.len() < MAX_CLAUDE_TASKS {
+            return true;
+        }
+        self.tasks.retain(|_, t| t.status == "running");
+        let live = &self.tasks;
+        self.aliases.retain(|_, task| live.contains_key(task));
+        self.owners.retain(|_, task| live.contains_key(task));
+        self.tasks.len() < MAX_CLAUDE_TASKS
+    }
+
+    fn insert_alias(&mut self, tool: String, task: String) {
+        if tool.len() > MAX_TASK_ID_BYTES {
+            return;
+        }
+        if !self.aliases.contains_key(&tool) && self.aliases.len() >= MAX_CLAUDE_TASK_ALIASES {
+            let live = &self.tasks;
+            self.aliases.retain(|_, t| live.contains_key(t));
+            if self.aliases.len() >= MAX_CLAUDE_TASK_ALIASES {
+                return;
+            }
+        }
+        self.aliases.insert(tool, task);
+    }
+
+    fn insert_owner(&mut self, tool: String, task: String) {
+        if tool.len() > MAX_TASK_ID_BYTES {
+            return;
+        }
+        if !self.owners.contains_key(&tool) && self.owners.len() >= MAX_CLAUDE_TASK_ALIASES {
+            let live = &self.tasks;
+            self.owners.retain(|_, t| live.contains_key(t));
+            if self.owners.len() >= MAX_CLAUDE_TASK_ALIASES {
+                return;
+            }
+        }
+        self.owners.insert(tool, task);
     }
 }
 
@@ -584,7 +649,7 @@ impl ClaudeLineMapper {
                     }
                     // A sidechain tool launch owns nested tasks.
                     if let ClaudeStreamEvent::ToolUse { id, .. } = &event {
-                        self.tasks.owners.insert(id.clone(), task_id.clone());
+                        self.tasks.insert_owner(id.clone(), task_id.clone());
                     }
                 }
                 continue;
@@ -743,7 +808,7 @@ impl ClaudeLineMapper {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if task_id.is_empty() {
+        if task_id.is_empty() || task_id.len() > MAX_TASK_ID_BYTES {
             return out;
         }
         match subtype {
@@ -767,18 +832,23 @@ impl ClaudeLineMapper {
                 // to the existing descriptor, keep the first.
                 if self.tasks.tasks.contains_key(&task_id) {
                     if let Some(tool) = &tool_use_id {
-                        self.tasks.aliases.insert(tool.clone(), task_id.clone());
+                        self.tasks.insert_alias(tool.clone(), task_id.clone());
                     }
                     if let Some(info) = self.tasks.tasks.get_mut(&task_id) {
                         info.status = "running".to_string();
                         info.backgrounded = true;
                     }
                 } else {
-                    let description = frame
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    if !self.tasks.admit_task() {
+                        return out;
+                    }
+                    let description = truncate_task_text(
+                        frame
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        MAX_TASK_TEXT_BYTES,
+                    );
                     let track = matches!(task_type, "local_agent" | "local_workflow");
                     let title = if task_type == "local_workflow" {
                         "Workflow".to_string()
@@ -791,7 +861,7 @@ impl ClaudeLineMapper {
                         .as_ref()
                         .and_then(|tool| self.tasks.owners.get(tool).cloned());
                     if let Some(tool) = &tool_use_id {
-                        self.tasks.aliases.insert(tool.clone(), task_id.clone());
+                        self.tasks.insert_alias(tool.clone(), task_id.clone());
                     }
                     self.tasks.tasks.insert(
                         task_id.clone(),
@@ -829,7 +899,7 @@ impl ClaudeLineMapper {
                     }
                     if let Some(desc) = frame.get("description").and_then(|v| v.as_str()) {
                         if !desc.is_empty() {
-                            info.description = desc.to_string();
+                            info.description = truncate_task_text(desc, MAX_TASK_TEXT_BYTES);
                         }
                     }
                 }
@@ -850,7 +920,7 @@ impl ClaudeLineMapper {
                     info.status = normalize_task_status(status);
                     if let Some(summary) = frame.get("summary").and_then(|v| v.as_str()) {
                         if !summary.is_empty() && info.title == "Workflow" {
-                            info.description = summary.to_string();
+                            info.description = truncate_task_text(summary, MAX_TASK_TEXT_BYTES);
                         }
                     }
                 }
@@ -2747,5 +2817,41 @@ done
         assert_eq!(result.final_text, "hello2");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_tables_capped_and_terminal_tasks_pruned() {
+        let mut mapper = ClaudeLineMapper::new(None);
+        for i in 0..(MAX_CLAUDE_TASKS + 50) {
+            let line = format!(
+                r#"{{"type":"system","subtype":"task_started","task_id":"t{i}","tool_use_id":"tu{i}","task_type":"local_agent","description":"{}"}}"#,
+                "x".repeat(MAX_TASK_TEXT_BYTES + 100)
+            );
+            mapper.feed(&line, "claude", "turn-1");
+        }
+        assert_eq!(mapper.tasks.tasks.len(), MAX_CLAUDE_TASKS);
+        assert!(mapper.tasks.aliases.len() <= MAX_CLAUDE_TASK_ALIASES);
+        assert!(
+            mapper
+                .tasks
+                .tasks
+                .values()
+                .all(|t| t.description.len() <= MAX_TASK_TEXT_BYTES),
+            "descriptions truncated"
+        );
+        // Complete one, then a new declaration prunes the
+        // terminal task instead of being refused forever.
+        mapper.feed(
+            r#"{"type":"system","subtype":"task_notification","task_id":"t0","status":"completed"}"#,
+            "claude",
+            "turn-1",
+        );
+        mapper.feed(
+            r#"{"type":"system","subtype":"task_started","task_id":"fresh","tool_use_id":"tuf","task_type":"local_agent","description":"new"}"#,
+            "claude",
+            "turn-1",
+        );
+        assert!(mapper.tasks.tasks.contains_key("fresh"));
+        assert!(!mapper.tasks.tasks.contains_key("t0"));
     }
 }

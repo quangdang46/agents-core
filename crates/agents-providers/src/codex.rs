@@ -452,7 +452,7 @@ async fn spawn_initialized(
     // fill the bounded channel and strand the response.
     let initialized = crate::jsonrpc::drain_while(
         &mut incoming,
-        transport.request("initialize", initialize_params()),
+        transport.request_timeout("initialize", initialize_params(), crate::SETUP_RPC_TIMEOUT),
     )
     .await;
     if let Err(e) = initialized {
@@ -583,14 +583,24 @@ impl CodexClient {
             config.mcp_servers.as_ref(),
         );
         apply_codex_endpoint(&mut params, &self.id, &self.label, &self.env);
-        let started =
-            crate::jsonrpc::drain_while(&mut incoming, transport.request("thread/start", params))
-                .await?;
+        let started = crate::jsonrpc::drain_while(
+            &mut incoming,
+            transport.request_timeout("thread/start", params, crate::SETUP_RPC_TIMEOUT),
+        )
+        .await;
+        let started = match started {
+            Ok(v) => v,
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         let thread_id = started
             .get("thread")
             .and_then(|t| t.get("id"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
+                transport.kill_child();
                 AgentsError::provider(&self.id, "AppServer thread/start gave no thread id")
             })?
             .to_string();
@@ -659,23 +669,38 @@ impl AgentClient for CodexClient {
         );
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request("thread/resume", resume_params.clone()),
+            transport.request_timeout(
+                "thread/resume",
+                resume_params.clone(),
+                crate::SETUP_RPC_TIMEOUT,
+            ),
         )
         .await;
         if resumed.is_err() {
             let _ = crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.request("thread/unarchive", json!({ "threadId": handle.session_id })),
+                transport.request_timeout(
+                    "thread/unarchive",
+                    json!({ "threadId": handle.session_id }),
+                    crate::SETUP_RPC_TIMEOUT,
+                ),
             )
             .await;
             // Only a definitive gone-thread is stale (fresh
             // fallback); auth/config errors propagate.
             crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.request_raw("thread/resume", resume_params),
+                transport.request_raw_timeout(
+                    "thread/resume",
+                    resume_params,
+                    crate::SETUP_RPC_TIMEOUT,
+                ),
             )
             .await
-            .map_err(|e| crate::common::resume_rpc_error(&self.id, &e))?;
+            .map_err(|e| {
+                transport.kill_child();
+                crate::common::resume_rpc_error(&self.id, &e)
+            })?;
         }
         Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
     }
@@ -809,18 +834,22 @@ impl CodexSession {
         );
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request("thread/resume", params.clone()),
+            transport.request_timeout("thread/resume", params.clone(), crate::SETUP_RPC_TIMEOUT),
         )
         .await;
         if resumed.is_err() {
             let _ = crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.request("thread/unarchive", json!({ "threadId": thread_id })),
+                transport.request_timeout(
+                    "thread/unarchive",
+                    json!({ "threadId": thread_id }),
+                    crate::SETUP_RPC_TIMEOUT,
+                ),
             )
             .await;
             if let Err(e) = crate::jsonrpc::drain_while(
                 &mut incoming,
-                transport.request("thread/resume", params),
+                transport.request_timeout("thread/resume", params, crate::SETUP_RPC_TIMEOUT),
             )
             .await
             {

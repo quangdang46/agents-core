@@ -442,6 +442,15 @@ impl AcpTransport {
         self.inner.request_raw(method, params).await
     }
 
+    pub async fn request_raw_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Value, Value> {
+        self.inner.request_raw_timeout(method, params, limit).await
+    }
+
     /// `request` with a deadline and pending-waiter cleanup.
     pub async fn request_timeout(
         &self,
@@ -572,16 +581,24 @@ impl AcpClient {
         // strand the initialize response behind it.
         let initialized = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request(
+            transport.request_timeout(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
                     "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
                     "clientInfo": { "name": "agents-core", "version": "0.1.0" },
                 }),
+                crate::SETUP_RPC_TIMEOUT,
             ),
         )
-        .await?;
+        .await;
+        let initialized = match initialized {
+            Ok(v) => v,
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         let agent_caps = initialized
             .get("agentCapabilities")
             .or_else(|| initialized.get("capabilities"));
@@ -663,7 +680,7 @@ impl AgentClient for AcpClient {
         let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request(
+            transport.request_timeout(
                 "session/new",
                 json!({
                     "cwd": config.cwd,
@@ -673,13 +690,22 @@ impl AgentClient for AcpClient {
                         .map(agents_core::provider::mcp_servers_acp)
                         .unwrap_or_else(|| json!([])),
                 }),
+                crate::SETUP_RPC_TIMEOUT,
             ),
         )
-        .await?;
+        .await;
+        let new_session = match new_session {
+            Ok(v) => v,
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         let session_id = new_session
             .get("sessionId")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
+                transport.kill_child();
                 AgentsError::provider(&*self.spec.id, "ACP session/new gave no sessionId")
             })?
             .to_string();
@@ -735,7 +761,7 @@ impl AgentClient for AcpClient {
         }
         let loaded = crate::jsonrpc::drain_while(
             &mut incoming,
-            transport.request_raw(
+            transport.request_raw_timeout(
                 "session/load",
                 json!({
                     "sessionId": session_id,
@@ -746,10 +772,14 @@ impl AgentClient for AcpClient {
                         .map(agents_core::provider::mcp_servers_acp)
                         .unwrap_or_else(|| json!([])),
                 }),
+                crate::SETUP_RPC_TIMEOUT,
             ),
         )
         .await
-        .map_err(|e| crate::common::resume_rpc_error(&self.spec.id, &e))?;
+        .map_err(|e| {
+            transport.kill_child();
+            crate::common::resume_rpc_error(&self.spec.id, &e)
+        })?;
         let session = self.build_session(
             session_id,
             transport,
