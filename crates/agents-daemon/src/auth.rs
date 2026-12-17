@@ -574,7 +574,7 @@ pub struct Authenticated {
     pub external_subject: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CreatedInvitation {
     /// Shown once to the issuer; only its hash is stored.
     pub code: String,
@@ -583,13 +583,35 @@ pub struct CreatedInvitation {
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RedeemedInvitation {
     /// Shown once to the redeeming client; only its hash is stored.
     pub token: String,
     pub principal_id: String,
     pub credential_id: String,
     pub permissions: Vec<String>,
+}
+
+impl std::fmt::Debug for CreatedInvitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedInvitation")
+            .field("code", &"[redacted]")
+            .field("invitation_id", &self.invitation_id)
+            .field("permissions", &self.permissions)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RedeemedInvitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedeemedInvitation")
+            .field("token", &"[redacted]")
+            .field("principal_id", &self.principal_id)
+            .field("credential_id", &self.credential_id)
+            .field("permissions", &self.permissions)
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -113,7 +113,7 @@ fn write_private(path: &Path, text: &str) -> crate::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTarget {
     /// `direct` (WebSocket URL) or `ssh` (`ssh://` transport URI,
@@ -132,6 +132,20 @@ pub struct HostTarget {
     /// not model.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for HostTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostTarget")
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "[redacted]"),
+            )
+            .field("auth_kind", &self.auth_kind)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HostTarget {
@@ -1077,5 +1091,19 @@ mod tests {
         .unwrap();
         let views = registry.list().unwrap();
         assert_eq!(views[0].target_url, "ws://127.0.0.1:6767/");
+    }
+
+    #[test]
+    fn debug_redacts_credential() {
+        let target = HostTarget {
+            kind: "direct".into(),
+            url: "ws://127.0.0.1:1".into(),
+            credential: Some("PLANTED-SECRET".into()),
+            auth_kind: None,
+            extra: Default::default(),
+        };
+        let out = format!("{target:?}");
+        assert!(!out.contains("PLANTED-SECRET"), "{out}");
+        assert!(out.contains("[redacted]"));
     }
 }

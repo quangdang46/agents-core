@@ -90,7 +90,7 @@ impl Default for AgentCapabilityFlags {
 /// MCP server configuration (discriminated union on `type`).
 /// Serializes camelCase (`alwaysLoad`); the legacy snake_case
 /// spelling stays readable.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "lowercase",
@@ -132,6 +132,54 @@ pub enum McpServerConfig {
         )]
         always_load: Option<bool>,
     },
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // env/header values hold credentials; names only.
+        fn keys(map: &Option<HashMap<String, String>>) -> Vec<String> {
+            let mut keys: Vec<String> = map
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            keys
+        }
+        match self {
+            McpServerConfig::Stdio {
+                command,
+                args,
+                env,
+                always_load,
+            } => f
+                .debug_struct("McpServerConfig::Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env_keys", &keys(env))
+                .field("always_load", always_load)
+                .finish(),
+            McpServerConfig::Http {
+                url,
+                headers,
+                always_load,
+            } => f
+                .debug_struct("McpServerConfig::Http")
+                .field("url", url)
+                .field("header_keys", &keys(headers))
+                .field("always_load", always_load)
+                .finish(),
+            McpServerConfig::Sse {
+                url,
+                headers,
+                always_load,
+            } => f
+                .debug_struct("McpServerConfig::Sse")
+                .field("url", url)
+                .field("header_keys", &keys(headers))
+                .field("always_load", always_load)
+                .finish(),
+        }
+    }
 }
 
 /// Manual `Deserialize`: serde cannot combine an internally
