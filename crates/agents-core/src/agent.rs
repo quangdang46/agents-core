@@ -226,6 +226,11 @@ pub struct AgentRecord {
     /// (`docs/agent-lifecycle.md` autoArchive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_archive: Option<bool>,
+    /// Unknown fields preserved through load/save: a newer
+    /// build's additions must survive an older binary's save
+    /// (downgrade must not silently strip state).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl AgentRecord {
@@ -259,6 +264,7 @@ impl AgentRecord {
             archived_at: None,
             background: None,
             auto_archive: None,
+            extra: serde_json::Map::new(),
         }
     }
 

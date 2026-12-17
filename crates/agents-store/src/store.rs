@@ -22,10 +22,69 @@ pub struct SqliteStore {
     receipts: ReceiptStore,
 }
 
+/// Read `schema_versions` read-only and refuse newer schemas
+/// before any module opens (and migrates) the file. Writable
+/// open refuses a known module whose `version` or
+/// `min_reader_version` exceeds what this build stamps;
+/// read-only open refuses only `min_reader_version` beyond
+/// support. Unknown modules are preserved untouched. A
+/// missing/empty file or a file without `schema_versions`
+/// passes (fresh database; module setup creates it).
+fn preflight_schema_versions(path: &Path, writable: bool) -> Result<(), StoreError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if metadata.len() == 0 {
+        return Ok(());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
+    let mut stmt =
+        conn.prepare("SELECT module, version, min_reader_version FROM schema_versions")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (module, version, min_reader) = row?;
+        let Some((_, supported, _)) = crate::schema::SCHEMA_VERSIONS
+            .iter()
+            .find(|(name, _, _)| *name == module)
+        else {
+            continue; // unknown module: preserved, never touched
+        };
+        if min_reader > *supported || (writable && version > *supported) {
+            return Err(StoreError::Message(format!(
+                "{module} schema version {version} (min_reader_version {min_reader}) is newer than supported ({supported}); refusing to {} the database",
+                if writable { "open or migrate" } else { "read" }
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     /// Open (creating if needed) the database at `path` and ensure both
     /// modules' schemas exist. Creates the parent directory when missing.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        // Migration preflight before mutating anything (no
+        // file creation, WAL pragma, or module migration): a
+        // database from a newer build fails closed whole,
+        // never half-migrated module by module.
+        preflight_schema_versions(path, true)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -80,6 +139,7 @@ impl SqliteStore {
     /// migrated, or chmodded. A missing file is an error (the
     /// caller decides whether absence means "no timeline yet").
     pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        preflight_schema_versions(path, false)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
             timeline: SqliteTimelineBackend::open_read_only(path)?,
@@ -369,6 +429,48 @@ mod tests {
             store.queue_store().list_by_recipient("agt-1").unwrap()[0].id,
             "m1"
         );
+    }
+
+    #[test]
+    fn preflight_refuses_newer_schema_without_partial_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        drop(SqliteStore::open(&path).unwrap());
+        // Simulate a newer build: timeline v3 (min_reader still
+        // readable) plus an unknown module row.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE schema_versions SET version = 3 WHERE module = 'timeline'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schema_versions VALUES ('future_module', 9, 9)",
+                [],
+            )
+            .unwrap();
+        }
+        // Writable open fails closed before migrating anything.
+        let err = SqliteStore::open(&path).err().unwrap();
+        assert!(err.to_string().contains("newer than supported"), "{err}");
+        // Read-only open is allowed (min_reader ok) and the
+        // unknown module row is preserved.
+        let store = SqliteStore::open_read_only(&path).unwrap();
+        let versions = store.schema_versions().unwrap();
+        assert!(versions.contains(&("timeline".to_string(), 3, 2)));
+        assert!(versions.contains(&("future_module".to_string(), 9, 9)));
+        drop(store);
+        // min_reader beyond support refuses even read-only.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE schema_versions SET min_reader_version = 3 WHERE module = 'timeline'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(SqliteStore::open_read_only(&path).is_err());
     }
 
     #[test]

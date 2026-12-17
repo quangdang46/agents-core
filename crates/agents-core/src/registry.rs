@@ -123,6 +123,41 @@ impl AgentRegistry {
                 }
             }
             loaded.sort_by_key(|(file, record)| file != &self.path_for(record));
+            // Duplicate identity files (same id, another cwd
+            // dir): the canonical copy wins and non-canonical,
+            // non-legacy copies are quarantined by rename —
+            // preserved on disk, never loaded again, so deleting
+            // the canonical file cannot resurrect a stale twin.
+            {
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for (file, record) in &loaded {
+                    if !seen.insert(record.id.as_str()) {
+                        if file != &self.path_for(record) && file != &self.legacy_path_for(record) {
+                            let quarantine = file.with_extension("json.duplicate");
+                            let target = if quarantine.exists() {
+                                file.with_extension(format!(
+                                    "json.duplicate-{}",
+                                    std::process::id()
+                                ))
+                            } else {
+                                quarantine
+                            };
+                            match std::fs::rename(file, &target) {
+                                Ok(()) => eprintln!(
+                                    "warning: quarantined duplicate agent file {} -> {}",
+                                    file.display(),
+                                    target.display()
+                                ),
+                                Err(e) => eprintln!(
+                                    "warning: could not quarantine duplicate agent file {}: {}",
+                                    file.display(),
+                                    e
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
             for (_, record) in &loaded {
                 agents
                     .entry(record.id.clone())
@@ -200,6 +235,19 @@ impl AgentRegistry {
             Err(e) => return Err(e.into()),
         };
         match serde_json::from_str::<AgentRecord>(&text) {
+            // Identity is the file stem: a record whose id does
+            // not match its filename is quarantined as corrupt
+            // (never loaded, never overwritten, never tombstoned)
+            // instead of resurrecting under a second identity.
+            Ok(record) if file.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str()) => {
+                Ok(DiskRecord::Corrupt {
+                    path: file.to_path_buf(),
+                    reason: format!(
+                        "record id '{}' does not match file name; quarantined",
+                        record.id
+                    ),
+                })
+            }
             Ok(record) => Ok(DiskRecord::Present(Box::new(record))),
             // A corrupt record must not blank the whole registry;
             // the caller skips it and keeps going (same policy as
@@ -417,7 +465,25 @@ impl AgentRegistry {
             }
             DiskRecord::Missing => {}
         }
-        self.persist(record)?;
+        if let Err(e) = self.persist(record) {
+            // Roll memory back to the last durable baseline:
+            // callers mutate the in-memory record before save,
+            // so leaving it mutated would ack-on-retry a change
+            // that never landed.
+            match self
+                .baseline
+                .get(&record.id)
+                .and_then(|json| serde_json::from_value::<AgentRecord>(json.clone()).ok())
+            {
+                Some(baseline) => {
+                    self.agents.insert(record.id.clone(), baseline);
+                }
+                None => {
+                    self.agents.remove(&record.id);
+                }
+            }
+            return Err(e);
+        }
         self.corrupt_ids.remove(&record.id);
         self.baseline.insert(record.id.clone(), record_json(record));
         self.agents.insert(record.id.clone(), record.clone());
@@ -620,6 +686,47 @@ mod tests {
         assert_eq!(loaded.last_status, AgentStatus::Initializing);
         // file lives under the sanitized cwd directory
         assert!(reg2.path_for(loaded).ends_with("agents/tmp-work/a1.json"));
+    }
+
+    #[test]
+    fn mismatched_stem_quarantined_and_duplicate_twin_renamed() {
+        let dir = tmp_home();
+        let mut reg = AgentRegistry::new(dir.path());
+        let rec = reg
+            .insert(AgentRecord::new(
+                "a1".into(),
+                "codex".into(),
+                "/tmp/work".into(),
+            ))
+            .unwrap();
+        // Unknown field from a newer build survives load/save.
+        let canonical = reg.path_for(&rec);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&canonical).unwrap()).unwrap();
+        value["futureField"] = serde_json::json!({"x": 1});
+        std::fs::write(&canonical, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        // Duplicate twin in another cwd dir + mismatched stem.
+        let twin_dir = dir.path().join("agents").join("other-dir");
+        std::fs::create_dir_all(&twin_dir).unwrap();
+        std::fs::copy(&canonical, twin_dir.join("a1.json")).unwrap();
+        std::fs::copy(&canonical, twin_dir.join("zz.json")).unwrap();
+
+        let mut reg2 = AgentRegistry::new(dir.path());
+        assert_eq!(reg2.load_from_disk().unwrap(), 1);
+        assert_eq!(
+            reg2.get("a1").unwrap().extra["futureField"],
+            serde_json::json!({"x": 1})
+        );
+        assert!(reg2.get("zz").is_none());
+        assert!(!twin_dir.join("a1.json").exists(), "twin quarantined");
+        assert!(twin_dir.join("a1.json.duplicate").exists());
+        assert!(twin_dir.join("zz.json").exists(), "mismatch preserved");
+        // Save round-trips the unknown field.
+        let snapshot = reg2.get("a1").unwrap().clone();
+        reg2.save(&snapshot).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&canonical).unwrap()).unwrap();
+        assert_eq!(saved["futureField"], serde_json::json!({"x": 1}));
     }
 
     #[test]
