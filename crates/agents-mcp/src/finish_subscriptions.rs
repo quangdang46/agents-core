@@ -33,10 +33,12 @@
 use agents_core::tasks::MessageSenderKind;
 use agents_core::AgentsCore;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishSubscription {
@@ -409,6 +411,50 @@ fn stored_accepted(home: &Path, subscription: &FinishSubscription) -> Option<boo
     }
 }
 
+/// Grouped destination polling: every observer for the same
+/// `serverId` shares one `agent.list` result per poll
+/// interval instead of each subscription issuing its own RPC
+/// every interval (N children on one host = N identical
+/// lists, N virtual channels). Concurrent observers coalesce
+/// on the per-server lock; a result younger than the poll
+/// interval is reused. The fetching observer's producer
+/// identity carries the call — grants are the same daemon
+/// set for every observer, and the payload is host-wide.
+type PollSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<Value, String>)>>>;
+
+fn poll_slots() -> &'static Mutex<HashMap<String, PollSlot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, PollSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn grouped_poll<F, Fut>(server_id: &str, ttl: Duration, fetch: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let slot = {
+        let mut slots = poll_slots().lock().unwrap();
+        // Bound the slot map: dead servers' slots are dropped
+        // once the map grows past a generous host count.
+        if slots.len() > 256 {
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        slots
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot.lock().await;
+    if let Some((at, result)) = guard.as_ref() {
+        if at.elapsed() < ttl {
+            return result.clone();
+        }
+    }
+    let result = fetch().await;
+    *guard = Some((Instant::now(), result.clone()));
+    result
+}
+
 /// Observe one subscription until it dispatches and is consumed.
 /// Polls the destination `agent.list`; three consecutive failed
 /// attempts end the watch with a status-unknown notice, a removed
@@ -448,15 +494,21 @@ pub async fn observe_until_settled(
         }
         tokio::time::sleep(poll_interval).await;
         let producer = format!("agent:{}", subscription.caller_agent_id);
-        let result = host_links
-            .call_by_server_id(
-                &subscription.server_id,
-                "agent.list",
-                json!({}),
-                &caller,
-                &producer,
-            )
-            .await;
+        // Keyed by home + server: several cores/MCP processes
+        // in one process (tests, embedded) must never share a
+        // poll result across different host registries.
+        let poll_key = format!("{}\0{}", core.home().display(), subscription.server_id);
+        let result = grouped_poll(&poll_key, poll_interval, || {
+            let host_links = host_links.clone();
+            let server_id = subscription.server_id.clone();
+            let caller = caller.clone();
+            async move {
+                host_links
+                    .call_by_server_id(&server_id, "agent.list", json!({}), &caller, &producer)
+                    .await
+            }
+        })
+        .await;
         // Terminal outcome candidate from this poll, if any.
         let mut terminal: Option<String> = None;
         match result {
@@ -614,6 +666,48 @@ mod tests {
         )
         .unwrap();
         assert!(load(home.path()).unwrap()[0].accepted);
+    }
+
+    #[tokio::test]
+    async fn grouped_poll_shares_one_fetch_per_server_per_interval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch = |fetches: Arc<AtomicUsize>| {
+            move || {
+                let fetches = fetches.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "agents": [] }))
+                }
+            }
+        };
+        // Same server within the interval: one fetch, shared.
+        for _ in 0..3 {
+            let result = grouped_poll(
+                "grouped-test-server",
+                Duration::from_secs(60),
+                fetch(fetches.clone()),
+            )
+            .await;
+            assert!(result.is_ok());
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        // A different server fetches its own.
+        let _ = grouped_poll(
+            "grouped-test-other",
+            Duration::from_secs(60),
+            fetch(fetches.clone()),
+        )
+        .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        // Zero TTL never reuses.
+        let _ = grouped_poll(
+            "grouped-test-server",
+            Duration::ZERO,
+            fetch(fetches.clone()),
+        )
+        .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
