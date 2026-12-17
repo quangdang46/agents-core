@@ -591,7 +591,9 @@ pub struct VirtualChannel {
 pub const MAX_VIRTUAL_CHANNELS: usize = 64;
 
 /// Per-connection session state: hello identity, admission, subscriptions.
-#[derive(Debug, Default)]
+/// `Debug` is manual: `pending_bearer` is a credential and must
+/// never reach a log line through a derived impl.
+#[derive(Default)]
 pub struct SessionState {
     pub client_id: Option<String>,
     pub client_type: Option<String>,
@@ -655,6 +657,38 @@ pub struct SessionState {
     /// ordering is preserved): eviction landing after their
     /// gate, during an await, must abort them the same way.
     pub long_rpc_tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionState")
+            .field("client_id", &self.client_id)
+            .field("client_type", &self.client_type)
+            .field("protocol_version", &self.protocol_version)
+            .field("capabilities", &self.capabilities)
+            .field("subscriptions", &self.subscriptions)
+            .field("conn_id", &self.conn_id)
+            .field("peer_ip", &self.peer_ip)
+            .field("authenticated", &self.authenticated)
+            .field("principal_id", &self.principal_id)
+            .field("source_id", &self.source_id)
+            .field("credential_id", &self.credential_id)
+            .field("auth_kind", &self.auth_kind)
+            .field("principal_kind", &self.principal_kind)
+            .field("permissions", &self.permissions)
+            .field(
+                "pending_bearer",
+                &self.pending_bearer.as_ref().map(|_| "<redacted>"),
+            )
+            .field("closed", &self.closed)
+            .field("channels", &self.channels)
+            .field("virtual_channel", &self.virtual_channel)
+            .field("long_rpc_slots", &self.long_rpc_slots)
+            .field("forge_slots", &self.forge_slots)
+            .field("admission_generation", &self.admission_generation)
+            .field("long_rpc_tasks", &self.long_rpc_tasks)
+            .finish()
+    }
 }
 
 impl SessionState {
@@ -8536,6 +8570,39 @@ async fn dispatch_admitted_inner(
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
+
+    #[test]
+    fn session_state_debug_redacts_pending_bearer() {
+        // Planted assembled fake: the value must not appear in
+        // Debug output, including through a nested virtual
+        // channel's session.
+        let fake = ["fake", "bearer", "value", "12345"].join("-");
+        let channel = Out::channel(1 << 20);
+        let mut session = SessionState {
+            pending_bearer: Some(fake.clone()),
+            ..Default::default()
+        };
+        session.channels.insert(
+            "chan-1".to_string(),
+            VirtualChannel {
+                session: Arc::new(Mutex::new(SessionState {
+                    pending_bearer: Some(fake.clone()),
+                    ..Default::default()
+                })),
+                registry_id: Uuid::new_v4(),
+                out: channel.out,
+            },
+        );
+        let debug = format!("{session:?}");
+        assert!(
+            !debug.contains(&fake),
+            "pending_bearer leaked into Debug: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "redaction marker missing: {debug}"
+        );
+    }
 
     #[test]
     fn strict_optional_getters_reject_wrong_types() {

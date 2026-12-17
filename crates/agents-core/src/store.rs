@@ -797,6 +797,16 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// Delete every receipt in one `(namespace, scope_id)`
+    /// scope (agent deletion drops the agent's prompt
+    /// receipts; see `ReceiptStore::delete_scope`).
+    pub fn delete_receipt_scope(&self, namespace: &str, scope_id: &str) -> Result<usize> {
+        self.store
+            .receipts()
+            .delete_scope(namespace, scope_id)
+            .map_err(store_error)
+    }
+
     /// Roll back a still-`admitted` receipt claim after a
     /// pre-handoff rejection, so the same key can retry.
     pub fn delete_admitted_receipt(

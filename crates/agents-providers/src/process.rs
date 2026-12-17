@@ -523,17 +523,26 @@ fn sweep_stale_mcp_config_files() {
     });
 }
 
-#[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
-    // Signal 0: existence/permission probe, no signal sent.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_is_alive(_pid: u32) -> bool {
-    // No portable probe: never delete another process's file.
-    true
+    // 0 and values past `pid_t` are never a real pid: as a
+    // `kill` target 0 means our own process group and a
+    // wrapped-negative value means another process group, so
+    // probing either would report a bogus owner alive forever
+    // and its stale config file would never sweep.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // Signal 0: existence/permission probe, no signal sent.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        // No portable probe: never delete another process's file.
+        true
+    }
 }
 
 pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
@@ -616,6 +625,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(drain.await.unwrap(), 256 * 1024);
+    }
+
+    #[test]
+    fn pid_is_alive_rejects_non_pids() {
+        // 0 is our own process group to kill(2) and values
+        // past i32::MAX wrap negative (another process
+        // group); neither is a live owner pid.
+        assert!(!pid_is_alive(0));
+        assert!(!pid_is_alive(i32::MAX as u32 + 1));
+        assert!(!pid_is_alive(u32::MAX));
+        #[cfg(unix)]
+        assert!(pid_is_alive(std::process::id()));
     }
 
     #[test]

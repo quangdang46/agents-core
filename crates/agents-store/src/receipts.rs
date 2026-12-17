@@ -303,6 +303,22 @@ impl ReceiptStore {
         )?;
         Ok(changed == 1)
     }
+
+    /// Delete every receipt in one `(namespace, scope_id)`
+    /// scope, whatever its state, returning the row count.
+    /// For agent deletion: prompt receipts are scoped to the
+    /// agent id, and the id is never reused, so its rows are
+    /// residue once the agent is gone. Other scopes (daemon-wide
+    /// creation keys) are untouched. No retention policy lives
+    /// here: this only runs for a scope the caller owns.
+    pub fn delete_scope(&self, namespace: &str, scope_id: &str) -> Result<usize, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM agent_request_receipts \
+             WHERE namespace = ?1 AND scope_id = ?2",
+            params![namespace, scope_id],
+        )?;
+        Ok(changed)
+    }
 }
 
 fn get_on(
@@ -502,5 +518,38 @@ mod tests {
                 .unwrap(),
             ReceiptClaim::Claimed(_)
         ));
+    }
+
+    #[test]
+    fn delete_scope_removes_only_that_scope() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        for (namespace, scope, key) in [
+            ("agent.prompt", "agt-1", "m1"),
+            ("agent.prompt", "agt-1", "m2"),
+            ("agent.prompt", "agt-2", "m1"),
+            ("agent.create", "daemon", "k1"),
+        ] {
+            store
+                .claim(namespace, scope, key, "hash", None, NOW)
+                .unwrap();
+        }
+        // A completed row in the scope goes too (agent deleted).
+        store
+            .transition(
+                "agent.prompt",
+                "agt-1",
+                "m1",
+                &[ReceiptState::Admitted],
+                ReceiptState::Completed,
+                None,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(store.delete_scope("agent.prompt", "agt-1").unwrap(), 2);
+        assert!(store.get("agent.prompt", "agt-1", "m1").unwrap().is_none());
+        assert!(store.get("agent.prompt", "agt-1", "m2").unwrap().is_none());
+        assert!(store.get("agent.prompt", "agt-2", "m1").unwrap().is_some());
+        assert!(store.get("agent.create", "daemon", "k1").unwrap().is_some());
+        assert_eq!(store.delete_scope("agent.prompt", "agt-1").unwrap(), 0);
     }
 }
