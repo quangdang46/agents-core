@@ -216,6 +216,11 @@ admission raises the cap to 100 MiB (losing admission lowers it
 again). Destination-supplied strings are likewise bounded before
 use: at most 64 permissions of 128 bytes each, a 256-byte
 `serverId`, and capped error code/message/reason strings.
+Every inbound text frame on a link, correlated replies
+included, charges its estimated parse expansion to the shared
+parse budget (see [rpc-index.md](rpc-index.md)) before parsing;
+a frame that does not fit drops the link outcome-unknown
+instead of expanding unbounded, and the next call reconnects.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
 and queued outbound frames/bytes. On the destination, virtual channels reserve against the

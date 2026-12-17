@@ -555,7 +555,11 @@ what is actually running.
   a 2s grace, then its whole process group is killed — including
   grandchildren, and including when the leader exits on `shutdown`
   but left children behind. An oversize stdout line (over the
-  100 MiB cap) group-kills the plugin the same way. Plugins run in
+  100 MiB cap) group-kills the plugin the same way, as does a
+  stdout line whose estimated parse expansion does not fit the
+  shared parse budget (see [rpc-index.md](rpc-index.md)) —
+  pending requests fail instead of hanging on a dropped
+  response. Plugins run in
   their own process group so the kill cannot reach the daemon's.
 - Hooks fire from core events, only for plugins holding the
   `workspace.read` grant. Payloads:

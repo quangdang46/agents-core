@@ -91,7 +91,15 @@ settle-answered agent operations (`agent.run`,
 At most 16 spawned RPCs are in flight per session and 64
 daemon-wide across all sessions and virtual channels; past
 either cap the daemon answers `resource_limit` instead of
-queueing. The
+queueing. Inbound frames also charge a shared parse budget
+before parsing: the charge is the estimated parse expansion
+(raw text plus the parsed tree, pre-scanned by node/string
+count), not raw length, so a number-dense frame cannot expand
+past the budget in parallel across sockets. The same account
+covers host-link replies and plugin stdout lines. Past the
+budget an admitted frame closes 1013 before parse (a long-RPC
+body clone that does not fit answers `resource_limit`); a
+maximum-size string-heavy frame still fits alone. The
 settle-answered operations run under that same cap: they used
 to spawn unbounded detached tasks inside the handler, so one
 connection could queue unlimited stale runs behind an agent's

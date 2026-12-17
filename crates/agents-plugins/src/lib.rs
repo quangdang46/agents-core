@@ -177,6 +177,23 @@ const HOST_CALLBACK_REFILL_PER_SEC: f64 = 10.0;
 /// gets no reply for dropped ids, same as a lost frame.
 const MAX_HOST_CALLBACK_TASKS: usize = 32;
 
+/// Charge one plugin stdout line's parse expansion against
+/// `budget` before parsing it. The 100 MiB line cap alone let
+/// a number-dense line expand past 1 GiB per plugin reader;
+/// the shared parse budget bounds expansion across plugins,
+/// host links, and daemon inbound frames in total. `None` =
+/// refused: the reader kills the plugin like an oversize
+/// line (pending requests fail fast instead of hanging on a
+/// dropped response). Hold the guard while the line and its
+/// parsed tree are retained, including in a spawned
+/// host-callback task.
+fn charge_plugin_line_parse(
+    budget: &Arc<agents_core::parse_budget::ParseBudget>,
+    line: &str,
+) -> Option<agents_core::parse_budget::ParseGuard> {
+    budget.try_acquire_json(line.as_bytes())
+}
+
 #[derive(Clone)]
 struct TokenBucket {
     tokens: f64,
@@ -1931,9 +1948,10 @@ impl PluginManager {
         let p = process.clone();
         let host = self.host.clone();
         let settings = self.settings.clone();
+        let parse_budget = agents_core::parse_budget::shared_parse_budget();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            let mut too_long = false;
+            let mut kill_reason: Option<&str> = None;
             loop {
                 match agents_core::line_reader::read_line_bounded(
                     &mut reader,
@@ -1945,6 +1963,17 @@ impl PluginManager {
                         if line.trim().is_empty() {
                             continue;
                         }
+                        // Charge parse expansion before parsing;
+                        // refusal kills the plugin like an
+                        // oversize line (see
+                        // `charge_plugin_line_parse`).
+                        let Some(parse_guard) = charge_plugin_line_parse(&parse_budget, &line)
+                        else {
+                            kill_reason = Some(
+                                "plugin stdout line parse expansion exceeded shared budget; killed",
+                            );
+                            break;
+                        };
                         // Host callbacks run on their own task:
                         // a slow host handler (or a full stdin
                         // pipe on the response write) must not
@@ -1979,6 +2008,11 @@ impl PluginManager {
                                             (p.clone(), host.clone(), settings.clone());
                                         tokio::spawn(async move {
                                             let _permit = permit;
+                                            // The spawned task retains
+                                            // the line + parsed tree,
+                                            // so it retains the parse
+                                            // charge too.
+                                            let _parse_guard = parse_guard;
                                             handle_plugin_line(
                                                 &p, generation, host, settings, &line, parsed,
                                             )
@@ -2044,13 +2078,13 @@ impl PluginManager {
                         }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
-                        too_long = true;
+                        kill_reason = Some("plugin stdout line exceeded 100 MiB cap; killed");
                         break;
                     }
                     _ => break,
                 }
             }
-            reader_exited(&p, generation, too_long).await;
+            reader_exited(&p, generation, kill_reason).await;
         });
         let mut granted: Vec<String> = process.granted.iter().cloned().collect();
         granted.sort();
@@ -4475,15 +4509,18 @@ async fn shutdown_process_inner_locked(
 /// respawn — must not mark the new generation crashed, drain
 /// its requests, or group-kill its pid when the pipe finally
 /// closes.
-async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, too_long: bool) {
-    if too_long {
+/// `kill_reason` is set when the reader stopped on a line it
+/// must not parse (oversize, or parse expansion past the
+/// shared budget): group-kill the plugin and record why,
+/// instead of treating it as a clean stdout close.
+async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, kill_reason: Option<&str>) {
+    if let Some(reason) = kill_reason {
         let taken = {
             let mut inner = process.inner.lock().await;
             if process.generation.load(Ordering::SeqCst) != generation {
                 None
             } else {
-                inner.last_error =
-                    Some("plugin stdout line exceeded 100 MiB cap; killed".to_string());
+                inner.last_error = Some(reason.to_string());
                 Some((inner.child.take(), inner.pid.take()))
             }
         };
@@ -4931,6 +4968,36 @@ async fn handle_plugin_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_line_parse_charge_counts_expansion() {
+        // A number-dense stdout line charges its expansion and
+        // a second concurrent one is refused (reader kills the
+        // plugin); a string-heavy line of the same raw size
+        // charges ~2x raw and fits beside the first.
+        let budget = agents_core::parse_budget::ParseBudget::new(16 * 1024 * 1024);
+        let mut dense = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[");
+        while dense.len() < 256 * 1024 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]}");
+        let first = charge_plugin_line_parse(&budget, &dense).expect("first line fits");
+        assert!(first.charged_bytes() > dense.len() * 16);
+        assert!(
+            charge_plugin_line_parse(&budget, &dense).is_none(),
+            "second concurrent dense line refused"
+        );
+        let text = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"{}\"}}",
+            "x".repeat(dense.len())
+        );
+        let text_guard =
+            charge_plugin_line_parse(&budget, &text).expect("string-heavy line fits beside");
+        assert!(text_guard.charged_bytes() < text.len() * 3);
+        drop(text_guard);
+        drop(first);
+        assert_eq!(budget.used_bytes(), 0);
+    }
 
     const PLUGIN_PY: &str = r#"
 import json, os, subprocess, sys, time

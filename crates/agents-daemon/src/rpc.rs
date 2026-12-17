@@ -115,79 +115,30 @@ pub const MIN_OUTBOUND_FRAME_BYTES: usize = 128;
 pub const MAX_GLOBAL_OUTBOUND_QUEUED_BYTES: usize = 4 * MAX_OUTBOUND_QUEUED_BYTES;
 
 /// Daemon-wide inbound parse/dispatch byte budget: admitted
-/// frames are charged their raw length while being parsed and
-/// dispatched (long-RPC body clones are charged again for the
-/// spawned task's lifetime). Per-connection frame caps alone
-/// scale with connection count (256 sockets x 100 MiB frames
-/// parsed concurrently); this bounds the total. Try-acquire
-/// only: past the cap the frame is refused (close 1013 before
-/// parse, `resource_limit` for a long-RPC spawn) instead of
-/// queueing. Pre-admission frames (hello/pairing, already
-/// capped at 64 KiB) are exempt so admission always works.
-pub const MAX_GLOBAL_INBOUND_BYTES: usize = 256 * 1024 * 1024;
+/// frames are charged their estimated parse expansion (raw
+/// text + `Value` tree, pre-scanned by
+/// `agents_core::parse_budget::estimate_json_parse_charge`)
+/// while being parsed and dispatched, and long-RPC body
+/// clones are charged again for the spawned task's lifetime.
+/// Charging raw length alone let a number-dense 100 MiB frame
+/// expand past 1 GiB inside a 256 MiB budget, in parallel
+/// across sockets; the expansion charge tracks retained
+/// memory instead. The account is the process-wide parse
+/// budget shared with host-link and plugin readers
+/// (`agents_core::parse_budget::shared_parse_budget`), sized
+/// so one maximum string-heavy frame plus its long-RPC clone
+/// still fits alone. Try-acquire only: past the cap the frame
+/// is refused (close 1013 before parse, `resource_limit` for
+/// a long-RPC spawn) instead of queueing. Pre-admission frames
+/// (hello/pairing, already capped at 64 KiB) are exempt so
+/// admission always works.
+pub const MAX_GLOBAL_INBOUND_BYTES: usize = agents_core::parse_budget::MAX_SHARED_PARSE_BYTES;
 
-/// Shared daemon-wide inbound account (see
-/// [`MAX_GLOBAL_INBOUND_BYTES`]).
-#[derive(Debug)]
-pub struct GlobalInbound {
-    used: AtomicUsize,
-    budget: usize,
-}
-
-impl GlobalInbound {
-    pub fn new(budget: usize) -> Arc<Self> {
-        Arc::new(GlobalInbound {
-            used: AtomicUsize::new(0),
-            budget,
-        })
-    }
-
-    pub fn used_bytes(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
-    }
-
-    /// Charge `bytes` if the budget allows; the guard releases
-    /// on drop (finish, abort, or refusal path alike).
-    pub fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<InboundGuard> {
-        let mut current = self.used.load(Ordering::SeqCst);
-        loop {
-            let next = current.checked_add(bytes)?;
-            if next > self.budget {
-                return None;
-            }
-            match self
-                .used
-                .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => {
-                    return Some(InboundGuard {
-                        account: self.clone(),
-                        bytes,
-                    })
-                }
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
+/// Shared inbound account (see [`MAX_GLOBAL_INBOUND_BYTES`]).
+pub type GlobalInbound = agents_core::parse_budget::ParseBudget;
 
 /// RAII charge against [`GlobalInbound`].
-#[derive(Debug)]
-pub struct InboundGuard {
-    account: Arc<GlobalInbound>,
-    bytes: usize,
-}
-
-impl Drop for InboundGuard {
-    fn drop(&mut self) {
-        let _ = self
-            .account
-            .used
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                Some(used.saturating_sub(self.bytes))
-            });
-    }
-}
+pub type InboundGuard = agents_core::parse_budget::ParseGuard;
 
 /// Cheap retained-size estimate of a parsed body (string/key
 /// lengths + per-node overhead), capped early: charging a
@@ -197,7 +148,9 @@ fn estimate_value_bytes(value: &Value, budget: &mut usize) -> usize {
         if *total > *budget || depth > 64 {
             return;
         }
-        *total += 32;
+        // Matches the parse-budget node charge: a `Value`
+        // slot plus container capacity slack.
+        *total += 64;
         match value {
             Value::String(s) => *total += s.len(),
             Value::Array(items) => {
@@ -1597,13 +1550,14 @@ pub async fn handle_inbound(
         .await;
         return;
     }
-    // Global inbound budget: admitted frames charge their raw
-    // length for parse+dispatch; pre-admission (hello/pairing,
-    // 64 KiB capped above) is exempt. Refusal closes 1013
-    // before parsing — there is no requestId to answer yet
-    // without paying the parse this budget exists to bound.
+    // Global inbound budget: admitted frames charge their
+    // estimated parse expansion (raw + Value tree) for
+    // parse+dispatch; pre-admission (hello/pairing, 64 KiB
+    // capped above) is exempt. Refusal closes 1013 before
+    // parsing — there is no requestId to answer yet without
+    // paying the parse this budget exists to bound.
     let _inbound_guard = if authenticated {
-        match ctx.global_inbound.try_acquire(raw.len().max(1)) {
+        match ctx.global_inbound.try_acquire_json(raw.as_bytes()) {
             Some(guard) => Some(guard),
             None => {
                 close_session(
@@ -9949,5 +9903,43 @@ mod hostlink_daemon_tests {
         let mut budget = MAX_GLOBAL_INBOUND_BYTES;
         let est = estimate_value_bytes(&json!({ "prompt": "x".repeat(1000) }), &mut budget);
         assert!(est >= 1000, "{est}");
+    }
+
+    #[test]
+    fn inbound_charge_counts_parse_expansion_not_raw_length() {
+        // A number-dense frame charges its Value-tree
+        // expansion, so a second concurrent one is refused
+        // (the handle_inbound path closes 1013 on this None)
+        // instead of both parsing in parallel past the budget.
+        let account = GlobalInbound::new(16 * 1024 * 1024);
+        let mut dense = String::from("[");
+        while dense.len() < 256 * 1024 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]");
+        let first = account
+            .try_acquire_json(dense.as_bytes())
+            .expect("first dense frame fits");
+        assert!(
+            first.charged_bytes() > dense.len() * 16,
+            "charged {} for raw {}",
+            first.charged_bytes(),
+            dense.len()
+        );
+        assert!(
+            account.try_acquire_json(dense.as_bytes()).is_none(),
+            "second concurrent dense frame refused"
+        );
+        // A string-heavy frame of the same raw size charges
+        // ~2x raw (text + parsed string), not node expansion,
+        // and still fits beside the first.
+        let text = format!("{{\"prompt\":\"{}\"}}", "x".repeat(dense.len()));
+        let text_guard = account
+            .try_acquire_json(text.as_bytes())
+            .expect("string-heavy frame fits beside dense frame");
+        assert!(text_guard.charged_bytes() < text.len() * 3);
+        drop(text_guard);
+        drop(first);
+        assert_eq!(account.used_bytes(), 0);
     }
 }
