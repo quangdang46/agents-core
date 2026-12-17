@@ -1353,6 +1353,11 @@ struct Inner {
     /// record's activity timestamp.
     idle_collect_not_before: Mutex<HashMap<String, DateTime<Utc>>>,
     workspaces: Mutex<WorkspaceRegistry>,
+    /// Coalesces `refresh_external_state` and remembers the
+    /// last disk fingerprint it merged, so repeated
+    /// agent/workspace list reads stat the registry files
+    /// instead of re-reading and re-parsing every record.
+    external_refresh: Mutex<Option<u64>>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
     /// Serializes schedule file IO in this process (load /
@@ -1435,6 +1440,74 @@ fn label_remove_both(labels: &mut std::collections::HashMap<String, String>, nam
     labels.remove(&format!("paseo.{name}"));
 }
 
+/// Stat-only fingerprint of the on-disk registries
+/// `refresh_external_state` merges: agent record files under
+/// `agents/` (one level of project dirs) plus the workspace
+/// registry files under `projects/`. Length + mtime per file;
+/// a missing file/dir hashes as absent, so creation and
+/// deletion both change the fingerprint. Unreadable entries
+/// hash their path with a sentinel, which differs from any
+/// readable state and forces a real merge attempt.
+fn external_state_fingerprint(home: &std::path::Path) -> u64 {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn mix_file(hash: &mut u64, path: &std::path::Path) {
+        mix(hash, path.to_string_lossy().as_bytes());
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                mix(hash, &meta.len().to_le_bytes());
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                mix(hash, &nanos.to_le_bytes());
+            }
+            Err(_) => mix(hash, b"absent"),
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let agents_root = home.join("agents");
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&agents_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(inner) = std::fs::read_dir(&path) {
+                    files.extend(inner.flatten().map(|e| e.path()));
+                } else {
+                    mix(&mut hash, b"unreadable-dir");
+                    mix(&mut hash, path.to_string_lossy().as_bytes());
+                }
+            } else {
+                files.push(path);
+            }
+        }
+    } else {
+        mix(&mut hash, b"no-agents-root");
+    }
+    files.sort();
+    for file in &files {
+        if file.extension().and_then(|e| e.to_str()) == Some("json") {
+            mix_file(&mut hash, file);
+        }
+    }
+    for name in [
+        "projects.json",
+        "workspaces.json",
+        "workspace-labels.json",
+        "workspace-labels.transaction.json",
+    ] {
+        mix_file(&mut hash, &home.join("projects").join(name));
+    }
+    hash
+}
+
 /// Headless agent orchestration core.
 ///
 /// Clones share one core. Prefer [`AgentsCore::stop`] for
@@ -1478,6 +1551,7 @@ impl AgentsCore {
                 pending_permissions: Mutex::new(HashMap::new()),
                 idle_collect_not_before: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
+                external_refresh: Mutex::new(None),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
                 schedules_io: Mutex::new(()),
@@ -2436,6 +2510,22 @@ impl AgentsCore {
         if !matches!(self.start_mode(), Some(StartMode::Primary)) {
             return;
         }
+        // Coalesce concurrent refreshes (list reads arrive in
+        // bursts) and skip the merge entirely when no registry
+        // file changed since the last successful pass. The
+        // fingerprint is stat-only (path, length, mtime) over
+        // the agent record files and the workspace registry
+        // files, computed before merging: a change landing
+        // mid-merge changes the next fingerprint, so it is
+        // picked up by the following read instead of being
+        // marked merged. No time-based throttle: an external
+        // create is visible on the very next list.
+        let mut last_fingerprint = self.inner.external_refresh.lock().await;
+        let fingerprint = external_state_fingerprint(self.home());
+        if *last_fingerprint == Some(fingerprint) {
+            return;
+        }
+        let mut merged_ok = true;
         let live: std::collections::HashSet<String> = {
             let mut live: std::collections::HashSet<String> =
                 self.inner.sessions.lock().await.keys().cloned().collect();
@@ -2447,6 +2537,9 @@ impl AgentsCore {
             live
         };
         let merged = self.inner.registry.write().await.merge_from_disk(&live);
+        if merged.is_err() {
+            merged_ok = false;
+        }
         if let Ok((added, updated, removed)) = merged {
             if !added.is_empty() {
                 let registry = self.inner.registry.read().await;
@@ -2488,9 +2581,16 @@ impl AgentsCore {
                             .cloned()
                     })
                     .collect::<Vec<_>>(),
-                Err(_) => Vec::new(),
+                Err(_) => {
+                    merged_ok = false;
+                    Vec::new()
+                }
             }
         };
+        if merged_ok {
+            *last_fingerprint = Some(fingerprint);
+        }
+        drop(last_fingerprint);
         for workspace in new_workspaces {
             if !workspace.is_archived() {
                 self.observe_workspace(&workspace).await;
@@ -12801,6 +12901,25 @@ mod start_mode_tests {
         core.stop().await.unwrap();
     }
 
+    #[test]
+    fn external_state_fingerprint_tracks_registry_files() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = external_state_fingerprint(home.path());
+        assert_eq!(empty, external_state_fingerprint(home.path()));
+        let agents = home.path().join("agents").join("proj");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("a.json"), "{}").unwrap();
+        let with_agent = external_state_fingerprint(home.path());
+        assert_ne!(empty, with_agent);
+        std::fs::write(agents.join("a.json"), "{\"x\":1}").unwrap();
+        assert_ne!(with_agent, external_state_fingerprint(home.path()));
+        std::fs::remove_file(agents.join("a.json")).unwrap();
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(projects.join("workspaces.json"), "[]").unwrap();
+        assert_ne!(empty, external_state_fingerprint(home.path()));
+    }
+
     #[tokio::test]
     async fn primary_refresh_sees_secondary_created_agent_and_workspace() {
         let home = tempfile::tempdir().unwrap();
@@ -12833,6 +12952,13 @@ mod start_mode_tests {
             .unwrap();
         assert!(primary.snapshot(&created.id).is_none());
         primary.refresh_external_state().await;
+        assert!(primary.snapshot(&created.id).is_some());
+        // Unchanged disk: the fingerprint skip still serves
+        // the merged state (and concurrent refreshes coalesce).
+        tokio::join!(
+            primary.refresh_external_state(),
+            primary.refresh_external_state()
+        );
         assert!(primary.snapshot(&created.id).is_some());
         assert!(primary
             .list_workspaces(false)
