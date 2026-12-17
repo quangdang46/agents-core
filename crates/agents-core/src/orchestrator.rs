@@ -9892,6 +9892,18 @@ impl AgentsCore {
             {
                 continue;
             }
+            // Bound concurrent schedule provider runs, and
+            // take the permit BEFORE claiming/recording the
+            // run: a claimed Running run queued behind the
+            // semaphore that never started would be settled
+            // interrupted by restart repair and count toward
+            // maxRuns without ever firing. No permit = leave
+            // the schedule due for the next tick (15s), no
+            // claim, no run record, no queued task.
+            static SCHEDULE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let Ok(permit) = SCHEDULE_RUNS.try_acquire() else {
+                break;
+            };
             // Re-read under the file flock and re-check due-ness
             // on the fresh record: a pause/update/delete that
             // landed after the load above (CLI/MCP, another
@@ -10034,6 +10046,7 @@ impl AgentsCore {
                 (stored, run_id, running_guard)
             };
             let (schedule, run_id, running_guard) = claimed;
+            let permit = permit;
             // Weak: a claimed run that has not started yet must
             // not keep a dropped core alive or fire after the
             // embedder dropped it. Like stop-before-fire, the
@@ -10041,12 +10054,9 @@ impl AgentsCore {
             let weak = self.downgrade();
             tokio::spawn(async move {
                 let _running_guard = running_guard;
-                // Bound concurrent schedule provider runs: N due
-                // schedules must not spawn N providers at once.
-                static SCHEDULE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-                let Ok(_permit) = SCHEDULE_RUNS.acquire().await else {
-                    return;
-                };
+                // Permit was acquired before the claim (see
+                // tick loop); held for the whole run.
+                let _permit = permit;
                 let Some(core) = AgentsCore::from_weak(&weak) else {
                     return;
                 };
@@ -11429,6 +11439,43 @@ mod idle_collection_tests {
         async fn is_available(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_claims_only_with_a_run_permit() {
+        // 5 due schedules, runs block forever: at most the 4
+        // permit holders may be claimed/recorded Running.
+        // The rest stay due with no claim and no run record,
+        // so restart repair cannot settle a never-started
+        // run interrupted or count it toward maxRuns.
+        // (The semaphore is process-wide; parallel tests may
+        // hold permits, so assert the bound, not exactly 4.)
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, _home) = idle_fixture(behavior.clone()).await;
+        behavior.block_run.store(true, Ordering::SeqCst);
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let schedule = core
+                .create_schedule(
+                    "blocked hi".into(),
+                    ScheduleCadence::Every { every_ms: 1_000 },
+                    ScheduleTarget::Agent {
+                        agent_id: id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(schedule.id);
+        }
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        let mut recorded = 0;
+        for schedule_id in &ids {
+            recorded += core.get_schedule(schedule_id).await.unwrap().runs.len();
+        }
+        assert!(recorded <= 4, "claimed {recorded} runs past the permit cap");
+        assert!(recorded < 5, "an unpermitted schedule was claimed");
+        core.stop().await;
     }
 
     #[tokio::test]
