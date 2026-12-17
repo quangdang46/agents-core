@@ -9447,6 +9447,7 @@ impl AgentsCore {
                         // baseline, so listings report the
                         // effective state; the next persist writes
                         // it back.
+                        schedule.normalize_loaded_history();
                         let from = schedule.baseline();
                         schedule.refresh_completion(from);
                         map.insert(schedule.id.clone(), schedule);
@@ -10018,6 +10019,9 @@ impl AgentsCore {
                                         Err(e) => {
                                             run.status = ScheduleRunStatus::Failed;
                                             run.error = Some(e.to_string());
+                                            crate::schedule::Schedule::bound_run_error(
+                                                &mut run.error,
+                                            );
                                         }
                                     }
                                 }
@@ -10029,17 +10033,34 @@ impl AgentsCore {
                                 // instant.
                                 let from = stored.baseline();
                                 stored.refresh_completion(from);
-                                if let Err(e) = core.persist_schedule(&stored) {
-                                    eprintln!(
-                                        "warning: schedule {} persist failed: {e}",
-                                        stored.id
-                                    );
+                                match core.persist_schedule(&stored) {
+                                    Ok(()) => {
+                                        core.inner
+                                            .schedules
+                                            .lock()
+                                            .await
+                                            .insert(stored.id.clone(), stored);
+                                    }
+                                    Err(e) => {
+                                        // Memory must not diverge from
+                                        // disk: keep/reload the stored
+                                        // record instead of inserting
+                                        // the unpersisted outcome.
+                                        eprintln!(
+                                            "warning: schedule {} persist failed: {e}",
+                                            stored.id
+                                        );
+                                        if let Ok(Some(on_disk)) =
+                                            core.read_schedule_file(&stored.id)
+                                        {
+                                            core.inner
+                                                .schedules
+                                                .lock()
+                                                .await
+                                                .insert(on_disk.id.clone(), on_disk);
+                                        }
+                                    }
                                 }
-                                core.inner
-                                    .schedules
-                                    .lock()
-                                    .await
-                                    .insert(stored.id.clone(), stored);
                             }
                             Ok(None) => {
                                 core.inner.schedules.lock().await.remove(&schedule.id);
@@ -14143,7 +14164,11 @@ mod provider_options_tests {
             .await;
         assert!(!old_claim.exists(), "ancient claim pruned");
         let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
-        assert_eq!(runs.len(), 60, "overlap tick fired nothing");
+        assert_eq!(
+            runs.len(),
+            50,
+            "overlap tick fired nothing; loaded history normalized to newest 50"
+        );
         core.inner
             .schedule_running
             .lock()
