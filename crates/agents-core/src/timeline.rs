@@ -17,6 +17,27 @@ use std::path::PathBuf;
 /// Default timeline fetch page size.
 pub const DEFAULT_FETCH_PAGE: usize = 200;
 
+/// Highest valid stored timeline seq. Seqs are 1-based and the
+/// wire/SQLite shape is `i64` with `nextSeq = maxSeq + 1`, so a
+/// stored seq must leave room for its successor: anything at or
+/// past `i64::MAX` (or 0, the unassigned placeholder) in a
+/// durable row is corruption, not a sequence to seed from —
+/// seeding a projection from it overflowed/wrapped the counter
+/// and re-assigned seqs over existing rows.
+pub(crate) const MAX_TIMELINE_SEQ: u64 = (i64::MAX - 1) as u64;
+
+/// Whether `seq` can be a durable timeline row's sequence.
+pub(crate) fn is_valid_stored_seq(seq: u64) -> bool {
+    (1..=MAX_TIMELINE_SEQ).contains(&seq)
+}
+
+fn corrupt_seq_error(agent_id: &str, seq: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("corrupt timeline seq {seq} for agent {agent_id}"),
+    )
+}
+
 /// One timeline row: sequence + timestamp + turn + payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -352,7 +373,17 @@ impl TimelineProjection {
         let seq = match stored_seq {
             Some(seq) => seq,
             None => {
-                self.next_seq += 1;
+                // Checked: a counter seeded at the top of the
+                // range (corrupt JSONL) must never wrap to 0/1
+                // and re-assign seqs over existing rows. The
+                // JSONL append path refuses such a seed before
+                // reaching here; saturating is the last line of
+                // defense for direct `with_next_seq` callers.
+                self.next_seq = self
+                    .next_seq
+                    .checked_add(1)
+                    .unwrap_or(MAX_TIMELINE_SEQ)
+                    .min(MAX_TIMELINE_SEQ);
                 self.next_seq
             }
         };
@@ -399,6 +430,11 @@ impl TimelineStore {
     }
 
     pub fn append(&self, agent_id: &str, item: &TimelineItem) -> std::io::Result<()> {
+        // Never write a row the loader would call corrupt
+        // (seq 0 is the unassigned placeholder).
+        if !is_valid_stored_seq(item.seq) {
+            return Err(corrupt_seq_error(agent_id, item.seq));
+        }
         std::fs::create_dir_all(&self.root)?;
         let path = self.path_for(agent_id);
         let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
@@ -538,6 +574,9 @@ impl TimelineStore {
                     return Err(std::io::Error::other(error));
                 }
             };
+            if !is_valid_stored_seq(item.seq) {
+                return Err(corrupt_seq_error(agent_id, item.seq));
+            }
             match by_seq.get(&item.seq) {
                 Some(&pos) => out[pos] = item,
                 None => {
@@ -554,7 +593,12 @@ impl TimelineStore {
     /// those, but their seqs are taken: seeding a projection
     /// from typed rows alone could re-assign an unknown row's
     /// seq and collide with it). Unparseable lines contribute
-    /// nothing; a missing file reads as 0.
+    /// nothing (a torn tail is truncated by the next append,
+    /// so its seq is not taken); a missing file reads as 0. A
+    /// parseable row whose `seq` is missing, not an unsigned
+    /// integer, or out of the valid stored range is corruption
+    /// and errors: silently ignoring it would seed the
+    /// projection under a taken seq.
     pub fn max_seq(&self, agent_id: &str) -> std::io::Result<u64> {
         let path = self.path_for(agent_id);
         let file = match std::fs::File::open(&path) {
@@ -567,10 +611,26 @@ impl TimelineStore {
         while let Some(line) =
             read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?
         {
+            if line.trim().is_empty() {
+                continue;
+            }
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                if let Some(seq) = value.get("seq").and_then(Value::as_u64) {
-                    max_seq = max_seq.max(seq);
-                }
+                let seq = value
+                    .get("seq")
+                    .and_then(Value::as_u64)
+                    .filter(|seq| is_valid_stored_seq(*seq))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "corrupt timeline seq in JSONL row for agent {agent_id}: {}",
+                                value
+                                    .get("seq")
+                                    .map_or("missing".to_string(), |v| v.to_string())
+                            ),
+                        )
+                    })?;
+                max_seq = max_seq.max(seq);
             }
         }
         Ok(max_seq)
@@ -975,10 +1035,71 @@ mod tests {
     }
 
     #[test]
+    fn jsonl_corrupt_seq_rejected_not_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        std::fs::create_dir_all(store.path_for("a1").parent().unwrap()).unwrap();
+        // seq 0 (unassigned placeholder), past-i64 seq, negative
+        // seq, and a parseable row with no seq are all corrupt:
+        // load/max_seq error instead of seeding a projection
+        // that wraps or re-assigns over durable rows.
+        for (agent, line) in [
+            (
+                "zero",
+                r#"{"seq":0,"timestamp":"2026-12-16T00:00:00Z","type":"system","text":"x"}"#,
+            ),
+            (
+                "huge",
+                r#"{"seq":18446744073709551615,"timestamp":"2026-12-16T00:00:00Z","type":"system","text":"x"}"#,
+            ),
+            (
+                "past-i64",
+                r#"{"seq":9223372036854775807,"timestamp":"2026-12-16T00:00:00Z","type":"system","text":"x"}"#,
+            ),
+            (
+                "negative",
+                r#"{"seq":-1,"timestamp":"2026-12-16T00:00:00Z","type":"system","text":"x"}"#,
+            ),
+            (
+                "missing",
+                r#"{"timestamp":"2026-12-16T00:00:00Z","type":"system","text":"x"}"#,
+            ),
+        ] {
+            std::fs::write(store.path_for(agent), format!("{line}\n")).unwrap();
+            assert!(store.max_seq(agent).is_err(), "max_seq must reject {agent}");
+            if agent != "missing" {
+                assert!(store.load(agent).is_err(), "load must reject {agent}");
+            }
+        }
+        // An unknown-type row with a corrupt seq still blocks
+        // seeding (its seq would be taken), even though typed
+        // load skips the row itself.
+        std::fs::write(
+            store.path_for("future"),
+            "{\"seq\":18446744073709551615,\"timestamp\":\"2026-12-16T00:00:00Z\",\"type\":\"future_kind\"}\n",
+        )
+        .unwrap();
+        assert!(store.max_seq("future").is_err());
+        // Append refuses to write a corrupt seq in the first place.
+        let mut item = assistant("m1", "hello", "t1");
+        assert!(store.append("a1", &item).is_err(), "seq 0 append refused");
+        item.seq = u64::MAX;
+        assert!(
+            store.append("a1", &item).is_err(),
+            "huge seq append refused"
+        );
+        // Projection counter saturates instead of wrapping.
+        let mut projection = TimelineProjection::with_next_seq(u64::MAX);
+        let row = projection.append(assistant("m2", "hi", "t1")).clone();
+        assert_eq!(row.seq, MAX_TIMELINE_SEQ, "no wrap to 0/1");
+    }
+
+    #[test]
     fn timeline_store_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let store = TimelineStore::new(dir.path());
-        let item = assistant("m1", "hello", "t1");
+        let mut item = assistant("m1", "hello", "t1");
+        item.seq = 1;
         store.append("a1", &item).unwrap();
         let loaded = store.load("a1").unwrap();
         assert_eq!(loaded.len(), 1);

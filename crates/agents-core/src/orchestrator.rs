@@ -38,7 +38,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, RwLock};
 
@@ -617,6 +617,97 @@ impl WorkspaceLane {
     }
 }
 
+/// Close sessions concurrently: one slow/hung provider close
+/// must not serialize teardown behind every other session
+/// (stop, registry-replace eviction). A panicking close is
+/// logged and does not stop the rest from closing.
+async fn close_sessions_parallel(sessions: Vec<Arc<dyn AgentSession>>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for session in sessions {
+        tasks.spawn(async move {
+            let _ = session.close().await;
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(e) = joined {
+            eprintln!("warning: session close task failed: {e}");
+        }
+    }
+}
+
+/// Shut provider clients down concurrently (see
+/// [`close_sessions_parallel`]): shared resources such as
+/// OpenCode's serve child must not serialize stop/reload
+/// pruning behind one slow provider.
+async fn shutdown_clients_parallel(clients: Vec<Arc<dyn AgentClient>>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for client in clients {
+        tasks.spawn(async move {
+            let _ = client.shutdown().await;
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(e) = joined {
+            eprintln!("warning: provider shutdown task failed: {e}");
+        }
+    }
+}
+
+/// Finish-notice queue message id. A uuid, not the wall clock:
+/// two children of one parent finishing in the same millisecond
+/// minted the same `finish-{child}-{millis}`-style id space per
+/// child, and a clock step backwards could re-mint an id a
+/// queued notice already carries — queue admission dedups on
+/// message id, so a collision silently drops a notice.
+fn finish_notice_message_id(child_id: &str) -> String {
+    format!("finish-{child_id}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Schedule run id: schedule id + scheduled instant. The
+/// instant alone collided across schedules firing at the same
+/// time (run history / completion merge key on the id within a
+/// schedule, and logs/claims across schedules read ambiguous).
+fn schedule_run_id(schedule_id: &str, scheduled_for: DateTime<Utc>) -> String {
+    format!("run-{schedule_id}-{}", scheduled_for.timestamp_millis())
+}
+
+/// RAII count of in-flight session creations per provider, so
+/// retired-client pruning on registry replace never shuts a
+/// client down while a session is being created/resumed from
+/// it (the session is not in the sessions map yet). The guard
+/// is taken before the client lookup, so a creation that
+/// grabbed the pre-replace client is always counted.
+struct SessionCreationGuard {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    provider: String,
+}
+
+impl SessionCreationGuard {
+    fn new(counts: Arc<std::sync::Mutex<HashMap<String, usize>>>, provider: &str) -> Self {
+        *counts
+            .lock()
+            .expect("session creation counts lock")
+            .entry(provider.to_string())
+            .or_insert(0) += 1;
+        SessionCreationGuard {
+            counts,
+            provider: provider.to_string(),
+        }
+    }
+}
+
+impl Drop for SessionCreationGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().expect("session creation counts lock");
+        if let Some(count) = counts.get_mut(&self.provider) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.provider);
+            }
+        }
+    }
+}
+
 /// How a core process owns the home it loads
 /// ([`AgentsCore::start_with_mode`]).
 ///
@@ -981,9 +1072,15 @@ struct Inner {
     /// withdraw/promote until the batch settles or returns.
     dispatching: Mutex<HashMap<String, Vec<QueuedMessage>>>,
     /// Per-agent queue mutation version for cursor sync; bumped
-    /// by every `publish_queue_changed`. Process-scoped: the
-    /// epoch in the cursor invalidates cursors across restarts.
+    /// by every `publish_queue_changed`. Versions come from the
+    /// process-global `queue_version_counter`, never a per-agent
+    /// count, so an entry pruned on agent delete/removal and
+    /// later recreated can never re-issue a cursor a client
+    /// already holds (which would wrongly answer `unchanged`).
+    /// Process-scoped: the epoch in the cursor invalidates
+    /// cursors across restarts.
     queue_versions: std::sync::Mutex<HashMap<String, u64>>,
+    queue_version_counter: AtomicU64,
     queue_epoch: String,
     /// Prompt receipts claimed by this process
     /// `(namespace, scope_id, key)`. A `dispatching` receipt in
@@ -999,14 +1096,25 @@ struct Inner {
     /// queue drain, provider-switch execution) against archive /
     /// close / delete for the same agent, so a switch can never
     /// swap the record/session under a running turn or an archive
-    /// in flight. Entries are kept for the process lifetime (one
-    /// small lock per agent id ever dispatched).
-    op_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// in flight. Weak entries, pruned on access: the lock lives
+    /// exactly as long as some caller holds it (holder or
+    /// waiter), so the map cannot grow one entry per agent id
+    /// ever dispatched. A fresh lock is only minted when no
+    /// holder/waiter remains, which is exactly when minting one
+    /// cannot split the critical section.
+    op_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Per-workspace archive lane (docs/agent-lifecycle.md):
     /// archive and undo/restore for one workspace serialize in
     /// arrival order across every connection; an undo arriving
     /// while an archive runs aborts it at its next checkpoint.
-    workspace_lanes: Mutex<HashMap<String, Arc<WorkspaceLane>>>,
+    /// Weak entries pruned on access, like `op_locks`: a lane
+    /// (and its arrival-seq state, only ever compared among
+    /// concurrent holders) dies with its last holder instead of
+    /// accumulating one entry per workspace id ever archived.
+    workspace_lanes: Mutex<HashMap<String, Weak<WorkspaceLane>>>,
+    /// In-flight session creations per provider (see
+    /// [`SessionCreationGuard`]).
+    session_creations: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     pending_permissions: Mutex<HashMap<String, Vec<crate::provider::AgentPermissionRequest>>>,
     /// Fresh-idle-hour clocks for idle collection
     /// (docs/agent-lifecycle.md): when a sweep finds an
@@ -1035,11 +1143,15 @@ struct Inner {
     schedule_running: Arc<std::sync::Mutex<HashSet<String>>>,
     providers: RwLock<ProviderRegistry>,
     /// Clients retired by a registry replace (provider
-    /// removed/disabled, or same id rebuilt from new config).
-    /// Their shared resources (OpenCode serve) may still back
-    /// live sessions, so they shut down at core stop, not at
-    /// replace time — without this a removed provider's serve
-    /// orphaned on daemon shutdown.
+    /// removed/disabled, or same id rebuilt from new config)
+    /// that still back live sessions or an in-flight session
+    /// creation. Their shared resources (OpenCode serve) may
+    /// still serve those sessions, so they shut down only once
+    /// a later replace finds no live session for the provider
+    /// (see `prune_retired_clients`), or at core stop —
+    /// without this a removed provider's serve orphaned on
+    /// daemon shutdown, and with replace-time shutdown alone
+    /// it leaked for the whole process lifetime.
     retired_clients: Mutex<Vec<Arc<dyn AgentClient>>>,
     bus: EventBus,
     lifecycle: std::sync::Mutex<LifecycleState>,
@@ -1129,11 +1241,13 @@ impl AgentsCore {
                 queue_store_error: Mutex::new(None),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
+                queue_version_counter: AtomicU64::new(0),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
                 receipt_claims: Mutex::new(HashSet::new()),
                 creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
                 workspace_lanes: Mutex::new(HashMap::new()),
+                session_creations: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 pending_permissions: Mutex::new(HashMap::new()),
                 idle_collect_not_before: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(WorkspaceRegistry::new(home.clone())),
@@ -1268,22 +1382,18 @@ impl AgentsCore {
     /// Replace the whole provider registry (config live reload):
     /// providers removed/disabled in config disappear instead of
     /// lingering from the launch registry. Idle sessions of a
-    /// removed provider are evicted and closed (a disabled
-    /// provider must not keep serving turns from cache); a
-    /// session mid-turn or holding pending permissions finishes
-    /// its turn, and `ensure_session` evicts it once idle.
-    /// Retired clients (removed, or same id rebuilt) shut down
-    /// at core stop: their shared resources may still back
-    /// live sessions until then.
+    /// provider absent from the new registry are evicted and
+    /// closed (a disabled provider must not keep serving turns
+    /// from cache); a session mid-turn or holding pending
+    /// permissions finishes its turn, and a later replace (or
+    /// `ensure_session`) evicts it once idle. Retired clients
+    /// (removed, or same id rebuilt) whose provider has no live
+    /// session and no in-flight session creation shut down now;
+    /// the rest stay retired until a later replace prunes them
+    /// or core stop shuts them down.
     pub async fn replace_provider_registry(&self, registry: ProviderRegistry) {
-        let (removed, retired) = {
+        let retired = {
             let mut current = self.inner.providers.write().await;
-            let removed: Vec<String> = current
-                .clients
-                .keys()
-                .filter(|id| !registry.clients.contains_key(*id))
-                .cloned()
-                .collect();
             let retired: Vec<Arc<dyn AgentClient>> = current
                 .clients
                 .iter()
@@ -1296,20 +1406,29 @@ impl AgentsCore {
                 .map(|(_, client)| client.clone())
                 .collect();
             *current = registry;
-            (removed, retired)
+            retired
         };
         if !retired.is_empty() {
             self.inner.retired_clients.lock().await.extend(retired);
         }
-        if removed.is_empty() {
-            return;
-        }
+        // Evict idle sessions whose provider is absent from the
+        // new registry — removed by this replace, or by an
+        // earlier one while the session was mid-turn.
+        let live_providers: HashSet<String> = self
+            .inner
+            .providers
+            .read()
+            .await
+            .clients
+            .keys()
+            .cloned()
+            .collect();
         let evicted: Vec<Arc<dyn AgentSession>> = {
             let mut sessions = self.inner.sessions.lock().await;
             let ids: Vec<String> = sessions
                 .iter()
                 .filter(|(_, session)| {
-                    removed.iter().any(|id| id == session.provider())
+                    !live_providers.contains(session.provider())
                         && !session.is_turn_active()
                         && session.get_pending_permissions().is_empty()
                 })
@@ -1317,9 +1436,59 @@ impl AgentsCore {
                 .collect();
             ids.iter().filter_map(|id| sessions.remove(id)).collect()
         };
-        for session in evicted {
-            let _ = session.close().await;
-        }
+        close_sessions_parallel(evicted).await;
+        self.prune_retired_clients().await;
+    }
+
+    /// Shut down retired clients that no longer back anything:
+    /// no live session for their provider and no session
+    /// creation in flight for it. A retired instance that is
+    /// somehow current again is kept (stop shuts it down once,
+    /// as a current client). Duplicates from repeated replaces
+    /// collapse to one shutdown / one kept entry.
+    async fn prune_retired_clients(&self) {
+        let live_session_providers: HashSet<String> = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .values()
+            .map(|session| session.provider().to_string())
+            .collect();
+        let creating_providers: HashSet<String> = self
+            .inner
+            .session_creations
+            .lock()
+            .expect("session creation counts lock")
+            .keys()
+            .cloned()
+            .collect();
+        let current: Vec<Arc<dyn AgentClient>> = self
+            .inner
+            .providers
+            .read()
+            .await
+            .clients
+            .values()
+            .cloned()
+            .collect();
+        let prune: Vec<Arc<dyn AgentClient>> = {
+            let mut retired = self.inner.retired_clients.lock().await;
+            let mut keep: Vec<Arc<dyn AgentClient>> = Vec::new();
+            let mut prune: Vec<Arc<dyn AgentClient>> = Vec::new();
+            for client in retired.drain(..) {
+                let backed = live_session_providers.contains(client.provider())
+                    || creating_providers.contains(client.provider())
+                    || current.iter().any(|c| Arc::ptr_eq(c, &client));
+                let bucket = if backed { &mut keep } else { &mut prune };
+                if !bucket.iter().any(|c| Arc::ptr_eq(c, &client)) {
+                    bucket.push(client);
+                }
+            }
+            *retired = keep;
+            prune
+        };
+        shutdown_clients_parallel(prune).await;
     }
 
     pub async fn providers(&self) -> Vec<String> {
@@ -1556,29 +1725,31 @@ impl AgentsCore {
     }
 
     /// The per-agent operation lock (see `Inner::op_locks`).
+    /// Dead Weak entries are pruned on every access, so the map
+    /// holds only locks some caller currently holds or waits on.
     async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        self.inner
-            .op_locks
-            .lock()
-            .await
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let mut locks = self.inner.op_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     async fn workspace_lane(&self, id: &str) -> Arc<WorkspaceLane> {
-        self.inner
-            .workspace_lanes
-            .lock()
-            .await
-            .entry(id.to_string())
-            .or_insert_with(|| {
-                Arc::new(WorkspaceLane {
-                    lock: Mutex::new(()),
-                    state: std::sync::Mutex::new(WorkspaceLaneState::default()),
-                })
-            })
-            .clone()
+        let mut lanes = self.inner.workspace_lanes.lock().await;
+        lanes.retain(|_, lane| lane.strong_count() > 0);
+        if let Some(lane) = lanes.get(id).and_then(Weak::upgrade) {
+            return lane;
+        }
+        let lane = Arc::new(WorkspaceLane {
+            lock: Mutex::new(()),
+            state: std::sync::Mutex::new(WorkspaceLaneState::default()),
+        });
+        lanes.insert(id.to_string(), Arc::downgrade(&lane));
+        lane
     }
 
     /// Start the core as the home's primary owner (the daemon):
@@ -2071,6 +2242,7 @@ impl AgentsCore {
             }
             for id in removed {
                 self.inner.machines.lock().await.remove(&id);
+                self.inner.queue_versions.lock().unwrap().remove(&id);
                 self.inner
                     .bus
                     .publish(CoreEvent::AgentRemoved { agent_id: id });
@@ -2143,9 +2315,9 @@ impl AgentsCore {
             let mut map = self.inner.sessions.lock().await;
             map.drain().map(|(_, s)| s).collect()
         };
-        for session in sessions {
-            let _ = session.close().await;
-        }
+        // Parallel: one hung provider close must not serialize
+        // stop behind every other session.
+        close_sessions_parallel(sessions).await;
         // Provider-level shared resources (OpenCode's serve
         // child) outlive individual sessions; without this the
         // serve process orphans on daemon shutdown, holding its
@@ -2167,9 +2339,7 @@ impl AgentsCore {
                 clients.push(client);
             }
         }
-        for client in clients {
-            let _ = client.shutdown().await;
-        }
+        shutdown_clients_parallel(clients).await;
         // Final passive checkpoint so a clean stop leaves a
         // folded WAL (the periodic worker is generation-dead
         // by now). Writable cores only: checkpointing writes.
@@ -2937,6 +3107,12 @@ impl AgentsCore {
             .get(id)
             .cloned()
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        // Counted before the client lookup: a registry replace
+        // retiring the client grabbed below must not prune it
+        // while this creation is in flight (the session is not
+        // in the sessions map until it is inserted).
+        let _creation =
+            SessionCreationGuard::new(self.inner.session_creations.clone(), &record.provider);
         let client = self
             .inner
             .providers
@@ -3445,9 +3621,19 @@ impl AgentsCore {
     /// through here).
     fn publish_queue_changed(&self, id: &str) {
         {
-            let mut versions = self.inner.queue_versions.lock().unwrap();
-            let version = versions.entry(id.to_string()).or_insert(0);
-            *version = version.saturating_add(1);
+            // Process-global monotonic version (see
+            // `Inner::queue_versions`): a pruned-then-recreated
+            // entry can never re-issue an old cursor.
+            let version = self
+                .inner
+                .queue_version_counter
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            self.inner
+                .queue_versions
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), version);
         }
         self.inner.bus.publish(CoreEvent::QueueChanged {
             agent_id: id.to_string(),
@@ -4184,6 +4370,10 @@ impl AgentsCore {
         generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
         let target = switch.target_provider.as_str();
+        // Counted before the client lookup, like ensure_session:
+        // a replace retiring the target client mid-switch must
+        // not prune it under the session being created.
+        let _creation = SessionCreationGuard::new(self.inner.session_creations.clone(), target);
         // Preflight before closing/cutting anything.
         let client = self
             .preflight_provider_switch(target)
@@ -4923,7 +5113,7 @@ impl AgentsCore {
                     .entry(parent_id.clone())
                     .or_insert_with(MessageQueue::new);
                 let _ = queue.admit(QueuedMessage {
-                    message_id: format!("finish-{child_id}-{}", Utc::now().timestamp_millis()),
+                    message_id: finish_notice_message_id(&child_id),
                     text,
                     sender: MessageSenderKind::Agent,
                     behavior: ActiveTurnBehavior::Queue,
@@ -5098,8 +5288,16 @@ impl AgentsCore {
             let mut projections = self.inner.projections.lock().await;
             if !projections.contains_key(agent_id) {
                 // Seed the sequence from the durable JSONL rows so a
-                // restart does not re-assign seqs 1.. over existing rows.
-                let seed = self.inner.timelines.max_seq(agent_id).unwrap_or(0);
+                // restart does not re-assign seqs 1.. over existing
+                // rows. A corrupt seq (out of range, or no successor
+                // left) fails the append loudly: seeding from 0 on
+                // error would re-assign seqs over durable rows.
+                let seed = self.inner.timelines.max_seq(agent_id)?;
+                if seed >= crate::timeline::MAX_TIMELINE_SEQ {
+                    return Err(AgentsError::storage(format!(
+                        "JSONL timeline for agent {agent_id} has seq {seed} with no successor; refusing to append"
+                    )));
+                }
                 projections.insert(
                     agent_id.to_string(),
                     TimelineProjection::with_next_seq(seed),
@@ -6895,6 +7093,11 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentRemoved {
             agent_id: id.to_string(),
         });
+        // The id is gone for good (uuid ids are never reused):
+        // prune its queue-version entry instead of leaking one
+        // per deleted agent. The global version counter keeps a
+        // stray later publish from re-issuing its old cursor.
+        self.inner.queue_versions.lock().unwrap().remove(id);
         Ok(record)
     }
 
@@ -9107,7 +9310,7 @@ impl AgentsCore {
                     set: self.inner.schedule_running.clone(),
                     id: fresh.id.clone(),
                 };
-                let run_id = format!("run-{}", scheduled_for.timestamp_millis());
+                let run_id = schedule_run_id(&fresh.id, scheduled_for);
                 let mut stored = fresh;
                 stored.last_run_at = Some(now);
                 stored.updated_at = now;
@@ -10385,6 +10588,13 @@ mod idle_collection_tests {
         }
         let fired = core.get_schedule(&schedule.id).await.unwrap();
         assert_eq!(fired.runs.len(), 1, "run recorded, not silently skipped");
+        assert!(
+            fired.runs[0]
+                .id
+                .starts_with(&format!("run-{}-", schedule.id)),
+            "run id carries the schedule id: {}",
+            fired.runs[0].id
+        );
         assert_eq!(fired.runs[0].status, ScheduleRunStatus::Failed);
         assert!(
             fired.runs[0]
@@ -11151,6 +11361,10 @@ mod start_mode_tests {
         resume_failure: Arc<AtomicUsize>,
         closes: Arc<AtomicUsize>,
         active: Arc<AtomicBool>,
+        /// Session-close gate for parallel-teardown tests:
+        /// `close` counts into `closes`, then waits until
+        /// `close_release`.
+        close_release: Arc<AtomicBool>,
     }
 
     struct CountingSession {
@@ -11159,6 +11373,7 @@ mod start_mode_tests {
         dead: bool,
         closes: Arc<AtomicUsize>,
         active: Arc<AtomicBool>,
+        close_release: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -11199,6 +11414,9 @@ mod start_mode_tests {
         }
         async fn close(&self) -> Result<()> {
             self.closes.fetch_add(1, Ordering::SeqCst);
+            while !self.close_release.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             Ok(())
         }
         fn is_turn_active(&self) -> bool {
@@ -11261,6 +11479,7 @@ mod start_mode_tests {
                 dead: self.dead_first && generation == 0,
                 closes: self.closes.clone(),
                 active: self.active.clone(),
+                close_release: self.close_release.clone(),
             }))
         }
         async fn resume_session(
@@ -11377,6 +11596,7 @@ mod start_mode_tests {
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         (core, sessions, turns)
@@ -11484,6 +11704,7 @@ mod start_mode_tests {
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -11525,6 +11746,7 @@ mod start_mode_tests {
             resume_failure: resume_failure.clone(),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -11580,6 +11802,7 @@ mod start_mode_tests {
             resume_failure: Arc::new(AtomicUsize::new(2)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -11638,6 +11861,7 @@ mod start_mode_tests {
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: closes.clone(),
             active: active.clone(),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
@@ -11669,6 +11893,296 @@ mod start_mode_tests {
         assert!(!shutdown_started.load(Ordering::SeqCst));
         core.stop().await.unwrap();
         assert!(shutdown_started.load(Ordering::SeqCst));
+    }
+
+    fn counting_client(
+        shutdown_started: Arc<AtomicBool>,
+        shutdown_release: Arc<AtomicBool>,
+        closes: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
+        close_release: Arc<AtomicBool>,
+    ) -> CountingClient {
+        CountingClient {
+            sessions: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started,
+            shutdown_release,
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes,
+            active,
+            close_release,
+        }
+    }
+
+    fn mock_config(home: &std::path::Path) -> AgentSessionConfig {
+        AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_replace_prunes_retired_client_with_no_live_sessions() {
+        // No session ever created: the retired client shuts down
+        // at replace time instead of leaking until core stop.
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            shutdown_started.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert!(
+            shutdown_started.load(Ordering::SeqCst),
+            "retired client with no live sessions pruned on reload"
+        );
+        assert!(core.inner.retired_clients.lock().await.is_empty());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_replace_prunes_retired_after_session_goes_idle() {
+        // Mid-turn at replace: client stays retired. Once idle,
+        // the next replace evicts the session and prunes it —
+        // no waiting for core stop.
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            shutdown_started.clone(),
+            Arc::new(AtomicBool::new(true)),
+            closes.clone(),
+            active.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        active.store(true, Ordering::SeqCst);
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert!(
+            !shutdown_started.load(Ordering::SeqCst),
+            "live session backs it"
+        );
+        assert_eq!(core.inner.retired_clients.lock().await.len(), 1);
+        active.store(false, Ordering::SeqCst);
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert_eq!(closes.load(Ordering::SeqCst), 1, "idle session evicted");
+        assert!(
+            shutdown_started.load(Ordering::SeqCst),
+            "retired client pruned once no live sessions remain"
+        );
+        assert!(core.inner.retired_clients.lock().await.is_empty());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_replace_rebuilt_client_kept_while_session_live() {
+        // Same provider id rebuilt: the old client backs the
+        // live session, so it is kept; after the session closes,
+        // the next replace prunes the old client only.
+        let home = tempfile::tempdir().unwrap();
+        let old_shutdown = Arc::new(AtomicBool::new(false));
+        let new_shutdown = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            old_shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(counting_client(
+            new_shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )));
+        core.replace_provider_registry(registry).await;
+        assert!(
+            !old_shutdown.load(Ordering::SeqCst),
+            "old client backs live session"
+        );
+        core.close_agent(&record.id).await.unwrap();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(counting_client(
+            new_shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )));
+        core.replace_provider_registry(registry).await;
+        assert!(old_shutdown.load(Ordering::SeqCst), "old client pruned");
+        core.stop().await.unwrap();
+        assert!(
+            new_shutdown.load(Ordering::SeqCst),
+            "current client shuts at stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_closes_sessions_and_clients_in_parallel() {
+        // Two live sessions whose closes block on a gate, plus a
+        // retired and a current client whose shutdowns block:
+        // both phases must start every close/shutdown before any
+        // is released (sequential teardown would start only one).
+        let home = tempfile::tempdir().unwrap();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let close_release = Arc::new(AtomicBool::new(false));
+        let shutdown_release = Arc::new(AtomicBool::new(false));
+        let old_shutdown = Arc::new(AtomicBool::new(false));
+        let new_shutdown = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            old_shutdown.clone(),
+            shutdown_release.clone(),
+            closes.clone(),
+            Arc::new(AtomicBool::new(false)),
+            close_release.clone(),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        for _ in 0..2 {
+            let record = core.create_agent(mock_config(home.path())).await.unwrap();
+            core.run_agent(&record.id, "hello").await.unwrap();
+        }
+        // Rebuild the provider: old client retires (kept, live
+        // sessions), new client is current at stop.
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(counting_client(
+            new_shutdown.clone(),
+            shutdown_release.clone(),
+            closes.clone(),
+            Arc::new(AtomicBool::new(false)),
+            close_release.clone(),
+        )));
+        core.replace_provider_registry(registry).await;
+        assert!(!old_shutdown.load(Ordering::SeqCst));
+
+        let stop_core = core.clone();
+        let stop = tokio::spawn(async move { stop_core.stop().await });
+        // Session phase: both closes start while gated.
+        for _ in 0..200 {
+            if closes.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            2,
+            "both session closes started in parallel"
+        );
+        close_release.store(true, Ordering::SeqCst);
+        // Client phase: both shutdowns start while gated.
+        for _ in 0..200 {
+            if old_shutdown.load(Ordering::SeqCst) && new_shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            old_shutdown.load(Ordering::SeqCst) && new_shutdown.load(Ordering::SeqCst),
+            "retired + current client shutdowns started in parallel"
+        );
+        shutdown_release.store(true, Ordering::SeqCst);
+        stop.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn weak_per_id_maps_prune_dead_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        // Same lock while a holder lives; pruned once dropped.
+        let lock = core.agent_op_lock("agent-a").await;
+        let same = core.agent_op_lock("agent-a").await;
+        assert!(Arc::ptr_eq(&lock, &same), "live lock is shared");
+        drop(lock);
+        drop(same);
+        let _other = core.agent_op_lock("agent-b").await;
+        assert_eq!(
+            core.inner.op_locks.lock().await.len(),
+            1,
+            "dead op_lock entry pruned on access"
+        );
+        // Same for workspace lanes.
+        let lane = core.workspace_lane("ws-a").await;
+        let same_lane = core.workspace_lane("ws-a").await;
+        assert!(Arc::ptr_eq(&lane, &same_lane), "live lane is shared");
+        drop(lane);
+        drop(same_lane);
+        let _other_lane = core.workspace_lane("ws-b").await;
+        assert_eq!(
+            core.inner.workspace_lanes.lock().await.len(),
+            1,
+            "dead workspace lane entry pruned on access"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_version_pruned_on_delete_and_cursor_never_reused() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.publish_queue_changed(&record.id);
+        let cursor_before = core.queue_cursor(&record.id);
+        core.delete_agent(&record.id).await.unwrap();
+        assert!(
+            !core
+                .inner
+                .queue_versions
+                .lock()
+                .unwrap()
+                .contains_key(&record.id),
+            "queue version entry pruned on delete"
+        );
+        // A stray publish for the gone id mints a fresh global
+        // version, never the cursor a client already holds.
+        core.publish_queue_changed(&record.id);
+        assert_ne!(core.queue_cursor(&record.id), cursor_before);
+        core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn finish_and_schedule_ids_do_not_collide_on_clock() {
+        // Same child, back-to-back: uuid suffix, never equal.
+        let a = finish_notice_message_id("child-1");
+        let b = finish_notice_message_id("child-1");
+        assert_ne!(a, b);
+        assert!(a.starts_with("finish-child-1-"), "{a}");
+        let suffix = a.rsplit('-').next().unwrap();
+        assert!(uuid::Uuid::parse_str(suffix).is_ok(), "uuid suffix: {a}");
+        // Same instant, different schedules: distinct run ids
+        // carrying the schedule id.
+        let at = Utc::now();
+        let run_a = schedule_run_id("sched-a", at);
+        let run_b = schedule_run_id("sched-b", at);
+        assert_ne!(run_a, run_b);
+        assert!(run_a.starts_with("run-sched-a-"), "{run_a}");
+        assert!(run_b.starts_with("run-sched-b-"), "{run_b}");
     }
 
     #[tokio::test]
@@ -12056,6 +12570,7 @@ mod start_mode_tests {
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
+            close_release: Arc::new(AtomicBool::new(true)),
         }))
         .await;
         core.start().await.unwrap();
