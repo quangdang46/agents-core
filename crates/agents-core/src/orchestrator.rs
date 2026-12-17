@@ -9122,17 +9122,49 @@ impl AgentsCore {
         )
     }
 
+    fn rewind_intent_path_checked(&self, agent_id: &str) -> Result<PathBuf> {
+        self.rewind_intent_path(agent_id).ok_or_else(|| {
+            AgentsError::Other(format!("invalid agent id for rewind journal: {agent_id}"))
+        })
+    }
+
+    /// Synchronous journal write (private-dir ensure + atomic
+    /// write with fsync). Async callers use
+    /// [`Self::write_rewind_intent_async`]; this stays for tests
+    /// seeding a journaled intent.
+    #[cfg(test)]
     fn write_rewind_intent(&self, intent: &RewindIntent) -> Result<()> {
-        let path = self.rewind_intent_path(&intent.agent_id).ok_or_else(|| {
-            AgentsError::Other(format!(
-                "invalid agent id for rewind journal: {}",
-                intent.agent_id
-            ))
-        })?;
+        let path = self.rewind_intent_path_checked(&intent.agent_id)?;
+        Self::write_rewind_intent_at(&path, intent)
+    }
+
+    fn write_rewind_intent_at(path: &Path, intent: &RewindIntent) -> Result<()> {
         if let Some(parent) = path.parent() {
             agents_fs::ensure_private_dir(parent)?;
         }
-        write_json_atomic(&path, intent)
+        write_json_atomic(path, intent)
+    }
+
+    /// Journal a rewind intent on the blocking pool: the
+    /// private-dir ensure and the atomic write's fsyncs must
+    /// not pin the async worker holding the per-agent op lock.
+    /// Both call sites await this before the next step, so the
+    /// ordering is unchanged: `prepared` is durable before the
+    /// provider call, `provider_done` before the record/rows
+    /// move.
+    ///
+    /// Cancellation caveat: dropping this future does not
+    /// cancel the blocking write (`spawn_blocking` cannot be
+    /// cancelled), so the write may still land after the
+    /// caller has given up. Reconcile handles either phase
+    /// landing that way: `prepared` is discarded and
+    /// `provider_done` is completed before anything resumes.
+    async fn write_rewind_intent_async(&self, intent: &RewindIntent) -> Result<()> {
+        let path = self.rewind_intent_path_checked(&intent.agent_id)?;
+        let intent = intent.clone();
+        tokio::task::spawn_blocking(move || Self::write_rewind_intent_at(&path, &intent))
+            .await
+            .map_err(|e| AgentsError::Other(format!("rewind intent write task failed: {e}")))?
     }
 
     /// Clear a journaled rewind intent on the blocking pool
@@ -9321,7 +9353,7 @@ impl AgentsCore {
             phase: "prepared".to_string(),
             handle: None,
         };
-        self.write_rewind_intent(&intent)?;
+        self.write_rewind_intent_async(&intent).await?;
         // Provider first: a failure here leaves rows untouched.
         let handle = match session.rewind_conversation(&target).await {
             Ok(handle) => handle,
@@ -9336,7 +9368,7 @@ impl AgentsCore {
         // conversation against the full timeline.
         intent.phase = "provider_done".to_string();
         intent.handle = handle.clone();
-        self.write_rewind_intent(&intent)?;
+        self.write_rewind_intent_async(&intent).await?;
         if let Some(handle) = handle {
             let owned_id = id.to_string();
             self.registry_blocking(move |registry| -> Result<()> {
@@ -17123,6 +17155,16 @@ mod queue_track_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    /// Rewind-journal probe: the test points `path` at the
+    /// agent's journal file once the agent exists, and the
+    /// session records the journal phase found on disk at
+    /// provider-call time, in call order.
+    #[derive(Default)]
+    struct RewindProbe {
+        path: Option<PathBuf>,
+        phases_at_call: Vec<Option<String>>,
+    }
+
     /// Session whose runs block while `block` is set (interrupt or
     /// clearing `block` releases them) and whose steer outcome is
     /// configurable, so queue rows can be observed mid-turn and
@@ -17132,6 +17174,7 @@ mod queue_track_tests {
         steer_ok: Arc<AtomicBool>,
         runs: Arc<std::sync::Mutex<Vec<String>>>,
         steered: Arc<std::sync::Mutex<Vec<String>>>,
+        rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         flags: crate::provider::AgentCapabilityFlags,
     }
     #[async_trait::async_trait]
@@ -17217,6 +17260,27 @@ mod queue_track_tests {
         fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
             None
         }
+        async fn rewind_conversation(
+            &self,
+            _target: &RewindTarget,
+        ) -> Result<Option<crate::PersistenceHandle>> {
+            // Record the journal exactly as it stands on disk
+            // when the provider is called: the core must have
+            // awaited the `prepared` write before this point.
+            let mut probe = self.rewind_probe.lock().unwrap();
+            let phase = probe
+                .path
+                .as_deref()
+                .and_then(AgentsCore::read_rewind_intent_at)
+                .map(|intent| intent.phase);
+            probe.phases_at_call.push(phase);
+            Ok(Some(crate::PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "rewound-session".into(),
+                native_handle: None,
+                metadata: None,
+            }))
+        }
     }
 
     struct QueueFakeClient {
@@ -17256,28 +17320,42 @@ mod queue_track_tests {
         steer_ok: Arc<AtomicBool>,
         runs: Arc<std::sync::Mutex<Vec<String>>>,
         steered: Arc<std::sync::Mutex<Vec<String>>>,
+        rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         _home: tempfile::TempDir,
     }
 
     async fn fixture() -> Fixture {
+        fixture_inner(false).await
+    }
+
+    /// Fixture whose session/client advertise rewind support,
+    /// for the journal-ordering test.
+    async fn rewind_fixture() -> Fixture {
+        fixture_inner(true).await
+    }
+
+    async fn fixture_inner(rewind: bool) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let block = Arc::new(AtomicBool::new(false));
         let steer_ok = Arc::new(AtomicBool::new(true));
         let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rewind_probe = Arc::new(std::sync::Mutex::new(RewindProbe::default()));
+        let flags = crate::provider::AgentCapabilityFlags {
+            supports_rewind_conversation: rewind.then_some(true),
+            ..Default::default()
+        };
         let session = Arc::new(QueueFakeSession {
             block: block.clone(),
             steer_ok: steer_ok.clone(),
             runs: runs.clone(),
             steered: steered.clone(),
-            flags: Default::default(),
+            rewind_probe: rewind_probe.clone(),
+            flags: flags.clone(),
         });
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-        core.register_provider(Arc::new(QueueFakeClient {
-            session,
-            flags: Default::default(),
-        }))
-        .await;
+        core.register_provider(Arc::new(QueueFakeClient { session, flags }))
+            .await;
         core.start().await.unwrap();
         let record = core
             .create_agent(AgentSessionConfig {
@@ -17294,6 +17372,7 @@ mod queue_track_tests {
             steer_ok,
             runs,
             steered,
+            rewind_probe,
             _home: home,
         }
     }
@@ -17660,6 +17739,66 @@ mod queue_track_tests {
         assert!(!f.core.reconcile_rewind_intent(&f.agent_id).await.unwrap());
         assert_eq!(f.core.rewind_rows(&f.agent_id).await.unwrap().len(), 1);
         assert!(f.core.read_rewind_intent(&f.agent_id).is_none());
+    }
+
+    /// The journal writes run on the blocking pool, but both
+    /// are awaited in place: `prepared` is on disk when the
+    /// provider is called, and `provider_done` is on disk
+    /// before the record (and then the rows) move. The second
+    /// half is observed by making the record save after the
+    /// provider call fail deterministically (corrupt on-disk
+    /// record): the journal must already read `provider_done`
+    /// with the returned handle, and no row may have retired.
+    #[tokio::test]
+    async fn rewind_journals_prepared_before_provider_and_provider_done_before_record_move() {
+        let f = rewind_fixture().await;
+        for (message_id, text) in [("m1", "first"), ("m2", "second")] {
+            f.core
+                .append_timeline_item(
+                    &f.agent_id,
+                    TimelineItem::new(
+                        None,
+                        TimelineKind::UserMessage {
+                            message_id: message_id.into(),
+                            text: text.into(),
+                        },
+                    ),
+                )
+                .await;
+        }
+        f.rewind_probe.lock().unwrap().path = f.core.rewind_intent_path(&f.agent_id);
+        let record_path = {
+            let owned_id = f.agent_id.clone();
+            f.core
+                .registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+                .await
+        };
+        std::fs::write(&record_path, "not json").unwrap();
+
+        let err = f.core.rewind_agent(&f.agent_id, "m2").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::AgentRecordCorrupt { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            f.rewind_probe.lock().unwrap().phases_at_call,
+            vec![Some("prepared".to_string())],
+            "prepared intent was not on disk at provider-call time"
+        );
+        let intent = f
+            .core
+            .read_rewind_intent(&f.agent_id)
+            .expect("provider_done intent kept for reconcile");
+        assert_eq!(intent.phase, "provider_done");
+        assert_eq!(
+            intent.handle.as_ref().map(|h| h.session_id.as_str()),
+            Some("rewound-session")
+        );
+        assert_eq!(
+            f.core.rewind_rows(&f.agent_id).await.unwrap().len(),
+            2,
+            "rows retired before the record move succeeded"
+        );
     }
 
     #[tokio::test]
