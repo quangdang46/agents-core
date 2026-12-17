@@ -180,19 +180,30 @@ pub fn workspace_git_status_waiter(
             "cwd '{cwd}' is not a directory"
         )));
     }
-    let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    // Branch via symbolic-ref first: an unborn HEAD (fresh
+    // `git init`, no commits) fails `rev-parse --abbrev-ref`
+    // but is still a git repository on a named branch —
+    // reporting it non-git also kept the file observer in
+    // polling mode forever. Detached HEAD falls back to
+    // rev-parse, which answers "HEAD".
+    let branch = git_output(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .filter(|b| !b.is_empty())
+        .or_else(|| git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]));
     let head = git_output(cwd, &["rev-parse", "--short", "HEAD"]);
-    let porcelain = git_output(cwd, &["status", "--porcelain"]).unwrap_or_default();
+    let porcelain = git_output(cwd, &["status", "--porcelain"]);
     let mut modified_files = 0u64;
     let mut untracked_files = 0u64;
-    for line in porcelain.lines() {
+    for line in porcelain.as_deref().unwrap_or_default().lines() {
         if line.starts_with("??") {
             untracked_files += 1;
         } else if !line.trim().is_empty() {
             modified_files += 1;
         }
     }
-    let is_git_repository = branch.is_some();
+    let is_git_repository = porcelain.is_some() || branch.is_some() || head.is_some();
+    // A porcelain failure on a git repo (corrupt index, …)
+    // must not fabricate `clean: true` from zero counts.
+    let porcelain_failed = is_git_repository && porcelain.is_none();
     // forgeWeb derives from origin at read time; the reference
     // lookup (if any) runs in the background and never holds back
     // the snapshot (docs/forge-providers.md).
@@ -209,7 +220,7 @@ pub fn workspace_git_status_waiter(
         head,
         modified_files,
         untracked_files,
-        clean: modified_files == 0 && untracked_files == 0,
+        clean: !porcelain_failed && modified_files == 0 && untracked_files == 0,
         forge_web,
     })
 }
@@ -235,6 +246,20 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn status_for_unborn_repo_is_git_with_branch_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        let status = workspace_git_status(&cwd).unwrap();
+        assert!(status.is_git_repository, "{status:?}");
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.head, None);
+        assert_eq!(status.untracked_files, 1);
+        assert!(!status.clean);
     }
 
     #[test]
