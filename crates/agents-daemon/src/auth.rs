@@ -122,6 +122,16 @@ pub const MAX_LIVE_INVITATIONS: usize = 256;
 /// bound. Redeem refuses past the cap instead of minting.
 pub const MAX_PRINCIPALS: usize = 1024;
 pub const MAX_CREDENTIALS: usize = 4096;
+/// Stored invitation cap on load (live + retained used/expired):
+/// creation caps live invitations and pruning bounds retention,
+/// but a hand-edited/hostile store must not make every load,
+/// listing, and redeem scan an unbounded list.
+pub const MAX_STORED_INVITATIONS: usize = 4096;
+/// Permission entries per principal/invitation on load. Unknown
+/// permission names are NOT rejected on load (forward compat: a
+/// newer daemon's grant must survive an older reader); only the
+/// list length is bounded.
+pub const MAX_PERMISSIONS_PER_GRANT: usize = 64;
 /// Used/expired invitations are kept this long so a repeat redeem
 /// still answers `invitation_used`/`invitation_expired` instead
 /// of `invalid_credential`, then pruned on the next creation.
@@ -406,6 +416,39 @@ fn check_store_unique_ids(store: &AuthStore, path: &Path) -> AuthResult<()> {
         store.invitations.iter().map(|i| i.id.as_str()),
         path,
     )
+}
+
+/// Load-time caps: a store past the minting caps (hand-edited,
+/// torn, or hostile) fails closed instead of making every auth
+/// operation scan/echo unbounded rows. Counts and grant-list
+/// lengths only — unknown permission names pass (see
+/// [`MAX_PERMISSIONS_PER_GRANT`]).
+fn check_store_caps(store: &AuthStore, path: &Path) -> AuthResult<()> {
+    let over = store.principals.len() > MAX_PRINCIPALS
+        || store.credentials.len() > MAX_CREDENTIALS
+        || store.invitations.len() > MAX_STORED_INVITATIONS
+        || store
+            .principals
+            .iter()
+            .any(|p| p.permissions.len() > MAX_PERMISSIONS_PER_GRANT)
+        || store
+            .invitations
+            .iter()
+            .any(|i| i.permissions.len() > MAX_PERMISSIONS_PER_GRANT);
+    if over {
+        return Err(AuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds auth store caps (principals {}, credentials {}, \
+                 invitations {}); refusing to read or overwrite it",
+                path.display(),
+                store.principals.len(),
+                store.credentials.len(),
+                store.invitations.len()
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Whether a principal is a person's device or a service acting for
@@ -946,6 +989,7 @@ impl AuthManager {
                 })?;
                 check_store_version(&store, &self.store_path())?;
                 check_store_unique_ids(&store, &self.store_path())?;
+                check_store_caps(&store, &self.store_path())?;
                 Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthStore {
@@ -978,6 +1022,7 @@ impl AuthManager {
             |store| {
                 check_store_version(store, &self.store_path())?;
                 check_store_unique_ids(store, &self.store_path())?;
+                check_store_caps(store, &self.store_path())?;
                 let result = f(store)?;
                 // A mutation must not persist a duplicate id
                 // either: check again before the rename.
@@ -1333,7 +1378,14 @@ impl AuthManager {
             // before the cap; never propagate it to the principal.
             let label = validate_label(invitation.label.clone()).unwrap_or(None);
             let kind = invitation.kind;
-            let external_subject = invitation.external_subject.clone();
+            // Re-validate like the label: a legacy/hand-edited
+            // store may hold an oversized/control-char subject
+            // from before the cap; never propagate it to the
+            // principal (drop to None, redeem still succeeds).
+            let external_subject = invitation
+                .external_subject
+                .clone()
+                .and_then(|subject| validate_external_subject(&subject).ok());
             let principal_id = generate_unique_id("prin", |candidate| {
                 store.principals.iter().any(|p| p.id == candidate)
             })?;
@@ -1961,6 +2013,80 @@ mod tests {
         let text = std::fs::read_to_string(home.path().join("daemon-auth.json")).unwrap();
         assert!(!text.contains("seeded-old"), "pruned on create: {text}");
         assert!(text.contains("phone"));
+    }
+
+    #[test]
+    fn store_load_caps_and_redeem_subject_revalidation() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        // Over-cap store fails closed on load.
+        let principals: Vec<Principal> = (0..=MAX_PRINCIPALS)
+            .map(|i| Principal {
+                id: format!("prin-{i}"),
+                kind: PrincipalKind::Device,
+                external_subject: None,
+                label: None,
+                permissions: vec!["future.unknown.permission".into()],
+                created_at: 0,
+                revoked_at: None,
+                extra: Default::default(),
+            })
+            .collect();
+        let store = AuthStore {
+            version: 1,
+            principals,
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_err(), "over-cap store must refuse");
+        std::fs::remove_file(home.path().join("daemon-auth.json")).unwrap();
+
+        // Unknown permission names alone do not reject on load.
+        let store = AuthStore {
+            version: 1,
+            principals: vec![Principal {
+                id: "prin-1".into(),
+                kind: PrincipalKind::Service,
+                external_subject: None,
+                label: None,
+                permissions: vec!["future.unknown.permission".into()],
+                created_at: 0,
+                revoked_at: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_ok());
+        std::fs::remove_file(home.path().join("daemon-auth.json")).unwrap();
+
+        // Redeem re-validates a planted oversized subject: it is
+        // dropped, never propagated to the principal.
+        let created = auth
+            .create_invitation_typed(
+                &owner,
+                None,
+                600,
+                None,
+                PrincipalKind::Service,
+                Some("org_123".into()),
+            )
+            .unwrap();
+        let path = home.path().join("daemon-auth.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let planted = text.replace("org_123", &"x".repeat(MAX_EXTERNAL_SUBJECT_BYTES + 1));
+        std::fs::write(&path, planted).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        let who = auth.authenticate_credential(&redeemed.token).unwrap();
+        assert_eq!(who.external_subject, None);
     }
 
     #[test]
