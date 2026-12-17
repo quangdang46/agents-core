@@ -657,7 +657,12 @@ impl AgentsHandle {
 
 /// One workspace's archive lane state. `seq` stamps arrival
 /// order before the first await; an undo whose seq is newer
-/// than the running/queued archive's seq requests its abort.
+/// than a running/queued archive's seq requests its abort.
+/// Every pending archive is tracked, not just the first: a
+/// second archive queued behind the first must also abort
+/// when an undo arrives behind it, instead of running the
+/// full archive (owned-worktree removal included) after the
+/// first one rolls back.
 struct WorkspaceLane {
     lock: Mutex<()>,
     state: std::sync::Mutex<WorkspaceLaneState>,
@@ -666,11 +671,10 @@ struct WorkspaceLane {
 #[derive(Default)]
 struct WorkspaceLaneState {
     next_seq: u64,
-    /// Seq of the archive currently holding or queued for the
-    /// lane, if any.
-    archive_seq: Option<u64>,
-    /// Archive seq an undo asked to abort.
-    cancel_archive_seq: Option<u64>,
+    /// Seqs of every archive holding or queued for the lane.
+    archive_seqs: HashSet<u64>,
+    /// Archive seqs an undo asked to abort.
+    cancel_archive_seqs: HashSet<u64>,
 }
 
 impl WorkspaceLane {
@@ -681,33 +685,34 @@ impl WorkspaceLane {
     }
     fn archive_arrived(&self, seq: u64) {
         let mut state = self.state.lock().expect("workspace lane lock");
-        if state.archive_seq.is_none() {
-            state.archive_seq = Some(seq);
-        }
+        state.archive_seqs.insert(seq);
     }
     fn undo_arrived(&self, seq: u64) {
         let mut state = self.state.lock().expect("workspace lane lock");
-        if let Some(archive_seq) = state.archive_seq {
-            if seq > archive_seq {
-                state.cancel_archive_seq = Some(archive_seq);
-            }
-        }
+        // Cancel every archive that arrived before this undo;
+        // archives arriving after it keep their place behind
+        // the restore and run normally.
+        let canceled: Vec<u64> = state
+            .archive_seqs
+            .iter()
+            .copied()
+            .filter(|archive_seq| *archive_seq < seq)
+            .collect();
+        state.cancel_archive_seqs.extend(canceled);
     }
     fn cancel_requested(&self, archive_seq: u64) -> bool {
         self.state
             .lock()
             .expect("workspace lane lock")
-            .cancel_archive_seq
-            == Some(archive_seq)
+            .cancel_archive_seqs
+            .contains(&archive_seq)
     }
     fn archive_finished(&self, archive_seq: u64) {
         let mut state = self.state.lock().expect("workspace lane lock");
-        if state.archive_seq == Some(archive_seq) {
-            state.archive_seq = None;
-        }
-        if state.cancel_archive_seq == Some(archive_seq) {
-            state.cancel_archive_seq = None;
-        }
+        // Only this archive's own seq leaves the sets; other
+        // queued archives keep their pending/cancel state.
+        state.archive_seqs.remove(&archive_seq);
+        state.cancel_archive_seqs.remove(&archive_seq);
     }
 }
 
@@ -9729,6 +9734,13 @@ impl AgentsCore {
             .into_iter()
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        if lane.cancel_requested(seq) {
+            // An undo arrived behind this archive before it
+            // executed (it was queued on the lane): do not run
+            // it at all. The undo queued behind settles the
+            // workspace state the earlier archive left.
+            return Err(AgentsError::WorkspaceArchiveCanceled);
+        }
         if workspace.is_archived() {
             // Retryable partial archive: an earlier attempt may
             // have archived the record and then failed (or
@@ -9736,6 +9748,12 @@ impl AgentsCore {
             // that removal instead of reporting success while
             // the checkout is still on disk.
             if let Some(root) = self.pending_worktree_removal(&workspace).await {
+                if lane.cancel_requested(seq) {
+                    // Undo arrived while this retry was queued
+                    // or checking: the checkout (ignored files
+                    // included) stays for the restore behind.
+                    return Err(AgentsError::WorkspaceArchiveCanceled);
+                }
                 self.remove_owned_worktree(&workspace, &root).await?;
             }
             return Ok(workspace);
@@ -16954,6 +16972,162 @@ mod queue_track_tests {
             .await
             .unwrap();
         assert!(!std::path::Path::new(&root).exists());
+        core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn workspace_lane_undo_cancels_every_queued_archive() {
+        let lane = WorkspaceLane {
+            lock: Mutex::new(()),
+            state: std::sync::Mutex::new(WorkspaceLaneState::default()),
+        };
+        // Two archives queue on the lane, then an undo arrives
+        // behind both: both are canceled, not just the first.
+        let first = lane.arrive();
+        lane.archive_arrived(first);
+        let second = lane.arrive();
+        lane.archive_arrived(second);
+        assert!(!lane.cancel_requested(first));
+        assert!(!lane.cancel_requested(second));
+        let undo = lane.arrive();
+        lane.undo_arrived(undo);
+        assert!(lane.cancel_requested(first), "first archive canceled");
+        assert!(lane.cancel_requested(second), "second archive canceled");
+        // An archive arriving after the undo is not canceled:
+        // it queues behind the restore and runs normally.
+        let third = lane.arrive();
+        lane.archive_arrived(third);
+        assert!(!lane.cancel_requested(third));
+        // Finishing one archive removes only its own seq; the
+        // other queued archive keeps its cancel request.
+        lane.archive_finished(first);
+        assert!(!lane.cancel_requested(first));
+        assert!(lane.cancel_requested(second), "second still canceled");
+        assert!(!lane.cancel_requested(third));
+        lane.archive_finished(second);
+        assert!(!lane.cancel_requested(second));
+        // A later undo cancels the archive queued before it,
+        // and still not one arriving after it.
+        let undo = lane.arrive();
+        lane.undo_arrived(undo);
+        assert!(lane.cancel_requested(third));
+        let fourth = lane.arrive();
+        lane.archive_arrived(fourth);
+        assert!(!lane.cancel_requested(fourth));
+        lane.archive_finished(third);
+        lane.archive_finished(fourth);
+        let state = lane.state.lock().unwrap();
+        assert!(state.archive_seqs.is_empty(), "no pending seqs left");
+        assert!(state.cancel_archive_seqs.is_empty(), "no cancel seqs left");
+    }
+
+    #[tokio::test]
+    async fn undo_cancels_second_queued_archive_before_worktree_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = git_repo(&home.path().join("repo"));
+        let core = started_fake_core(&home.path().join("core-home")).await;
+        let project = core.create_project(&repo).await.unwrap();
+        let workspace = core
+            .create_native_worktree_workspace(
+                &project.project_id,
+                &repo,
+                "feat-undo-queue",
+                None,
+                "branch-off",
+            )
+            .await
+            .unwrap();
+        let root = workspace.worktree_root.clone().unwrap();
+        // An ignored file in the owned worktree: `git status`
+        // stays clean, so only the undo stands between it and
+        // worktree removal.
+        let exclude = std::path::Path::new(&repo).join(".git/info/exclude");
+        let mut excluded = std::fs::read_to_string(&exclude).unwrap();
+        excluded.push_str("ignored.txt\n");
+        std::fs::write(&exclude, excluded).unwrap();
+        std::fs::write(std::path::Path::new(&root).join("ignored.txt"), "keep me\n").unwrap();
+        assert!(
+            git_text(&root, &["status", "--porcelain"])
+                .unwrap()
+                .is_empty(),
+            "ignored file must not dirty the worktree"
+        );
+        let agent = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: root.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Hold the lane so both archives and the undo queue in
+        // a known arrival order: archive, archive, undo.
+        let lane = core.workspace_lane(&workspace.workspace_id).await;
+        let guard = lane.lock.lock().await;
+        let spawn_archive = |core: AgentsCore, workspace_id: String| {
+            tokio::spawn(async move { core.archive_workspace(&workspace_id).await })
+        };
+        let first = spawn_archive(core.clone(), workspace.workspace_id.clone());
+        for _ in 0..400 {
+            if lane.state.lock().unwrap().archive_seqs.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(lane.state.lock().unwrap().archive_seqs.len(), 1);
+        let second = spawn_archive(core.clone(), workspace.workspace_id.clone());
+        for _ in 0..400 {
+            if lane.state.lock().unwrap().archive_seqs.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(lane.state.lock().unwrap().archive_seqs.len(), 2);
+        let undo_core = core.clone();
+        let undo_id = workspace.workspace_id.clone();
+        let undo = tokio::spawn(async move { undo_core.restore_workspace(&undo_id).await });
+        for _ in 0..400 {
+            if lane.state.lock().unwrap().cancel_archive_seqs.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            lane.state.lock().unwrap().cancel_archive_seqs.len(),
+            2,
+            "undo must cancel both queued archives"
+        );
+        drop(guard);
+        // Both archives report canceled; neither runs the
+        // cascade or removes the owned worktree.
+        for archive in [first, second] {
+            let err = archive.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err, AgentsError::WorkspaceArchiveCanceled),
+                "queued archive must cancel, got: {err}"
+            );
+        }
+        let restored = undo.await.unwrap().unwrap();
+        assert!(!restored.is_archived());
+        assert!(
+            std::path::Path::new(&root).exists(),
+            "owned worktree must survive the undo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&root).join("ignored.txt")).unwrap(),
+            "keep me\n",
+            "ignored file must survive the undo"
+        );
+        let record = core.snapshot(&agent.id).unwrap().record;
+        assert!(!record.is_archived(), "agent must stay active");
+        assert!(label_get(&record.labels, "archived-by-workspace").is_none());
+        {
+            let state = lane.state.lock().unwrap();
+            assert!(state.archive_seqs.is_empty(), "no pending seqs left");
+            assert!(state.cancel_archive_seqs.is_empty(), "no cancel seqs left");
+        }
+        drop(lane);
         core.stop().await.unwrap();
     }
 
