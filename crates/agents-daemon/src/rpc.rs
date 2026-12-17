@@ -805,35 +805,16 @@ fn schedule_error_code(error: &agents_core::AgentsError) -> &'static str {
     core_error_code(error, "schedule_error")
 }
 
-/// Map a typed core error to its wire code, keeping the
-/// not-found taxonomy (and archived/invalid/permission/
-/// canceled/timeout) instead of flattening it into the
-/// per-operation `fallback`. Routed CLI callers map these
-/// codes back to the same exit as the local path (not-found
-/// is 3; docs/cli.md matrix), so `agent.archive` of an
-/// unknown agent and local `agents archive` agree.
+/// Map a typed core error to its wire code: the taxonomy is
+/// `agents_core::AgentsError::wire_code` (single source,
+/// exhaustive); only the generic bucket keeps the
+/// per-operation `fallback` (`agent_create_failed`, ...).
+/// Routed CLI callers map these codes back to the same exit
+/// as the local path (not-found is 3; docs/cli.md matrix), so
+/// `agent.archive` of an unknown agent and local
+/// `agents archive` agree.
 fn core_error_code(error: &agents_core::AgentsError, fallback: &'static str) -> &'static str {
-    use agents_core::AgentsError;
-    match error {
-        AgentsError::AgentNotFound(_) => "agent_not_found",
-        AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
-        AgentsError::ProjectNotFound(_) => "project_not_found",
-        AgentsError::ScheduleNotFound(_) => "schedule_not_found",
-        AgentsError::HostNotFound(_) => "host_not_found",
-        AgentsError::PluginNotFound(_) => "plugin_not_found",
-        AgentsError::PermissionRequestNotFound(_) => "permission_request_not_found",
-        AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
-        AgentsError::QueuedMessageNotFound { .. } => "queue_message_not_found",
-        AgentsError::RewindMessageNotFound { .. } => "message_not_found",
-        AgentsError::AgentArchived(_) => "agent_archived",
-        AgentsError::InvalidConfig(_) | AgentsError::WorkspaceLabelInvalid(_) => "invalid_request",
-        AgentsError::PermissionDenied(_) => "permission_denied",
-        AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
-        AgentsError::QueueBytesExceeded { .. } => "resource_limit",
-        AgentsError::TurnStartCanceled | AgentsError::WorkspaceArchiveCanceled => "canceled",
-        AgentsError::Timeout { .. } => "timeout",
-        _ => fallback,
-    }
+    error.wire_code_or(fallback)
 }
 
 /// Plugin manager error to wire code: unknown plugin is
@@ -874,62 +855,37 @@ fn host_string_error_code(message: &str) -> &'static str {
 fn queue_rpc_error(
     out: &Out,
     request_id: Option<&str>,
-    fallback: &str,
+    fallback: &'static str,
     error: &agents_core::AgentsError,
 ) {
     use agents_core::AgentsError;
-    match error {
-        AgentsError::AgentNotFound(id) => err(
-            out,
-            request_id,
-            "agent_not_found",
-            &format!("no agent '{id}'"),
-        ),
-        AgentsError::QueuedMessageNotFound { .. } => err(
-            out,
-            request_id,
-            "queue_message_not_found",
-            &error.to_string(),
-        ),
-        AgentsError::QueuedMessageDispatching { .. } => err(
-            out,
-            request_id,
-            "queue_message_dispatching",
-            &error.to_string(),
-        ),
-        AgentsError::ProviderUnavailable(message) => {
-            err(out, request_id, "provider_unavailable", message)
-        }
-        AgentsError::InvalidConfig(_) => {
-            err(out, request_id, "invalid_request", &error.to_string())
-        }
-        AgentsError::QueueBytesExceeded { .. } => {
-            err(out, request_id, "resource_limit", &error.to_string())
-        }
-        _ => err(out, request_id, fallback, &error.to_string()),
-    }
+    // Codes come from `AgentsError::wire_code`; only the
+    // message shaping is queue-specific (bare id / provider
+    // message instead of the typed display prefix).
+    let message = match error {
+        AgentsError::AgentNotFound(id) => format!("no agent '{id}'"),
+        AgentsError::ProviderUnavailable(message) => message.clone(),
+        _ => error.to_string(),
+    };
+    err(out, request_id, error.wire_code_or(fallback), &message);
 }
 
-/// Map a workspace pin/label core error to its wire code;
-/// `fallback` is the per-operation failure code for anything
-/// unmapped. The frozen-registry code is the documented
-/// `workspace_label_storage_uncertain` (docs/data-model.md).
+/// Map a workspace pin/label core error to its wire code
+/// (`AgentsError::wire_code`: label-invalid and the frozen
+/// registry keep their specific codes, generic failures keep
+/// the per-operation `fallback`).
 fn workspace_label_rpc_error(
     out: &Out,
     request_id: Option<&str>,
     fallback: &'static str,
     error: &agents_core::AgentsError,
 ) {
-    let code = match error {
-        agents_core::AgentsError::WorkspaceLabelStorageUncertain => {
-            "workspace_label_storage_uncertain"
-        }
-        // Label-invalid keeps its specific code, not the
-        // generic invalid_request core_error_code would pick.
-        agents_core::AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
-        _ => core_error_code(error, fallback),
-    };
-    err(out, request_id, code, &error.to_string());
+    err(
+        out,
+        request_id,
+        core_error_code(error, fallback),
+        &error.to_string(),
+    );
 }
 
 fn err(out: &Out, request_id: Option<&str>, code: &str, message: &str) {
@@ -3344,13 +3300,13 @@ async fn dispatch_admitted_inner(
                         ),
                     );
                 }
-                Err(agents_core::AgentsError::InvalidConfig(message)) => {
-                    err(out, request_id, "invalid_request", &message)
+                Err(ref e @ agents_core::AgentsError::InvalidConfig(ref message)) => {
+                    err(out, request_id, e.wire_code(), message)
                 }
                 Err(e) => err(
                     out,
                     request_id,
-                    "daemon_config_update_failed",
+                    core_error_code(&e, "daemon_config_update_failed"),
                     &e.to_string(),
                 ),
             }
@@ -3384,13 +3340,18 @@ async fn dispatch_admitted_inner(
                         json!({ "providers": providers }),
                     ),
                 ),
-                Err(agents_core::AgentsError::ProviderUnavailable(id)) => err(
+                Err(ref e @ agents_core::AgentsError::ProviderUnavailable(ref id)) => err(
                     out,
                     request_id,
-                    "provider_unavailable",
+                    e.wire_code(),
                     &format!("no provider '{id}'"),
                 ),
-                Err(e) => err(out, request_id, "provider_catalog_failed", &e.to_string()),
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "provider_catalog_failed"),
+                    &e.to_string(),
+                ),
             }
         }
         "agent.list.request" => {
@@ -3605,16 +3566,13 @@ async fn dispatch_admitted_inner(
                     send(out, rpc_response("agent.create", request_id, payload));
                 }
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                    err(out, request_id, "message_id_conflict", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
-                    out,
-                    request_id,
-                    "agent_request_outcome_unknown",
-                    &e.to_string(),
-                ),
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
+                    err(out, request_id, e.wire_code(), &e.to_string())
+                }
                 Err(e @ agents_core::AgentsError::InvalidConfig(_)) => {
-                    err(out, request_id, "invalid_request", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e) => err(
                     out,
@@ -3676,10 +3634,10 @@ async fn dispatch_admitted_inner(
                     ),
                 ),
                 Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
-                    err(out, request_id, "agent_archived", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e @ agents_core::AgentsError::AgentNotFound(_)) => {
-                    err(out, request_id, "agent_not_found", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 // A provider/session-open failure (bad model,
                 // missing provider binary, resume auth) settles
@@ -3913,24 +3871,18 @@ async fn dispatch_admitted_inner(
                         ),
                     );
                 }
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                }
                 Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
-                    err(out, request_id, "agent_archived", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                    err(out, request_id, "message_id_conflict", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
-                    out,
-                    request_id,
-                    "agent_request_outcome_unknown",
-                    &e.to_string(),
-                ),
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
+                    err(out, request_id, e.wire_code(), &e.to_string())
+                }
                 Err(e) => err(
                     out,
                     request_id,
@@ -4087,17 +4039,14 @@ async fn dispatch_admitted_inner(
                         }),
                     ),
                 ),
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
-                Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
-                    err(out, request_id, "agent_archived", &e.to_string())
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
                 }
-                Err(agents_core::AgentsError::ProviderUnavailable(message)) => {
-                    err(out, request_id, "provider_unavailable", &message)
+                Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
+                    err(out, request_id, e.wire_code(), &e.to_string())
+                }
+                Err(ref e @ agents_core::AgentsError::ProviderUnavailable(ref message)) => {
+                    err(out, request_id, e.wire_code(), message)
                 }
                 Err(e) => err(
                     out,
@@ -4348,26 +4297,23 @@ async fn dispatch_admitted_inner(
                         json!({ "agentId": agent_id, "retired": retired }),
                     ),
                 ),
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                }
                 Err(e @ agents_core::AgentsError::RewindUnsupported { .. }) => {
-                    err(out, request_id, "rewind_unsupported", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e @ agents_core::AgentsError::RewindMessageNotFound { .. }) => {
-                    err(out, request_id, "message_not_found", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e @ agents_core::AgentsError::RewindAmbiguous { .. }) => {
-                    err(out, request_id, "rewind_ambiguous", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e @ agents_core::AgentsError::RewindNotApplied) => {
-                    err(out, request_id, "rewind_not_applied", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(agents_core::AgentsError::ProviderUnavailable(message)) => {
-                    err(out, request_id, "provider_unavailable", &message)
+                Err(ref e @ agents_core::AgentsError::ProviderUnavailable(ref message)) => {
+                    err(out, request_id, e.wire_code(), message)
                 }
                 Err(e) => err(
                     out,
@@ -4425,14 +4371,11 @@ async fn dispatch_admitted_inner(
                     ),
                 ),
                 Err(e @ agents_core::AgentsError::ForkUnsupported { .. }) => {
-                    err(out, request_id, "fork_unsupported", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                }
                 Err(e) => err(
                     out,
                     request_id,
@@ -4673,12 +4616,9 @@ async fn dispatch_admitted_inner(
                         rpc_response("agent.metadata.update", request_id, payload),
                     );
                 }
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                }
                 Err(e) => err(
                     out,
                     request_id,
@@ -4754,12 +4694,9 @@ async fn dispatch_admitted_inner(
                     };
                     send(out, rpc_response(&rpc, request_id, payload));
                 }
-                Err(agents_core::AgentsError::AgentNotFound(id)) => err(
-                    out,
-                    request_id,
-                    "agent_not_found",
-                    &format!("no agent '{id}'"),
-                ),
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
+                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                }
                 Err(e) => err(
                     out,
                     request_id,
@@ -5071,10 +5008,10 @@ async fn dispatch_admitted_inner(
                         json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
-                Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
+                Err(ref e @ agents_core::AgentsError::WorkspaceNotFound(ref id)) => err(
                     out,
                     request_id,
-                    "workspace_not_found",
+                    e.wire_code(),
                     &format!("no workspace '{id}'"),
                 ),
                 Err(e) => err(
@@ -5133,10 +5070,10 @@ async fn dispatch_admitted_inner(
                         json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
                     ),
                 ),
-                Err(agents_core::AgentsError::WorkspaceNotFound(id)) => err(
+                Err(ref e @ agents_core::AgentsError::WorkspaceNotFound(ref id)) => err(
                     out,
                     request_id,
-                    "workspace_not_found",
+                    e.wire_code(),
                     &format!("no workspace '{id}'"),
                 ),
                 Err(e) => err(
@@ -5881,14 +5818,11 @@ async fn dispatch_admitted_inner(
                             )
                         }
                         Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                            err(out, request_id, "message_id_conflict", &e.to_string())
+                            err(out, request_id, e.wire_code(), &e.to_string())
                         }
-                        Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
-                            out,
-                            request_id,
-                            "agent_request_outcome_unknown",
-                            &e.to_string(),
-                        ),
+                        Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
+                            err(out, request_id, e.wire_code(), &e.to_string())
+                        }
                         Err(e) => err(
                             out,
                             request_id,
@@ -5937,14 +5871,11 @@ async fn dispatch_admitted_inner(
                     ),
                 ),
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                    err(out, request_id, "message_id_conflict", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => err(
-                    out,
-                    request_id,
-                    "agent_request_outcome_unknown",
-                    &e.to_string(),
-                ),
+                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
+                    err(out, request_id, e.wire_code(), &e.to_string())
+                }
                 Err(e) => err(
                     out,
                     request_id,
@@ -6063,13 +5994,13 @@ async fn dispatch_admitted_inner(
                         json!({ "agentId": agent_id, "permissionRequestId": request_id_value, "responded": true, "followUp": follow_up }),
                     ),
                 ),
-                Err(agents_core::AgentsError::AgentNotFound(_)) => {
-                    err(out, request_id, "agent_not_found", "agent not found")
+                Err(e @ agents_core::AgentsError::AgentNotFound(_)) => {
+                    err(out, request_id, e.wire_code(), "agent not found")
                 }
-                Err(agents_core::AgentsError::PermissionRequestNotFound(_)) => err(
+                Err(e @ agents_core::AgentsError::PermissionRequestNotFound(_)) => err(
                     out,
                     request_id,
-                    "permission_request_not_found",
+                    e.wire_code(),
                     "permission request not found",
                 ),
                 Err(e) => err(
@@ -6416,7 +6347,7 @@ async fn dispatch_admitted_inner(
                 // CLI callers map it to exit 3 (`host_not_found`),
                 // matching the secondary/local path.
                 Err(e @ agents_core::AgentsError::HostNotFound(_)) => {
-                    err(out, request_id, "host_not_found", &e.to_string())
+                    err(out, request_id, e.wire_code(), &e.to_string())
                 }
                 Err(e) => err(
                     out,
@@ -7869,6 +7800,24 @@ mod error_code_tests {
         assert_eq!(
             core_error_code(&E::Other("boom".into()), "agent_delete_failed"),
             "agent_delete_failed"
+        );
+        // Typed codes come from AgentsError::wire_code, not a
+        // daemon-local table: label-invalid keeps its specific
+        // code and provider failures are not flattened.
+        assert_eq!(
+            core_error_code(
+                &E::WorkspaceLabelInvalid("l".into()),
+                "workspace_create_failed"
+            ),
+            "workspace_label_invalid"
+        );
+        assert_eq!(
+            core_error_code(&E::ProviderUnavailable("mock".into()), "agent_run_failed"),
+            "provider_unavailable"
+        );
+        assert_eq!(
+            core_error_code(&E::WorkspaceLabelStorageUncertain, "workspace_label_failed"),
+            "workspace_label_storage_uncertain"
         );
         assert_eq!(
             host_string_error_code("no host registration 'h1'"),

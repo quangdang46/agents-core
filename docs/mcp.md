@@ -77,7 +77,11 @@ and `prompt` are refused before the executor runs),
 `-32603` internal
 error. A tool that runs and fails is not a JSON-RPC error: it
 answers a normal result with `isError: true` and the message as
-text content. Successful results carry the JSON value both as text
+text content. Core domain failures prefix that text with the
+canonical wire code (`agent_not_found: ...`,
+`invalid_request: ...` — `AgentsError::wire_code`, the same
+taxonomy daemon RPC reports; the CLI alias for the latter is
+`invalid_config`, see [cli.md](cli.md)). Successful results carry the JSON value both as text
 content and as `structuredContent`.
 
 Tool policy (`daemon.tools` ∩ provider `agentsTools`, legacy alias `paseoTools`) filters the

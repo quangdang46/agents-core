@@ -348,7 +348,7 @@ async fn dispatch(
             agents_core::AgentsError::MessageIdConflict { .. }
             | agents_core::AgentsError::RequestOutcomeUnknown { .. },
         ) => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("{}: {e}", e.wire_code())),
     }
 }
 
