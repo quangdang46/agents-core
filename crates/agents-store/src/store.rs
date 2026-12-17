@@ -107,6 +107,25 @@ impl SqliteStore {
                 Err(e) => return Err(e.into()),
             }
         }
+        // Tighten pre-existing files BEFORE any module opens
+        // (migrates/writes WAL): a 0644 db/-wal from elsewhere
+        // must not stay readable through the open window.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let file = if suffix.is_empty() {
+                    path.to_path_buf()
+                } else {
+                    let mut os = path.as_os_str().to_os_string();
+                    os.push(suffix);
+                    PathBuf::from(os)
+                };
+                if file.exists() {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+        }
         let timeline = SqliteTimelineBackend::open(path)?;
         let queue = SqliteAgentMessageQueueStore::open(path)?;
         let receipts = ReceiptStore::open(path)?;

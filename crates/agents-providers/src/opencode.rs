@@ -156,6 +156,23 @@ pub fn parse_sse_block(block: &str) -> Option<OpenCodeEvent> {
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = agents_core::line_reader::MAX_STDIO_LINE_BYTES;
 
+/// Chunk-size line: hex, optional `;extension` (RFC 9112).
+fn parse_chunk_size(line: &str) -> Option<usize> {
+    let hex = line.trim().split(';').next()?.trim();
+    if hex.is_empty() {
+        return None;
+    }
+    usize::from_str_radix(hex, 16).ok()
+}
+
+/// Transfer-Encoding carries the exact `chunked` token
+/// (not a substring like `xchunked`).
+fn is_chunked_te(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+}
+
 fn provider_err(message: impl Into<String>) -> AgentsError {
     AgentsError::provider("opencode", message.into())
 }
@@ -531,9 +548,7 @@ impl OpenCodeHttp {
                 break;
             }
             if let Some((name, value)) = line.trim().split_once(':') {
-                if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && value.contains("chunked")
-                {
+                if name.trim().eq_ignore_ascii_case("transfer-encoding") && is_chunked_te(value) {
                     chunked = true;
                 }
             }
@@ -596,8 +611,8 @@ impl OpenCodeSseStream {
                 let size_line = read_bounded_line(&mut self.reader, MAX_HTTP_HEADER_BYTES)
                     .await?
                     .unwrap_or_default();
-                let size = usize::from_str_radix(size_line.trim(), 16)
-                    .map_err(|_| provider_err("bad chunked size in event stream"))?;
+                let size = parse_chunk_size(&size_line)
+                    .ok_or_else(|| provider_err("bad chunked size in event stream"))?;
                 if size == 0 {
                     return Ok(if self.pending.is_empty() {
                         None
@@ -700,21 +715,42 @@ async fn read_http_response(
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            // Conflicting duplicate Content-Length is a
+            // smuggling shape; identical repeats are tolerated.
+            if name == "content-length" {
+                if let Some(prev) = headers.get(&name) {
+                    if *prev != value {
+                        return Err(provider_err("conflicting content-length headers"));
+                    }
+                }
+            }
+            headers.insert(name, value);
         }
+    }
+    if headers.contains_key("content-length")
+        && headers
+            .get("transfer-encoding")
+            .map(|v| is_chunked_te(v))
+            .unwrap_or(false)
+    {
+        return Err(provider_err(
+            "both content-length and chunked transfer-encoding",
+        ));
     }
     let mut body = Vec::new();
     if headers
         .get("transfer-encoding")
-        .map(|v| v.contains("chunked"))
+        .map(|v| is_chunked_te(v))
         .unwrap_or(false)
     {
         loop {
             let size_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
                 .await?
                 .unwrap_or_default();
-            let size = usize::from_str_radix(size_line.trim(), 16)
-                .map_err(|_| AgentsError::provider("opencode", "bad chunked size"))?;
+            let size = parse_chunk_size(&size_line)
+                .ok_or_else(|| AgentsError::provider("opencode", "bad chunked size"))?;
             if size == 0 {
                 break;
             }
