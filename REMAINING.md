@@ -1,13 +1,26 @@
 # Remaining work
 
-Resumed 2026-12-17; loop 37 stacked on main `c35b7d0`
-(13 units + docs, see Current state). Loop 36 is merged to
-main (`c35b7d0`, PR #493-498).
+Resumed 2026-12-17; loop 38 stacked on main `c3fd057`
+(10 units + docs, see Current state). Loop 37 is merged to
+main (`c3fd057`, PR through #512).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 38 (2026-12-17, stacked on main `c3fd057`, 10 units
+  + docs): loop-37 backlog done — Cow provider specs (no
+  registry `Box::leak` reload growth), schedule id collision
+  retry, observer non-UTF8 names + O(subtree) removal,
+  shared log sanitize, OpenCode excerpt budget, byte-budget
+  without serialize-to-measure; plus audit units: Debug
+  secret redaction, CLI EPIPE/caps/plugin-init symlink,
+  sqlite chmod-before-open + HTTP chunk/header strictness,
+  canonical_json single-buffer + docs link-check CI.
+  Tests 1354 passed / 0 failed / 2 ignored measured
+  workspace stack head. Real 4-provider dogfood NOT run in
+  loop 38 (provider key absent from coordinator env);
+  parent must run the real gate before shipping.
 - Loop 37 (2026-12-17, stacked on main `c35b7d0`, 13 units
   + docs): loop-36 backlog done — registry refresh
   fingerprint skip + coalesce, timeline mirror row/byte
@@ -287,15 +300,10 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-37 since loop 32 (1347 tests; real
+   Loops 33-38 since loop 32 (1354 tests; real
    4-provider dogfood PASS on main `c35b7d0`).
-2. Remaining audit backlog from loop 37 (non-owner, not yet
-   shipped): provider registry `Box::leak` reload growth
-   (Cow specs); file observer non-UTF8 names + watcher
-   hot-path quadratic; OpenCode error excerpt quadratic;
-   byte-budget serialize-to-measure; daemon/core log
-   terminal-injection sanitize; schedule id collision
-   retry; plus further new-angle audit finds.
+2. Loop-37 audit backlog shipped in loop 38 (above);
+   continue new-angle audits for further finds.
 
 ## Owner / design decisions (do not invent)
 
