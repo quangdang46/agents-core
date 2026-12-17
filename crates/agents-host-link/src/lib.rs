@@ -772,7 +772,10 @@ const MAX_LINK_CHANNELS: usize = 48;
 
 async fn kill_transport(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
     if let Some(mut child) = child.lock().await.take() {
-        let _ = child.kill().await;
+        // Group kill: ssh may have spawned a ProxyCommand
+        // grandchild; killing only the leader orphans it.
+        agents_core::subprocess::kill_tokio_child_group(&mut child);
+        let _ = child.wait().await;
     }
 }
 
@@ -918,6 +921,8 @@ impl HostLinkManager {
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::null())
                         .kill_on_drop(true);
+                    #[cfg(unix)]
+                    command.process_group(0);
                     agents_core::subprocess::die_with_parent(&mut command);
                     command
                 })
@@ -978,6 +983,31 @@ impl HostLinkManager {
     }
 
     async fn finish_connect<S>(
+        &self,
+        registration: &HostRegistration,
+        ws: tokio_tungstenite::WebSocketStream<S>,
+        transport_child: Option<Arc<Mutex<Option<tokio::process::Child>>>>,
+    ) -> Result<Arc<Link>, ConnectError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let child_for_cleanup = transport_child.clone();
+        let result = self
+            .finish_connect_inner(registration, ws, transport_child)
+            .await;
+        if result.is_err() {
+            // Every error path (hello send/timeout/rejection,
+            // identity pin, capability) reaps the ssh transport
+            // group instead of leaving it running against a
+            // link that never came up.
+            if let Some(child) = child_for_cleanup {
+                kill_transport(&child).await;
+            }
+        }
+        result
+    }
+
+    async fn finish_connect_inner<S>(
         &self,
         registration: &HostRegistration,
         ws: tokio_tungstenite::WebSocketStream<S>,
@@ -3020,5 +3050,47 @@ pump(sock, sys.stdout.buffer)
             assert_eq!(result["agents"], json!([]));
         }
         links.disconnect_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_transport_kills_whole_process_group() {
+        // ssh leader with a ProxyCommand-style grandchild:
+        // group kill must reap both, not orphan the grandchild.
+        let home = tempfile::tempdir().unwrap();
+        let pid_path = home.path().join("grandchild.pid");
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!("sleep 60 & echo $! > {}; wait", pid_path.display()),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = Arc::new(Mutex::new(Some(command.spawn().unwrap())));
+        let mut grandchild_pid = 0i32;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                if let Ok(pid) = text.trim().parse() {
+                    grandchild_pid = pid;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(grandchild_pid > 0, "grandchild started");
+        kill_transport(&child).await;
+        let mut dead = false;
+        for _ in 0..100 {
+            if !std::path::Path::new(&format!("/proc/{grandchild_pid}")).exists() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "grandchild {grandchild_pid} orphaned");
     }
 }
