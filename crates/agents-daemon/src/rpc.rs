@@ -2366,13 +2366,56 @@ async fn reject_hello_close(
     close_session(&ctx.registry, session, out, close, "authentication failed").await;
 }
 
+/// Outcome of [`admit_and_greet`]: credential identities are
+/// revalidated at admission, so admission can refuse (the
+/// caller sends the hello rejection) or throttle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitOutcome {
+    Admitted,
+    /// Credential/principal no longer live, or grants moved
+    /// since the proof was checked.
+    Rejected,
+    /// No credential slot free for the revalidation reload.
+    Throttled,
+}
+
 async fn admit_and_greet(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
     who: Authenticated,
     session_permissions: Option<Vec<String>>,
-) {
+) -> AdmitOutcome {
+    // Credential admission revalidates against a freshly
+    // reloaded store immediately before admitting: the proof
+    // was checked on a blocking thread, and a revocation
+    // landing between that check and admission targets a
+    // not-yet-admitted session neither synchronous revoke
+    // eviction nor the periodic revalidation tick can see.
+    // Owner identities have no row to revalidate (password
+    // epoch / local credential cover their rotation races).
+    let who = if who.principal_id.is_none() && who.credential_id.is_none() {
+        who
+    } else {
+        let Ok(permit) = ctx.auth.credential_slots.clone().try_acquire_owned() else {
+            return AdmitOutcome::Throttled;
+        };
+        let auth = ctx.auth.clone();
+        // The permit moves into the blocking closure: if this
+        // future is cancelled while the reload runs, the slot
+        // stays held until the blocking work actually ends,
+        // so cancelled hellos cannot pile up unbounded store
+        // reloads past the semaphore bound.
+        let revalidated = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            auth.revalidate_authenticated(&who)
+        })
+        .await;
+        match revalidated {
+            Ok(Ok(who)) => who,
+            _ => return AdmitOutcome::Rejected,
+        }
+    };
     let payload = {
         let mut s = session.lock().await;
         s.admit(who, session_permissions);
@@ -2382,6 +2425,37 @@ async fn admit_and_greet(
         out,
         session_wrap(json!({ "type": "status", "payload": payload })),
     );
+    AdmitOutcome::Admitted
+}
+
+/// Admit a credential identity, translating an admission-time
+/// revalidation refusal into the hello rejection (never a
+/// silent admit on the stale proof, never a fall-through to
+/// another auth kind with the same token).
+async fn admit_credential_or_reject(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    hello: &HelloMessage,
+    who: Authenticated,
+    session_permissions: Option<Vec<String>>,
+) {
+    match admit_and_greet(ctx, session, out, who, session_permissions).await {
+        AdmitOutcome::Admitted => {}
+        AdmitOutcome::Rejected => {
+            reject_hello(ctx, session, out, hello, "invalid_credential").await
+        }
+        AdmitOutcome::Throttled => {
+            close_session(
+                &ctx.registry,
+                session,
+                out,
+                close_code::THROTTLED,
+                "too many auth attempts",
+            )
+            .await
+        }
+    }
 }
 
 fn owner_identity(kind: &'static str) -> Authenticated {
@@ -2453,9 +2527,17 @@ async fn authenticate_credential_blocking(
     ctx: &RpcContext,
     token: String,
 ) -> Option<Result<crate::auth::Authenticated, crate::auth::AuthError>> {
-    let _permit = ctx.auth.credential_slots.clone().try_acquire_owned().ok()?;
+    let permit = ctx.auth.credential_slots.clone().try_acquire_owned().ok()?;
     let auth = ctx.auth.clone();
-    match tokio::task::spawn_blocking(move || auth.authenticate_credential(&token)).await {
+    // Permit into the blocking closure (see `admit_and_greet`):
+    // a cancelled hello must not free the slot while its store
+    // reload is still running on the blocking pool.
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        auth.authenticate_credential(&token)
+    })
+    .await
+    {
         Ok(result) => Some(result),
         Err(_) => Some(Err(crate::auth::AuthError::InvalidCredential)),
     }
@@ -2695,7 +2777,7 @@ async fn handle_hello(
                         owner_identity("password"),
                         session_permissions,
                     )
-                    .await
+                    .await;
                 }
                 Ok(false) => {
                     let reason = if ctx.auth.password_configured() {
@@ -2747,7 +2829,10 @@ async fn handle_hello(
                 return;
             };
             match authenticate_credential_blocking(ctx, token.to_string()).await {
-                Some(Ok(who)) => admit_and_greet(ctx, session, out, who, session_permissions).await,
+                Some(Ok(who)) => {
+                    admit_credential_or_reject(ctx, session, out, &hello, who, session_permissions)
+                        .await
+                }
                 Some(Err(_)) => reject_hello(ctx, session, out, &hello, "invalid_credential").await,
                 None => {
                     close_session(
@@ -2782,7 +2867,8 @@ async fn handle_hello(
                 .await;
             } else if let Some(Ok(who)) = authenticate_credential_blocking(ctx, token.clone()).await
             {
-                admit_and_greet(ctx, session, out, who, session_permissions).await;
+                admit_credential_or_reject(ctx, session, out, &hello, who, session_permissions)
+                    .await;
             } else {
                 match verify_password_limited(ctx, token, session_peer_ip(session).await).await {
                     Err(()) => {
@@ -2803,7 +2889,7 @@ async fn handle_hello(
                             owner_identity("password"),
                             session_permissions,
                         )
-                        .await
+                        .await;
                     }
                     Ok(false) => {
                         reject_hello(ctx, session, out, &hello, "invalid_credential").await
@@ -8808,6 +8894,80 @@ mod bounds_tests {
             narrow.lock().await.permissions,
             ["workspace.read".to_string()].into_iter().collect()
         );
+    }
+
+    #[tokio::test]
+    async fn admit_revalidates_credential_revoked_after_proof() {
+        // The hello race: the credential proof verifies on a
+        // blocking thread, then revocation lands before
+        // admission. The not-yet-admitted session is invisible
+        // to revoke eviction and the revalidation tick, so
+        // admission itself must recheck the live store and
+        // refuse — not admit on the stale proof until the
+        // next tick.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        let owner = owner_permissions();
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        let who = auth.authenticate_credential(&redeemed.token).unwrap();
+        assert!(auth.revoke_credential(&redeemed.credential_id).unwrap());
+
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: auth.clone(),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let out = Out::channel(1 << 20).out;
+        let outcome = admit_and_greet(&ctx, &session, &out, who, None).await;
+        assert_eq!(outcome, AdmitOutcome::Rejected);
+        assert!(
+            !session.lock().await.authenticated,
+            "revoked credential must not admit"
+        );
+
+        // A live credential still admits through the same path,
+        // but only with the grants the store still shows: a
+        // proof carrying grants the principal no longer holds
+        // (grant change mid-hello) rejects instead of admitting
+        // on stale authority.
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        let who = auth.authenticate_credential(&redeemed.token).unwrap();
+        let mut stale = who.clone();
+        stale.permissions.push(PERM_DAEMON_MANAGE.to_string());
+        let outcome = admit_and_greet(&ctx, &session, &out, stale, None).await;
+        assert_eq!(outcome, AdmitOutcome::Rejected);
+        assert!(!session.lock().await.authenticated);
+        let outcome = admit_and_greet(&ctx, &session, &out, who, None).await;
+        assert_eq!(outcome, AdmitOutcome::Admitted);
+        assert!(session.lock().await.authenticated);
     }
 
     #[tokio::test]

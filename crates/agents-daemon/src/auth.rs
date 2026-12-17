@@ -1540,6 +1540,66 @@ impl AuthManager {
         })?
     }
 
+    /// Revalidate a credential identity at admission time,
+    /// against a freshly reloaded store. Authentication runs
+    /// on a blocking thread and admission happens after it
+    /// returns; a revocation (or grant change) landing in
+    /// that window targets a session that is not admitted
+    /// yet, so neither the synchronous RPC revoke eviction
+    /// nor the periodic revalidation tick can see it — the
+    /// stale proof would admit and live until the next tick.
+    /// Owner identities (no principal/credential row) pass
+    /// through unchanged; their rotation races are covered
+    /// by the password epoch / local credential checks.
+    /// Permissions must still match exactly (as a set): a
+    /// grant change mid-hello rejects the admission and the
+    /// client re-hellos under current authority, rather
+    /// than admitting on stale grants.
+    pub fn revalidate_authenticated(&self, who: &Authenticated) -> AuthResult<Authenticated> {
+        let (Some(principal_id), Some(credential_id)) = (&who.principal_id, &who.credential_id)
+        else {
+            // A half-populated identity is not an owner
+            // identity; fail closed instead of admitting a
+            // credential session with no row to revalidate.
+            if who.principal_id.is_some() || who.credential_id.is_some() {
+                return Err(AuthError::InvalidCredential);
+            }
+            return Ok(who.clone());
+        };
+        self.read_store(|store| {
+            let cred = store
+                .credentials
+                .iter()
+                .find(|c| &c.id == credential_id && c.revoked_at.is_none())
+                .ok_or(AuthError::InvalidCredential)?;
+            if &cred.principal_id != principal_id {
+                return Err(AuthError::InvalidCredential);
+            }
+            let principal = store
+                .principals
+                .iter()
+                .find(|p| &p.id == principal_id && p.revoked_at.is_none())
+                .ok_or(AuthError::InvalidCredential)?;
+            let live: HashSet<&str> = principal.permissions.iter().map(String::as_str).collect();
+            let proved: HashSet<&str> = who.permissions.iter().map(String::as_str).collect();
+            if live != proved
+                || principal.permissions.len() != who.permissions.len()
+                || who.principal_kind != Some(principal.kind)
+                || who.external_subject != principal.external_subject
+            {
+                return Err(AuthError::InvalidCredential);
+            }
+            Ok(Authenticated {
+                principal_id: Some(principal.id.clone()),
+                credential_id: Some(cred.id.clone()),
+                permissions: principal.permissions.clone(),
+                kind: who.kind,
+                principal_kind: Some(principal.kind),
+                external_subject: principal.external_subject.clone(),
+            })
+        })?
+    }
+
     /// Any live (unrevoked) credential on an unrevoked principal?
     /// Used by the non-loopback bind policy.
     pub fn has_live_credential(&self) -> bool {
