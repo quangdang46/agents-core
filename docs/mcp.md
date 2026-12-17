@@ -15,6 +15,47 @@ model-supplied arguments. The injected server starts secondary
 against the home (see [architecture.md](architecture.md)); it never
 owns the home the way the daemon does.
 
+## Client setup
+
+Stdio only: there is no HTTP/SSE endpoint to point a client at, so
+the client must spawn `agents-mcp` as a subprocess. Install the
+binaries first (README "Install": `cargo install --path
+crates/agents-mcp --locked`, alongside `agents` and
+`agents-daemon`), or use the absolute path to a build-tree binary
+(`target/debug/agents-mcp`) as the command.
+
+Clients that take an `mcpServers` JSON block (Claude Code's
+`.mcp.json` / `~/.claude.json`, and other MCP hosts with the same
+shape):
+
+```json
+{
+  "mcpServers": {
+    "agents-core": {
+      "command": "agents-mcp",
+      "args": ["--home", "/home/you/.agents-core"]
+    }
+  }
+}
+```
+
+Codex reads the same server definition from TOML
+(`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.agents-core]
+command = "agents-mcp"
+args = ["--home", "/home/you/.agents-core"]
+```
+
+`--home` is optional when the default home (`~/.agents-core`, or
+`$AGENTS_CORE_HOME`) is the one you mean; set it explicitly when
+the daemon runs against a different home, because a standalone
+`agents-mcp` and the daemon must agree on the home to see the
+same agents. Do not add `--caller-agent` here: that flag is how
+the daemon stamps an injected per-agent server with its caller's
+identity, and a hand-configured server has no caller agent.
+
 Methods: `initialize` (protocol versions `2025-06-18`,
 `2025-03-26`, `2024-11-05`; the client's version is echoed when
 known, otherwise the newest supported is negotiated), `ping`,

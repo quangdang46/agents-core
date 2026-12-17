@@ -1,9 +1,13 @@
 [package]
 name = "agents-protocol"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Re-export shim over the split domain crates; hosts the kernel contract tests (issue #4)"
-license = "Apache-2.0"
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 
 [dependencies]
 agents-timeline = { path = "../agents-timeline" }

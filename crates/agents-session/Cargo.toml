@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+publish.workspace = true
 description = "Session/message kernel helpers: client message id, finish notification, message defaults, notification preferences, prompt attachments, relationship retry, report tracker, sequence state, session admission, subscription replies, system prompt (split from agents-protocol, issue #4)"
 
 [lib]

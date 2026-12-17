@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 description = "Connected-host physical link manager for agents-core: one WebSocket per registration, allowlisted forwarded RPCs (issue #3)"
 
 [lib]
