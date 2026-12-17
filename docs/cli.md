@@ -63,6 +63,8 @@ as a positional, so its paths below omit it; see
 | `archive` | daemon if it holds home |
 | `create` | daemon if it holds home |
 | `daemon pair` | in-process |
+| `daemon password clear` | daemon if it holds home |
+| `daemon password set` | daemon if it holds home |
 | `daemon principals` | in-process |
 | `daemon revoke` | in-process |
 | `daemon start` | in-process |
@@ -83,6 +85,7 @@ as a positional, so its paths below omit it; see
 | `inspect` | in-process |
 | `logs` | in-process |
 | `ls` | in-process |
+| `permission respond` | daemon required |
 | `plugin call` | daemon if it holds home |
 | `plugin init` | in-process |
 | `plugin logs` | daemon required |
