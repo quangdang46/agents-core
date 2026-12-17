@@ -2647,7 +2647,7 @@ impl McpServer {
                 .get("method")
                 .and_then(|m| m.as_str())
                 .is_some_and(|m| !m.is_empty())
-            && id.as_ref().is_none_or(|v| valid_id(v))
+            && id.as_ref().is_none_or(valid_id)
             && req.get("params").is_none_or(|p| p.is_object());
         if !envelope_ok {
             return Some(error_response(
