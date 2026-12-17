@@ -90,7 +90,7 @@ impl Default for AgentCapabilityFlags {
 /// MCP server configuration (discriminated union on `type`).
 /// Serializes camelCase (`alwaysLoad`); the legacy snake_case
 /// spelling stays readable.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "lowercase",
@@ -132,6 +132,101 @@ pub enum McpServerConfig {
         )]
         always_load: Option<bool>,
     },
+}
+
+/// Manual `Deserialize`: serde cannot combine an internally
+/// tagged enum with `deny_unknown_fields`, and an unknown key
+/// here (`envv`, `headerz`) is a typo that would silently drop
+/// the operator's env/headers — reject it instead.
+impl<'de> Deserialize<'de> for McpServerConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = Value::deserialize(deserializer)?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("MCP server config must be an object"))?;
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| D::Error::custom("MCP server config requires 'type'"))?;
+        let allowed: &[&str] = match kind {
+            "stdio" => &[
+                "type",
+                "command",
+                "args",
+                "env",
+                "alwaysLoad",
+                "always_load",
+            ],
+            "http" | "sse" => &["type", "url", "headers", "alwaysLoad", "always_load"],
+            other => {
+                return Err(D::Error::custom(format!(
+                    "unknown MCP server type '{other}'"
+                )))
+            }
+        };
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(D::Error::custom(format!(
+                    "MCP server config does not accept field '{key}'"
+                )));
+            }
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Stdio {
+            #[serde(rename = "type")]
+            _kind: String,
+            command: String,
+            #[serde(default)]
+            args: Option<Vec<String>>,
+            #[serde(default)]
+            env: Option<HashMap<String, String>>,
+            #[serde(default, alias = "always_load")]
+            always_load: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Remote {
+            #[serde(rename = "type")]
+            _kind: String,
+            url: String,
+            #[serde(default)]
+            headers: Option<HashMap<String, String>>,
+            #[serde(default, alias = "always_load")]
+            always_load: Option<bool>,
+        }
+        match kind {
+            "stdio" => {
+                let parsed: Stdio = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(McpServerConfig::Stdio {
+                    command: parsed.command,
+                    args: parsed.args,
+                    env: parsed.env,
+                    always_load: parsed.always_load,
+                })
+            }
+            "http" => {
+                let parsed: Remote = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(McpServerConfig::Http {
+                    url: parsed.url,
+                    headers: parsed.headers,
+                    always_load: parsed.always_load,
+                })
+            }
+            _ => {
+                let parsed: Remote = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(McpServerConfig::Sse {
+                    url: parsed.url,
+                    headers: parsed.headers,
+                    always_load: parsed.always_load,
+                })
+            }
+        }
+    }
 }
 
 /// ACP `mcpServers` array shape: stdio servers as
@@ -1048,6 +1143,25 @@ mod tests {
         assert_eq!(codex["paseo"]["command"], "/bin/agents-mcp");
         let claude: Value = serde_json::from_str(&mcp_servers_claude_json(&servers)).unwrap();
         assert_eq!(claude["mcpServers"]["paseo"]["args"][0], "--home");
+    }
+
+    #[test]
+    fn mcp_server_config_rejects_unknown_fields() {
+        use serde_json::json;
+        for bad in [
+            json!({"type": "stdio", "command": "x", "envv": {}}),
+            json!({"type": "http", "url": "https://e.test", "headerz": {}}),
+            json!({"type": "sse", "url": "https://e.test", "command": "x"}),
+        ] {
+            assert!(
+                serde_json::from_value::<McpServerConfig>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_value::<McpServerConfig>(
+            json!({"type": "stdio", "command": "x", "alwaysLoad": true})
+        )
+        .is_ok());
     }
 
     #[test]

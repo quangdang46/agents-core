@@ -505,6 +505,19 @@ impl SessionState {
         self.admission_generation = self.admission_generation.wrapping_add(1);
     }
 
+    /// Re-hello attenuation: intersect the live grants with
+    /// the newly requested `sessionPermissions` (never widen),
+    /// and abort in-flight long RPCs admitted under the wider
+    /// set — they must not complete a mutation the attenuated
+    /// session no longer holds.
+    fn attenuate(&mut self, requested: &[String]) {
+        self.permissions.retain(|p| requested.contains(p));
+        self.admission_generation = self.admission_generation.wrapping_add(1);
+        for task in self.long_rpc_tasks.drain(..) {
+            task.abort();
+        }
+    }
+
     fn evict(&mut self) {
         self.closed = true;
         self.authenticated = false;
@@ -2026,7 +2039,14 @@ async fn handle_hello(
         s.protocol_version = hello.protocol_version;
         s.capabilities = hello.capability_names();
         if s.authenticated {
-            // Re-hello on an admitted session: fresh server_info.
+            // Re-hello on an admitted session: a carried
+            // sessionPermissions attenuates the live grants
+            // (intersection only); omission keeps them. It was
+            // previously ignored, so a client that believed it
+            // had narrowed its session still held full grants.
+            if let Some(requested) = &session_permissions {
+                s.attenuate(requested);
+            }
             let payload = session_server_info(ctx, &s);
             drop(s);
             send(
@@ -5930,9 +5950,15 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
             }
-            let selection = agents_core::skills::coerce_skill_selection(
+            let selection = match agents_core::skills::parse_skill_selection_strict(
                 body.get("selection").unwrap_or(&Value::Null),
-            );
+            ) {
+                Ok(selection) => selection,
+                Err(message) => {
+                    err(out, request_id, "invalid_request", &message);
+                    return;
+                }
+            };
             let Some(confirm) = opt_bool_or_err(body, "confirm", false, out, request_id) else {
                 return;
             };
@@ -7657,6 +7683,25 @@ mod bounds_tests {
             opt_u64_or_err(&json!({ "limit": 10 }), "limit", 50, &out, None),
             Some(10)
         );
+    }
+
+    #[test]
+    fn rehello_attenuation_intersects_never_widens() {
+        let mut session = SessionState {
+            authenticated: true,
+            permissions: ["daemon.read".to_string(), "workspace.write".to_string()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let generation = session.admission_generation;
+        session.attenuate(&["daemon.read".to_string(), "daemon.manage".to_string()]);
+        assert_eq!(
+            session.permissions,
+            ["daemon.read".to_string()].into_iter().collect()
+        );
+        assert_ne!(session.admission_generation, generation);
+        assert!(session.authenticated);
     }
 
     #[tokio::test]
