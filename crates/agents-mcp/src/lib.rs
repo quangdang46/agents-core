@@ -1074,6 +1074,11 @@ const KNOWN_TOOLS: &[&str] = &[
     "respond_to_permission",
 ];
 
+/// Cron timezones the core accepts (`ScheduleCadence::validate`
+/// in agents-core schedule.rs): next-run computes UTC only, so a
+/// named non-UTC zone would silently fire at the wrong wall time.
+const UTC_ONLY_TIMEZONES: &[&str] = &["UTC", "Etc/UTC", "GMT", "Etc/GMT"];
+
 pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError> {
     if !KNOWN_TOOLS.contains(&name) {
         return Ok(());
@@ -1146,6 +1151,26 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                 ));
             }
             _ => {}
+        }
+    }
+    if name == "create_agent" && obj.contains_key("idempotencyKey") && obj.contains_key("prompt") {
+        // A keyed create is a dedupe retry surface: running the
+        // prompt on only the first attempt (or replaying it on a
+        // retry) is ambiguous, so the pair is invalid params
+        // here, not an executor isError after acceptance.
+        return Err(ToolCallError(
+            "tool 'create_agent' arguments 'idempotencyKey' and 'prompt' are mutually exclusive; omit 'prompt' when 'idempotencyKey' is set"
+                .to_string(),
+        ));
+    }
+    if matches!(name, "schedule_create" | "schedule_update") {
+        if let Some(timezone) = obj.get("timezone").and_then(|v| v.as_str()) {
+            if !UTC_ONLY_TIMEZONES.contains(&timezone) {
+                return Err(ToolCallError(format!(
+                    "tool '{name}' argument 'timezone' value '{timezone}' is not supported yet; cron schedules run in UTC (one of {})",
+                    UTC_ONLY_TIMEZONES.join("|")
+                )));
+            }
         }
     }
     if name == "schedule_create" {
@@ -1282,14 +1307,28 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             }
         }
     }
-    if obj
-        .get("serverId")
-        .and_then(|v| v.as_str())
-        .is_some_and(|v| v.trim().is_empty())
-    {
-        return Err(ToolCallError(format!(
-            "tool '{name}' argument 'serverId' must be non-empty"
-        )));
+    // Blank optional strings are invalid params, never values
+    // and never silently dropped/filtered as absent (model,
+    // thinkingOptionId, workspaceId, title, projectId, modeId,
+    // serverId, ...): no catalog string field has blank-as-clear
+    // semantics — clearing uses null where supported
+    // (schedule_update name) and omission everywhere else.
+    // Required fields already failed above with their own
+    // message; this covers the optional remainder.
+    for (key, value) in obj {
+        let Some(spec) = properties.get(key) else {
+            continue;
+        };
+        let is_string = match &spec["type"] {
+            Value::String(t) => t == "string",
+            Value::Array(items) => items.iter().any(|t| t.as_str() == Some("string")),
+            _ => false,
+        };
+        if is_string && value.as_str().is_some_and(|v| v.trim().is_empty()) {
+            return Err(ToolCallError(format!(
+                "tool '{name}' argument '{key}' must be non-empty"
+            )));
+        }
     }
     for (key, value) in obj {
         let Some(spec) = properties.get(key) else {
@@ -2217,30 +2256,38 @@ pub fn tool_input_schema(name: &str) -> Value {
         })
     };
     match name {
-        "create_agent" => object(
-            json!({
-                "provider": { "type": "string" },
-                "cwd": { "type": "string" },
-                "title": { "type": "string" },
-                "modeId": { "type": "string" },
-                "model": { "type": "string" },
-                "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
-                "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
-                "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
-                "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
-                "systemPrompt": { "type": "string", "description": "System prompt for the new agent" },
-                "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
-                "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
-                "mcpServers": { "type": "object", "description": "MCP server configs for the new agent" },
-                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
-                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
-                "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
-                "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Daemon-wide creation key; a retry returns the same agent (omit prompt when set)" },
-                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
-                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
-            }),
-            &["provider", "cwd"],
-        ),
+        "create_agent" => {
+            let mut schema = object(
+                json!({
+                    "provider": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "title": { "type": "string" },
+                    "modeId": { "type": "string" },
+                    "model": { "type": "string" },
+                    "prompt": { "type": "string", "description": "Initial prompt; runs in the background when set" },
+                    "workspaceId": { "type": "string", "description": "Workspace for the new agent; omission inherits the caller agent's workspace" },
+                    "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting" },
+                    "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for the new agent" },
+                    "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
+                    "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
+                    "mcpServers": { "type": "object", "description": "MCP server configs for the new agent" },
+                    "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
+                    "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                    "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
+                    "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same agent (omit prompt when set)" },
+                    "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
+                }),
+                &["provider", "cwd"],
+            );
+            // Keyed creation omits prompt (validator enforces
+            // the same mutual exclusion as -32602).
+            schema["allOf"] = json!([
+                { "not": { "required": ["idempotencyKey", "prompt"] } }
+            ]);
+            schema
+        }
         "list_agents" => object(
             json!({
                 "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
@@ -2277,7 +2324,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "prompt": { "type": "string" },
                 "cron": { "type": "string" },
                 "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
-                "timezone": { "type": "string" },
+                "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                 "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
                 "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
             }),
@@ -2291,7 +2338,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                 "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
                 "activeTurnBehavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "description": "How to deliver relative to a running turn; default steer for agent callers, interrupt for humans" },
-                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Idempotency key; a retry returns duplicate status" },
+                "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; idempotency key, a retry returns duplicate status" },
                 "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                 "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
             }),
@@ -2341,7 +2388,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "withdraw_queued_message" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; queued message id from list_agent_queue, a dispatching row refuses" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "messageId"],
@@ -2349,7 +2396,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "promote_queued_message" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Queued message id from list_agent_queue; a dispatching row refuses" },
+                "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; queued message id from list_agent_queue, a dispatching row refuses" },
                 "activeTurnBehavior": { "type": "string", "enum": ["steer", "interrupt"], "description": "Absent/steer enters the running turn (stays queued when the provider cannot steer); interrupt cuts it and dispatches in queue order. Provider-switch rows always promote through the switch path" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
@@ -2358,7 +2405,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "rewind_agent" => object(
             json!({
                 "agentId": { "type": "string" },
-                "messageId": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Timeline id of the user message to rewind to before (that message and everything after it leave the conversation)" },
+                "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; timeline id of the user message to rewind to before (that message and everything after it leave the conversation)" },
                 "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
             }),
             &["agentId", "messageId"],
@@ -2381,7 +2428,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Worktree action; default branch-off" },
                 "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                 "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
-                "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Daemon-wide creation key; a retry returns the same workspace" }
+                "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same workspace" }
             }),
             &["cwd"],
         ),
@@ -2418,7 +2465,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
                     "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent" },
                     "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
-                    "timezone": { "type": "string" },
+                    "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                     "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
                 }),
                 &["prompt"],
@@ -2881,6 +2928,60 @@ mod tests {
             assert!(
                 validate_tool_args("schedule_create", &bad).is_err(),
                 "{bad}"
+            );
+        }
+        // Schedule timezone is UTC-only in schema and validator
+        // alike (the four aliases the core accepts).
+        for tool in ["schedule_create", "schedule_update"] {
+            let timezone = &tool_input_schema(tool)["properties"]["timezone"];
+            assert_eq!(
+                timezone["enum"],
+                json!(["UTC", "Etc/UTC", "GMT", "Etc/GMT"]),
+                "{tool}"
+            );
+            assert!(
+                timezone["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("UTC only")),
+                "{tool}: {timezone}"
+            );
+        }
+        for timezone in ["UTC", "Etc/UTC", "GMT", "Etc/GMT"] {
+            assert!(validate_tool_args(
+                "schedule_create",
+                &json!({"prompt": "x", "cron": "0 9 * * *", "timezone": timezone, "provider": "mock", "cwd": "/tmp"})
+            )
+            .is_ok());
+            assert!(validate_tool_args(
+                "schedule_update",
+                &json!({"scheduleId": "s1", "timezone": timezone})
+            )
+            .is_ok());
+        }
+        // Clearing a schedule name is null, not a blank string.
+        assert!(validate_tool_args(
+            "schedule_update",
+            &json!({"scheduleId": "s1", "name": null})
+        )
+        .is_ok());
+        // 256-byte fields carry no maxLength (chars) in the
+        // schema; the description states the byte bound the
+        // validator enforces.
+        for (tool, field) in [
+            ("create_agent", "idempotencyKey"),
+            ("create_workspace", "idempotencyKey"),
+            ("send_agent_message", "messageId"),
+            ("withdraw_queued_message", "messageId"),
+            ("promote_queued_message", "messageId"),
+            ("rewind_agent", "messageId"),
+        ] {
+            let spec = &tool_input_schema(tool)["properties"][field];
+            assert!(spec.get("maxLength").is_none(), "{tool}.{field}: {spec}");
+            assert!(
+                spec["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("1..=256 bytes")),
+                "{tool}.{field}: {spec}"
             );
         }
         // create_workspace worktree conditionals.
@@ -3890,6 +3991,75 @@ mod tests {
                 "schedule_update",
                 json!({ "scheduleId": "s1", "maxRuns": -2 }),
             ),
+            // Non-UTC schedule timezones (core is UTC-only).
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "cron": "0 9 * * *", "timezone": "Europe/Berlin", "provider": "mock", "cwd": "/tmp" }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "timezone": "America/New_York" }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "cron": "0 9 * * *", "timezone": "  " }),
+            ),
+            // Keyed create_agent omits prompt.
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "k1", "prompt": "hi" }),
+            ),
+            // Blank optional strings are never values or
+            // silently-dropped absences.
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "model": " " }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "thinkingOptionId": "" }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "workspaceId": "  " }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "title": " ", "modeId": "" }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "prompt": "  " }),
+            ),
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "prompt": "go", "model": " " }),
+            ),
+            (
+                "create_workspace",
+                json!({ "cwd": "/tmp", "projectId": " " }),
+            ),
+            ("fork_agent", json!({ "agentId": "a", "title": " " })),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "cron": "0 9 * * *", "provider": "mock", "cwd": "/tmp", "model": " ", "title": "" }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "name": " " }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "prompt": "" }),
+            ),
+            (
+                "list_agent_queue",
+                json!({ "agentId": "a", "sinceCursor": " " }),
+            ),
+            (
+                "respond_to_permission",
+                json!({ "agentId": "a", "requestId": "r", "behavior": "allow", "selectedActionId": " " }),
+            ),
         ] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -3943,6 +4113,18 @@ mod tests {
             &json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "k".repeat(256) })
         )
         .is_ok());
+        // The bound is bytes, not chars: 128 two-byte chars fit,
+        // 129 do not (schema carries no maxLength to say else).
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "é".repeat(128) })
+        )
+        .is_ok());
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "é".repeat(129) })
+        )
+        .is_err());
         // The message alias alone satisfies the one-of, and
         // notifyAgentId with a serverId passes validation.
         assert!(validate_tool_args(

@@ -28,8 +28,11 @@ bound instead of buffering unboundedly behind it.
 Errors follow JSON-RPC: `-32700` parse error, `-32601` unknown
 method, `-32602` invalid params (unknown tool, or arguments that
 fail the tool's schema validation — missing/empty required
-arguments, and blank or over-256-byte `idempotencyKey` /
-`messageId` values, are refused before the executor runs),
+arguments, blank optional strings, blank or over-256-byte
+`idempotencyKey` / `messageId` values (the bound is bytes,
+so the schemas carry no `maxLength`), a non-UTC schedule
+`timezone`, and `create_agent` with both `idempotencyKey`
+and `prompt` are refused before the executor runs),
 `-32603` internal
 error. A tool that runs and fails is not a JSON-RPC error: it
 answers a normal result with `isError: true` and the message as
@@ -110,6 +113,9 @@ Notes on individual tools:
 - `run_script` runs a named `package.json` script in a workspace
   (`sh -c`, 120s bound, capped output); the script name must exist
   in the manifest before anything executes.
+- `schedule_create` / `schedule_update` `timezone` is UTC
+  only (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`); cron next-run
+  computes UTC, so other zones are refused, not reinterpreted.
 - `respond_to_permission` requires an explicit `behavior`
   (`allow`/`deny`); omission is never consent.
 - `images` / `attachments` arguments exist in some schemas for
