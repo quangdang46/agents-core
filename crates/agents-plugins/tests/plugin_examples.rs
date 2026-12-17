@@ -185,6 +185,61 @@ async fn echo_python_tool_and_hook() {
     h.manager.shutdown_all().await;
 }
 
+/// Echo survives malformed frames and notifications: non-JSON,
+/// non-object, and wrong-typed params are skipped/errored, a
+/// request without an `id` is handled but never answered, and
+/// a later well-formed request still gets its reply.
+#[test]
+fn echo_python_survives_malformed_and_notifications() {
+    let mut child = std::process::Command::new("python3")
+        .arg(examples_dir().join("echo-python/plugin.py"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = concat!(
+        "not json\n",
+        "[1, 2]\n",
+        "\"a string\"\n",
+        "42\n",
+        "{\"jsonrpc\": \"2.0\", \"method\": \"initialize\", \"params\": {}}\n",
+        "{\"jsonrpc\": \"2.0\", \"method\": \"plugin.tool.call\", ",
+        "\"params\": {\"name\": \"echo\", \"arguments\": {\"a\": 1}}}\n",
+        "{\"jsonrpc\": \"2.0\", \"method\": \"plugin.hook.invoke\", ",
+        "\"params\": {\"name\": \"agent.state\", \"payload\": {}}}\n",
+        "{\"jsonrpc\": \"2.0\", \"method\": \"bogus\"}\n",
+        "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": {}}\n",
+        "{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"plugin.tool.call\", ",
+        "\"params\": \"oops\"}\n",
+        "{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"plugin.tool.call\", ",
+        "\"params\": {\"name\": \"echo\", \"arguments\": {\"hi\": true}}}\n",
+        "{\"jsonrpc\": \"2.0\", \"method\": \"shutdown\"}\n",
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "echo exited {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // Only the three id-carrying requests are answered.
+    let ids: Vec<Value> = replies.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, vec![json!(1), json!(2), json!(3)], "{replies:?}");
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(replies[2]["result"], json!({"echo": {"hi": true}}));
+}
+
 #[tokio::test]
 async fn reference_python_host_calls_settings_and_enriched_hook() {
     let h = start("reference-python", Some(json!({"notifyOnAttention": true}))).await;
@@ -435,6 +490,25 @@ async fn git_tools_status_log_branch_diff() {
         Some(json!({"allowedRoots": [repo.path().parent().unwrap().to_string_lossy()]})),
     )
     .await;
+    // Untracked-only tree against a ref: `git diff HEAD` lists
+    // nothing, but the new file must still read clean: false.
+    std::fs::write(repo.path().join("untracked.txt"), "new\n").unwrap();
+    let diff = h
+        .manager
+        .call_tool(
+            "git-tools",
+            "diff-stat",
+            json!({"cwd": cwd, "ref": "HEAD"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff["clean"], false, "{diff}");
+    assert!(
+        diff["stat"].as_str().unwrap().contains("untracked.txt"),
+        "{diff}"
+    );
+    std::fs::remove_file(repo.path().join("untracked.txt")).unwrap();
     std::fs::write(repo.path().join("file.txt"), "changed\n").unwrap();
     let status = h
         .manager

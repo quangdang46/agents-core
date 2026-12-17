@@ -36,7 +36,7 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() {
     let cli = Cli::parse();
     let home = match CoreConfig::resolve_home_arg(cli.home) {
         Ok(home) => home,
@@ -79,5 +79,12 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(1);
     }
     let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);
-    server.serve_stdio().await
+    // Prefixed stderr + exit 1 on a stdio serve failure,
+    // never the `Error: <Debug>` a `main() -> io::Result`
+    // prints (a broken stdout pipe already ends serve
+    // cleanly inside `serve_stdio`).
+    if let Err(e) = server.serve_stdio().await {
+        eprintln!("agents-mcp: {e}");
+        std::process::exit(1);
+    }
 }

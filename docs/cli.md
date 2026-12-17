@@ -188,6 +188,7 @@ not on the message text.
 | `3` | not found |
 | `124` | timeout (GNU `timeout` convention) |
 | `130` | canceled turn (128+SIGINT convention) |
+| `141` | stdout pipe closed by the consumer (128+SIGPIPE convention) |
 
 The code/exit taxonomy is defined once in
 `agents_core::AgentsError::wire_code` / `cli_exit_code` and
@@ -260,4 +261,12 @@ The matrix in detail:
   forge/ssh child that dies mid-write is an EPIPE error
   document (exit `1` under `--json`), never exit `141`.
   Read-only commands keep the default disposition, so
-  `agents ls | head` dies quietly.
+  `agents ls | head` dies quietly. The CLI's own stdout is
+  the one `141` case: when the stdout consumer closes the
+  pipe (`agents plugin ls | head`), every command exits
+  `141` (128+SIGPIPE) -- by signal on the read-only path,
+  explicitly on the child-spawning path -- never a
+  `println!` broken-pipe panic (`101`) and never a silent
+  `0` with truncated output. Any other stdout write failure
+  (e.g. `/dev/full`) is `agents: error: writing to stdout:
+  ...` on stderr, exit `1`.

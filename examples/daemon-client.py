@@ -28,6 +28,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import socket
 import struct
@@ -48,12 +49,28 @@ class ClientError(Exception):
 
 def parse_loopback_ws_url(url):
     """Validate ws:// + loopback host before any credential is read."""
-    parsed = urlparse(url)
+    # urlparse silently strips tabs/newlines (WHATWG), and the
+    # path is interpolated into the handshake request line: a
+    # control/space/non-ASCII byte anywhere in the URL is a
+    # request-smuggling shape, never a daemon URL. Query and
+    # fragment have no meaning for this client and are refused
+    # rather than silently dropped.
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in url):
+        raise ClientError(
+            "daemon URL must not contain control, space, or "
+            "non-ASCII characters (percent-encode the path)"
+        )
+    if "?" in url or "#" in url:
+        raise ClientError("daemon URL must not contain a query or fragment")
+    try:
+        parsed = urlparse(url)
+        username, password, host = parsed.username, parsed.password, parsed.hostname
+    except ValueError:
+        raise ClientError(f"daemon URL is malformed: {url!r}")
     if parsed.scheme != "ws":
         raise ClientError("daemon URL must be ws:// (loopback only)")
-    if parsed.username or parsed.password:
+    if username or password:
         raise ClientError("daemon URL must not contain userinfo")
-    host = parsed.hostname
     if not host:
         raise ClientError("daemon URL has no host")
     if host.lower() == "localhost":
@@ -71,7 +88,24 @@ def parse_loopback_ws_url(url):
             raise ClientError(
                 f"refusing to send the local credential to non-loopback host {host!r}"
             )
-    return host, parsed.port or 80, parsed.path or "/"
+    # parsed.port raises ValueError for a non-numeric or
+    # out-of-range port; port 0 / an empty port is not a
+    # connectable daemon either. All are ClientError, never a
+    # traceback, and never silently remapped to 80.
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ClientError(f"daemon URL has an invalid port: {parsed.netloc!r}")
+    if port is None:
+        if parsed.netloc.endswith(":"):
+            raise ClientError("daemon URL has an empty port")
+        port = 80
+    elif not 1 <= port <= 65535:
+        raise ClientError(f"daemon URL port {port} is out of range 1-65535")
+    path = parsed.path or "/"
+    if "\\" in path:
+        raise ClientError("daemon URL path must not contain a backslash")
+    return host, port, path
 
 
 def read_local_credential(home):
@@ -84,9 +118,14 @@ def read_local_credential(home):
             f"no running daemon for home {home} (missing local-credential); "
             "start `agents daemon start`"
         )
+    except OSError as e:
+        raise ClientError(f"cannot read local-credential in {home}: {e}")
     if len(raw) > MAX_CREDENTIAL_BYTES:
         raise ClientError("local-credential file is oversized or invalid")
-    token = raw.decode("utf-8", "strict").strip()
+    try:
+        token = raw.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError:
+        raise ClientError("local-credential file is not valid UTF-8")
     if not token:
         raise ClientError("local-credential file is empty")
     return token
@@ -102,7 +141,7 @@ class WebSocket:
         timeout = self._remaining()
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
-        except OSError as e:
+        except (OSError, OverflowError) as e:
             raise ClientError(f"cannot connect to daemon at {host}:{port}: {e}")
         self._handshake(host, port, path)
 
@@ -119,7 +158,7 @@ class WebSocket:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
                 raise ClientError("timed out waiting for daemon frame")
-            except OSError as e:
+            except (OSError, OverflowError) as e:
                 raise ClientError(f"daemon connection error: {e}")
             if not chunk:
                 raise ClientError("daemon closed the connection")
@@ -140,7 +179,10 @@ class WebSocket:
             "\r\n"
         )
         self.sock.settimeout(self._remaining())
-        self.sock.sendall(request.encode("ascii"))
+        try:
+            self.sock.sendall(request.encode("ascii"))
+        except (OSError, OverflowError) as e:
+            raise ClientError(f"daemon connection error: {e}")
         # Read the response headers; anything past the blank line is
         # already WebSocket framing and stays in self.buf.
         while b"\r\n\r\n" not in self.buf:
@@ -151,6 +193,8 @@ class WebSocket:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
                 raise ClientError("timed out waiting for daemon handshake")
+            except (OSError, OverflowError) as e:
+                raise ClientError(f"daemon connection error: {e}")
             if not chunk:
                 raise ClientError("daemon closed the connection during handshake")
             self.buf += chunk
@@ -183,7 +227,10 @@ class WebSocket:
             header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self.sock.settimeout(self._remaining())
-        self.sock.sendall(header + mask + masked)
+        try:
+            self.sock.sendall(header + mask + masked)
+        except (OSError, OverflowError) as e:
+            raise ClientError(f"daemon connection error: {e}")
 
     def recv_text(self):
         """Return the next complete text message, answering pings."""
@@ -265,8 +312,11 @@ def main(argv=None):
         help="overall deadline in seconds (default %(default)s)",
     )
     args = parser.parse_args(argv)
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
+    # float() accepts nan/inf: a nan deadline never expires
+    # and an inf one overflows socket timeouts, both as
+    # tracebacks/hangs instead of a usage error.
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a positive finite number")
 
     try:
         host, port, path = parse_loopback_ws_url(args.url)
@@ -293,13 +343,19 @@ def main(argv=None):
             # accepted) or a hello.rejected.
             while True:
                 frame = recv_json(ws)
+                if not isinstance(frame, dict):
+                    raise ClientError("daemon sent a non-object frame")
                 if frame.get("type") == "hello.rejected":
                     raise ClientError(
                         "daemon rejected the local credential "
                         f"(stale credential file?): {frame.get('reason', 'unknown')}"
                     )
                 inner = unwrap(frame)
+                if not isinstance(inner, dict):
+                    raise ClientError("daemon sent a non-object frame")
                 payload = inner.get("payload") or {}
+                if not isinstance(payload, dict):
+                    payload = {}
                 if payload.get("status") == "server_info":
                     break
 
@@ -315,10 +371,14 @@ def main(argv=None):
             )
             while True:
                 inner = unwrap(recv_json(ws))
+                if not isinstance(inner, dict):
+                    continue  # unrelated/non-object broadcast frame
                 if inner.get("requestId") != request_id:
                     continue  # unrelated broadcast/update frame
                 if inner.get("type") == "rpc_error":
                     error = inner.get("error") or {}
+                    if not isinstance(error, dict):
+                        error = {}
                     raise ClientError(
                         f"{error.get('code', 'rpc_error')}: {error.get('message', '')}"
                     )
@@ -330,6 +390,8 @@ def main(argv=None):
     except ClientError as e:
         print(f"daemon-client: {e}", file=sys.stderr)
         return 1
+    except BrokenPipeError:
+        return 141
 
 
 if __name__ == "__main__":
