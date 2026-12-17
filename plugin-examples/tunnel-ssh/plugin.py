@@ -244,6 +244,7 @@ class TunnelSsh(Plugin):
         self.exposures = {}
         self.pending = set()  # ids/slugs reserved while spawning
         self.exposures_lock = threading.Lock()
+        self.closed = False  # set by close_all; opens refuse after
 
     def run(self):
         try:
@@ -255,6 +256,7 @@ class TunnelSsh(Plugin):
 
     def close_all(self):
         with self.exposures_lock:
+            self.closed = True
             exposures = list(self.exposures.values())
             self.exposures.clear()
         for exposure in exposures:
@@ -400,6 +402,8 @@ class TunnelSsh(Plugin):
         # and the second overwrite (leaking) the first.
         slug = target.get("slug")
         with self.exposures_lock:
+            if self.closed:
+                raise PluginError(-32000, "tunnel plugin is shutting down")
             if len(self.exposures) + len(self.pending) >= 64:
                 raise PluginError(-32000, "too many open exposures (64)")
             if exposure_id in self.exposures or exposure_id in self.pending:
@@ -424,6 +428,12 @@ class TunnelSsh(Plugin):
                 if slug:
                     self.pending.discard(slug)
         with self.exposures_lock:
+            if self.closed:
+                # close_all ran while this open was spawning:
+                # inserting now would leak the listener/ssh past
+                # shutdown. Close it instead of registering.
+                exposure.close()
+                raise PluginError(-32000, "tunnel plugin is shutting down")
             self.exposures[exposure_id] = exposure
         self.log(f"opened {exposure_id}: {exposure.url} -> "
                  f"{target['host']}:{target['port']} ({exposure.mode})")
@@ -556,6 +566,18 @@ class TunnelSsh(Plugin):
             try:
                 with socket.create_connection(
                         (config["listenHost"], listen_port), timeout=1):
+                    # The probed port came from a bind-close
+                    # race (_free_port): another process may
+                    # have grabbed it and answered the probe.
+                    # Only trust readiness while our ssh is
+                    # still alive after the probe; ExitOnForward
+                    # Failure makes a losing ssh exit.
+                    time.sleep(0.2)
+                    if exposure.ssh.poll() is not None:
+                        tail = "; ".join(exposure.ssh_stderr) or "no output"
+                        raise PluginError(
+                            -32000,
+                            f"ssh exited {exposure.ssh.returncode}: {tail}")
                     return exposure
             except OSError:
                 time.sleep(0.1)

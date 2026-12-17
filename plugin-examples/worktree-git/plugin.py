@@ -133,6 +133,73 @@ class Plugin:
 
 MANAGED_SEGMENT = ".agents-core-worktrees"
 
+def _clean_env():
+    # GIT_* in the inherited environment (GIT_DIR, GIT_WORK_TREE,
+    # GIT_INDEX_FILE, ...) would redirect every git invocation
+    # away from the checked cwd. Strip them; never prompt.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run_bounded(argv, cwd, timeout, cap, keep="tail"):
+    """Run argv capturing at most `cap` bytes per stream.
+
+    subprocess.run(capture_output=True) buffers unbounded output
+    in memory before any cap applies -- a check/git command
+    printing gigabytes OOMs the plugin. Reader threads drain
+    both pipes keeping only the head or tail; on timeout the
+    whole process group is killed. Returns
+    (returncode, stdout, stderr, timed_out).
+    """
+    proc = subprocess.Popen(
+        argv, cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=_clean_env(),
+        start_new_session=True)
+    buffers = {"out": bytearray(), "err": bytearray()}
+
+    def drain(stream, buf):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                if keep == "tail":
+                    buf += chunk
+                    if len(buf) > cap:
+                        del buf[:len(buf) - cap]
+                elif len(buf) < cap:
+                    buf += chunk[:cap - len(buf)]
+        except (OSError, ValueError):
+            return
+
+    threads = [
+        threading.Thread(target=drain, args=(proc.stdout, buffers["out"]),
+                         daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, buffers["err"]),
+                         daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, 9)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+        returncode = proc.wait()
+    for thread in threads:
+        thread.join(timeout=2)
+    return (returncode,
+            buffers["out"].decode("utf-8", "replace"),
+            buffers["err"].decode("utf-8", "replace"),
+            timed_out)
+
+
 
 class WorktreeGit(Plugin):
     def handle(self, method, params):
@@ -166,15 +233,17 @@ class WorktreeGit(Plugin):
 
     def git(self, cwd, argv, check=True):
         try:
-            proc = subprocess.run(
+            returncode, stdout, stderr, timed_out = run_bounded(
                 ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                  "-c", "core.pager=cat", "-c", "protocol.ext.allow=never",
                  "-C", cwd, *argv],
-                capture_output=True, text=True, timeout=25)
+                cwd, 25, 1024 * 1024, keep="head")
         except OSError as e:
             raise PluginError(-32000, f"cannot run git: {e}")
-        except subprocess.TimeoutExpired:
+        if timed_out:
             raise PluginError(-32000, "git timed out")
+        proc = subprocess.CompletedProcess(
+            argv, returncode, stdout=stdout, stderr=stderr)
         if check and proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise PluginError(
