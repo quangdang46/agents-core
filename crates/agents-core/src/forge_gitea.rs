@@ -79,8 +79,31 @@ fn valid_repo_path(repo: &str) -> bool {
 /// table row whose URL cell's host matches, with the login name in
 /// the first cell. Box-drawing borders and the header row are
 /// skipped by construction (the header carries no URL).
+/// Split an authority / host pin into (normalized host, port).
+/// Handles userinfo, `[v6]:port`, and a trailing path/query/
+/// fragment on URL authorities (`host#frag`, `host?x`): the
+/// fragment must not become part of the host, and a non-numeric
+/// "port" is not a port (fail closed: it stays in the host and
+/// simply will not match a real wanted host).
+fn split_host_port(authority: &str) -> (String, Option<u16>) {
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (crate::forge::normalize_host(host), port);
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            (crate::forge::normalize_host(host), port.parse::<u16>().ok())
+        }
+        _ => (crate::forge::normalize_host(authority), None),
+    }
+}
+
 fn parse_tea_login_for_host(text: &str, host: &str) -> Option<String> {
-    let wanted = crate::forge::normalize_host(host);
+    let (wanted_host, wanted_port) = split_host_port(host.trim());
     for line in text.lines() {
         let cells: Vec<&str> = line
             .split(['│', '|'])
@@ -94,16 +117,19 @@ fn parse_tea_login_for_host(text: &str, host: &str) -> Option<String> {
             cells
         };
         let Some(name) = cells.first() else { continue };
-        let url_host = cells.iter().skip(1).find_map(|cell| {
+        let url_authority = cells.iter().skip(1).find_map(|cell| {
             let rest = cell
                 .strip_prefix("https://")
                 .or_else(|| cell.strip_prefix("http://"))?;
-            let authority = rest.split('/').next()?;
-            let authority = authority.rsplit('@').next()?;
-            let host = authority.split(':').next()?;
-            Some(crate::forge::normalize_host(host))
+            Some(split_host_port(rest))
         });
-        if url_host.as_deref() == Some(wanted.as_str())
+        // Host must match; an explicit wanted port must match
+        // the login URL's port exactly (a login for the same
+        // host on another port is another instance).
+        let host_matches = url_authority.as_ref().is_some_and(|(url_host, url_port)| {
+            *url_host == wanted_host && wanted_port.is_none_or(|port| *url_port == Some(port))
+        });
+        if host_matches
             && !name.eq_ignore_ascii_case("name")
             && name
                 .chars()
@@ -591,6 +617,34 @@ mod tests {
         );
         let missing = dir.join("agents-core-no-such-checkout-dir");
         assert!(client.checkout_pull_request("o/r", 5, &missing).is_err());
+    }
+
+    #[test]
+    fn tea_login_host_parse_port_fragment_query() {
+        let table = "mine | https://git.example.com:3000/path#frag | me\n\
+                     other | https://other.example.com#frag | me\n\
+                     plain | http://plain.example.com?x=1 | me";
+        assert_eq!(
+            parse_tea_login_for_host(table, "git.example.com").as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            parse_tea_login_for_host(table, "git.example.com:3000").as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            parse_tea_login_for_host(table, "git.example.com:3001"),
+            None
+        );
+        assert_eq!(
+            parse_tea_login_for_host(table, "other.example.com").as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            parse_tea_login_for_host(table, "plain.example.com").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(parse_tea_login_for_host(table, "missing.example.com"), None);
     }
 
     #[test]

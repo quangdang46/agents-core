@@ -528,6 +528,9 @@ pub struct SessionState {
     /// physical link: no second hello/pairing, however wrapped.
     pub virtual_channel: bool,
     pub long_rpc_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// Per-session forge CLI slots (see MAX_FORGE_PER_SESSION):
+    /// one session must not monopolize the daemon-wide forge cap.
+    pub forge_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Bumped on every admission and eviction. A spawned long
     /// RPC captures it at dispatch and rechecks before running:
     /// revocation (or channel close) between dispatch and
@@ -689,6 +692,11 @@ impl SessionState {
 /// Spawned long RPCs in flight per session (physical or
 /// virtual channel) before `resource_limit` refusal.
 pub const MAX_LONG_RPCS_PER_SESSION: usize = 16;
+/// Concurrent forge CLI operations per session / daemon-wide.
+/// Forge calls spawn CLIs with 60s bounds; the global cap alone
+/// let one session pin all 8 slots for a minute.
+pub const MAX_FORGE_PER_SESSION: usize = 2;
+pub const MAX_FORGE_GLOBAL: usize = 8;
 
 /// Spawned long RPCs in flight daemon-wide, across every
 /// session and virtual channel, before `resource_limit`
@@ -2994,14 +3002,31 @@ async fn skills_rpc<F>(
 }
 
 static FORGE_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-fn forge_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
-    FORGE_SLOTS
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+/// Acquire per-session (2) then daemon-wide (8) forge slots;
+/// try-acquire only, past either cap the caller answers
+/// `resource_limit` instead of queueing behind 60s CLI calls.
+async fn forge_slots(
+    session: &Arc<Mutex<SessionState>>,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let session_slots = {
+        let mut s = session.lock().await;
+        s.forge_slots
+            .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_FORGE_PER_SESSION)))
+            .clone()
+    };
+    let session_permit = session_slots.try_acquire_owned().ok()?;
+    let global_permit = FORGE_SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_FORGE_GLOBAL)))
         .clone()
         .try_acquire_owned()
-        .ok()
+        .ok()?;
+    Some((session_permit, global_permit))
 }
 async fn forge_rpc<F>(
+    session: &Arc<Mutex<SessionState>>,
     out: &Out,
     request_id: Option<&str>,
     rpc_name: &str,
@@ -3012,7 +3037,7 @@ async fn forge_rpc<F>(
         + Send
         + 'static,
 {
-    let Some(_slot) = forge_slot() else {
+    let Some(_slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -3045,13 +3070,18 @@ async fn forge_rpc<F>(
     }
 }
 
-async fn gitlab_rpc<F>(out: &Out, request_id: Option<&str>, rpc_name: &str, operation: F)
-where
+async fn gitlab_rpc<F>(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    rpc_name: &str,
+    operation: F,
+) where
     F: FnOnce(&agents_core::forge_gitlab::GitLabClient) -> agents_core::Result<Value>
         + Send
         + 'static,
 {
-    let Some(_slot) = forge_slot() else {
+    let Some(_slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -3076,13 +3106,18 @@ where
     }
 }
 
-async fn gitea_rpc<F>(out: &Out, request_id: Option<&str>, rpc_name: &str, operation: F)
-where
+async fn gitea_rpc<F>(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    rpc_name: &str,
+    operation: F,
+) where
     F: FnOnce(&agents_core::forge_gitea::GiteaClient) -> agents_core::Result<Value>
         + Send
         + 'static,
 {
-    let Some(_slot) = forge_slot() else {
+    let Some(_slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -6750,6 +6785,7 @@ async fn dispatch_admitted_inner(
             // checks read is `checksError: "<msg>"` with
             // `checks: []`, success is `checksError: null`.
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.pull_request",
@@ -6775,6 +6811,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.pull_request.facts",
@@ -6817,6 +6854,7 @@ async fn dispatch_admitted_inner(
             }
             let budget = ctx.forge_poll_budget.clone();
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.pull_request.poll",
@@ -6847,6 +6885,7 @@ async fn dispatch_admitted_inner(
             };
             let text = req_str(body, "body").unwrap_or_default();
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.issue.create",
@@ -6873,6 +6912,7 @@ async fn dispatch_admitted_inner(
             };
             let comment = req_str(body, "comment");
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.issue.close",
@@ -6907,6 +6947,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.pull_request.merge",
@@ -6937,6 +6978,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             forge_rpc(
+                session,
                 out,
                 request_id,
                 "forge.github.pull_request.checkout",
@@ -6964,14 +7006,20 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            gitlab_rpc(out, request_id, "forge.gitlab.merge_request", move |c| {
-                let mr = c.merge_request(&repo, number)?;
-                Ok(json!({
-                    "number": mr.iid, "title": mr.title, "state": mr.state,
-                    "url": mr.web_url, "sourceBranch": mr.source_branch,
-                    "targetBranch": mr.target_branch,
-                }))
-            })
+            gitlab_rpc(
+                session,
+                out,
+                request_id,
+                "forge.gitlab.merge_request",
+                move |c| {
+                    let mr = c.merge_request(&repo, number)?;
+                    Ok(json!({
+                        "number": mr.iid, "title": mr.title, "state": mr.state,
+                        "url": mr.web_url, "sourceBranch": mr.source_branch,
+                        "targetBranch": mr.target_branch,
+                    }))
+                },
+            )
             .await;
         }
         "forge.gitlab.merge_request.facts.request" => {
@@ -6991,6 +7039,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitlab_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitlab.merge_request.facts",
@@ -7012,9 +7061,13 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let text = req_str(body, "body").unwrap_or_default();
-            gitlab_rpc(out, request_id, "forge.gitlab.issue.create", move |c| {
-                Ok(json!({ "url": c.create_issue(&repo, &title, &text)? }))
-            })
+            gitlab_rpc(
+                session,
+                out,
+                request_id,
+                "forge.gitlab.issue.create",
+                move |c| Ok(json!({ "url": c.create_issue(&repo, &title, &text)? })),
+            )
             .await;
         }
         "forge.gitlab.merge_request.merge.request" => {
@@ -7041,6 +7094,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitlab_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitlab.merge_request.merge",
@@ -7070,6 +7124,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitlab_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitlab.merge_request.checkout",
@@ -7096,14 +7151,20 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            gitea_rpc(out, request_id, "forge.gitea.pull_request", move |c| {
-                let pr = c.pull_request(&repo, number)?;
-                Ok(json!({
-                    "number": pr.index, "title": pr.title, "state": pr.state,
-                    "url": pr.html_url, "headRefName": pr.head.name,
-                    "baseRefName": pr.base.name,
-                }))
-            })
+            gitea_rpc(
+                session,
+                out,
+                request_id,
+                "forge.gitea.pull_request",
+                move |c| {
+                    let pr = c.pull_request(&repo, number)?;
+                    Ok(json!({
+                        "number": pr.index, "title": pr.title, "state": pr.state,
+                        "url": pr.html_url, "headRefName": pr.head.name,
+                        "baseRefName": pr.base.name,
+                    }))
+                },
+            )
             .await;
         }
         "forge.gitea.pull_request.facts.request" => {
@@ -7123,6 +7184,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitea_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitea.pull_request.facts",
@@ -7144,9 +7206,13 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let text = req_str(body, "body").unwrap_or_default();
-            gitea_rpc(out, request_id, "forge.gitea.issue.create", move |c| {
-                Ok(json!({ "url": c.create_issue(&repo, &title, &text)? }))
-            })
+            gitea_rpc(
+                session,
+                out,
+                request_id,
+                "forge.gitea.issue.create",
+                move |c| Ok(json!({ "url": c.create_issue(&repo, &title, &text)? })),
+            )
             .await;
         }
         "forge.gitea.pull_request.merge.request" => {
@@ -7171,6 +7237,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitea_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitea.pull_request.merge",
@@ -7200,6 +7267,7 @@ async fn dispatch_admitted_inner(
                 return;
             };
             gitea_rpc(
+                session,
                 out,
                 request_id,
                 "forge.gitea.pull_request.checkout",
@@ -8202,6 +8270,24 @@ mod bounds_tests {
         assert_eq!(
             MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
             4 * MAX_OUTBOUND_QUEUED_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_slots_cap_per_session() {
+        assert_eq!(MAX_FORGE_PER_SESSION, 2);
+        assert_eq!(MAX_FORGE_GLOBAL, 8);
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let other = Arc::new(Mutex::new(SessionState::default()));
+        let _a = forge_slots(&session).await.expect("first");
+        let _b = forge_slots(&session).await.expect("second");
+        assert!(
+            forge_slots(&session).await.is_none(),
+            "third forge op on one session must refuse"
+        );
+        assert!(
+            forge_slots(&other).await.is_some(),
+            "another session keeps its own forge slots"
         );
     }
 
