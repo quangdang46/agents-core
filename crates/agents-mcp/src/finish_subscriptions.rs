@@ -313,6 +313,13 @@ pub enum Observation {
 /// prompt was accepted, or after the child was observed running.
 /// A pending prompt whose child merely sits idle from before
 /// the prompt must not report a finish.
+/// Poll params: background/archived children are filtered out
+/// of a default `agent.list`, which read as Missing and
+/// consumed the watch while the child was still running.
+fn poll_params() -> Value {
+    json!({"includeArchived": true, "includeBackground": true})
+}
+
 fn outcome_counts(accepted: bool, seen_running: bool) -> bool {
     accepted || seen_running
 }
@@ -472,6 +479,7 @@ pub async fn observe_until_settled(
         .into_iter()
         .collect();
     let mut failures = 0u32;
+    let mut pending_readings = 0u32;
     let mut seen_running = false;
     let mut captured: Option<String> = None;
     loop {
@@ -504,7 +512,7 @@ pub async fn observe_until_settled(
             let caller = caller.clone();
             async move {
                 host_links
-                    .call_by_server_id(&server_id, "agent.list", json!({}), &caller, &producer)
+                    .call_by_server_id(&server_id, "agent.list", poll_params(), &caller, &producer)
                     .await
             }
         })
@@ -515,12 +523,29 @@ pub async fn observe_until_settled(
             Ok(payload) => {
                 failures = 0;
                 match observe(&payload, &subscription.child_agent_id) {
-                    Observation::Running => seen_running = true,
-                    Observation::Pending => {}
+                    Observation::Running => {
+                        seen_running = true;
+                        pending_readings = 0;
+                    }
+                    Observation::Pending => {
+                        // Unknown status / malformed payload must
+                        // not poll forever: cap consecutive
+                        // inconclusive readings like failures.
+                        pending_readings += 1;
+                        if pending_readings >= 120 {
+                            terminal = Some(
+                                "could not be observed: the destination kept \
+                                 reporting an unknown status; its status is unknown"
+                                    .to_string(),
+                            );
+                        }
+                    }
                     Observation::Settled(status) => {
+                        pending_readings = 0;
                         terminal = Some(format!("finished with status {status}"));
                     }
                     Observation::Missing => {
+                        pending_readings = 0;
                         terminal = Some("is no longer present on the destination host".to_string());
                     }
                 }
@@ -568,6 +593,18 @@ pub async fn observe_until_settled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_params_include_background_and_archived() {
+        let params = poll_params();
+        assert_eq!(params["includeArchived"], json!(true));
+        assert_eq!(params["includeBackground"], json!(true));
+        // A background/archived child present in the payload is
+        // observed, not Missing.
+        let payload = json!({"agents": [{"id": "c1", "status": "running",
+            "background": true, "archivedAt": "2026-01-01T00:00:00Z"}]});
+        assert_eq!(observe(&payload, "c1"), Observation::Running);
+    }
 
     #[test]
     fn register_coalesces_and_remove_consumes() {
