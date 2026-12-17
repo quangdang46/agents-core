@@ -756,15 +756,52 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
             })
         })
     };
+    // http/https transport redirection, bare and per-URL
+    // subsection forms: TLS verification off, proxy reroute,
+    // injected headers (credential disclosure), cookie/CA files.
+    let http_keys = [
+        ".sslverify",
+        ".proxy",
+        ".extraheader",
+        ".cookiefile",
+        ".sslcainfo",
+    ];
     subsection("url.", &[".insteadof", ".pushinsteadof"])
         || subsection("credential.", &[".helper"])
         || subsection("filter.", &[".clean", ".smudge", ".process"])
         || subsection("merge.", &[".driver"])
         || subsection("diff.", &[".textconv", ".command"])
+        // Remote transport programs/proxy execute or reroute on
+        // fetch even when the origin URL itself is pinned.
+        || subsection("remote.", &[".uploadpack", ".receivepack", ".proxy"])
+        || subsection("http.", &http_keys)
+        || subsection("https.", &http_keys)
+        || subsection("protocol.", &[".allow"])
         || matches!(
             lower.as_str(),
-            "core.sshcommand" | "core.gitproxy" | "credential.helper" | "include.path"
+            "core.sshcommand"
+                | "core.gitproxy"
+                | "credential.helper"
+                | "include.path"
+                // worktreeConfig makes git read config.worktree,
+                // smuggling every key above past this local scan.
+                | "extensions.worktreeconfig"
+                | "core.worktree"
+                | "fetch.recursesubmodules"
+                | "submodule.recurse"
+                | "protocol.allow"
+                | "http.sslverify"
+                | "http.proxy"
+                | "http.extraheader"
+                | "http.cookiefile"
+                | "http.sslcainfo"
+                | "https.sslverify"
+                | "https.proxy"
+                | "https.extraheader"
+                | "https.cookiefile"
+                | "https.sslcainfo"
         )
+        || lower.starts_with("fetch.fsck.")
         || subsection("includeif.", &[".path"])
 }
 
@@ -7362,6 +7399,24 @@ for line in sys.stdin:
             "diff.my.diff.command",
             "FILTER.LFS.CLEAN",
             "Credential.Example.Helper",
+            "extensions.worktreeConfig",
+            "remote.origin.uploadPack",
+            "remote.evil.receivePack",
+            "remote.origin.proxy",
+            "http.sslVerify",
+            "http.https://evil.example.sslVerify",
+            "http.proxy",
+            "http.https://evil.example.extraHeader",
+            "http.cookieFile",
+            "https.sslCAInfo",
+            "https.https://evil.example.cookieFile",
+            "core.worktree",
+            "fetch.recurseSubmodules",
+            "submodule.recurse",
+            "protocol.ext.allow",
+            "protocol.allow",
+            "fetch.fsck.skipList",
+            "fetch.fsck.objects",
         ] {
             assert!(is_local_git_config_redirect_key(key), "{key}");
         }
@@ -7377,6 +7432,12 @@ for line in sys.stdin:
             // Empty subsection is not a subsection form.
             "filter..clean",
             "merge..driver",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "http.followRedirects",
+            "protocol.version",
+            "fetch.prune",
+            "core.repositoryformatversion",
         ] {
             assert!(!is_local_git_config_redirect_key(key), "{key}");
         }
